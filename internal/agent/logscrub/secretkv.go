@@ -14,9 +14,9 @@ import (
 	"strings"
 )
 
-// The secret-kv VOCABULARY — one table, four consumers: the regex alternation
+// The secret-kv VOCABULARY — one table, five consumers: the regex alternation
 // (kvKeywordAlt), keySuffix's alternation (kvSuffixAlt), the prefilter's
-// first-byte dispatch (kvDispatch, plus kvTail's suffix probe) and the
+// first-byte dispatch (kvDispatch, plus kvTail's suffix probe), isSecretKey and the
 // coverage test's cross product all render from these two lists. Keeping them
 // in one place IS the security property: a keyword present in the regex but
 // absent from the dispatch makes the prefilter narrower than its pattern —
@@ -224,6 +224,14 @@ var kvDispatch = func() (d [256][]string) {
 	return
 }()
 
+// kvSpellings is every keyword spelling, for isSecretKey.
+var kvSpellings = func() (all []string) {
+	for _, parts := range kvKeywords {
+		all = append(all, kvExpand(parts)...)
+	}
+	return
+}()
+
 // kvStart is the per-byte GATE — true for the RAW byte, both cases, exactly
 // where kvDispatch holds a spelling. It is derived from kvDispatch, so the
 // vocabulary still has one home and a keyword added to the table reaches the
@@ -343,4 +351,42 @@ func isValueDelim(c byte) bool {
 		return true
 	}
 	return isRegexpSpace(c)
+}
+
+// isSecretKey reports whether secretKVRegexp accepts key, all of it, as the key
+// of an assignment. TestSecretKeyAgreesWithTheRegex holds the two together.
+func isSecretKey(key string) bool {
+	key = strings.TrimRight(key, "\t\n\f\r ")
+	if n := len(key); n > 0 && (key[n-1] == '"' || key[n-1] == '\'') {
+		key = strings.TrimSuffix(key[:n-1], `\`)
+	}
+	if endsInKeyword(key) {
+		return true
+	}
+	for _, w := range kvSuffixes {
+		if !hasSuffixFold(key, w) {
+			continue
+		}
+		head := key[:len(key)-len(w)]
+		if n := len(head); n > 0 && (head[n-1] == '_' || head[n-1] == '-') {
+			head = head[:n-1]
+		}
+		if endsInKeyword(head) {
+			return true
+		}
+	}
+	return false
+}
+
+func endsInKeyword(key string) bool {
+	for _, w := range kvSpellings {
+		if hasSuffixFold(key, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuffixFold(s, lowerWord string) bool {
+	return len(s) >= len(lowerWord) && hasPrefixFold(s[len(s)-len(lowerWord):], lowerWord)
 }

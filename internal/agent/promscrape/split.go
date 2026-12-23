@@ -107,15 +107,11 @@ type Splitter struct {
 
 type compiledSplitRule struct {
 	metrics *regexp.Regexp // nil matches any
-	// keyPrefix stamps the rule's identity into the split resource key: two
-	// rules with equal-cardinality groupBy sets must not merge objects whose
-	// label VALUES collide (kube_pod_info{pod="x"} vs kube_node_info{node="x"}).
+	// keyPrefix is the rule's identity in the resource key; see appendRouteKey.
 	keyPrefix string
 	groupBy   []groupMapping // sorted by label for deterministic keys
-	// slotAttrs names each DISTINCT groupBy attribute by its slot (see
-	// groupMapping.slot): its length is the length of the per-attribute value
-	// vector the route key is built from and fillSplitResource renders, equal
-	// to len(groupBy) unless the rule coalesces.
+	// slotAttrs names each distinct groupBy attribute by its slot (see
+	// groupMapping.slot).
 	slotAttrs      []string
 	datapointAttr  []string          // resource attrs moved onto the data points
 	instancePrefix *string           // nil = default to the target's service.name
@@ -124,35 +120,20 @@ type compiledSplitRule struct {
 	enrich         bool
 }
 
-// defaultDatapointAttrs are moved from a split resource onto its data points
-// when a rule does not specify DatapointAttributes.
 var defaultDatapointAttrs = []string{"k8s.node.name"}
 
 type groupMapping struct {
 	label, attr string
-	// slot indexes the rule's per-ATTRIBUTE value vector (splitBatcher.vals),
-	// assigned per distinct attr in first-appearance (sorted-label) order.
-	// Several groupBy labels may map to ONE attribute (a coalesce), so keying
-	// the split resource on the per-LABEL value vector minted one resource per
-	// SPELLING: two rows naming the same object through different labels
-	// (namespace="ns1" vs exported_namespace="ns1") got distinct route keys,
-	// rendered byte-identical attribute sets, and — putSplitLabels stripping
-	// every groupBy label from the points — became byte-identical duplicate
-	// series in one payload, the exact class the parser rejects per line. The
-	// key is therefore the RENDERED identity: one effective value per
-	// attribute, last non-empty label in coalesce order, computed ONCE by
-	// route — and fillSplitResource renders that same vector, so the key and
-	// the resource it names cannot disagree. Single-label attrs (the common
-	// case) reduce to the old per-label vector.
+	// slot indexes the per-ATTRIBUTE value vector (splitBatcher.vals). Several
+	// labels may map to one attribute (namespace and exported_namespace), so
+	// keying on per-label values would give one object several identical
+	// resources, i.e. duplicate series.
 	slot int
-	// normalize applies kubemeta.NormalizeContainerID before the route key's
-	// empty-skip: the rendered value is the NORMALIZED one (fillSplitResource
-	// renders the vector route builds), so keying the raw label split the
-	// spellings of one rendered resource ("containerd://<id>" vs "<id>").
+	// normalize applies kubemeta.NormalizeContainerID before keying, so that
+	// "containerd://<id>" and "<id>" share one resource.
 	normalize bool
 }
 
-// NewSplitters compiles splitter configs.
 func NewSplitters(cfgs []SplitterConfig) ([]*Splitter, error) {
 	var out []*Splitter
 	for i, cfg := range cfgs {
@@ -192,12 +173,9 @@ func NewSplitters(cfgs []SplitterConfig) ([]*Splitter, error) {
 			slotOf := make(map[string]int, len(labels))
 			for _, label := range labels {
 				attr := r.GroupBy[label]
-				// An empty attribute name is a silent dimension loss, not a no-op:
-				// putSplitLabels strips a grouped label from every data point keyed on
-				// the LABEL name, so the label leaves the points regardless, and its
-				// value is then written to the resource under the empty KEY — where
-				// nothing can query it. Refused here, beside the sibling regexes, so
-				// -check-config catches the typo instead of a missing dimension doing.
+				// putSplitLabels strips the grouped label from the points, so an
+				// empty attribute name would lose its value. Refused here so that
+				// -check-config catches the typo.
 				if attr == "" {
 					return nil, fmt.Errorf("splitter %d rule %d groupBy %q: empty attribute name", i, j, label)
 				}
@@ -231,7 +209,6 @@ func NewSplitters(cfgs []SplitterConfig) ([]*Splitter, error) {
 	return out, nil
 }
 
-// matches reports whether the splitter applies to a scrape target.
 func (sp *Splitter) matches(pod kubemeta.Pod) bool {
 	if sp.matchNS != nil && !sp.matchNS.MatchString(pod.Namespace) {
 		return false
@@ -240,11 +217,8 @@ func (sp *Splitter) matches(pod kubemeta.Pod) bool {
 		return false
 	}
 	for k, v := range sp.podLabels {
-		// Kubernetes selector semantics: the key must be PRESENT and equal. A
-		// bare map index reads a MISSING key as "", so a podLabels entry with an
-		// empty value matched every pod LACKING the label — the opposite of the
-		// intent. Third site of the same bug; services.selects and
-		// tailer.wantLabels are the other two.
+		// Selector semantics: the key must be present. A bare index would let
+		// an empty value match every pod lacking the label.
 		got, ok := pod.Labels[k]
 		if !ok || got != v {
 			return false

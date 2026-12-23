@@ -21,44 +21,25 @@ const (
 // hierarchy.
 const controllersFile = "cgroup.controllers"
 
-// ErrUnsupportedNode reports that the node's own cgroup layout — not anything
-// the operator typed — is what this sampler cannot read: a cgroup v1
-// hierarchy (at ANY root, explicit or default — see v1Error), or, at the
-// default root only, a v2 one without the memory controller or a path that is
-// not a cgroup mount at all.
+// ErrUnsupportedNode reports that the node's cgroup layout, not anything the
+// operator typed, is what this sampler cannot read: a cgroup v1 hierarchy at any
+// root (see v1Error), or an unusable default root.
 //
-// It exists because the two failures need OPPOSITE handling and only the caller
-// knows which it is looking at. A wrong -cgroup-stats-root is an operator error
-// that is identical on every node and must be loud and fatal. A v1 node is a
-// property of the NODE: on a mixed fleet, enabling one flag would otherwise
-// CrashLoop the DaemonSet on every v1 node and take that node's LOG pipeline
-// down with it — for a metric — and -check-config cannot warn about it, because
-// the node's cgroup version is not knowable at check time. So the caller
-// disables THIS pipeline, logs an error naming the version and the flag, and
-// leaves every other pipeline running.
+// The caller disables this pipeline and keeps the others. On a mixed fleet, failing
+// instead would CrashLoop the DaemonSet, logs included, on every v1 node, and
+// -check-config cannot know the node's cgroup version.
 var ErrUnsupportedNode = errors.New("cgroupstats: this node does not expose a cgroup v2 hierarchy")
 
-// v1Error is checkCgroup2's verdict that root IS a cgroup v1 hierarchy: the
-// root is itself a v1 controller mount, or it is the tmpfs a v1 node (or a
-// systemd hybrid one) mounts its controllers under, recognised by its `memory`
-// child being a v1 mount.
+// v1Error is checkCgroup2's verdict that root IS a cgroup v1 hierarchy: a v1
+// controller mount, or the tmpfs holding them, recognised by its `memory` child.
 //
-// It is a TYPE, and New classifies it as ErrUnsupportedNode even at an
-// EXPLICIT -cgroup-stats-root, because it answers the question the explicit
-// root's fatality exists for. A root that is fatal is one the operator got
-// wrong — a typo, a path nothing is mounted at — identical on every node and
-// fixed by editing one value. A root that holds a genuine v1 hierarchy proves
-// the opposite: the operator pointed at the node's cgroup mount, and what this
-// sampler cannot read is the node's cgroup VERSION, which differs node by node
-// on a mixed fleet. The chart renders an explicit root by default (the host
-// hierarchy at /host/sys/fs/cgroup, so it does not shadow this container's own
-// /sys/fs/cgroup and hide its memory limit from internal/cli), so treating a
-// v1 hierarchy there as fatal would CrashLoop the DaemonSet — logs included —
-// on every v1 node of the fleet for the sake of one metric.
+// New treats it as ErrUnsupportedNode even at an EXPLICIT root: it proves the
+// operator pointed at the node's cgroup mount, and the chart renders an explicit
+// root by default.
 type v1Error struct {
 	root string
-	// controller is the v1 controller mount that proved it, when the root
-	// itself is the tmpfs above them ("" when the root is one).
+	// controller is the v1 controller mount that proved it, "" when it is the root
+	// itself.
 	controller string
 }
 
@@ -72,42 +53,16 @@ func (e *v1Error) Error() string {
 		"Boot the node with systemd.unified_cgroup_hierarchy=1, or leave -cgroup-stats off on v1 nodes"
 }
 
-// checkCgroup2 reports whether root is a cgroup v2 hierarchy.
+// checkCgroup2 reports whether root is a cgroup v2 hierarchy with the memory
+// controller. v1 must be refused, not tried: its CPU time is in nanoseconds, so the
+// rates would be plausible and wrong.
 //
-// v2 is required rather than merely preferred, because the files at these names
-// either do not exist under v1 or do not mean the same thing. v1 spells
-// cumulative CPU time cpuacct.usage in NANOseconds (this package divides by
-// 1e6, so every rate would be reported 1000x low), splits memory across a
-// separate hierarchy, and has no memory.current at all. A sampler that merely
-// found nothing would be survivable; one that reported plausible wrong numbers
-// is worse than no sampler, and a burst metric that is silently three orders of
-// magnitude out is exactly the kind of thing that gets believed.
+// The statfs magic settles a v2 mount, but a v1 node's /sys/fs/cgroup is a tmpfs, so
+// a miss falls through to cgroup.controllers, which every v2 directory has (as does a
+// test tree).
 //
-// Two probes, in order, because neither alone covers both the real node and the
-// test tree:
-//
-//   - statfs on the root. On a v2 node that is cgroup2fs and settles the
-//     VERSION (the controller check below still applies). On a v1 node
-//     /sys/fs/cgroup is a TMPFS holding one directory per controller,
-//     so its magic says nothing — which is why a miss falls through rather than
-//     concluding.
-//   - the presence of cgroup.controllers. It is NOT the root's own marker: the
-//     kernel writes one into EVERY v2 directory, which is precisely why the
-//     probe also passes for a container's own cgroup view (the mount a pod gets
-//     without the host hostPath) and for a fabricated tree in t.TempDir(). What
-//     it distinguishes is v2 from v1 and from nothing-mounted, which is all this
-//     function claims; whether the hierarchy actually HOLDS pod cgroups is
-//     discovery's question, answered by the empty-root warning.
-//
-// And then the CONTENTS of cgroup.controllers, whichever probe matched: the
-// memory controller must be available here. Being v2 is necessary and not
-// sufficient — memory.current and memory.stat exist only on cgroups where the
-// memory controller is enabled, while cpu.stat is a core file present
-// everywhere. The shape that passes the first two probes and fails this one is
-// a systemd HYBRID node's unified mount (/sys/fs/cgroup/unified): cgroup2 magic,
-// an EMPTY cgroup.controllers, and kubepods scopes carrying only the core files.
-// Accepting it started a sampler that resolved every container, opened none of
-// them and exported nothing, with a warning that blamed the metadata service.
+// Its contents must list memory. A systemd hybrid node's unified mount is cgroup2
+// with no controllers: every container would resolve and none would open.
 func checkCgroup2(root string) error {
 	magic, merr := fsMagic(root)
 	if merr == nil && magic == cgroup1Magic {
@@ -119,11 +74,8 @@ func checkCgroup2(root string) error {
 			return fmt.Errorf("%s is a cgroup v2 mount but its %s could not be read, so whether the memory controller is available cannot be told: %w",
 				root, controllersFile, err)
 		}
-		// A v1 node's /sys/fs/cgroup is a tmpfs of controller mounts, so the
-		// root's own magic said nothing; the memory controller's does. Only a
-		// REAL v1 mount counts — a directory merely named `memory` (a test tree,
-		// or an operator's typo landing on some unrelated path) is not evidence
-		// of a node's cgroup version and still reads as "not a hierarchy".
+		// The root's magic says nothing on a v1 node, but the memory controller's
+		// does. A directory merely named `memory` is not evidence.
 		if mem := filepath.Join(root, "memory"); isCgroupV1Mount(mem) {
 			return &v1Error{root: root, controller: mem}
 		}
@@ -139,7 +91,6 @@ func checkCgroup2(root string) error {
 	return nil
 }
 
-// isCgroupV1Mount reports whether path is a cgroup v1 controller mount.
 func isCgroupV1Mount(path string) bool {
 	magic, err := fsMagic(path)
 	return err == nil && magic == cgroup1Magic

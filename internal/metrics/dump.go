@@ -2,12 +2,9 @@
 
 package metrics
 
-// A non-mutating, point-in-time read of a Registry, for serving the same
-// metrics over a Prometheus scrape (obs's /metrics bridge) that the OTLP push
-// path exports. Dump deliberately touches NONE of the interval state the push
-// path depends on — no sealing, no initial-flag clearing, no counter-func
-// delta bookkeeping — so a scrape can never steal samples from the exporter
-// and the two readers may coexist.
+// A non-mutating read of a Registry, for serving its metrics over a Prometheus scrape.
+// Dump must touch NONE of the interval state the push depends on (sealing, initial
+// flags, counter-func deltas), or a scrape would steal samples from the exporter.
 
 import (
 	"log/slog"
@@ -22,8 +19,7 @@ import (
 type RegistrySeries struct {
 	Name string
 	Desc string
-	// Kind is CounterType, GaugeType or HistogramType (the only kinds the
-	// Registry constructors mint).
+	// Kind is CounterType, GaugeType or HistogramType.
 	Kind string
 	// Bounds are a histogram's bucket bounds without the +Inf bucket; nil for
 	// other kinds.
@@ -44,11 +40,9 @@ type RegistryPoint struct {
 	Buckets []uint64
 }
 
-// Dump reads every registered series and evaluated func metric. It is safe to
-// call concurrently with observations and with Export, and mutates nothing:
-// calling it any number of times leaves the next OTLP export byte-identical.
-// (It does start a new func evaluation PASS, like Export — see PerPass — which
-// is bookkeeping for the funcs' sources, not state any export reads.)
+// Dump reads every registered series and evaluated func metric. It is safe to call
+// concurrently with observations and Export, and changes nothing a later export reads.
+// It does start a new func evaluation pass (PerPass).
 func (r *Registry) Dump() []RegistrySeries {
 	r.mu.Lock()
 	sers := append([]*series(nil), r.series...)
@@ -56,9 +50,8 @@ func (r *Registry) Dump() []RegistrySeries {
 	r.mu.Unlock()
 	r.passes.Add(1)
 
-	// Func-backed series report the LIVE fn() value below and skip their db:
-	// a counter func's db accumulates Export's deltas, so reading both would
-	// double-report, and the db lags the atomic it mirrors anyway.
+	// Func-backed series report the live fn() value and skip their db, which holds
+	// the same total as Export's accumulated deltas.
 	funcBacked := make(map[*series]bool, len(funcs))
 	for _, gf := range funcs {
 		funcBacked[gf.s] = true
@@ -73,16 +66,9 @@ func (r *Registry) Dump() []RegistrySeries {
 			out = append(out, d)
 		}
 	}
-	// Several registrations of ONE name share one series (Registry.byName) and
-	// each keeps its own gaugeFunc, so funcs may name the same series more than
-	// once — the advertised shape for the per-instance Register* hooks (two
-	// DynamicMetricSets in one process each publishing the drop family). One
-	// entry per FUNC would render that name twice, which the Prometheus bridge
-	// cannot express at all: registryCollector emits two const metrics with an
-	// identical name and label set, Gather's duplicate check fails, and promhttp
-	// answers 500 to EVERY scrape — losing the go_*/process_* collectors that
-	// share the handler. The dedupe therefore has to hold on the READ side too,
-	// not only in add().
+	// Several funcs may share one name and series. Emit one entry per SERIES: a
+	// repeated name and label set fails Gather, and promhttp then answers 500 to
+	// every scrape.
 	at := make(map[*series]int, len(funcs))
 	for _, gf := range funcs {
 		d := dumpFunc(gf)
@@ -96,12 +82,8 @@ func (r *Registry) Dump() []RegistrySeries {
 	return out
 }
 
-// mergeFuncPoints folds one more func's points into the entry already emitted
-// for its series, the way Export folds them into the series itself: every func
-// observes into the shared series, so a COUNTER accumulates each one's
-// contribution (each keeps its own delta bookkeeping, and each fn returns its
-// own running total) while a GAUGE is set, i.e. the last registration wins.
-// Label sets no earlier func reported become points of their own.
+// mergeFuncPoints folds one more func's points into its series' entry, as Export does:
+// counters add up, and for a gauge the last registration wins.
 func mergeFuncPoints(d *RegistrySeries, pts []RegistryPoint, counter bool) {
 	for _, p := range pts {
 		i := indexPoint(d.Points, p.Labels)
@@ -118,8 +100,7 @@ func mergeFuncPoints(d *RegistrySeries, pts []RegistryPoint, counter bool) {
 	sortPoints(d.Points)
 }
 
-// indexPoint returns the position of the point carrying exactly these labels,
-// or -1.
+// indexPoint returns the position of the point with exactly these labels, or -1.
 func indexPoint(ps []RegistryPoint, lbls [][2]string) int {
 	for i := range ps {
 		if slices.Equal(ps[i].Labels, lbls) {
@@ -129,10 +110,8 @@ func indexPoint(ps []RegistryPoint, lbls [][2]string) int {
 	return -1
 }
 
-// kindType maps a series kind to its exported Dump type name; ok is false for
-// kinds this reader cannot render (the Registry constructors never mint them).
-// The one mapping, shared by dumpSeries and dumpFunc — twin switch statements
-// are how one gains a kind the other does not.
+// kindType maps a series kind to its exported type name; ok is false for kinds the
+// Registry never mints.
 func kindType(k seriesKind) (string, bool) {
 	switch k {
 	case kindCounter:
@@ -146,10 +125,8 @@ func kindType(k seriesKind) (string, bool) {
 	}
 }
 
-// dumpFunc evaluates one func metric live. gf.mu serializes fn() with
-// Export's own evaluation (fns need not be concurrent-safe); gf.last is
-// deliberately NOT read or written — the delta bookkeeping belongs to the
-// push path alone.
+// dumpFunc evaluates one func metric live. gf.mu serializes fn() with Export's own call.
+// It must not touch gf.last, which belongs to the push path.
 func dumpFunc(gf *gaugeFunc) RegistrySeries {
 	kind, _ := kindType(gf.s.kind) // funcs are only ever counters or gauges
 	d := RegistrySeries{Name: gf.s.name, Desc: gf.s.desc, Kind: kind}
@@ -168,13 +145,8 @@ func dumpFunc(gf *gaugeFunc) RegistrySeries {
 	return d
 }
 
-// dumpSeries reads one series' samples under its lock. ok is false for kinds
-// the Registry cannot mint (defensive; nothing to render them as).
-//
-// It is a METHOD so an unparseable label string has somewhere to be counted:
-// this is the /metrics serving path, and a skipped point vanishes from the
-// operator's own telemetry with nothing left behind to say a point was skipped
-// at all (see noteLabelParseError).
+// dumpSeries reads one series' samples under its lock. A point whose labels do not parse
+// is skipped and counted.
 func (r *Registry) dumpSeries(s *series) (RegistrySeries, bool) {
 	kind, ok := kindType(s.kind)
 	if !ok {
@@ -200,11 +172,8 @@ func (r *Registry) dumpSeries(s *series) (RegistrySeries, bool) {
 		return d, true
 	}
 
-	// Histogram: one sample IS one label set's whole distribution. The buckets
-	// stay CUMULATIVE here, which is the Dump contract; the OTLP render
-	// converts its copy to absolute counts. counts is CLONED — the live array
-	// keeps counting after the lock is released — and nothing is mutated (Dump
-	// serves a live Registry beside the push path, TestDumpNonMutating).
+	// Buckets stay CUMULATIVE here; the OTLP render converts its own copy. counts
+	// is cloned because the live array keeps counting after the unlock.
 	for samp := range s.all() {
 		lbls, err := parseLabels(samp.labels)
 		if err != nil {
@@ -222,34 +191,18 @@ func (r *Registry) dumpSeries(s *series) (RegistrySeries, bool) {
 	return d, true
 }
 
-// dumpLabelWarnEvery bounds the label-parse warning. The condition is a STATE —
-// a stored string does not become well-formed on its own — and Dump runs once
-// per scrape, so an unthrottled line would be one per affected series per
-// scrape interval for the life of the process.
+// dumpLabelWarnEvery bounds the skipped-point warnings; Dump runs once per scrape and
+// the condition persists.
 const dumpLabelWarnEvery = 10 * time.Minute
 
-// noteLabelParseError counts a point Dump could not render and names it, at
-// most once per window.
-//
-// This is called from INSIDE the series lock, and from the path that serves
-// GET /metrics, so it must stay cheap: one atomic add, one atomic CAS, and a
-// formatted line only on the rare window where the throttle opens. The
-// KEYLESS throttle is deliberate — the counter carries the rate and one
-// example is enough to reach the corrupt series, while a keyed table on a
-// serving path would be a map write per skipped point.
-//
-// It cannot be a metric registered here: obs (where every kubescrape_* metric
-// is declared) imports this package, so the counter is exported through
-// SkippedPoints and published there as a CounterFunc.
+// noteLabelParseError counts a point Dump could not render and names it at most once per
+// window. It runs under the series lock on the scrape path, so it must stay cheap.
 func (r *Registry) noteLabelParseError(metric, labels string, err error) {
 	r.skippedPoints.Add(1)
 	if !r.dumpWarn.Allow(dumpLabelWarnEvery) {
 		return
 	}
-	// The label STRING is this process's own — every Registry label set comes
-	// from code — so logging it leaks nothing a caller supplied, and it is the
-	// only handle on what went wrong. It is cut, because a corrupt string has
-	// no length anyone reasoned about.
+	// Registry labels come from this process's own code, so the string is safe to log.
 	slog.Default().Warn("a self-metric data point was skipped: its stored label set could not be parsed back, "+
 		"so it is missing from the Prometheus /metrics response this process serves for itself",
 		"metric", metric, "labels", truncLabelString(labels), "error", err,
@@ -259,29 +212,10 @@ func (r *Registry) noteLabelParseError(metric, labels string, err error) {
 			"until the corruption is fixed. Further reports are suppressed for "+dumpLabelWarnEvery.String())
 }
 
-// NoteSkippedPoint counts a data point a CONSUMER of Dump could not render,
-// and names it at most once per window — the same counter, and the same
-// throttle, Dump's own label-parse skips use.
-//
-// It is exported because the Prometheus bridge sits one layer UP, in
-// internal/obs (which imports this package, so it cannot declare the counter
-// there): Dump hands out points, and the const-metric construction that turns
-// them into an exposition can refuse one for reasons this package cannot see —
-// an invalid metric or label NAME, a label-count mismatch, or a label VALUE that
-// is not valid UTF-8 (client_golang validates values; this package does not,
-// and truncLabelCut deliberately keeps an already-invalid value's bytes rather
-// than dropping the label). That refusal used
-// to be discarded with no counter and no log, which is the identical invisible
-// shrinkage of the operator's own telemetry that noteLabelParseError exists to
-// close one layer down.
-//
-// ONE counter and not two, deliberately: both layers drop a point from the
-// SAME response — the /metrics exposition that is the only delivery path for
-// kubescrape_* metrics when -self-metrics-interval=0 — so the operator's
-// question ("is my self-telemetry complete?") and the alert answering it are
-// the same either way, and the WARN beside the counter is what says which
-// layer refused. A sibling metric would split one signal in two, and one half
-// would be a series nothing in this repo can currently move.
+// NoteSkippedPoint counts a data point a CONSUMER of Dump could not render, and names it
+// at most once per window. The obs bridge calls it when client_golang refuses a point: an
+// invalid name, or a label value that is not UTF-8. It shares Dump's counter because
+// both lose a point from the same /metrics response.
 func (r *Registry) NoteSkippedPoint(metric string, err error) {
 	r.skippedPoints.Add(1)
 	if !r.dumpWarn.Allow(dumpLabelWarnEvery) {
@@ -298,13 +232,11 @@ func (r *Registry) NoteSkippedPoint(metric string, err error) {
 			dumpLabelWarnEvery.String())
 }
 
-// truncLabelString bounds what a log line carries from a corrupt label string.
 func truncLabelString(s string) string {
 	const maxLoggedLabelBytes = 256
 	return clip.Ellipsis(s, maxLoggedLabelBytes)
 }
 
-// pairs converts a key-sorted label set into the exported pair form.
 func pairs(l labels) [][2]string {
 	if len(l) == 0 {
 		return nil
@@ -316,8 +248,7 @@ func pairs(l labels) [][2]string {
 	return out
 }
 
-// sortPoints orders points by their label pairs so a dump (and the scrape
-// built from it) is deterministic across calls.
+// sortPoints orders points by their labels, so that a dump is deterministic.
 func sortPoints(ps []RegistryPoint) {
 	slices.SortFunc(ps, func(a, b RegistryPoint) int {
 		n := min(len(a.Labels), len(b.Labels))

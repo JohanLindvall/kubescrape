@@ -4,11 +4,8 @@ package promscrape
 
 import "github.com/JohanLindvall/kubescrape/pkg/promparse"
 
-// Sample is pkg/promparse's sample, and SampleRole, Label and Exemplar are its
-// siblings: the exposition parser lives there (it is useful on its own — a
-// constant-memory Prometheus text/OpenMetrics parser), and the aliases keep the
-// scrape pipeline reading in its own vocabulary rather than qualifying every
-// Sample and Label.
+// The exposition parser is pkg/promparse; these aliases let the scrape pipeline
+// use its types unqualified.
 type (
 	Sample     = promparse.Sample
 	SampleRole = promparse.SampleRole
@@ -16,7 +13,6 @@ type (
 	Exemplar   = promparse.Exemplar
 )
 
-// The parser's sample roles and memo bounds, aliased for the same reason.
 const (
 	RoleGauge           = promparse.RoleGauge
 	RoleCounter         = promparse.RoleCounter
@@ -27,20 +23,15 @@ const (
 	RoleSummarySum      = promparse.RoleSummarySum
 	RoleSummaryCount    = promparse.RoleSummaryCount
 
-	// Bounds for the per-scrape memos in filter.go, shared with the parser's
-	// own intern tables so one pathological endpoint cannot grow either.
+	// Bounds for the per-scrape memos in filter.go.
 	maxTrackedFamilies = promparse.MaxTrackedFamilies
 	maxInternedValues  = promparse.MaxInternedValues
 
-	// The per-sample label ceiling, shared with the text parser so BOTH fronts
-	// bound the same quadratic dedupe scan. See promparse.MaxLabelsPerSample.
+	// Both fronts bound the same quadratic dedupe scan by this.
 	maxLabelsPerSample = promparse.MaxLabelsPerSample
 
-	// The OpenMetrics exemplar label-set bound and the per-exposition HELP/UNIT
-	// budget, shared with the text parser. The protobuf front applies the same
-	// exemplar bound, and charges the HELP/UNIT budget the way the text parser
-	// does so both fronts describe the same families (protoMetaBudget, which
-	// names the one shape where they still differ).
+	// The protobuf front applies the text parser's exemplar bound and HELP/UNIT
+	// budget, so both fronts describe the same families (see protoMetaBudget).
 	maxExemplarLabelSetRunes = promparse.MaxExemplarLabelSetRunes
 	maxMetaBytes             = promparse.MaxMetaBytes
 )

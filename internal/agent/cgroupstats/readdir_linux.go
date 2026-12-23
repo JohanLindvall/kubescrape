@@ -4,39 +4,15 @@
 
 package cgroupstats
 
-// Listing a cgroup directory's SUBDIRECTORIES without materialising its files.
+// Lists a cgroup directory's SUBDIRECTORIES with getdents64, whose entry type lets
+// the ~45 control files per directory be skipped before anything is allocated.
+// os.ReadDir allocates an entry for each and dominated the pipeline's garbage.
 //
-// This is the discovery pass's whole cost, and the ratio is what makes it worth
-// a raw getdents64 loop rather than os.ReadDir: a cgroup v2 directory holds
-// ~45 control FILES (cpu.stat, memory.current, cgroup.procs, pids.max, …) and
-// one or two child directories, and the walk wants nothing but the directories.
-// os.ReadDir materialises a DirEntry and a name string for every entry, so a
-// pass over a 200-container node allocated 21,950 objects and 1.44 MiB, of
-// which 98% were the control files it discarded on the next line — and this
-// file's walk over the same real 200-container hierarchy costs 1,642 objects
-// and 243 KiB, thirteen times fewer (A/B, ten passes each). It was the single
-// largest allocation source in the pipeline; the per-second sample sweep is
-// allocation-free by construction. Every discovery interval, forever, and
-// -cgroup-stats-discover-interval exists to let an operator run it four times
-// more often.
-//
-// getdents64 hands back the entry TYPE beside the name, so the filter happens
-// before anything is allocated: the same walk now costs a slice and one string
-// per SUBDIRECTORY. The buffer is the scan's, reused across every directory of
-// a pass.
-//
-// The layout parsed here is linux_dirent64, which is the same on every Linux
-// architecture (that is the point of the 64 suffix — unlike the legacy
-// getdents, it does not vary with the word size):
+// The record is linux_dirent64, identical on every Linux architecture:
 //
 //	u64 d_ino; s64 d_off; u16 d_reclen; u8 d_type; char d_name[];
 //
-// syscall.Dirent declares exactly those fields in that order on every linux
-// GOARCH. What pins it is TestSubdirsMatchesReadDir, which compares this
-// against os.ReadDir over real directories — a fabricated one holding every
-// entry shape a walk can meet, plus the live /sys/fs/cgroup and /proc — and
-// which therefore runs on whatever architecture the code is built for rather
-// than asserting something about the one it was written on.
+// TestSubdirsMatchesReadDir holds this to os.ReadDir.
 
 import (
 	"bytes"
@@ -46,28 +22,21 @@ import (
 	"syscall"
 )
 
-// Offsets into one linux_dirent64 record. See the file comment.
+// Offsets into one linux_dirent64 record.
 const (
-	direntReclenOff = 16
-	direntTypeOff   = 18
-	direntNameOff   = 19
-	// direntHeaderBytes is the fixed part; a record is never shorter.
+	direntReclenOff   = 16
+	direntTypeOff     = 18
+	direntNameOff     = 19
 	direntHeaderBytes = direntNameOff
 )
 
-// dirBufBytes is the getdents64 buffer. One page holds a cgroup directory's
-// ~45 records (each ~24-40 bytes) in a single syscall, which is what the loop
-// below is sized for; a bigger buffer would only matter for directories this
-// walk never reads.
+// dirBufBytes is the getdents64 buffer; one page holds a cgroup directory's
+// records in a single syscall.
 const dirBufBytes = 4096
 
 // subdirs returns the names of dir's immediate subdirectories, using buf as
-// scratch (it is overwritten and never retained).
-//
-// A symlink is NOT a subdirectory here, matching os.ReadDir's DirEntry.IsDir
-// (which reports the entry's own type and does not follow links) — the cgroup
-// hierarchy contains none, and quietly following one would let a walk out of
-// the tree it is budgeted for.
+// scratch. A symlink is not a subdirectory, as with os.ReadDir: following one could
+// lead the walk out of its tree.
 func subdirs(dir string, buf []byte) ([]string, error) {
 	fd, err := openDirRO(dir)
 	if err != nil {
@@ -91,17 +60,14 @@ func subdirs(dir string, buf []byte) ([]string, error) {
 	}
 }
 
-// appendDirents parses one getdents64 buffer, appending the subdirectory names.
 func appendDirents(out []string, b []byte, dir string) ([]string, error) {
 	for off := 0; off < len(b); {
 		if off+direntHeaderBytes > len(b) {
 			return out, syscall.EIO
 		}
 		reclen := int(binary.NativeEndian.Uint16(b[off+direntReclenOff:]))
-		// A record shorter than its header, or running past what the kernel
-		// said it wrote, means this is not a dirent stream at all. Refusing is
-		// the only safe move: continuing would read the rest of the buffer at
-		// an arbitrary offset and invent entries.
+		// Not a dirent stream: continuing would read at an arbitrary offset and
+		// invent entries.
 		if reclen < direntHeaderBytes || off+reclen > len(b) {
 			return out, syscall.EIO
 		}
@@ -111,19 +77,15 @@ func appendDirents(out []string, b []byte, dir string) ([]string, error) {
 			name = name[:i]
 		}
 		off += reclen
-		// string(name) == "." does not allocate; the compiler compares bytes.
+		// This string conversion does not allocate.
 		if len(name) == 0 || string(name) == "." || string(name) == ".." {
 			continue
 		}
 		switch typ {
 		case syscall.DT_DIR:
 		case syscall.DT_UNKNOWN:
-			// Some filesystems do not fill d_type. cgroupfs does, so this arm
-			// is unreachable on a real node — but a mis-pointed
-			// -cgroup-stats-root can name any filesystem, and silently reading
-			// "unknown" as "not a directory" would find no containers and
-			// report no error, which is the one outcome this pipeline is built
-			// never to produce quietly. os.ReadDir lstats in exactly this case.
+			// cgroupfs fills d_type, but a mis-pointed -cgroup-stats-root may not.
+			// Skipping the entry would find no containers and report no error.
 			fi, err := os.Lstat(filepath.Join(dir, string(name)))
 			if err != nil || !fi.IsDir() {
 				continue
@@ -136,9 +98,7 @@ func appendDirents(out []string, b []byte, dir string) ([]string, error) {
 	return out, nil
 }
 
-// openDirRO opens a directory for reading, retrying EINTR. O_DIRECTORY makes a
-// non-directory an ENOTDIR at open rather than an EISDIR-shaped surprise in the
-// getdents loop.
+// openDirRO opens a directory for reading, retrying EINTR.
 func openDirRO(dir string) (int, error) {
 	for {
 		fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
@@ -152,7 +112,7 @@ func openDirRO(dir string) (int, error) {
 	}
 }
 
-// readDirent is syscall.ReadDirent (getdents64) with EINTR retried.
+// readDirent is getdents64 with EINTR retried.
 func readDirent(fd int, buf []byte) (int, error) {
 	for {
 		n, err := syscall.ReadDirent(fd, buf)

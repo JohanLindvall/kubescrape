@@ -291,6 +291,47 @@ func newScrapeClient(tlsCfg *tls.Config, maxIdlePerHost int) *http.Client {
 	}
 }
 
+// resolveTLSRef resolves one of the target's tlsConfig refs; an unset ref is "".
+//
+// A set ref that resolves to "" must be refused before the client cache is
+// consulted: its key would equal that of a target declaring no such ref, and
+// the scrape would run without the declared CA or client certificate.
+//
+// A ref that will not resolve is reason=auth, as a bearer ref is: the remedy is
+// -scrape-auth-secrets, not the target's certificate. An empty one keeps the
+// caller's reason=tls.
+func (s *Scraper) resolveTLSRef(ctx context.Context, t kubemeta.ScrapeTarget, field, ref string) (string, error) {
+	if ref == "" {
+		return "", nil
+	}
+	val, err := s.authToken(ctx, ref)
+	if err != nil {
+		return "", classify(reasonAuth, fmt.Errorf("scrape tls %s %s: %w", field, ref, err))
+	}
+	if val == "" {
+		// Filling in the lone half of a pair would not make it usable.
+		if err := checkClientCertPair(t); err != nil {
+			return "", err
+		}
+		return "", fmt.Errorf("scrape tls %s %s: empty", field, ref)
+	}
+	return val, nil
+}
+
+// checkClientCertPair refuses a tlsConfig naming only one half of a client
+// certificate; X509KeyPair's own error names neither the missing field nor the
+// monitor's ref.
+func checkClientCertPair(t kubemeta.ScrapeTarget) error {
+	if (t.TLSCert == "") == (t.TLSKey == "") {
+		return nil
+	}
+	have, missing, ref := "cert", "keySecret", t.TLSCert
+	if t.TLSCert == "" {
+		have, missing, ref = "keySecret", "cert", t.TLSKey
+	}
+	return fmt.Errorf("scrape tls: tlsConfig.%s %s has no tlsConfig.%s; a client certificate needs both", have, ref, missing)
+}
+
 // clientFor returns the HTTP client for a target: the shared default, the
 // shared skip-verify one, or a per-target client built from its CA, client
 // certificate and serverName. Built clients are cached by their material, so a
@@ -305,30 +346,17 @@ func (s *Scraper) clientFor(ctx context.Context, t kubemeta.ScrapeTarget) (*http
 		return s.http, nil
 	}
 
-	// A ref that will not RESOLVE is reason=auth, exactly as a bearer or
-	// basicAuth ref is (applyAuth's caller): the scrape never left this agent,
-	// and the remedy is -scrape-auth-secrets and the shared token, not the
-	// target's certificate. classify keeps the innermost reason, so the
-	// caller's outer reason=tls still labels material that resolved but is
-	// unusable (tlsConfigFromPEM: an empty CA, certificate or key, a PEM
-	// holding no certificate, a key that does not match) — whose note is the
-	// right one for it.
-	var caPEM, certPEM, keyPEM string
-	var err error
-	if t.TLSCA != "" {
-		if caPEM, err = s.authToken(ctx, t.TLSCA); err != nil {
-			return nil, classify(reasonAuth, fmt.Errorf("scrape tls ca %s: %w", t.TLSCA, err))
-		}
+	caPEM, err := s.resolveTLSRef(ctx, t, "ca", t.TLSCA)
+	if err != nil {
+		return nil, err
 	}
-	if t.TLSCert != "" {
-		if certPEM, err = s.authToken(ctx, t.TLSCert); err != nil {
-			return nil, classify(reasonAuth, fmt.Errorf("scrape tls cert %s: %w", t.TLSCert, err))
-		}
+	certPEM, err := s.resolveTLSRef(ctx, t, "cert", t.TLSCert)
+	if err != nil {
+		return nil, err
 	}
-	if t.TLSKey != "" {
-		if keyPEM, err = s.authToken(ctx, t.TLSKey); err != nil {
-			return nil, classify(reasonAuth, fmt.Errorf("scrape tls key %s: %w", t.TLSKey, err))
-		}
+	keyPEM, err := s.resolveTLSRef(ctx, t, "key", t.TLSKey)
+	if err != nil {
+		return nil, err
 	}
 	// Keyed by the resolved material, so a rotated secret yields a new client
 	// rather than silently reusing the old credentials. Length-prefixed, so two
@@ -479,55 +507,18 @@ type tlsClientEntry struct {
 // going to pay regardless, and buys the release of retired key material.
 const tlsClientIdleTTL = 5 * time.Minute
 
-// tlsConfigFromPEM builds a target's TLS config from its resolved secret
-// material. The target's TLSCA/TLSCert/TLSKey are the "ns/name/key" references
-// (empty = none asked for), used both in errors and to detect the
-// empty-resolution case: the metadata service answers a present-but-empty key
-// as a 200 with an empty value, so an empty PEM behind a set ref is material
-// that resolved and is unusable, never "none".
+// tlsConfigFromPEM builds a target's TLS config from material resolveTLSRef
+// returned, so an empty PEM means the target declares no such ref.
 //
-// It is the same PEM→config pattern as otlpexport's client TLS but not the same
-// contract, which is why it is not shared: that one reads FILE PATHS for the
-// agent's own collector, this one works from material already resolved through
-// /v1/scrape-auth, names the monitor's REFS in its errors and refuses an empty
-// resolution. Sharing the dozen lines would couple the scraper to the
-// exporter's API for no common behaviour.
+// Not shared with otlpexport's client TLS, which reads file paths for the
+// agent's own collector; this one names the monitor's refs in its errors.
 func tlsConfigFromPEM(t kubemeta.ScrapeTarget, caPEM, certPEM, keyPEM string) (*tls.Config, error) {
 	cfg := &tls.Config{
 		InsecureSkipVerify: t.InsecureSkipVerify, //nolint:gosec // explicit per-endpoint opt-in
 		ServerName:         t.TLSServerName,
 	}
-	// A client certificate is a PAIR. A tlsConfig naming `cert` without
-	// `keySecret` (or the reverse) is a CR mistake, and handing the lone half
-	// to X509KeyPair failed with "tls: failed to find any PEM data in key
-	// input", which names neither the field that is missing nor the monitor's
-	// ref — otlpexport refuses the same shape up front for its own collector.
-	if (t.TLSCert == "") != (t.TLSKey == "") {
-		have, missing, ref := "cert", "keySecret", t.TLSCert
-		if t.TLSCert == "" {
-			have, missing, ref = "keySecret", "cert", t.TLSKey
-		}
-		return nil, fmt.Errorf("scrape tls: tlsConfig.%s %s has no tlsConfig.%s; a client certificate needs both", have, ref, missing)
-	}
-	if t.TLSCA != "" && caPEM == "" {
-		// A resolvable-but-EMPTY ca.crt (mid-rotation, or a secret an init
-		// container has not populated yet) must not silently degrade to the
-		// system trust store: the endpoint asked to be pinned to a private CA.
-		return nil, fmt.Errorf("scrape tls ca %s: empty", t.TLSCA)
-	}
-	// The client-certificate counterpart of the guard above. With BOTH refs
-	// resolving empty, the certificate branch below was skipped altogether and
-	// the target was contacted with NO client certificate and no error: against
-	// a server requiring one the refusal read as a handshake failure with no
-	// hint that the material was missing, and against optional client auth the
-	// scrape SUCCEEDED under an anonymous identity the monitor never asked for.
-	// One empty half with the other present already failed in X509KeyPair, but
-	// with a parse error naming neither ref.
-	if t.TLSCert != "" && certPEM == "" {
-		return nil, fmt.Errorf("scrape tls cert %s: empty", t.TLSCert)
-	}
-	if t.TLSKey != "" && keyPEM == "" {
-		return nil, fmt.Errorf("scrape tls key %s: empty", t.TLSKey)
+	if err := checkClientCertPair(t); err != nil {
+		return nil, err
 	}
 	if caPEM != "" {
 		pool := x509.NewCertPool()

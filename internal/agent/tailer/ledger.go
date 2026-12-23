@@ -31,9 +31,11 @@ type pos struct {
 // stream order.
 func (p pos) less(q pos) bool { return p.seg < q.seg || (p.seg == q.seg && p.off < q.off) }
 
-// logItem is one buffered logical line's offset range.
+// logItem is one buffered logical line's offset range, and whether the CRI
+// stage cut the line at MaxEntryBytes.
 type logItem struct {
 	start, end pos
+	cut        bool
 }
 
 // ledger is the byte-offset durability accounting for one file's two-stage

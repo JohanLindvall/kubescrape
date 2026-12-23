@@ -40,8 +40,8 @@ package route
 // its retained batch's overflow, which is counted loss either way). And a
 // producer's FIRST run, before it has committed any position, cannot re-read
 // across a restart — journald seeks to the journal tail, the events reader
-// starts where -events-start says, an Event Hubs group where -azure-start says
-// — so a restart inside a route outage that began on a first run loses the
+// starts where -events-start says (an Event Hubs group commits its starting
+// position, so it can) — so a restart inside a route outage that began on a first run loses the
 // default share it was holding, where unmarked it would have been delivered
 // (once per attempt). That window closes at the first successful export.
 //

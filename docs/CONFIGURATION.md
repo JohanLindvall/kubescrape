@@ -1439,14 +1439,11 @@ own expiry) so an unreachable endpoint does not put a round trip in front of
 every new Kafka connection. When the consumer is rebuilt after a fetch error
 that only a new client can clear — the broker refusing the group or the
 cluster to this credential (`GROUP_AUTHORIZATION_FAILED`,
-`CLUSTER_AUTHORIZATION_FAILED`) — the cached token is dropped with it, so
-fixing a wrong role assignment that surfaces that way takes effect at the next
-rebuild rather than at the token's next expiry, which can be the better part of
-an hour away. A credential the broker rejects at the **SASL handshake** is a
-different shape: the Kafka client retries the connection internally and no
-fetch error ever reports it, so it triggers no rebuild and the cached token is
-presented until it expires; it is visible only as the client's own `sasl` /
-connection errors in the agent log.
+`CLUSTER_AUTHORIZATION_FAILED`), or rejecting it at the **SASL handshake** for
+several seconds (`SASL_AUTHENTICATION_FAILED`) — the cached token is dropped
+with it, so fixing a wrong role assignment takes effect at the next rebuild
+rather than at the token's next expiry, which can be the better part of an hour
+away.
 Both protocols are implemented directly (two small HTTP exchanges) — no
 Azure SDK dependency. On the Azure side the identity needs the **Azure Event
 Hubs Data Receiver** role on the namespace (or hub); a connection string
@@ -1531,6 +1528,20 @@ namespace and topics never arise: that is the duplicate refused above.)
 several renames the first one's group, and a group's committed offsets *are*
 the resume position — so that transition restarts consumption per
 `-azure-start` rather than resuming where it left off.
+
+**Position.** A partition without a committed offset gets one as soon as it is
+assigned, before anything is exported: the oldest retained record with
+`-azure-start=start`, the first record since the agent started with `end`. A
+restart therefore resumes there, and a hub created while the agent runs is read
+from its first record. `end` compares record timestamps with the agent's clock,
+so a clock that runs ahead of the producers' skips records from that interval.
+An existing commit always wins over `-azure-start`. If its offset is no longer
+in the log (it expired, or the hub was truncated or recreated), reading resumes
+at the oldest retained record. A hub truncated while the agent reads it is re-read from one minute before the
+last record. Each reset logs a warning naming the hub and partition, and
+`kubescrape_azure_offset_resets_total` counts it; a running reader overtaken by
+retention is only logged. If the starting position cannot be committed, a
+warning says so and `kubescrape_azure_commit_errors_total` counts it.
 
 **Records.** Each Event Hubs message is the `{"records":[...]}` envelope;
 every record is classified individually, so logs and metrics may share a

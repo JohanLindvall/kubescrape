@@ -20,8 +20,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
-	"github.com/JohanLindvall/kubescrape/internal/regexcost"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
+	"github.com/JohanLindvall/kubescrape/pkg/regexcost"
 )
 
 // templateWarnEvery paces the per-template render-failure line. Build runs
@@ -333,13 +333,13 @@ func cachedRegexp(pattern string) (*regexp.Regexp, error) {
 	return e.re, e.err
 }
 
-// compileBounded compiles pattern unless its program would exceed
-// maxRegexInsts, which is refused as syntax.ErrLarge without compiling. The
+// compileBounded compiles pattern unless parsing it would take too long or its
+// program would exceed maxRegexInsts. Both are refused as syntax.ErrLarge. The
 // weight charges the program's instructions plus the pattern string the entry
 // keeps as its key (a refusal or a syntax error holds only the latter).
 func compileBounded(pattern string) regexEntry {
 	e := regexEntry{weight: 1 + len(pattern)/regexInstBytes}
-	parsed, err := syntax.Parse(pattern, syntax.Perl) // the flags regexp.Compile parses with
+	parsed, err := regexcost.Parse(pattern)
 	if err != nil {
 		e.err = err
 		return e
@@ -349,9 +349,9 @@ func compileBounded(pattern string) regexEntry {
 		e.err = &syntax.Error{Code: syntax.ErrLarge, Expr: pattern}
 		return e
 	}
-	e.re, e.err = regexp.Compile(pattern)
+	e.re, e.err = regexcost.Compile(pattern, parsed)
 	if e.err == nil {
-		e.weight += insts
+		e.weight += insts + len(pattern)/regexInstBytes // Compile may copy the pattern
 	}
 	return e
 }

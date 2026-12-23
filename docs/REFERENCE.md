@@ -441,6 +441,7 @@ importable:
 | [`pkg/logattrs`](../pkg/logattrs) | Lifts configured keys out of a JSON or logfmt log line onto an OTLP record, as resource, scope or log attributes. |
 | [`pkg/otlpsplit`](../pkg/otlpsplit) | Splits an over-cap OTLP payload (logs/metrics/traces) into parts each under a byte limit, preserving resource/scope grouping — the guarantee against wholesale gRPC-limit rejections. |
 | [`pkg/cgroupid`](../pkg/cgroupid) | Parses cgroup paths (cgroupfs and systemd layouts) into pod UID / container ID identity — the routing key for kubelet cadvisor series. |
+| [`pkg/regexcost`](../pkg/regexcost) | Bounds what a regular expression from an untrusted source may cost to parse, compile and retain, before that cost is paid. Pure stdlib. |
 
 They carry no `internal/` dependencies, so they are usable outside this module.
 

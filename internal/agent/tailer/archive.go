@@ -260,8 +260,8 @@ func (t *Tailer) openArchive(f *file) error {
 		// Across a restart it is not knowable — exactly like the plain path's
 		// rotation-while-down synthesis, whose findRotated miss counts
 		// obs.LogPrefixLost without knowing whether the vanished remainder
-		// was empty. Count it the same way; first discovery (no recorded
-		// identity) never takes this arm.
+		// was empty. Count it the same way, also for an archive replaced
+		// between its discovery and its first open.
 		if !f.archiveEOF {
 			obs.LogPrefixLost.Inc()
 			t.log.Warn("archive replaced with its content not fully shipped; the old stream's remainder is lost",
@@ -297,6 +297,8 @@ func (t *Tailer) openArchive(f *file) error {
 			// own).
 			f.archiveDone = true
 			f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
+			// It held nothing to lose, so replacing it must not count as a loss.
+			f.inode, f.fp = 0, fingerprint{}
 		}
 		return err
 	}
@@ -305,6 +307,7 @@ func (t *Tailer) openArchive(f *file) error {
 	}
 	f.f = fh
 	f.gz = gz
+	f.opened = true
 	f.inode = inode
 	f.restartAt(f.committed)
 	f.archiveEOF = false // a retained EOF mark must not outlive a fresh open

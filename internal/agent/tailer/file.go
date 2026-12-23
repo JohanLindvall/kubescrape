@@ -89,7 +89,11 @@ type file struct {
 	archiveEOF  bool
 	archiveSize int64
 	archiveMod  time.Time
-	inode       uint64
+	// inode is recorded at discovery, before the first open. 0 means none is
+	// known (between a rotation and the next open, or a quarantined archive).
+	inode uint64
+	// opened: an open of this file succeeded at least once.
+	opened bool
 	// fp is the identity fingerprint: a hash of the first fp.Len bytes.
 	// Together with the inode it prevents a checkpoint from resuming into a
 	// different file (inode reuse, replaced content).

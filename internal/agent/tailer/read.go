@@ -416,6 +416,7 @@ func (t *Tailer) ensureOpen(f *file) error {
 	// in-place arm below.
 	wasIdleClosed := f.idleClosed
 	f.f = fh
+	f.opened = true
 	f.inode = inode
 	f.fp = fp
 	f.idleClosed = false // open again: the idle-close stat gate no longer applies

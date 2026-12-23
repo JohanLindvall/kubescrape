@@ -77,6 +77,9 @@ store causes replay. Persist discoveries and segment records promptly.
   drain complete while work remains. Live-tail reads wait while replay is owed.
 - Checkpoint incomplete segments and discard progress. Reconstruct them on
   restart through inode/fingerprint matching; count and retire missing prefixes.
+  Until a file is first opened, discovery compares the inode at its path with the
+  recorded one and records each replaced plain file as such a segment; a replaced
+  archive is counted lost, and an excluded file is neither.
   A lookup that fails does not prove a prefix missing: keep the segment and retry.
   Bound retained descriptors and stall retries. Discarding pipeline rebuilds
   clear their feed/discard state; a completed rename does not.

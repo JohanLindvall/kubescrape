@@ -13,21 +13,10 @@ import (
 	"testing"
 )
 
-// spdxID is the license every source file declares. It is the LICENSE file's,
-// and TestEverySourceFileCarriesTheLicenseIdentifier holds the two together.
 const spdxID = "SPDX-License-Identifier: MIT"
 
-// TestEverySourceFileCarriesTheLicenseIdentifier holds the rule that every
-// source file states its license in its first line (after a shebang, the line
-// after it): `// SPDX-License-Identifier: MIT` in Go, the `#` form in shell,
-// Python, Makefiles and Dockerfiles. A legal review approves a dependency by
-// scanning file headers rather than the repository root, and the pkg/
-// packages are built to be imported elsewhere, where a file travels without
-// the LICENSE beside it.
-//
-// It lists files through git — tracked ones and new ones not ignored — so a
-// file that is not committed yet fails here before it is, and build output
-// never takes part. testdata/ holds fixtures and fuzz corpora, not source.
+// Reviewers scan file headers, and files from pkg/ travel without the LICENSE.
+// Lists tracked files and new ones that are not ignored; testdata/ is exempt.
 func TestEverySourceFileCarriesTheLicenseIdentifier(t *testing.T) {
 	git := lookPathOrSkip(t, "git")
 	license, err := os.ReadFile(filepath.Join("..", "LICENSE"))
@@ -71,8 +60,8 @@ func TestEverySourceFileCarriesTheLicenseIdentifier(t *testing.T) {
 	}
 }
 
-// commentMarker is the line-comment syntax of a file the license rule covers,
-// or "" for one it does not.
+// commentMarker is the line-comment syntax of a file the license rule covers, or
+// "" for others.
 func commentMarker(path string) string {
 	if strings.Contains("/"+path, "/testdata/") {
 		return ""
@@ -88,8 +77,8 @@ func commentMarker(path string) string {
 	return ""
 }
 
-// hasLicenseHeader reports whether the file's first line — the one after the
-// shebang, when there is one — is the license identifier.
+// hasLicenseHeader reports whether the first line, after any shebang, is the
+// license identifier.
 func hasLicenseHeader(data []byte, marker string) bool {
 	lines := strings.SplitN(string(data), "\n", 3)
 	if strings.HasPrefix(lines[0], "#!") {

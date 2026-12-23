@@ -10,14 +10,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/selfmeta"
 )
 
-// The namespace half of the Prometheus job must be present from the FIRST
-// export. attrs.Identity is the sole producer of service.namespace, and the
-// only OTHER call for this binary runs inside the self-metadata stamp — over a
-// FRESH resource built from the resolved pod — so leaving it off here made the
-// job depend entirely on a store lookup: `kubescrape` until the lookup landed
-// (renaming already-running cumulative series when it did), and `kubescrape`
-// forever where it never can (an overridden spec.hostname, hostNetwork). The
-// agent's twin, agentSelfResource, has always called it.
+// The namespace is half of the Prometheus job, so it must be present from the
+// first export. Waiting for the store lookup would rename running series, and the
+// lookup can fail for good (hostNetwork, an overridden hostname).
 func TestServiceSelfResourceDerivesTheJobAtStartup(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "monitoring")
 	a := serviceSelfResource().Attributes()
@@ -38,17 +33,13 @@ func TestServiceSelfResourceDerivesTheJobAtStartup(t *testing.T) {
 	if got := get("service.name"); got != "kubescrape" {
 		t.Fatalf("service.name = %q; the identity derivation must not rename the service", got)
 	}
-	// The hostname keeps naming the instance: Identity returns early on a key
-	// that is already set, and the hostname is stable across restarts where
-	// anything it would derive is not.
+	// attrs.Identity keeps a key that is already set.
 	if got := get("service.instance.id"); got == "" {
 		t.Fatal("service.instance.id is empty: Identity's fallback displaced the hostname")
 	}
 }
 
-// With no namespace available at all (neither $POD_NAMESPACE nor the
-// ServiceAccount projection — `go run ./cmd/kubescrape` against a kubeconfig)
-// the derivation must add nothing and refuse nothing.
+// As when running locally against a kubeconfig.
 func TestServiceSelfResourceWithoutANamespace(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
 	prev := selfmeta.SetNamespaceProjectionForTest(t.TempDir() + "/absent")
@@ -63,16 +54,11 @@ func TestServiceSelfResourceWithoutANamespace(t *testing.T) {
 	}
 }
 
-// The shutdown sequence spends three independent budgets (HTTP drain, the
-// exporting goroutines' join, the final export) and the two deferred listener
-// stoppers spend 5s each AFTER it. This Deployment names no
-// terminationGracePeriodSeconds, so it runs on Kubernetes' 30s DEFAULT: summed
-// literals put the worst case at 40s and the kubelet SIGKILLed the process
-// mid-sequence, losing exactly the exports the budgets exist to fit in.
+// The Deployment sets no terminationGracePeriodSeconds, so the whole shutdown,
+// including the deferred listener stoppers, must fit in the 30s default or the
+// kubelet kills the process before the final export.
 func TestShutdownBudgetFitsTheDefaultTerminationGrace(t *testing.T) {
-	// Each of ServeMetrics/ServePprof's stoppers gets its own Shutdown bound,
-	// and they run deferred, after the sequence above. The real constant, not a
-	// copy of it: a copy let the stopper's timeout grow without failing this.
+	// The two stoppers run after the sequence, each with its own timeout.
 	const listenerStoppers = 2 * obs.ListenerShutdownTimeout
 	const defaultGrace = 30 * time.Second
 	if shutdownTotal+listenerStoppers >= defaultGrace {

@@ -2,15 +2,9 @@
 
 package main
 
-// The pod informer's transform drops most of the pod SPEC and most of the
-// STATUS to keep the cache small. That is only safe while the dropped parts
-// are exactly the parts nothing reads — and "nothing reads them" is a property
-// of kubeconvert.FromPod (plus the three ObjectMeta fields store.UpsertPod
-// takes off the same cached object), which can change. So assert it the strong
-// way: convert the ORIGINAL and the TRIMMED pod and require the results to be
-// identical. A future FromPod that starts reading, say, container resources
-// fails here rather than in production, where it would surface as a silently
-// empty field.
+// The transform may drop only what kubeconvert.FromPod and store.UpsertPod do not
+// read. Converting the original and the trimmed pod must give the same result, so
+// a new read fails here and not as an empty field in production.
 
 import (
 	"reflect"
@@ -27,8 +21,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta/kubeconvert"
 )
 
-// fatPod is a pod carrying every heavy spec field trimPod removes, plus the
-// few it must preserve.
+// fatPod sets every spec field trimPod removes and those it must preserve.
 func fatPod() *corev1.Pod {
 	probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
 		HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
@@ -100,10 +93,8 @@ func fatPod() *corev1.Pod {
 			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{TopologyKey: "zone"}},
 			Affinity:                  &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{}},
 			HostAliases:               []corev1.HostAlias{{IP: "10.0.0.1"}},
-			// Every remaining field trimPod nils. Leaving any of them unset here
-			// makes the equivalence assertion below compare nil to nil for it —
-			// the guarantee would hold vacuously for exactly the field that was
-			// forgotten.
+			// Every other field trimPod clears. One left unset here would be compared as nil
+			// to nil.
 			ReadinessGates:  []corev1.PodReadinessGate{{ConditionType: "example.com/ready"}},
 			SchedulingGates: []corev1.PodSchedulingGate{{Name: "example.com/gate"}},
 			ResourceClaims:  []corev1.PodResourceClaim{{Name: "claim"}},
@@ -114,25 +105,17 @@ func fatPod() *corev1.Pod {
 	}
 }
 
-// fatStatus carries every status field trimPodStatus removes, and every field
-// it must preserve — including the three per-container arms (running, waiting,
-// terminated) and a lastState, since each is read through a different branch
-// of convertContainer. A field left unset here makes the equivalence assertion
-// below compare zero to zero for it, and the guarantee holds vacuously for
-// exactly the field that was forgotten.
+// fatStatus sets every status field trimPodStatus removes and those it must
+// preserve, including all container state arms and a lastState, which
+// convertContainer reads separately. A field left unset would go unchecked.
 func fatStatus() corev1.PodStatus {
-	// A FIXED instant, not metav1.Now(): the guard below converts two
-	// separately built fixtures and compares the results, and a clock reading
-	// would differ between them for reasons that have nothing to do with the
-	// trim.
+	// Fixed, because the tests compare two separately built fixtures.
 	now := metav1.NewTime(time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC))
 	fat := func(c corev1.ContainerStatus) corev1.ContainerStatus {
 		rro := corev1.RecursiveReadOnlyDisabled
 		c.Ready = true
-		// The RESOLVED image, deliberately not the spec's: FromPod takes the
-		// spec image, and if it ever started taking this one instead, a fixture
-		// that spelled them the same would pass while the trim silently emptied
-		// the field.
+		// The resolved image differs from the spec's, so that FromPod starting to read it
+		// would be noticed.
 		c.Image = "registry.example.com/" + c.Name + "@sha256:resolved"
 		c.ImageID = "registry.example.com/" + c.Name + "@sha256:deadbeef"
 		c.Started = new(true)
@@ -187,7 +170,7 @@ func fatStatus() corev1.PodStatus {
 			Name: "debug", ContainerID: "containerd://dbg1",
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: now}},
 		})},
-		// Every remaining pod-level status field trimPodStatus drops.
+		// Every other pod-level status field trimPodStatus drops.
 		Message: "pod message", Reason: "Evicted", NominatedNodeName: "node-2",
 		QOSClass:                    corev1.PodQOSBurstable,
 		HostIPs:                     []corev1.HostIP{{IP: "192.168.1.1"}},
@@ -201,8 +184,6 @@ func fatStatus() corev1.PodStatus {
 	}
 }
 
-// TestTrimPodPreservesEverythingFromPodReads is the guarantee that makes the
-// trim safe.
 func TestTrimPodPreservesEverythingFromPodReads(t *testing.T) {
 	original := fatPod()
 	wantPod, wantByID := kubeconvert.FromPod(original)
@@ -221,8 +202,7 @@ func TestTrimPodPreservesEverythingFromPodReads(t *testing.T) {
 	}
 }
 
-// The trim must actually trim — otherwise the test above passes vacuously and
-// the memory win silently disappears.
+// Without this the test above would pass if nothing were trimmed.
 func TestTrimPodActuallyDropsTheHeavyFields(t *testing.T) {
 	trimmed, err := trimPod(fatPod())
 	if err != nil {
@@ -272,17 +252,13 @@ func TestTrimPodActuallyDropsTheHeavyFields(t *testing.T) {
 	if !reflect.ValueOf(p.Spec.Containers[0].Resources).IsZero() {
 		t.Error("container Resources was not trimmed")
 	}
-	// ...and the fields that must survive.
 	if p.Spec.NodeName != "node-1" || p.Spec.Containers[0].Image == "" ||
 		len(p.Spec.Containers[0].Ports) != 2 || p.Spec.Containers[0].Name != "app" {
 		t.Errorf("trim removed something FromPod needs: %+v", p.Spec.Containers[0])
 	}
 }
 
-// The status half, which on a current kubelet is nearly half of what the spec
-// trim leaves behind. Same vacuity argument as above: without it the
-// equivalence guard passes just as happily over a transform that trims
-// nothing.
+// The same for the status.
 func TestTrimPodActuallyDropsTheHeavyStatusFields(t *testing.T) {
 	trimmed, err := trimPod(fatPod())
 	if err != nil {
@@ -320,8 +296,7 @@ func TestTrimPodActuallyDropsTheHeavyStatusFields(t *testing.T) {
 		corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionTrue}) {
 		t.Errorf("the kept condition carries more than its status: %+v", st.Conditions[0])
 	}
-	// A reslice would keep the other three conditions' array alive, which is
-	// the cost the reduction exists to remove.
+	// A reslice would keep the dropped conditions' array alive.
 	if cap(st.Conditions) != 1 {
 		t.Errorf("the kept condition still points into the full array (cap %d): the dropped conditions are retained", cap(st.Conditions))
 	}
@@ -363,7 +338,6 @@ func TestTrimPodActuallyDropsTheHeavyStatusFields(t *testing.T) {
 		}
 	}
 
-	// ...and what the status must still carry.
 	if st.Phase != corev1.PodRunning || st.PodIP == "" || len(st.PodIPs) != 2 ||
 		st.HostIP == "" || st.StartTime == nil {
 		t.Errorf("trim removed a pod status field FromPod reads: %+v", st)
@@ -377,13 +351,8 @@ func TestTrimPodActuallyDropsTheHeavyStatusFields(t *testing.T) {
 	}
 }
 
-// The trim's contract covers everything that reads the CACHED object, and
-// store.UpsertPod reads three fields off it that never pass through FromPod:
-// the UID it keys records by, the resourceVersion its resync short-circuit
-// compares, and the owner references that become every served pod's owner
-// chain. The equivalence guard above cannot see them — a trim that nilled
-// OwnerReferences would pass it and silently strip the owner chain from every
-// pod document.
+// store.UpsertPod reads the UID, the resourceVersion and the owner references
+// directly from the cached object, so the FromPod comparison cannot see them.
 func TestTrimPodPreservesEverythingUpsertPodReads(t *testing.T) {
 	original := fatPod()
 	trimmed, err := trimPod(fatPod())
@@ -408,9 +377,7 @@ func TestTrimPodPreservesEverythingUpsertPodReads(t *testing.T) {
 	}
 }
 
-// Services share the pod informer's factory, and services.Index reads their
-// SPEC. The transform must leave every non-pod object alone apart from
-// managedFields.
+// Services share the pod informer's factory and services.Index reads their spec.
 func TestTrimPodLeavesServicesIntact(t *testing.T) {
 	svc := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -435,13 +402,8 @@ func TestTrimPodLeavesServicesIntact(t *testing.T) {
 	}
 }
 
-// client-go may apply a transform more than once to the same object.
-//
-// The comparison must be against a SNAPSHOT taken before the second call.
-// trimPod mutates in place and returns its argument, so comparing its two
-// return values compares a pointer with itself — reflect.DeepEqual
-// short-circuits on pointer equality and the assertion can never fail, whatever
-// the second application does.
+// client-go may apply a transform twice. trimPod mutates in place and returns its
+// argument, so compare against a copy taken before the second call.
 func TestTrimPodIsIdempotent(t *testing.T) {
 	first, err := trimPod(fatPod())
 	if err != nil {
@@ -457,11 +419,8 @@ func TestTrimPodIsIdempotent(t *testing.T) {
 	}
 }
 
-// Every informer's transform must drop the annotations this API refuses to
-// serve, for the same reason trimPod drops the pod spec: kubemeta's filter runs
-// on the way OUT, so a cached last-applied-configuration is resident for the
-// process lifetime and can never be read by anything. On a kubectl- or
-// kapp-managed cluster it is the largest field on most objects.
+// kubemeta filters these annotations when serving, so caching them only costs
+// memory, and last-applied-configuration is often an object's largest field.
 func TestTransformsDropUnservableAnnotations(t *testing.T) {
 	const applied = `{"apiVersion":"apps/v1","kind":"Deployment","spec":{"template":{"spec":{"containers":[{"env":[{"name":"TOKEN","value":"s3cret"}]}]}}}}`
 	meta := func() metav1.ObjectMeta {
@@ -489,8 +448,7 @@ func TestTransformsDropUnservableAnnotations(t *testing.T) {
 		}
 	}
 
-	// The owner/namespace/node/monitor informers: PartialObjectMetadata and
-	// unstructured alike, both through apimeta.Accessor.
+	// PartialObjectMetadata and unstructured both go through apimeta.Accessor.
 	pom := &metav1.PartialObjectMetadata{ObjectMeta: meta()}
 	out, err := stripManagedFields(pom)
 	if err != nil {
@@ -513,7 +471,7 @@ func TestTransformsDropUnservableAnnotations(t *testing.T) {
 	}
 	check(t, u.GetAnnotations())
 
-	// And the pod informer, which has its own transform.
+	// The pod informer has its own transform.
 	p, err := trimPod(&corev1.Pod{ObjectMeta: meta()})
 	if err != nil {
 		t.Fatal(err)

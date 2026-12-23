@@ -14,15 +14,12 @@ import (
 	"time"
 )
 
-// discardLog is a logger whose records go nowhere: these tests are about the
-// REFUSALS, and the warnings beside them have their own.
 func discardLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// restoreFlags puts every flag validateConfig reads back the way it found it —
-// they are package globals, so a case that mutates one would otherwise decide
-// every later test in the package.
+// restoreFlags restores every flag validateConfig reads; they are package
+// globals.
 func restoreFlags(t *testing.T) {
 	t.Helper()
 	old := struct {
@@ -46,12 +43,7 @@ func restoreFlags(t *testing.T) {
 	})
 }
 
-// Every refusal, and the substring that makes it actionable. All of them are
-// silent at runtime otherwise: the process starts, serves, and does the wrong
-// thing for its whole life — a glob in -monitor-namespaces indexes no monitor
-// at all, an empty -listen binds port 80 while the probes address 8080, and a
-// negative duration is read by each consumer as something quieter than an
-// error.
+// Without the refusal each of these starts and silently does the wrong thing.
 func TestValidateConfigRefusesWhatARealStartCannotHonour(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -69,11 +61,10 @@ func TestValidateConfigRefusesWhatARealStartCannotHonour(t *testing.T) {
 		{"empty listen", func() { *listen = "" }, "-listen is empty"},
 		{"unparseable listener", func() { *pprofListen = "nonsense" }, "-pprof-listen"},
 		{"two listeners on one address", func() { *metricsListen = *listen }, "address already in use"},
-		// One socket spelled two ways: a raw-string comparison passed both.
+		// One socket spelled two ways.
 		{"wildcard beside a bare port", func() { *listen, *metricsListen = ":9090", "0.0.0.0:9090" }, "-metrics-listen"},
 		{"zero-padded port", func() { *metricsListen, *pprofListen = ":9090", ":09090" }, "-pprof-listen"},
-		// The self-metrics exporter's transport: a real start refuses both at
-		// "creating OTLP exporter", which the dry run returned before reaching.
+		// Checked when a start creates the OTLP exporter.
 		{"otlp protocol typo", func() { *otlpProtocol = "grcp" }, `protocol "grcp"`},
 		{"otlp header the transport owns", func() { otlpHeaders.m = map[string]string{"Content-Type": "x"} }, `header "Content-Type"`},
 		{"otlp endpoint empty", func() { *otlpEndpoint = "" }, "no endpoint"},
@@ -92,10 +83,8 @@ func TestValidateConfigRefusesWhatARealStartCannotHonour(t *testing.T) {
 	}
 }
 
-// The shipped defaults, and the two combinations that must stay legal: a
-// namespace list of real names, and -scrape-auth-secrets WITH a token file (the
-// file's readability is the real start's business — the dry run is run from a
-// laptop, where a Secret projection does not exist).
+// The token file's readability is not checked: a dry run may run where the Secret
+// is not mounted.
 func TestValidateConfigAcceptsTheShippedShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -108,9 +97,7 @@ func TestValidateConfigAcceptsTheShippedShapes(t *testing.T) {
 			*scrapeAuthTokenFile = "/var/run/secrets/kubescrape/scrape-auth-token"
 		}},
 		{"observability listeners disabled", func() { *metricsListen, *pprofListen = "", "" }},
-		// With the push off no exporter is built and the service needs no OTLP
-		// endpoint at all, so -otlp-* values nothing reads are not a verdict on
-		// the configuration.
+		// With self-metrics off nothing reads the -otlp-* flags.
 		{"otlp flags unread with the push off", func() {
 			*selfMetricsIntv = 0
 			*otlpProtocol, *otlpEndpoint = "grcp", ""
@@ -126,20 +113,17 @@ func TestValidateConfigAcceptsTheShippedShapes(t *testing.T) {
 	}
 }
 
-// checkConfigArgsEnv carries the child process' command line.
 const checkConfigArgsEnv = "KUBESCRAPE_TEST_CHECK_CONFIG_ARGS"
 
-// runChild runs the real run() in a child process with argv, and returns its
-// combined output and whether it exited non-zero. A child is the only place the
-// exit status — the thing a CI job and a pre-rollout check actually read — is
-// observable, and the only place flag.Parse sees a real command line.
+// runChild runs the real run() in a child process and returns its output and
+// whether it exited non-zero. Only a child has a real exit status and command
+// line.
 func runChild(t *testing.T, argv ...string) (string, bool) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=TestCheckConfigChild")
 	cmd.Env = append(os.Environ(),
 		checkConfigArgsEnv+"="+strings.Join(argv, " "),
-		// No kubeconfig anywhere: the pre-flight is documented as a local
-		// binary, so the dry run must reach its verdict without one.
+		// The dry run must work without a kubeconfig.
 		"KUBECONFIG=/nonexistent",
 		"HOME="+t.TempDir(),
 	)
@@ -147,9 +131,7 @@ func runChild(t *testing.T, argv ...string) (string, bool) {
 	return string(out), err != nil
 }
 
-// A refusal is only worth anything if the dry run EXITS NON-ZERO on it, and a
-// pass is only worth anything if it reaches the same summary a real start
-// prints. Both are the child's own exit status and output.
+// CI reads the exit status.
 func TestCheckConfigExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -164,8 +146,7 @@ func TestCheckConfigExitStatus(t *testing.T) {
 		{"otlp header the transport owns", []string{"-otlp-header", "Content-Type=x"}, true, `header "Content-Type"`},
 		{"nothing typed", nil, false, "config is valid"},
 		{"the summary is printed", nil, false, "effective configuration"},
-		// No kubeconfig on this machine is not a verdict on the CONFIG: the
-		// destination is named unresolved and the check still passes.
+		// A missing kubeconfig does not make the configuration invalid.
 		{"no api server here", nil, false, "no API server could be resolved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,9 +161,7 @@ func TestCheckConfigExitStatus(t *testing.T) {
 	}
 }
 
-// "Acquires nothing" is the property that makes a dry run safe to run anywhere,
-// and the listener is the acquisition that would bite: -check-config must pass
-// on an address something else already holds.
+// A dry run acquires nothing, so it passes on an address already in use.
 func TestCheckConfigBindsNothing(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -200,11 +179,7 @@ func TestCheckConfigBindsNothing(t *testing.T) {
 	}
 }
 
-// The whole value of a dry run is that it runs what a start runs. A refusal
-// reachable only through -check-config would let a rollout through; one
-// reachable only through a start would make the check a lie. This asserts the
-// second direction — a real start (no -check-config) refuses the same value,
-// with the same message, BEFORE it touches a kubeconfig.
+// A start must refuse the same value, before it reads a kubeconfig.
 func TestARealStartRunsTheSameValidation(t *testing.T) {
 	out, failed := runChild(t, "-resync=-1s")
 	if !failed {
@@ -218,9 +193,8 @@ func TestARealStartRunsTheSameValidation(t *testing.T) {
 	}
 }
 
-// TestCheckConfigChild is the child half of the tests above: it runs the real
-// run(), so the exit status under test is the binary's own. Skipped unless the
-// parent asked for it.
+// TestCheckConfigChild is the child half of the tests above. It runs the real
+// run().
 func TestCheckConfigChild(t *testing.T) {
 	argv := os.Getenv(checkConfigArgsEnv)
 	if argv == "" {

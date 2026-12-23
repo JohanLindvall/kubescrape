@@ -12,10 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/route"
 )
 
-// A route with no endpoint inherits the flag base — which is not a
-// destination at all when every signal is overridden in export:, since
-// BuildExporter never builds the default chain. Inheriting it there sent a
-// tenant's telemetry to whatever the endpoint flag happened to default to.
+// A route with no endpoint inherits the flag base. When every signal is
+// overridden nothing dials that base, so the tenant's telemetry would go to
+// whatever -otlp-endpoint defaults to.
 func TestRouteWithoutEndpointRejectedWhenTheBaseIsUnused(t *testing.T) {
 	full := &otlpexport.ExportConfig{
 		Logs:    &otlpexport.ExportOverride{Endpoint: "https://loki:443", Protocol: "http"},
@@ -29,17 +28,15 @@ func TestRouteWithoutEndpointRejectedWhenTheBaseIsUnused(t *testing.T) {
 		t.Fatal("accepted a header-only route inheriting a base the deployment never dials")
 	}
 
-	// With the default chain in play, inheriting the base is the point.
+	// Here the base is the metrics and traces destination.
 	partial := &otlpexport.ExportConfig{Logs: full.Logs}
 	cfg = agentConfig{Export: partial, Routing: &route.Config{Routes: headerOnly}}
 	if err := validateConfig(cfg, ""); err != nil {
 		t.Fatalf("rejected a header-only route where the base IS the fallback destination: %v", err)
 	}
 
-	// All three signals overridden, but one override sets only HEADERS — it
-	// inherits the base endpoint through signalConfig(), so the base is still a
-	// destination and an endpoint-less route is legitimate. Testing struct
-	// presence instead of endpoints failed this config at startup.
+	// A headers-only override still inherits the base endpoint, so the base is a
+	// destination. The check must look at endpoints, not at which overrides exist.
 	inherits := &otlpexport.ExportConfig{
 		Logs:    full.Logs,
 		Metrics: full.Metrics,
@@ -51,26 +48,10 @@ func TestRouteWithoutEndpointRejectedWhenTheBaseIsUnused(t *testing.T) {
 	}
 }
 
-// routeExportConfig's own-endpoint arm now builds on
-// otlpexport.Config.TransportOnly (through otlpexport's one destination
-// derivation, RouteConfig) instead of hand-dropping each credential.
-// The rework must be BIT-IDENTICAL to the old derivation — this test IS that
-// old derivation, compared field-for-field against the new one for every
-// shape the old code distinguished, with TWO deliberate divergences spelled
-// here: an UNSET route `insecure` (nil) keeps the merged base's value instead
-// of a bool's zero, because every route written before the field existed
-// dialled plaintext through -otlp-insecure and must keep doing so across the
-// upgrade; and an own-endpoint route no longer inherits
-// -otlp-tls-insecure-skip-verify — that carryover sent the route's own
-// credentials to an unverified peer, and the route opts in with its own
-// insecureSkipVerify instead (TestRouteOwnEndpointDoesNotInheritSkipVerify).
-// A third shape is deliberately NOT here: a route REPEATING the base endpoint
-// is the base destination now, credentials included
-// (TestRouteRepeatingTheBaseEndpointIsTheBaseDestination), so no case below
-// names base-collector:4317.
-// The base is constructed with EVERY destination-scoped flag and
-// section field set, so a field the new derivation drops (or newly inherits)
-// cannot hide behind a zero value.
+// Compares routeExportConfig field for field with a hand-written derivation. The
+// base sets every destination-scoped field, so none that is dropped or newly
+// inherited can hide behind a zero value. A route that repeats the base endpoint
+// is covered by TestRouteRepeatingTheBaseEndpointIsTheBaseDestination.
 func TestRouteExportConfigMatchesTheOldDerivation(t *testing.T) {
 	oldDerivation := func(exp *otlpexport.ExportConfig, rt route.Route) otlpexport.Config {
 		rcfg := exp.ApplyBase(baseExportConfig())
@@ -89,7 +70,8 @@ func TestRouteExportConfigMatchesTheOldDerivation(t *testing.T) {
 			if rt.Insecure != nil {
 				rcfg.Insecure = *rt.Insecure
 			}
-			// The second divergence: the flag's skip-verify is not carried.
+			// The flag's skip-verify is not carried to an own endpoint
+			// (TestRouteOwnEndpointDoesNotInheritSkipVerify).
 			rcfg.InsecureSkipVerify = false
 			if rt.InsecureSkipVerify != nil {
 				rcfg.InsecureSkipVerify = *rt.InsecureSkipVerify
@@ -98,9 +80,8 @@ func TestRouteExportConfigMatchesTheOldDerivation(t *testing.T) {
 		return rcfg
 	}
 
-	// A base with every destination-scoped field populated: bearer, CA,
-	// skip-verify from the flags; headers and the mTLS client pair from the
-	// export section.
+	// Bearer, CA and skip-verify come from the flags; headers and the client pair
+	// from the export section.
 	oldEP, oldBearer, oldCA, oldSkip := *otlpEndpoint, *otlpBearer, *otlpCAFile, *otlpSkipTLS
 	defer func() { *otlpEndpoint, *otlpBearer, *otlpCAFile, *otlpSkipTLS = oldEP, oldBearer, oldCA, oldSkip }()
 	*otlpEndpoint = "base-collector:4317"
@@ -163,12 +144,9 @@ func TestRouteExportConfigMatchesTheOldDerivation(t *testing.T) {
 	}
 }
 
-// A route config written before the `insecure` field existed reached its
-// plaintext in-cluster collector through the flag base's -otlp-insecure
-// (default true). The field's introduction must not flip those routes to TLS
-// on upgrade — the exports fail as endless transient Unavailable, which
-// -check-config cannot see — so unset (nil) inherits the merged base and an
-// explicit value wins in either direction.
+// Unset insecure inherits -otlp-insecure (default true), and an explicit value
+// wins. Treating unset as false would switch a plaintext route to TLS, which
+// fails as endless transient Unavailable that -check-config cannot see.
 func TestRouteInsecureUnsetInheritsTheFlagBase(t *testing.T) {
 	rt := route.Route{Name: "t", Namespaces: []string{"t-*"}, Endpoint: "collector.team-a:4317"}
 
@@ -180,14 +158,13 @@ func TestRouteInsecureUnsetInheritsTheFlagBase(t *testing.T) {
 		t.Fatal("an insecure-less own-endpoint route flipped to TLS: pre-field configs dial plaintext through the base")
 	}
 
-	// An explicit false is the operator choosing TLS, base notwithstanding.
 	no := false
 	rt.Insecure = &no
 	if got, err = routeExportConfig(nil, rt); err != nil || got.Insecure {
 		t.Fatalf("insecure:false must mean TLS whatever the base (insecure=%v, err=%v)", got.Insecure, err)
 	}
 
-	// And with a TLS base, unset still inherits while explicit true wins.
+	// With a TLS base.
 	oldInsecure := *otlpInsecure
 	defer func() { *otlpInsecure = oldInsecure }()
 	*otlpInsecure = false
@@ -202,13 +179,9 @@ func TestRouteInsecureUnsetInheritsTheFlagBase(t *testing.T) {
 	}
 }
 
-// An own-endpoint route does not inherit -otlp-tls-insecure-skip-verify. The
-// flag is a trust decision about the deployment's OWN collector; carrying it to
-// a route that names a different host sent the route's bearer token and client
-// certificate to a peer whose certificate was never checked — the carryover the
-// export section's per-signal overrides already drop. The route opts in with
-// its own field, an endpoint-less route (the default destination) still
-// inherits it, and the drop is SAID, by -check-config and every start alike.
+// -otlp-tls-insecure-skip-verify is a decision about the deployment's own
+// collector. Carried to another host it would send the route's credentials to an
+// unverified peer, so such a route opts in itself and the drop is warned about.
 func TestRouteOwnEndpointDoesNotInheritSkipVerify(t *testing.T) {
 	oldSkip := *otlpSkipTLS
 	defer func() { *otlpSkipTLS = oldSkip }()
@@ -242,20 +215,15 @@ func TestRouteOwnEndpointDoesNotInheritSkipVerify(t *testing.T) {
 		t.Fatalf("a route that set its own insecureSkipVerify was still reported as dropping the flag: %q", w)
 	}
 
-	// The default destination reached with extra headers still inherits it.
+	// An endpoint-less route goes to the default destination, so it inherits.
 	headerOnly := route.Route{Name: "hdr", Namespaces: []string{"t-*"}, Headers: map[string]string{"X-Scope-OrgID": "t"}}
 	if got, err = routeExportConfig(nil, headerOnly); err != nil || !got.InsecureSkipVerify {
 		t.Fatalf("an endpoint-less route must inherit the flag (skip=%v, err=%v)", got.InsecureSkipVerify, err)
 	}
 }
 
-// A route whose endpoint REPEATS -otlp-endpoint names the base destination, so
-// it keeps the base's credentials — the rule an export.<signal> override
-// repeating the base follows (otlpexport's one derivation, RouteConfig). The
-// own-endpoint rebuild used to fire on any non-empty endpoint, so such a route
-// silently lost the collector's bearer token and CA on the very host they were
-// issued for, and configWarnings reported a "drop" that protected nothing. The
-// route's own fields still win where it sets them.
+// A route repeating -otlp-endpoint names the base destination and keeps the
+// credentials issued for that host. The route's own fields still win.
 func TestRouteRepeatingTheBaseEndpointIsTheBaseDestination(t *testing.T) {
 	oldEP, oldBearer, oldCA, oldSkip := *otlpEndpoint, *otlpBearer, *otlpCAFile, *otlpSkipTLS
 	defer func() { *otlpEndpoint, *otlpBearer, *otlpCAFile, *otlpSkipTLS = oldEP, oldBearer, oldCA, oldSkip }()
@@ -283,7 +251,6 @@ func TestRouteRepeatingTheBaseEndpointIsTheBaseDestination(t *testing.T) {
 		t.Fatalf("nothing is dropped for a route repeating the base endpoint, yet it was warned about: %q", w)
 	}
 
-	// The route's own fields still win.
 	no := false
 	rt.BearerTokenFile, rt.CAFile, rt.InsecureSkipVerify = "/route/token", "/route/ca.pem", &no
 	if got, err = routeExportConfig(exp, rt); err != nil {
@@ -297,12 +264,8 @@ func TestRouteRepeatingTheBaseEndpointIsTheBaseDestination(t *testing.T) {
 	}
 }
 
-// Three export overrides that merely REPEAT -otlp-endpoint all dial the flag
-// base, so the base IS a destination and an endpoint-less route inheriting it is
-// legitimate. A test of endpoint presence alone (rather than
-// ExportConfig.BaseEndpointUnused's OwnEndpoint) refused this config at startup
-// ("nothing dials -otlp-endpoint") although every per-signal client dialled
-// exactly that.
+// Overrides that repeat -otlp-endpoint still dial the base, so an endpoint-less
+// route may inherit it.
 func TestRouteWithoutEndpointAcceptedWhenOverridesRepeatTheBase(t *testing.T) {
 	oldEP := *otlpEndpoint
 	defer func() { *otlpEndpoint = oldEP }()
@@ -318,13 +281,8 @@ func TestRouteWithoutEndpointAcceptedWhenOverridesRepeatTheBase(t *testing.T) {
 	}
 }
 
-// An endpoint-less route IS the default destination, and the fields it sets win
-// there exactly as an export.<signal> override without an endpoint applies its
-// own: one derivation (otlpexport's RouteConfig) serves both. The route side
-// used to be a second copy that ignored an endpoint-less route's credentials
-// altogether — so `endpoint: <-otlp-endpoint>` plus a bearerTokenFile presented
-// the route's token while the same route with the endpoint left out presented
-// the collector's, for one destination.
+// An endpoint-less route applies its own credentials to the default destination,
+// so it must behave as the same route with that endpoint written out.
 func TestEndpointlessRouteAppliesItsOwnCredentials(t *testing.T) {
 	oldEP, oldBearer, oldCA, oldSkip := *otlpEndpoint, *otlpBearer, *otlpCAFile, *otlpSkipTLS
 	defer func() { *otlpEndpoint, *otlpBearer, *otlpCAFile, *otlpSkipTLS = oldEP, oldBearer, oldCA, oldSkip }()
@@ -355,12 +313,8 @@ func TestEndpointlessRouteAppliesItsOwnCredentials(t *testing.T) {
 	}
 }
 
-// A HALF client pair on a route is refused by name wherever the route points.
-// The route's derivation used to take its pair only when the certificate was
-// set, so a lone key on a route reaching the default destination was dropped
-// silently — the route validated, and the base's pair (or none) was presented
-// in its place. The flag base here carries no TLS material of its own, so the
-// only thing that can refuse these routes is the pair.
+// A lone key must not be dropped silently in favour of the base's pair. The flag
+// base has no TLS material here, so only the half pair can cause the refusal.
 func TestRouteWithHalfAClientPairIsRefused(t *testing.T) {
 	oldEP := *otlpEndpoint
 	defer func() { *otlpEndpoint = oldEP }()

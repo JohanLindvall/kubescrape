@@ -8,17 +8,8 @@ import (
 	"testing"
 )
 
-// Cross-binary parity is structural now — both mains call the same
-// registration, so a default or help edit cannot reach one binary and not the
-// other. What CAN still regress is the set itself: a flag renamed or dropped
-// here vanishes from BOTH binaries at once, and internal/manifestcheck only
-// guards the flags the shipped manifests happen to pass. -log-format is the
-// worked example: it was removed deliberately (one format, logfmt, always), and
-// removing it meant fixing the chart templates that passed it in the same
-// change — a flag a manifest still passes is "flag provided but not defined"
-// plus exit 2, on exactly the deployments most likely to have set it. Pin the names and
-// defaults; docs/FLAGS.md then pins the rest (it is generated from these
-// registrations).
+// Both binaries register these flags, so one dropped or renamed disappears from
+// both, and a manifest that still passes it stops the process at startup.
 func TestSharedFlagBlocksRegisterThePinnedSet(t *testing.T) {
 	fs := flag.NewFlagSet("shared", flag.ContinueOnError)
 	RegisterOTLPFlags(fs, "endpoint help")
@@ -61,16 +52,12 @@ func TestSharedFlagBlocksRegisterThePinnedSet(t *testing.T) {
 	}
 }
 
-// The startup line reports EVERY flag of the block: each main used to pick its
-// own subset and the service's had dropped -otlp-compression and
-// -otlp-tls-insecure-skip-verify, so a service exporting with certificate
-// verification off never said so. A field added to OTLPFlags without a key
-// here fails.
+// The startup line must report every flag of the block, or an exporter that skips
+// certificate verification would not say so.
 func TestOTLPSummaryAttrsReportEveryFlag(t *testing.T) {
 	fs := flag.NewFlagSet("shared", flag.ContinueOnError)
 	f := RegisterOTLPFlags(fs, "endpoint help")
-	// Distinct values throughout, so a skipped field cannot hide behind a
-	// sibling that happens to hold the same value.
+	// Distinct values, so a skipped field cannot hide behind an equal one.
 	for name, val := range map[string]string{
 		"otlp-tls-ca-file": "/ca.pem", "otlp-bearer-token-file": "/token",
 		"otlp-insecure": "false", "otlp-tls-insecure-skip-verify": "true", "otlp-compression-level": "5",
@@ -98,8 +85,6 @@ func TestOTLPSummaryAttrsReportEveryFlag(t *testing.T) {
 	if len(got) != v.NumField() {
 		t.Errorf("SummaryAttrs reports %d keys for the %d flags of OTLPFlags: %v", len(got), v.NumField(), got)
 	}
-	// Every flag's value appears under some key, so no field is silently
-	// skipped.
 	for i := 0; i < v.NumField(); i++ {
 		want := v.Field(i).Elem().Interface()
 		found := false

@@ -10,26 +10,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// agent.cgroupStats.root names where the agent LOOKS for the cgroup v2
-// hierarchy, and the chart is the only thing that can put a hierarchy there.
-//
-// It used to render the flag alone, against a mountPath hardcoded to
-// /sys/fs/cgroup — so every value except the default handed the agent a
-// -cgroup-stats-root pointing at nothing, and an explicitly configured root
-// with no cgroup hierarchy behind it is FATAL by design (it is an operator
-// error, identical on every node, unlike a v1 node which merely disables the
-// pipeline at any root). The only value the chart exposed therefore CrashLooped the
-// DaemonSet unless the operator also hand-rolled a volume through
-// extraVolumes, and the everything.yaml golden froze exactly that pair.
-//
-// The golden pins the current rendering; this pins the RULE, so a regeneration
-// cannot quietly bless the contradiction again.
-//
-// The DEFAULT is /host/sys/fs/cgroup, never /sys/fs/cgroup, and the flag is
-// always rendered: the agent runs in its own cgroup namespace, its own
-// /sys/fs/cgroup is where internal/cli reads its memory limit for GOMEMLIMIT,
-// and the node's root mounted over it made that read find no limit — every
-// cgroup-stats agent ran without the soft memory limit, silently.
+// -cgroup-stats-root and the hostPath mount must name the same path: a configured
+// root with no cgroup hierarchy behind it is fatal in the agent. The default is
+// /host/sys/fs/cgroup because internal/cli reads the agent's own memory limit from
+// /sys/fs/cgroup, and a mount over that would hide it: the agent would run without
+// a soft memory limit.
 func TestCgroupStatsRootDrivesItsMount(t *testing.T) {
 	helm := helmBin(t)
 	for _, root := range []string{"", "/host/sys/fs/cgroup", "/run/cgroup2"} {
@@ -62,16 +47,13 @@ func TestCgroupStatsRootDrivesItsMount(t *testing.T) {
 				"the flag and the mount must name the same path or the pipeline refuses to start on every node",
 				root, mounts[0], want)
 		}
-		// The host side is the node's real hierarchy whatever the mount point
-		// is: relocating the container-side path must not start reading some
-		// other host directory.
+		// The host side is always the node's own hierarchy.
 		if !strings.Contains(doc, "path: /sys/fs/cgroup") {
 			t.Errorf("root=%q: the hostPath is no longer the node's /sys/fs/cgroup", root)
 		}
 	}
 }
 
-// mountPathRe matches every volumeMount's mountPath line.
 var mountPathRe = regexp.MustCompile(`(?m)^\s*mountPath: (\S+)`)
 
 func volumeMountPaths(doc string) []string {
@@ -82,7 +64,7 @@ func volumeMountPaths(doc string) []string {
 	return out
 }
 
-// cgroupMountRe matches the mountPath line of the `cgroup` volumeMount.
+// Matches only the volumeMount named cgroup.
 var cgroupMountRe = regexp.MustCompile(`(?m)^\s*- name: cgroup\n\s*mountPath: (\S+)`)
 
 func cgroupMountPaths(doc string) []string {
@@ -93,9 +75,8 @@ func cgroupMountPaths(doc string) []string {
 	return out
 }
 
-// agentDaemonSet returns the one rendered DaemonSet document, so an assertion
-// about "the agent's mounts" cannot accidentally match the singleton
-// Deployment or the trace tier.
+// agentDaemonSet returns the one rendered DaemonSet, so an assertion about the
+// agent cannot match the singleton Deployment or the trace tier.
 func agentDaemonSet(t *testing.T, rendered string) string {
 	t.Helper()
 	var found []string

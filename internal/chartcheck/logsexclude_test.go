@@ -9,32 +9,11 @@ import (
 	"testing"
 )
 
-// The feedback-loop guard derives -logs-exclude-namespaces from the ONE
-// in-cluster LOGS destination: agent.config.export.logs.endpoint when it names
-// one, the -otlp-endpoint flag base otherwise. That mirrors
-// otlpexport.ExportConfig.signalConfig (destinationConfig), where a non-empty
-// per-signal endpoint REPLACES the base rather than adding to it, and both
-// halves of the rule are load-bearing in opposite directions:
-//
-//   - miss the override and the collectorless arrangement tails the very
-//     gateway it ships to, which amplifies exactly when that gateway is slow;
-//   - keep the base ALONGSIDE the override and a namespace that receives no
-//     logs at all is excluded anyway — with all three signals overridden, the
-//     base is an address BuildExporter never even dials.
-//
-// Both failures are SILENT in the same way: the files are dropped at DISCOVERY
-// (internal/agent/tailer/discover.go, claim-and-skip), so no counter moves and
-// nothing warns — an operator sees a whole namespace with no logs and no
-// explanation anywhere.
-//
-// TestChartGolden/export-logs-replaces-base pins the rendered bytes for the
-// second case. This pins the INTENT across the whole shape space, because a
-// golden can be regenerated: widen the derivation back and the goldens simply
-// record the wider answer, which is how the over-exclusion survived a review in
-// the first place. The base endpoint's namespace is deliberately never the
-// release namespace here — every other fixture renders into `monitoring`, which
-// is also the default endpoint's namespace, and there the two terms collapse
-// under `uniq` so a wrong derivation renders identically to a right one.
+// The agent must not tail the gateway it ships its logs to, so
+// -logs-exclude-namespaces follows the one logs destination: export.logs.endpoint
+// if set, otherwise -otlp-endpoint, never both. Missing the override causes a
+// feedback loop. Keeping the base beside it drops a namespace's logs, silently,
+// since files are skipped at discovery.
 func TestLogsExcludeNamespacesFollowsTheOneLogsDestination(t *testing.T) {
 	helm := helmBin(t)
 	const base = "otel-collector.observability.svc:4317" // namespace: observability
@@ -82,10 +61,7 @@ func TestLogsExcludeNamespacesFollowsTheOneLogsDestination(t *testing.T) {
 			want: "obs,observability",
 			why:  "a metrics override says nothing about where logs go; the base still carries them",
 		},
-		// gRPC endpoints go to grpc.NewClient verbatim, so a URL-scheme target
-		// is a legal spelling of the same destination — and stripping only
-		// http(s):// left `dns:` as the "host", derived no namespace and tailed
-		// the collector's own namespace, the loop this guard exists to close.
+		// A gRPC target scheme is a legal spelling of the same destination.
 		{
 			name:   "grpc-dns-target",
 			values: "agent:\n  otlp:\n    endpoint: dns:///" + base + "\n",
@@ -117,8 +93,8 @@ func TestLogsExcludeNamespacesFollowsTheOneLogsDestination(t *testing.T) {
 			if err := os.WriteFile(vals, []byte(tc.values), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			// The release namespace is `obs`, never the base endpoint's, so the
-			// release term and the endpoint term cannot mask one another.
+			// Differs from the endpoints' namespaces, so the release term cannot mask the
+			// endpoint term.
 			out, err := helmTemplate(helm, "obs", "-f", vals, "--show-only", "templates/agent.yaml")
 			if err != nil {
 				t.Fatalf("helm template failed: %v\n%s", err, out)

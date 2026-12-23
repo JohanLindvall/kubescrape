@@ -21,18 +21,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/servicemonitors"
 )
 
-// The -servicemonitors pre-check (monitoringResources, consumed by
-// startServiceMonitors) must verify the servicemonitors resource itself, not
-// just the group/version: a cluster with only other monitoring.coreos.com/v1
-// CRDs (e.g. PrometheusRule) serves the group, but a servicemonitor informer
-// there can never sync and would wedge readiness.
-//
-// It must ALSO tell "the cluster says no" (an empty/partial set, nil error —
-// the caller disables what is absent) apart from "the cluster could not be
-// asked" (an error — the caller fails startup). Collapsing the two let one 503
-// from a rolling API server, or one throttled request, permanently disable an
-// explicitly requested feature: every monitor-derived target vanished for the
-// life of the process behind a single startup log line.
+// The pre-check must look for the monitor resource and not just its group: an
+// informer for a CRD that is not served never syncs and holds readiness down. It
+// must also tell "absent" (disable the kind) from "could not ask" (fail startup),
+// or one failed request would disable the feature for the process lifetime.
 func TestMonitoringResources(t *testing.T) {
 	disc := func(resources ...metav1.APIResource) *discoveryfake.FakeDiscovery {
 		fake := &coretesting.Fake{}
@@ -69,8 +61,8 @@ func TestMonitoringResources(t *testing.T) {
 	}
 }
 
-// errDiscovery fails every discovery call. Only ServerResourcesForGroupVersion
-// is exercised, so the embedded nil interface is never dereferenced.
+// errDiscovery fails ServerResourcesForGroupVersion, the only method called, so
+// the nil embedded interface is never used.
 type errDiscovery struct {
 	discovery.DiscoveryInterface
 	err error
@@ -80,13 +72,8 @@ func (e errDiscovery) ServerResourcesForGroupVersion(string) (*metav1.APIResourc
 	return nil, e.err
 }
 
-// -scrape-auth-secrets serves Secret keys to anything that can reach the
-// service, so the bearer token guarding that endpoint is mandatory: no flag,
-// an unreadable file or a blank file must all fail startup rather than leave
-// /v1/scrape-auth open.
-// (The read/rotate/grace mechanics themselves live in internal/bearer and are
-// tested there with an injectable clock; what is local to this binary is that
-// every failure mode stays FATAL and that the message names the flag.)
+// /v1/scrape-auth serves Secret values, so a missing, unreadable or blank token
+// file must fail startup. internal/bearer tests the rotation itself.
 func TestLoadScrapeAuthToken(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, content string) string {
@@ -114,8 +101,7 @@ func TestLoadScrapeAuthToken(t *testing.T) {
 			t.Errorf("blank token file %q must be a startup error", blank)
 		}
 	}
-	// A Secret-mounted token keeps its trailing newline; the header carries
-	// the trimmed value, so the file is trimmed too.
+	// A Secret-mounted token keeps its trailing newline.
 	rt, err := newScrapeAuthTokens(write("token", "s3cr3t\n"), log)
 	if err != nil {
 		t.Fatalf("err = %v", err)
@@ -125,11 +111,8 @@ func TestLoadScrapeAuthToken(t *testing.T) {
 	}
 }
 
-// A ServiceMonitor is an instruction to every node agent to issue a GET, and
-// there is no equivalent of prometheus-operator's admin-owned
-// serviceMonitorSelector — so -monitor-namespaces is what stops a tenant who
-// can create a CR in their own namespace from pointing `selector: {}` +
-// `namespaceSelector.any: true` at an arbitrary path cluster-wide.
+// A ServiceMonitor makes every node agent issue GETs, so -monitor-namespaces is
+// what stops a tenant's monitor from selecting targets across the cluster.
 func TestMonitorNamespaceGate(t *testing.T) {
 	if got := parseNamespaceSet(""); got != nil {
 		t.Errorf("empty flag = %v, want nil (no restriction)", got)
@@ -158,12 +141,9 @@ func TestMonitorNamespaceGate(t *testing.T) {
 	}
 }
 
-// The grace window's mechanics — rotation promoting the old value, the window
-// expiring, an unchanged re-read not re-arming it, an unreadable file keeping
-// the last good token — now live in internal/bearer, tested there against an
-// injectable clock instead of by poking at struct fields. What this binary must
-// keep proving is that it USES the rotating form: a plain single-value read
-// would 401 every agent that had not re-read yet at the moment of a rotation.
+// The service must use the rotating token: a single value would answer 401 to
+// every agent that has not re-read the file yet. internal/bearer tests the grace
+// window.
 func TestScrapeAuthTokensRotate(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(path, []byte("old-token\n"), 0o600); err != nil {
@@ -173,9 +153,7 @@ func TestScrapeAuthTokensRotate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// bearer.Rotating's accept set is what the server is handed, not a string:
-	// a func() []string is the only shape that can carry two tokens at once,
-	// which is what server.Config.ScrapeAuthTokens takes.
+	// Only a func() []string can carry two tokens during a rotation.
 	accept := server.Config{ScrapeAuthTokens: rt.Tokens}.ScrapeAuthTokens
 	if got := accept(); len(got) != 1 || got[0] != "old-token" {
 		t.Fatalf("tokens = %v, want [old-token]", got)

@@ -20,28 +20,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/servicemonitors"
 )
 
-// The parse-error report is the SIBLING of the ignored-fields one three lines
-// below it in the same handler — same shape, same informer, and its own comment
-// compares the two ("strictly more severe than the 'some endpoint fields were
-// ignored' case, which does get a metric"). It described an EVENT and fired per
-// DELIVERY, so one monitor nobody ever fixes re-logged a WARN and
-// re-incremented kubescrape_monitor_parse_errors_total once per resync period,
-// forever: a counter whose rate is the resync period cannot carry an alert, and
-// the alert this one is FOR — a monitor being dropped from the index, taking
-// every target it contributed with it — is the one that most needs to.
-//
-// Gating it is the part that is easy to get wrong, which is why this test
-// insists on all three: the first sighting reports (a monitor that never parsed
-// was never in the index, so "did the index change?" is the wrong question),
-// the resyncs do not, and a fresh mistake does.
+// A parse error is reported once per change and not per resync, or the counter's
+// rate would be the resync period. The first sighting must report although such a
+// monitor never enters the index, and a new mistake must report again.
 func TestParseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 	synctest.Test(t, parseErrorsAreReportedPerChangeNotPerResync)
 }
 
 func parseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
-	// client-go clamps a resync below one second to one second, so this is the
-	// shortest period that is actually the period; the deliveries are counted
-	// rather than slept through (the sibling test says why).
+	// client-go clamps a resync below one second, so this is the shortest real
+	// period. Deliveries are counted, not slept through.
 	const resync = time.Second
 
 	gvr := servicemonitors.GVR
@@ -72,8 +60,6 @@ func parseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	// The first delivery of a monitor that cannot be parsed is news and must be
-	// reported — it is an operator's applied manifest doing nothing.
 	for count() == before {
 		if time.Now().After(deadline) {
 			t.Fatal("a monitor that does not parse was never reported at all: an applied manifest is being " +
@@ -83,7 +69,6 @@ func parseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 	}
 	afterFirst := count()
 
-	// …and then resyncs re-deliver the object untouched.
 	awaitResyncs(t, deliveries, 2)
 	if got := count(); got != afterFirst {
 		t.Errorf("kubescrape_monitor_parse_errors_total moved by %v across resync deliveries with nothing "+
@@ -92,7 +77,6 @@ func parseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 			got-afterFirst)
 	}
 
-	// A NEW mistake still reports: the gate must not have silenced the signal.
 	if _, err := client.Resource(gvr).Namespace("monitoring").
 		Update(ctx, unparseableMonitor("2"), metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -107,10 +91,8 @@ func parseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 	}
 }
 
-// unparseableMonitor is a ServiceMonitor whose selector is a string where the
-// spec requires an object, at resourceVersion rv. It is well-formed enough for
-// the API machinery and unparseable to servicemonitors.Parse — which is what
-// the invalid-update-removes policy acts on.
+// unparseableMonitor is a ServiceMonitor at resourceVersion rv whose selector is
+// a string: valid to the API machinery, but not to servicemonitors.Parse.
 func unparseableMonitor(rv string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1",

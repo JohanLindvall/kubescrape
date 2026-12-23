@@ -8,12 +8,8 @@ import (
 	"time"
 )
 
-// A shutdown that has spent its shared deadline reaches its final join with a
-// budget of 0 (or less), and the join must still ANSWER rather than assume: a
-// zero timer is ready before the goroutine that observes the WaitGroup has been
-// scheduled, so an already-drained group reported a timeout that had not
-// happened — on exactly the shutdown whose log an operator reads to find out
-// what went wrong, where "did not stop" then accused goroutines that had.
+// With a spent budget a zero timer can fire before the goroutine that observes the
+// WaitGroup runs. A drained group must still not be reported as stuck.
 func TestWaitForAnswersAnAlreadyDrainedGroupAtASpentBudget(t *testing.T) {
 	for _, budget := range []time.Duration{0, -time.Millisecond, -1200 * time.Millisecond} {
 		var wg sync.WaitGroup // nothing added: already drained
@@ -25,8 +21,7 @@ func TestWaitForAnswersAnAlreadyDrainedGroupAtASpentBudget(t *testing.T) {
 	}
 }
 
-// The floor is a scheduling grace, not a wait: a group that is genuinely still
-// running is still reported as such, and within its budget.
+// The scheduling grace must not hide a group that is still running.
 func TestWaitForStillTimesOutOnAGroupThatHasNotStopped(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -43,8 +38,6 @@ func TestWaitForStillTimesOutOnAGroupThatHasNotStopped(t *testing.T) {
 	}
 }
 
-// And a positive budget returns as soon as the group drains, rather than
-// waiting the budget out.
 func TestWaitForReturnsAsSoonAsTheGroupDrains(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() { time.Sleep(5 * time.Millisecond) })

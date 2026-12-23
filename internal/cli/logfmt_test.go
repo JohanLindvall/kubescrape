@@ -21,17 +21,9 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// The guarantee behind dropping -log-format: the one format that is left IS
-// logfmt, checked with this repo's own reader rather than asserted from the
-// handler's shape. See NewLogfmtHandler for what the investigation found.
-//
-// Round-tripping means: the reader recovers exactly the pairs that were logged,
-// in order, with values decoded back to the bytes that went in. A line that
-// merely PARSES is not enough — a quoted key parses beautifully and yields two
-// wrong pairs.
+// Lines are checked with this repo's own logfmt reader. It must recover exactly
+// the logged pairs in order: a line that merely parses can still hold wrong pairs.
 
-// logLine renders one record through the production handler and returns it
-// without its trailing newline.
 func logLine(t *testing.T, msg string, args ...any) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -43,20 +35,16 @@ func logLine(t *testing.T, msg string, args ...any) []byte {
 	return bytes.TrimSuffix(line, []byte("\n"))
 }
 
-// pairs reads a rendered line back, decoding each value exactly as a consumer
-// would: quoted values are unescaped, unquoted ones are not (a backslash means
-// nothing outside quotes — logfmt's own trap, and the reason AppendValue takes
-// the quoted bit from the parser instead of guessing).
+// pairs reads a line back as a consumer would. Only quoted values are unescaped,
+// since a backslash means nothing outside quotes.
 func pairs(t *testing.T, line []byte) [][2]string {
 	t.Helper()
 	if err := logfmt.Validate(line); err != nil {
 		t.Fatalf("logfmt.Validate(%q) = %v", line, err)
 	}
 	var out [][2]string
-	// The quoted bit is per OCCURRENCE, not per key (a record can carry two
-	// pairs with one key), so GetQuoted cannot supply it. Iterate delivers
-	// pairs in order, so walking a cursor forward through the raw line finds
-	// each value's opening byte.
+	// One key can occur twice, so the quoted bit is read from the raw line at a cursor
+	// and not looked up by key.
 	cursor := 0
 	err := logfmt.Iterate(line, func(k, v []byte) bool {
 		val := string(v)
@@ -79,9 +67,7 @@ func pairs(t *testing.T, line []byte) [][2]string {
 	return out
 }
 
-// valueStart returns the offset of the value that follows "key=" at or after
-// from, or -1 when the line does not spell the pair that way (a bare key, which
-// only a malformed record produces).
+// valueStart returns the offset of the value after "key=" at or after from, or -1.
 func valueStart(line []byte, from int, key []byte) int {
 	needle := append(append([]byte(nil), key...), '=')
 	i := bytes.Index(line[from:], needle)
@@ -91,8 +77,7 @@ func valueStart(line []byte, from int, key []byte) int {
 	return from + i + len(needle)
 }
 
-// TestEveryLoggedValueShapeRoundTripsAsLogfmt is the corpus: one attribute per
-// case, over the value shapes this codebase actually logs.
+// One case per value shape this codebase logs.
 func TestEveryLoggedValueShapeRoundTripsAsLogfmt(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -150,21 +135,9 @@ func TestEveryLoggedValueShapeRoundTripsAsLogfmt(t *testing.T) {
 	}
 }
 
-// The ONE shape that does not round-trip byte-for-byte, pinned here so it is a
-// known property rather than a surprise: a control byte other than \n, \r or \t.
-//
-// TextHandler renders it with Go's hex escape (\x00), exactly as the reference
-// logfmt ENCODER does (go-logfmt quotes with strconv.Quote, which emits the same
-// bytes) — and this repo's READER decodes only \n, \r, \t, \\, \" and \uXXXX, so
-// an unknown escape comes back with its backslash consumed: "a\x00b" reads as
-// "ax00b". The asymmetry is the format's, not the handler's, and writing our own
-// encoder to dodge it would make us LESS interoperable than the reference one.
-//
-// What matters is that the damage is contained: the record stays one valid
-// logfmt line, the key is intact, and every other pair on it is untouched. The
-// only values that can carry such bytes are ones this process should not be
-// logging whole anyway (a log line, a response body — see the "never log a
-// secret" rule, which is the same rule about the same values).
+// The one shape that does not round-trip: a control byte other than \n, \r or \t
+// is written as \x00, as the reference logfmt encoder does, and this repo's reader
+// does not decode that. The record and its other pairs must stay intact.
 func TestControlBytesRenderAsEscapesTheReaderDoesNotDecode(t *testing.T) {
 	t.Parallel()
 	line := logLine(t, "m", "body", "a\x00b\x1bc", "path", "/tmp/x")
@@ -180,10 +153,7 @@ func TestControlBytesRenderAsEscapesTheReaderDoesNotDecode(t *testing.T) {
 	}
 }
 
-// TestUnsafeKeysAreSanitizedRatherThanCorruptingTheRecord pins the one thing
-// TextHandler alone gets wrong. Without safeKey, `"my key"=v` parses as the key
-// `"my` with a bare-key value plus a second pair `key"=v`: one attribute
-// silently becomes two wrong ones, and nothing downstream can tell.
+// TextHandler alone writes `"my key"=v`, which reads back as two wrong pairs.
 func TestUnsafeKeysAreSanitizedRatherThanCorruptingTheRecord(t *testing.T) {
 	t.Parallel()
 	cases := []struct{ key, want string }{
@@ -197,10 +167,8 @@ func TestUnsafeKeysAreSanitizedRatherThanCorruptingTheRecord(t *testing.T) {
 		{"dotted.key", "dotted.key"},
 		{"-flag-shaped", "-flag-shaped"},
 		{"nöde", "nöde"},
-		// Beyond ASCII, TextHandler quotes what is a Unicode space, what is not
-		// printable, and invalid UTF-8 — and a quoted key comes back from the
-		// reader with the quotes and escapes inside its NAME. Printable
-		// non-ASCII ("nöde" above) must stay untouched.
+		// TextHandler also quotes a key with a Unicode space, an unprintable rune or
+		// invalid UTF-8. Printable non-ASCII ("nöde" above) must stay untouched.
 		{"a\u00a0b", "a_b"}, // no-break space
 		{"a\u2028b", "a_b"}, // line separator
 		{"a\u200bb", "a_b"}, // zero-width space: not printable
@@ -219,9 +187,8 @@ func TestUnsafeKeysAreSanitizedRatherThanCorruptingTheRecord(t *testing.T) {
 	}
 }
 
-// Group names are the door ReplaceAttr does not cover, so Handle and WithGroup
-// cover it. The repo uses no groups today; this is what keeps the guarantee
-// true if one appears.
+// ReplaceAttr is not called for groups, so Handle and WithGroup sanitize their
+// names.
 func TestGroupNamesAreSanitizedToo(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -249,15 +216,8 @@ func TestGroupNamesAreSanitizedToo(t *testing.T) {
 	}
 }
 
-// A group name is a key by another name — slog flattens it into the key prefix
-// — so it has to be sanitized at every DEPTH and through every door, not just
-// the top level of a record. Two doors were open: Handle's scan looked only at
-// a record's top-level attrs, and WithAttrs looked at nothing at all (its
-// ordinary keys go through ReplaceAttr, which slog documents as never being
-// called for an Attr of kind Group). Both rendered a quoted key — `"ok.bad
-// key.x"=v` and `"bad key.y"=w` — which the reader below then splits into two
-// wrong pairs, which is precisely the corruption this whole file exists to
-// prove impossible.
+// slog flattens a group name into the key, so it must be sanitized at every depth,
+// in a record and in With.
 func TestGroupNamesAreSanitizedAtEveryDepthAndEveryDoor(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -266,8 +226,6 @@ func TestGroupNamesAreSanitizedAtEveryDepthAndEveryDoor(t *testing.T) {
 		want string
 	}{
 		{
-			// A safe group name hiding an unsafe one: the door Handle's
-			// top-level scan walked straight past.
 			name: "nested under a safe group",
 			log:  func(l *slog.Logger) { l.Info("m", slog.Group("ok", slog.Group("bad key", "x", "v"))) },
 			want: "ok.bad_key.x",
@@ -285,8 +243,6 @@ func TestGroupNamesAreSanitizedAtEveryDepthAndEveryDoor(t *testing.T) {
 			want: "ok.bad_key.z",
 		},
 		{
-			// WithGroup and an inline group interleave, and the whole
-			// flattened prefix must be safe.
 			name: "WithGroup then a nested inline group",
 			log: func(l *slog.Logger) {
 				l.WithGroup("bad one").Info("m", slog.Group("ok", slog.Group("bad two", "k", "v")))
@@ -300,9 +256,7 @@ func TestGroupNamesAreSanitizedAtEveryDepthAndEveryDoor(t *testing.T) {
 			tc.log(slog.New(NewLogfmtHandler(&buf, slog.LevelDebug)))
 			line := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 			got := pairs(t, line)
-			// pairs validates and re-reads the line the way a consumer does,
-			// so a corrupted key shows up here as an extra pair, not as a
-			// funny-looking one.
+			// A corrupted key shows up as an extra pair.
 			if len(got) != 4 || got[3][0] != tc.want {
 				t.Errorf("got %v, want one attribute keyed %q (line %q)", got, tc.want, line)
 			}
@@ -310,8 +264,7 @@ func TestGroupNamesAreSanitizedAtEveryDepthAndEveryDoor(t *testing.T) {
 	}
 }
 
-// groupValuer is a slog.LogValuer that resolves to a group — the shape klog's
-// ObjectRef has, and client-go's records reach this handler through klog.
+// groupValuer resolves to a group, like klog's ObjectRef in client-go's records.
 // calls counts LogValue invocations.
 type groupValuer struct {
 	name  string
@@ -325,12 +278,8 @@ func (g groupValuer) LogValue() slog.Value {
 	return slog.GroupValue(slog.Group(g.name, slog.String("x", "1")))
 }
 
-// The fourth door: a LogValuer that resolves to a group. TextHandler resolves
-// it and then skips ReplaceAttr because the result is a group, so neither the
-// attr's own key nor any group name inside the resolved value was ever judged —
-// `"bad top.bad key.x"=1` shipped, and the reader split it into two wrong pairs.
-// Every door a LogValuer can arrive through is covered: a record's own args, a
-// logger's With, nested under a safe group, and inlined under an empty key.
+// TextHandler resolves a LogValuer and then skips ReplaceAttr if the result is a
+// group, so the handler must sanitize the attribute's key and the names inside.
 func TestLogValuerGroupKeysAreSanitized(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -361,8 +310,7 @@ func TestLogValuerGroupKeysAreSanitized(t *testing.T) {
 			want: "ok.v.bad_inner.x",
 		},
 		{
-			// An empty key inlines the resolved group, exactly as slog does for
-			// a literal group — it does not become a group named "_".
+			// An empty key inlines the group, as slog does for a literal one.
 			name: "under an empty key",
 			log:  func(l *slog.Logger) { l.Info("m", slog.Any("", groupValuer{name: "bad key"})) },
 			want: "bad_key.x",
@@ -381,10 +329,7 @@ func TestLogValuerGroupKeysAreSanitized(t *testing.T) {
 	}
 }
 
-// The rebuild RESOLVES a LogValuer and hands TextHandler the resolved value, so
-// LogValue runs once per record — resolving it in the scan to decide whether a
-// rebuild was needed would have run it twice, on every client-go record that
-// carries a klog.KObj.
+// Every client-go record with a klog.KObj carries a LogValuer.
 func TestLogValuerIsResolvedOnce(t *testing.T) {
 	t.Parallel()
 	var calls atomic.Int32
@@ -401,15 +346,9 @@ func TestLogValuerIsResolvedOnce(t *testing.T) {
 	}
 }
 
-// Two slog.Handler rules the sanitizer used to break by treating an empty key
-// as one more unsafe key: the ZERO Attr must be ignored (it rendered `_=<nil>`,
-// because TextHandler elides it only when the key is still empty after
-// ReplaceAttr), and a group with an empty key must be INLINED (it rendered
-// `_.a=1`). An empty key on a real value is a different thing and still becomes
-// "_" — TestUnsafeKeysAreSanitizedRatherThanCorruptingTheRecord pins that.
-//
-// slogtest (below) covers the inline half but only checks that the key "" is
-// absent, which `_=<nil>` satisfies — so the zero Attr is asserted here.
+// slog ignores the zero Attr and inlines a group with an empty key; only an empty
+// key on a real value becomes "_". slogtest does not catch a zero Attr rendered as
+// `_=<nil>`.
 func TestEmptyKeysKeepTheirSlogMeaning(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -447,9 +386,7 @@ func TestEmptyKeysKeepTheirSlogMeaning(t *testing.T) {
 	}
 }
 
-// The handler is a slog.Handler, so the standard library's own conformance
-// suite applies to it. Each line is read back with this repo's logfmt reader and
-// nested on '.', which is how slog flattens a group into a key.
+// Groups are nested back on '.', which is how slog flattens them.
 func TestHandlerConformsToSlogtest(t *testing.T) {
 	var buf *bytes.Buffer
 	slogtest.Run(t, func(*testing.T) slog.Handler {
@@ -474,9 +411,7 @@ func TestHandlerConformsToSlogtest(t *testing.T) {
 	})
 }
 
-// The sanitizing rewrite is a COPY: slog.Handler's contract is that WithAttrs
-// neither retains nor modifies the caller's slice, and the caller here is
-// ordinary logging code that may well be reusing the attrs it passed.
+// slog.Handler must not modify the caller's slice.
 func TestWithAttrsDoesNotRewriteTheCallersAttrs(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -487,8 +422,7 @@ func TestWithAttrsDoesNotRewriteTheCallersAttrs(t *testing.T) {
 	}
 }
 
-// WithAttrs is pre-formatted at With() time rather than per record, so it takes
-// a different path through TextHandler and needs its own case.
+// Attributes passed to With take a different path through TextHandler.
 func TestWithAttrsRoundTrips(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -503,9 +437,7 @@ func TestWithAttrsRoundTrips(t *testing.T) {
 	}
 }
 
-// A dangling argument is a bug in the CALL, not in the format: slog turns it
-// into !BADKEY, which is a legal — and very greppable — logfmt key. Pinned so
-// that a mis-paired log call stays diagnosable instead of breaking the line.
+// A mis-paired log call must stay readable.
 func TestDanglingArgumentStaysParseable(t *testing.T) {
 	t.Parallel()
 	line := logLine(t, "m", "orphan value with spaces")
@@ -515,14 +447,9 @@ func TestDanglingArgumentStaysParseable(t *testing.T) {
 	}
 }
 
-// An attribute named msg/time/level does not break the format — it appends a
-// SECOND pair with that key. This repo's logfmt reader keeps the first
-// non-empty pair, so logfmt.Get hands back the record's own field; a consumer
-// that builds a map from the pairs typically keeps the LAST and reads the
-// attribute instead. Both pairs are on the line, which is why the vocabulary
-// in cli.go reserves those three names and TestNoLogCallUsesASlogReservedKey
-// refuses a call that uses one: this test documents the shadowing rather than
-// blessing it.
+// An attribute named msg adds a second pair with that key. logfmt.Get returns the
+// first, but a consumer that builds a map keeps the last, which is why
+// TestNoLogCallUsesASlogReservedKey refuses such calls.
 func TestBuiltinKeyCollisionShadowsRatherThanCorrupts(t *testing.T) {
 	t.Parallel()
 	line := logLine(t, "the real message", "msg", "shadow")
@@ -535,8 +462,6 @@ func TestBuiltinKeyCollisionShadowsRatherThanCorrupts(t *testing.T) {
 	}
 }
 
-// Levels are what -log-level selects on, and an operator greps them; pin the
-// spellings and that the level gate actually gates.
 func TestLevelsRenderAsTheirNames(t *testing.T) {
 	t.Parallel()
 	var buf bytes.Buffer
@@ -569,10 +494,8 @@ func TestUnknownLogLevelIsRejected(t *testing.T) {
 	}
 }
 
-// captureStderr swaps os.Stderr for a pipe, runs f, and returns what was
-// written. SetupLogging binds os.Stderr at construction, so the swap has to
-// happen before it is called — which is also why nothing here can be a
-// t.Parallel test.
+// captureStderr returns what f wrote to os.Stderr. SetupLogging binds os.Stderr
+// when called, so f must call it, and no caller can be a t.Parallel test.
 func captureStderr(t *testing.T, f func()) []byte {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -581,22 +504,19 @@ func captureStderr(t *testing.T, f func()) []byte {
 	}
 	old, oldDefault := os.Stderr, slog.Default()
 	oldLogOut, oldLogFlags := log.Writer(), log.Flags()
-	// SetLogLoggerLevel has no getter either; setting it returns the old value.
+	// There is no getter; setting the level returns the old one.
 	oldBridge := slog.SetLogLoggerLevel(slog.LevelInfo)
 	slog.SetLogLoggerLevel(oldBridge)
 	os.Stderr = w
 	t.Cleanup(func() {
 		os.Stderr = old
 		slog.SetDefault(oldDefault)
-		// SetDefault re-points the stdlib log package only for a NON-default
-		// handler, so restoring the original default leaves it writing into
-		// the pipe; put it back by hand, with the bridge level SetupLogging set.
+		// Restoring the default logger does not restore the stdlib log package's output.
 		log.SetOutput(oldLogOut)
 		log.SetFlags(oldLogFlags)
 		slog.SetLogLoggerLevel(oldBridge)
-		// klog and grpclog have no getter, so their globals cannot be restored
-		// — re-point them at a logger writing to the real stderr, or every
-		// later test in this binary logs into a closed pipe.
+		// klog and grpclog have no getter. Left alone they would write to a closed pipe in
+		// later tests.
 		klog.SetSlogLogger(oldDefault)
 		setGRPCLogger(oldDefault)
 	})
@@ -611,11 +531,8 @@ func captureStderr(t *testing.T, f func()) []byte {
 	return bytes.TrimSuffix(out, []byte("\n"))
 }
 
-// client-go logs through klog, klog through logr, and logr's slog bridge keys an
-// error `err` — so the reflector's watch errors, runtime.HandleError and leader
-// election rendered `err=boom`, and a grep for `error=`, which the vocabulary
-// says finds every failure, missed exactly the failures of the API-server
-// plumbing. This runs the REAL wiring: SetupLogging, then klog.
+// client-go logs through klog, whose slog bridge names the error `err`. It must
+// become `error`, or a grep for error= misses every API-server failure.
 func TestKlogIsRoutedAsLogfmtWithTheErrorKey(t *testing.T) {
 	line := captureStderr(t, func() {
 		if _, err := SetupLogging("info"); err != nil {
@@ -643,8 +560,7 @@ func TestKlogIsRoutedAsLogfmtWithTheErrorKey(t *testing.T) {
 	}
 }
 
-// Only a TOP-LEVEL err is the dependency's error key; "g.err" is a key nothing
-// in the vocabulary claims, and renaming it would be guessing.
+// "g.err" is some other key, not the dependency's error.
 func TestOnlyATopLevelErrKeyIsRenamed(t *testing.T) {
 	t.Parallel()
 	got := pairs(t, logLine(t, "m", "err", "top", slog.Group("g", "err", "nested")))
@@ -653,12 +569,8 @@ func TestOnlyATopLevelErrKeyIsRenamed(t *testing.T) {
 	}
 }
 
-// slog.SetDefault routes the stdlib log package into the process logger, at
-// the bridge's default level — INFO. What arrives there is net/http's own
-// reports (nothing here sets http.Server.ErrorLog): the "http: panic serving"
-// stack that is the only record of a handler panic net/http recovered, a
-// superfluous WriteHeader, an Accept error, a peer's unsolicited response. They
-// are handled surprises, i.e. WARN — not steady-state INFO.
+// What reaches the stdlib logger is net/http reporting handler panics and Accept
+// errors, which are WARN and not the bridge's default INFO.
 func TestStdlibLogLinesArriveAtWarn(t *testing.T) {
 	line := captureStderr(t, func() {
 		if _, err := SetupLogging("info"); err != nil {

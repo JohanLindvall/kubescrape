@@ -12,20 +12,13 @@ import (
 	"time"
 )
 
-// A path that cancels the process context before its shutdown is done (the
-// agent's fatal pipeline failure; the metadata service's normal path, which
-// cancels to join its exporters before the final export) must leave SIGTERM
-// HANDLED. stop used to be signal.NotifyContext's, which also calls
-// signal.Stop — so SIGTERM fell back to Go's default action for the rest of
-// that shutdown, and one arriving then (a liveness kill, a rollout) killed the
-// process mid-drain with exit 143.
-//
-// A regression KILLS this test binary (the default action), which go test
-// reports as a failure of the whole package run — loud, which is the point.
+// Both binaries cancel the process context before their shutdown is done, and
+// SIGTERM must stay handled for the rest of it, or a second one kills the drain. A
+// regression kills this test binary.
 func TestSIGTERMStaysHandledAfterStop(t *testing.T) {
 	ctx, stop, releaseSignals := ShutdownContext()
 	defer releaseSignals()
-	stop() // what pipelines.fatal, and the service's normal path, do
+	stop() // what the binaries do before their shutdown is done
 	select {
 	case <-ctx.Done():
 	case <-time.After(time.Second):
@@ -34,14 +27,12 @@ func TestSIGTERMStaysHandledAfterStop(t *testing.T) {
 	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	// Still running a moment later: the signal was caught, not acted on.
+	// Time for an unhandled signal to act.
 	time.Sleep(100 * time.Millisecond)
 }
 
-// Both mains take their lifetime from ShutdownContext. The metadata service
-// kept a bare signal.NotifyContext after the agent's was fixed — the same
-// defect, reached on its NORMAL shutdown path rather than a fatal one — because
-// the fix lived in one main and the other had its own copy.
+// A main with its own signal.NotifyContext would lose SIGTERM handling when it
+// calls stop.
 func TestMainsTakeTheirLifetimeFromShutdownContext(t *testing.T) {
 	mains, err := filepath.Glob("../../cmd/*/main.go")
 	if err != nil {
@@ -66,9 +57,8 @@ func TestMainsTakeTheirLifetimeFromShutdownContext(t *testing.T) {
 	}
 }
 
-// Every wait and step of a shutdown takes its budget through ONE clamp: the full
-// limit before the sequence begins, what is left of the deadline when that is
-// less, and zero — never a negative — once it has been spent.
+// The budget is the whole limit before Begin, then at most what is left of the
+// deadline, and never negative.
 func TestShutdownBudgetClampsToTheSharedDeadline(t *testing.T) {
 	const limit = 10 * time.Second
 	var buf strings.Builder

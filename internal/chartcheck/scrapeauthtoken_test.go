@@ -12,12 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// service.scrapeAuthToken.autoGenerate: false exists so a template-rendering
-// GitOps flow (no live cluster, so lookup() reads nothing back) FAILS instead
-// of minting a fresh token on every render (templates/service.yaml explains the
-// 401 storm that causes). The serviceGraph token refusal beside it is pinned by
-// TestServiceGraphWithoutTokenIsRefusedAtRender; this one was not, in either
-// direction.
+// Without a live cluster lookup() finds no existing Secret, so a GitOps render
+// would mint a new token every time and agents would get 401.
+// autoGenerate=false must fail the render instead.
 func TestScrapeAuthAutoGenerateFalseRefusesAtRender(t *testing.T) {
 	helm := helmBin(t)
 	render := func(set ...string) (string, error) {
@@ -40,7 +37,6 @@ func TestScrapeAuthAutoGenerateFalseRefusesAtRender(t *testing.T) {
 		}
 	}
 
-	// Either supplied form renders, and the supplied value is what ships.
 	out, err = render("service.scrapeAuthToken.autoGenerate=false", "service.scrapeAuthToken.value=pinned-token")
 	if err != nil {
 		t.Errorf("autoGenerate=false with a value must render: %v\n%s", err, out)
@@ -54,7 +50,6 @@ func TestScrapeAuthAutoGenerateFalseRefusesAtRender(t *testing.T) {
 		t.Errorf("with existingSecret the chart must not render a Secret of its own:\n%s", out)
 	}
 
-	// The default still generates — the branch the refusal replaces.
 	out, err = render()
 	if err != nil {
 		t.Fatalf("the default (autoGenerate: true) must render: %v\n%s", err, out)

@@ -2,9 +2,6 @@
 
 package leader
 
-// "Which pod is the leader?" and "did we just fail over?" must both be
-// answerable from the log alone.
-
 import (
 	"bytes"
 	"context"
@@ -15,7 +12,6 @@ import (
 	"time"
 )
 
-// syncBuffer is a bytes.Buffer safe for the election's goroutines.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -33,10 +29,8 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// A graceful stop RELEASES the lease — ReleaseOnCancel hands it straight to a
-// successor. Reported as "lost leadership" it made every rolling update print
-// the one line an operator greps for when the singleton has STOPPED working, so
-// the unplanned failover was indistinguishable from a deploy.
+// A graceful stop releases the lease to a successor. Reported as a loss, every
+// rolling update would look like an unplanned failover.
 func TestGracefulStopReportsAReleaseNotALoss(t *testing.T) {
 	var buf syncBuffer
 	started := make(chan struct{})
@@ -71,15 +65,13 @@ func TestGracefulStopReportsAReleaseNotALoss(t *testing.T) {
 	if !strings.Contains(out, "released leadership on shutdown") {
 		t.Errorf("the release is not reported at all:\n%s", out)
 	}
-	// The identity is what answers "which pod was it": the lease name alone
-	// does not, and it is the same on every replica.
+	// The lease name is the same on every replica.
 	if !strings.Contains(out, "identity=pod-a") {
 		t.Errorf("the release does not name the replica:\n%s", out)
 	}
 	if !strings.Contains(out, "acquired leadership") {
 		t.Errorf("the acquisition is not reported:\n%s", out)
 	}
-	// A release is lifecycle, not a problem.
 	for line := range strings.SplitSeq(out, "\n") {
 		if strings.Contains(line, "released leadership") && !strings.Contains(line, "level=INFO") {
 			t.Errorf("the release line is not Info: %s", line)

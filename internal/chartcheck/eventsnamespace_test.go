@@ -12,13 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// events.namespace narrows the reader to ONE namespace (-events-namespace), and
-// every events call the reader makes is CoreV1().Events(<that namespace>). The
-// chart still rendered the cluster-wide events ClusterRole + binding then, so
-// the singleton's ServiceAccount could read every namespace's events while
-// asking for one. With a namespace set the read grant must be a Role in THAT
-// namespace, bound to the release namespace's ServiceAccount, and no ClusterRole
-// may grant events at all.
+// With events.namespace set the reader needs events from that namespace only, so
+// the grant must be a Role there, bound to the release namespace's ServiceAccount,
+// and no ClusterRole may grant events.
 func TestEventsNamespaceNarrowsTheReadGrantToThatNamespace(t *testing.T) {
 	helm := helmBin(t)
 	const release, releaseNS, watched = releaseName, "monitoring", "payments"
@@ -100,7 +96,6 @@ func TestEventsNamespaceNarrowsTheReadGrantToThatNamespace(t *testing.T) {
 			b.Metadata.Name, b.Subjects, wantSubject)
 	}
 
-	// The coordination objects are unaffected: they live in the release
-	// namespace, name-scoped, whatever the reader watches.
+	// The lease and position objects stay in the release namespace.
 	assertEventsRBACIsScoped(t, "rendered chart (events.namespace set)", manifest)
 }

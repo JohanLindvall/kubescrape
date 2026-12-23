@@ -43,7 +43,6 @@ func renderedPods(t *testing.T, rendered string) map[string]corev1.PodSpec {
 	return pods
 }
 
-// agentBinaryPods are the rendered pods whose container runs the agent binary.
 func agentBinaryPods(pods map[string]corev1.PodSpec) map[string]corev1.PodSpec {
 	out := map[string]corev1.PodSpec{}
 	for key, spec := range pods {
@@ -65,17 +64,12 @@ func writeValues(t *testing.T, text string) string {
 	return f
 }
 
-// Every workload that runs the agent binary runs its processing chain —
-// transforms included — so each must be able to mount what a -transforms-file
-// needs. The events/Azure singleton could not: it was the one agent-binary
-// workload with no extraVolumes/extraVolumeMounts, and the schema refused the
-// keys, so passing -transforms-file through events.extraArgs pointed the agent
-// at a file nothing could mount, which validateConfig refuses at startup.
+// -transforms-file works on every workload that runs the agent binary, so each
+// must be able to mount the file; the agent refuses to start if it is missing.
 func TestEveryAgentBinaryWorkloadMountsItsExtraVolumes(t *testing.T) {
 	helm := helmBin(t)
-	// No agent.config and no token Secret beside it: the extra volume is the
-	// singleton's ONLY volume, so its volume list must not hinge on anything
-	// else being set.
+	// The singleton gets no other volume here, so its volume list must not depend on
+	// one.
 	const transforms = `
   extraArgs: ["-transforms-file=/etc/kubescrape/transforms/transforms.yaml"]
   extraVolumes:
@@ -114,28 +108,20 @@ func TestEveryAgentBinaryWorkloadMountsItsExtraVolumes(t *testing.T) {
 	}
 }
 
-// configArg, configMountPath and the ConfigMap they pair with: the rendered
-// agent config is useful to a workload only as all three at once.
 const (
 	configArg       = "-config=/etc/kubescrape/config/config.yaml"
 	configMountPath = "/etc/kubescrape/config"
 )
 
-// A -config flag without its mount is a CrashLoopBackOff on every pod of that
-// workload, and a mount without the flag is config nothing reads — so the three
-// must agree PER WORKLOAD. agent.staticAttrs alone once rendered the flag and
-// the ConfigMap but neither the volume nor the mount, on every node. This used
-// to be a bash loop in CI that compared whole-render COUNTS (so a flag missing
-// on one workload and a mount missing on another cancelled out), never enabled
-// the events singleton or the trace tier, and was run by nothing `make check`
-// runs.
+// -config without its mount is a CrashLoopBackOff, and a mount without the flag is
+// config nothing reads. They must agree per workload: totals over the whole render
+// could cancel out.
 func TestEveryConfigFlagHasItsMount(t *testing.T) {
 	helm := helmBin(t)
 	fixtures, err := filepath.Glob(filepath.Join("testdata", "values", "*.yaml"))
 	if err != nil || len(fixtures) == 0 {
 		t.Fatalf("no value fixtures under testdata/values (err=%v)", err)
 	}
-	// Every workload on, on top of whatever a case sets.
 	on := []string{"--set", "events.enabled=true", "--set", "serviceGraph.enabled=true",
 		"--set", "serviceGraph.tokenSecret.name=sg-token"}
 	cases := map[string][]string{}
@@ -184,8 +170,7 @@ func TestEveryConfigFlagHasItsMount(t *testing.T) {
 				withFlag++
 			}
 		}
-		// Not vacuous: staticAttrs is exactly the value that renders a config,
-		// and every agent-binary workload then reads it.
+		// staticAttrs always renders a config, and every agent-binary workload reads it.
 		if strings.Contains(name, "staticAttrs") {
 			if want := len(agentBinaryPods(pods)); withFlag != want || want == 0 {
 				t.Errorf("%s: %d workloads render %s, want every agent-binary workload (%d)", name, withFlag, configArg, want)
@@ -194,9 +179,8 @@ func TestEveryConfigFlagHasItsMount(t *testing.T) {
 	}
 }
 
-// An empty consumer group is refused by the agent (azurediag.ValidateGroup, so
-// -check-config catches it) — and at template time, so `helm upgrade` fails
-// instead of the rollout.
+// The agent refuses an empty consumer group, so the render must too, before the
+// rollout starts.
 func TestEmptyAzureConsumerGroupIsRefusedAtTemplateTime(t *testing.T) {
 	helm := helmBin(t)
 	base := []string{"--set", "azure.enabled=true", "--set", "azure.eventhub.namespace=myns.servicebus.windows.net"}
@@ -212,11 +196,8 @@ func TestEmptyAzureConsumerGroupIsRefusedAtTemplateTime(t *testing.T) {
 	}
 }
 
-// Every token file the chart points a binary at is `<mount>/<key>`, and an
-// empty key means the Secret's conventional `token` key — on EVERY such flag.
-// -otlp-bearer-token-file was the one that did not apply the default, so
-// `bearerTokenSecret.key: ""` (which the schema allows) pointed the exporter at
-// the mount DIRECTORY, and every export failed its token read.
+// An empty key means the Secret's `token` key. Rendered as is, the flag would name
+// the mount directory and every token read would fail.
 func TestEmptySecretKeysFallBackToTheTokenKey(t *testing.T) {
 	helm := helmBin(t)
 	out := renderAllWorkloads(t, helm,
@@ -238,8 +219,6 @@ func TestEmptySecretKeysFallBackToTheTokenKey(t *testing.T) {
 			}
 		}
 	}
-	// otlp-bearer on all four workloads, scrape-auth on the service and the
-	// agent, debug on the three agent-binary workloads, the tier's own once.
 	for name, want := range map[string]int{
 		"otlp-bearer-token-file":   4,
 		"scrape-auth-token-file":   2,

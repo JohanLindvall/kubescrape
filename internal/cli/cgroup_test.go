@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// fakeCgroup points the readers at a fixture tree. procLines is written
-// verbatim as /proc/self/cgroup.
+// fakeCgroup points the readers at a fixture tree; procLines becomes
+// /proc/self/cgroup.
 func fakeCgroup(t *testing.T, procLines string, files map[string]string) {
 	t.Helper()
 	root := t.TempDir()
@@ -27,15 +27,15 @@ func fakeCgroup(t *testing.T, procLines string, files map[string]string) {
 	if err := os.WriteFile(proc, []byte(procLines), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// No mount table unless a test writes one (fakeMountinfo): the real
-	// /proc/self/mountinfo describes this machine, not the fixture.
+	// No mount table unless fakeMountinfo writes one: the real one describes this
+	// machine.
 	oldRoot, oldProc, oldMounts := cgroupRoot, procCgroup, procMountinfo
 	cgroupRoot, procCgroup, procMountinfo = root, proc, filepath.Join(root, "proc-self-mountinfo")
 	t.Cleanup(func() { cgroupRoot, procCgroup, procMountinfo = oldRoot, oldProc, oldMounts })
 }
 
-// fakeMountinfo writes the fixture's /proc/self/mountinfo; %s in lines is the
-// fixture's cgroup mount point.
+// fakeMountinfo writes the fixture's /proc/self/mountinfo; %s in lines is its
+// cgroup mount point.
 func fakeMountinfo(t *testing.T, lines string) {
 	t.Helper()
 	body := strings.ReplaceAll(lines, "%s", cgroupRoot)
@@ -44,8 +44,8 @@ func fakeMountinfo(t *testing.T, lines string) {
 	}
 }
 
-// The mount table is read the way the kernel writes it: the LAST entry at a
-// mount point is the visible one, and paths are octal-escaped.
+// The last entry at a mount point is the visible one, and the kernel octal-escapes
+// paths.
 func TestCgroupMountShadowedReadsTheVisibleMount(t *testing.T) {
 	fakeCgroup(t, "0::/\n", map[string]string{})
 	for _, tc := range []struct {
@@ -73,8 +73,7 @@ func TestCgroupMountShadowedReadsTheVisibleMount(t *testing.T) {
 	}
 }
 
-// The shape a container gets when the runtime gave it a cgroup namespace: its
-// own limit is the mount point's own memory.max and the path is "/".
+// In its own cgroup namespace the container's limit is at the mount point.
 func TestCgroupLimitInACgroupNamespace(t *testing.T) {
 	fakeCgroup(t, "0::/\n", map[string]string{"memory.max": "536870912\n"})
 	got, path, ok := CgroupMemoryLimit()
@@ -83,10 +82,8 @@ func TestCgroupLimitInACgroupNamespace(t *testing.T) {
 	}
 }
 
-// cgroupns=host: the mount point is the node's root cgroup and reads "max",
-// while the container's real limit sits several levels down at the path
-// /proc/self/cgroup names. Reading only the top-level file — which is what a
-// naive implementation does — finds nothing here.
+// With cgroupns=host the mount point is the node's root cgroup, and the limit is
+// at the path /proc/self/cgroup names.
 func TestCgroupLimitWithoutACgroupNamespace(t *testing.T) {
 	const path = "kubepods.slice/kubepods-burstable.slice/pod123.slice/cri-containerd-abc.scope"
 	fakeCgroup(t, "0::/"+path+"\n", map[string]string{
@@ -100,14 +97,9 @@ func TestCgroupLimitWithoutACgroupNamespace(t *testing.T) {
 	}
 }
 
-// An UNCAPPED container must report no limit even though every cgroup above it
-// carries one. This is the shape a real node has: --enforce-node-allocatable
-// puts a memory limit on kubepods.slice equal to the node's whole allocatable
-// memory and --cgroups-per-qos puts one on the QoS slice, so a walk up the
-// hierarchy hands an uncapped process ~0.9x the NODE's RAM as its heap goal —
-// the node-scale ceiling cgroup.go's file comment refuses, arriving by the
-// back door. The metadata service ships uncapped on purpose and is exactly
-// this case.
+// An uncapped container must report no limit although its ancestors have one:
+// kubepods.slice carries the node's allocatable memory, which would become a
+// node-sized heap goal.
 func TestAncestorLimitIsNotInherited(t *testing.T) {
 	const path = "kubepods.slice/kubepods-burstable.slice/pod123.slice/cri-containerd-abc.scope"
 	fakeCgroup(t, "0::/"+path+"\n", map[string]string{
@@ -132,10 +124,8 @@ func TestCgroupLimitV1(t *testing.T) {
 	}
 }
 
-// cgroup v1 in Kubernetes and Docker bind-mounts the CONTAINER's own cgroup
-// directory at /sys/fs/cgroup/memory while /proc/self/cgroup keeps naming the
-// host path, which does not exist inside the container. The controller root is
-// then the container's own file, which is why it is the one fallback.
+// On v1 the container's own cgroup is mounted at the controller root, while
+// /proc/self/cgroup names a host path that does not exist in the container.
 func TestCgroupLimitV1BindMountedController(t *testing.T) {
 	fakeCgroup(t, "8:memory:/kubepods/burstable/pod123/abcdef\n", map[string]string{
 		"memory/memory.limit_in_bytes": "268435456\n",
@@ -146,8 +136,7 @@ func TestCgroupLimitV1BindMountedController(t *testing.T) {
 	}
 }
 
-// The three ways a hierarchy says "not capped". None may become a limit: a
-// soft limit derived from a sentinel is worse than none at all.
+// None of the ways to say "not capped" may be read as a limit.
 func TestUncappedReportsNoLimit(t *testing.T) {
 	cases := map[string]map[string]string{
 		"v2 max":        {"memory.max": "max\n"},
@@ -164,9 +153,7 @@ func TestUncappedReportsNoLimit(t *testing.T) {
 	}
 }
 
-// A /proc/self/cgroup that would leave the mount point must not read anything
-// above it: the escaping candidate is dropped and only the mount root itself
-// remains.
+// A path that escapes the mount point must read nothing above it.
 func TestPathEscapeStaysUnderTheMount(t *testing.T) {
 	fakeCgroup(t, "0::/../../../../etc\n", map[string]string{"memory.max": "max\n"})
 	if v, p, ok := CgroupMemoryLimit(); ok {

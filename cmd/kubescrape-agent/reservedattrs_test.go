@@ -2,10 +2,8 @@
 
 package main
 
-// The reserved-plumbing strip wiring. otlpingest deliberately does not know
-// WHICH keys are reserved (the RejectTraces decoupling rule), so the lists
-// live here — and here is therefore where their content and their presence on
-// the application-facing receivers must be pinned.
+// otlpingest does not know which keys are reserved, so the lists are defined in
+// this package and pinned here.
 
 import (
 	"bytes"
@@ -27,11 +25,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// The lists both application-facing receivers wire (startIngest and the trace
-// tier's application ports) must stay minimal and TRUE: the router reads its
-// marker from RESOURCES only, the transform prune reads its marker from
-// elements — a key on the wrong list either misses the channel it guards or
-// strips something nothing reserved.
+// The router reads its marker from resources only and the transform prune from
+// elements only. A key on the wrong list misses its channel or strips something
+// nothing reserved.
 func TestIngestReservedAttrsNameTheReservedKeys(t *testing.T) {
 	ra := ingestReservedAttrs(otlpingest.NewEnricher(otlpingest.Config{}))
 	if len(ra.Resource) != 1 || ra.Resource[0] != route.ScriptMarker {
@@ -44,13 +40,9 @@ func TestIngestReservedAttrsNameTheReservedKeys(t *testing.T) {
 	}
 }
 
-// The sender's identity CLAIM is the OTHER half of the wiring, and it rides its
-// own list: an unauthenticated push that declares another tenant's
-// k8s.namespace.name must not reach the router with it. The list is the
-// enricher's (reserved identity MINUS this receiver's own lookup keys, minus
-// the sender's own service triple) — asking attrs for the whole reserved set
-// instead would strip container.id and k8s.pod.uid, i.e. disable enrichment
-// entirely, because the strip runs before it.
+// Nothing authenticates a push, so its declared k8s.namespace.name must not reach
+// the router. The list excludes the receiver's lookup keys: the strip runs before
+// enrichment, so removing container.id or k8s.pod.uid would disable it.
 func TestIngestReservedAttrsStripTheSenderIdentityClaimButNotTheLookupKeys(t *testing.T) {
 	enr := otlpingest.NewEnricher(otlpingest.Config{})
 	ra := ingestReservedAttrs(enr)
@@ -58,9 +50,8 @@ func TestIngestReservedAttrsStripTheSenderIdentityClaimButNotTheLookupKeys(t *te
 		if !slices.Contains(ra.Identity, want) {
 			t.Errorf("Identity = %v, missing %q: a sender declaring it steers or forges identity on a listener nothing authenticates", ra.Identity, want)
 		}
-		// It must be on the IDENTITY list and not the plumbing one: the two
-		// carry different counters and different log levels, and every
-		// conformant SDK ships these keys.
+		// On the identity list, not the plumbing one: they differ in counter and log
+		// level, and every conformant SDK sends these keys.
 		if slices.Contains(ra.Resource, want) {
 			t.Errorf("Resource = %v carries %q, whose counter and Warn describe kubescrape's own plumbing markers", ra.Resource, want)
 		}
@@ -70,9 +61,8 @@ func TestIngestReservedAttrsStripTheSenderIdentityClaimButNotTheLookupKeys(t *te
 			t.Errorf("Identity = %v contains the lookup key %q: the strip runs BEFORE enrichment, so stripping it resolves nothing at all", ra.Identity, lookup)
 		}
 	}
-	// The sender's own service triple is DESCRIPTIVE — naming itself is the
-	// whole point of a sender, service.name is deliberately sender-controlled,
-	// and an unresolvable sender gets no replacement for what is taken.
+	// The service triple is the sender naming itself, and an unresolvable sender
+	// gets no replacement for it.
 	for _, keep := range []string{"service.name", "service.namespace", "service.instance.id"} {
 		if slices.Contains(ra.Identity, keep) || slices.Contains(ra.Resource, keep) {
 			t.Errorf("%q is stripped, and every sender legitimately sets it (Identity = %v)", keep, ra.Identity)
@@ -80,8 +70,7 @@ func TestIngestReservedAttrsStripTheSenderIdentityClaimButNotTheLookupKeys(t *te
 	}
 }
 
-// capIngestOut captures what the ingest server forwards, standing where the
-// transform wrapper and router sit in production.
+// capIngestOut captures what the ingest server forwards.
 type capIngestOut struct {
 	mu   sync.Mutex
 	logs []plog.Logs
@@ -102,11 +91,8 @@ func (c *capIngestOut) got() []plog.Logs {
 	return append([]plog.Logs(nil), c.logs...)
 }
 
-// startIngest wires ingestReservedAttrs into its ServerConfig: a push carrying
-// the REAL reserved keys comes out of the receiver without them, counted under
-// their real spellings — before the payload ever reaches the chain where the
-// router would have honored the route marker and a transform prune the drop
-// marker.
+// The reserved keys must be stripped before the chain, where the router would
+// honour the route marker and a transform prune the drop marker.
 func TestStartIngestStripsReservedPlumbingKeys(t *testing.T) {
 	on, grpcAddr, httpAddr := *ingestOn, *ingestGRPC, *ingestHTTP
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
@@ -177,12 +163,9 @@ func TestStartIngestStripsReservedPlumbingKeys(t *testing.T) {
 	}
 }
 
-// The identity half of the same wiring, end to end: an unauthenticated push
-// that CLAIMS another tenant's namespace must not reach the export chain with
-// it — internal/agent/route keys tenancy on exactly that attribute, so the
-// claim would pick the destination and its headers. Enrichment cannot stand in
-// for the strip: this resource names no container id and no pod uid, so
-// nothing resolves and there is no correction to apply.
+// The router keys tenancy on k8s.namespace.name, so a forged claim would pick the
+// destination and its headers. The resource has no container id or pod uid, so
+// enrichment cannot correct it.
 func TestStartIngestStripsAForgedNamespaceClaim(t *testing.T) {
 	on, grpcAddr, httpAddr := *ingestOn, *ingestGRPC, *ingestHTTP
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
@@ -199,7 +182,7 @@ func TestStartIngestStripsAForgedNamespaceClaim(t *testing.T) {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
 	at := rl.Resource().Attributes()
-	at.PutStr("service.name", "app") // the service triple is descriptive: it must survive
+	at.PutStr("service.name", "app") // the service triple must survive
 	at.PutStr("service.namespace", "shop")
 	at.PutStr("service.instance.id", "app-7c9f-abcde")
 	at.PutStr("k8s.namespace.name", "another-tenant")
@@ -222,18 +205,14 @@ func TestStartIngestStripsAForgedNamespaceClaim(t *testing.T) {
 			t.Errorf("%s = %q reached the export chain from an unresolvable sender; routing cannot tell that claim from a resolved namespace", forged, v.Str())
 		}
 	}
-	// The sender names ITSELF with the service triple and kubescrape reads none
-	// of it; nothing resolved here, so anything taken is gone for good.
+	// Nothing resolved here, so anything taken is gone.
 	for _, keep := range [][2]string{{"service.name", "app"}, {"service.namespace", "shop"}, {"service.instance.id", "app-7c9f-abcde"}} {
 		if v, ok := got.Get(keep[0]); !ok || v.Str() != keep[1] {
 			t.Errorf("%s = %q (present=%v): the strip took a key the sender uses to name itself and "+
 				"this receiver has no replacement for", keep[0], v.Str(), ok)
 		}
 	}
-	// And the removal is reported as what it is. Every conformant SDK ships
-	// these keys, so folding them into the plumbing counter (whose help says
-	// "reserved for kubescrape's own plumbing") makes a healthy cluster look
-	// like a fleet of misbehaving senders.
+	// Healthy SDKs send these keys, so they must not move the plumbing counter.
 	if d := obs.IngestIdentityStripped.WithLabelValues(nsKey).Value() - idBefore; d != 1 {
 		t.Errorf("kubescrape_ingest_identity_stripped_total{key=%q} moved %v, want 1", nsKey, d)
 	}
@@ -242,8 +221,7 @@ func TestStartIngestStripsAForgedNamespaceClaim(t *testing.T) {
 	}
 }
 
-// postLogs pushes an OTLP/HTTP protobuf logs payload, retrying until the
-// listener is up (the servers bind asynchronously).
+// postLogs pushes an OTLP/HTTP logs payload, retrying until the listener is up.
 func postLogs(t *testing.T, url string, ld plog.Logs) {
 	t.Helper()
 	body, err := plogotlp.NewExportRequestFromLogs(ld).MarshalProto()

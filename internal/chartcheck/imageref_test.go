@@ -8,12 +8,8 @@ import (
 	"testing"
 )
 
-// The documented pin for the floating-tag residual is a DIGEST, and the image
-// helper used to join repository and tag with ':' unconditionally — so
-// `image.tag: "@sha256:..."` rendered `repo:@sha256:...`, an empty tag
-// followed by a digest, and every one of the four workloads failed with
-// InvalidImageName. This renders all four under each pin spelling and checks
-// the reference each one actually gets, plus the pull policy a digest implies.
+// The documented way to pin the image is a digest, which joins the repository with
+// '@' and not ':'. A wrong join is InvalidImageName on all four workloads.
 func TestImagePinsRenderValidReferences(t *testing.T) {
 	helm := helmBin(t)
 	const (
@@ -53,11 +49,10 @@ func TestImagePinsRenderValidReferences(t *testing.T) {
 		}
 	}
 
-	// Two pins that could disagree are refused rather than guessed between.
+	// Two pins that could disagree are refused.
 	if out, err := templateAllWorkloads(helm, "image.digest="+digest, "image.tag=@"+digest); err == nil {
 		t.Errorf("image.digest beside a digest-shaped image.tag rendered instead of failing:\n%s", out)
 	}
-	// And the schema refuses a digest that is not one.
 	if out, err := templateAllWorkloads(helm, "image.digest=latest"); err == nil {
 		t.Errorf("image.digest=latest rendered instead of failing the schema:\n%s", out)
 	}
@@ -68,11 +63,8 @@ var (
 	pullPolicyRe = regexp.MustCompile(`(?m)^\s+imagePullPolicy: (\S+)$`)
 )
 
-// templateAllWorkloads renders all four workloads — the metadata service, the
-// agent DaemonSet, the events singleton and the trace-tier StatefulSet (which
-// refuses to render without a token Secret name) — with each of set added as a
-// --set value. A caller asserting a refusal reads err; renderAllWorkloads is
-// the one that must render.
+// templateAllWorkloads renders all four workloads with each of set as a --set
+// value. The trace tier does not render without a token Secret name.
 func templateAllWorkloads(helm string, set ...string) ([]byte, error) {
 	args := []string{
 		"--set", "events.enabled=true",

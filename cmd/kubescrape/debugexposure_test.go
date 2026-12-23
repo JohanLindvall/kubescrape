@@ -2,15 +2,9 @@
 
 package main
 
-// The metadata service's exposure inventory, asserted rather than assumed.
-//
-// The agent gates its data-bearing debug surfaces (cmd/kubescrape-agent/
-// debugauth.go) because /debug/otlp streams the node's telemetry bodies. This
-// binary has no such surface — its /debug is a static page of forms and its
-// data lives on the /v1 routes, which are unauthenticated BY DESIGN (see the
-// block above api.HTTPServer in main.go). "By design" is only true while it is
-// checked: a route added here that serves bodies would inherit the openness of
-// the ones that legitimately have it, silently.
+// The metadata service's /v1 routes, except /v1/scrape-auth, are unauthenticated by
+// design, because none serves telemetry bodies or credentials. These tests make a new
+// route state which kind it is.
 
 import (
 	"os"
@@ -19,25 +13,22 @@ import (
 	"testing"
 )
 
-// metadataRoutes classifies every route Server.Handler registers.
-//
-//	true  = authenticated (the shared -scrape-auth-token-file bearer token)
-//	false = open on purpose, and the purpose is in the comment beside it
+// metadataRoutes classifies every route Server.Handler registers: true needs the
+// -scrape-auth-token-file bearer token, false is open.
 var metadataRoutes = map[string]bool{
-	// Pod/owner/namespace metadata the agents poll on a cycle. No log line, no
-	// metric sample, no credential; the deploy-tool annotations that could
-	// smuggle an applied spec through are dropped by kubemeta.FilterAnnotations.
+	// Metadata the agents poll: no log line, sample or credential.
+	// kubemeta.FilterAnnotations drops annotations that could carry an applied spec.
 	"/v1/containers/{id...}":         false,
 	"/v1/pods/{namespace}/{name}":    false,
 	"/v1/pod-uids/{uid}":             false,
 	"/v1/pod-ips/{ip}":               false,
 	"/v1/nodes/{node}/targets":       false,
 	"/v1/nodes/{node}/metadata":      false,
-	"/v1/self":                       false, // answers about the CALLER's own connection
-	"/v1/explain/{namespace}/{name}": false, // the same metadata as a scrape-decision narrative
-	// The one route that hands back resolved Secret material.
+	"/v1/self":                       false, // about the caller's own connection
+	"/v1/explain/{namespace}/{name}": false, // the same metadata as a narrative
+	// Returns resolved Secret material.
 	"/v1/scrape-auth/{namespace}/{name}/{key}": true,
-	// A static page of forms plus its redirect, and the kubelet's probes.
+	// A static page, its redirect, and the kubelet's probes.
 	"/debug":     false,
 	"/debug/{$}": false,
 	"/{$}":       false,
@@ -45,9 +36,7 @@ var metadataRoutes = map[string]bool{
 	"/readyz":    false,
 }
 
-// TestMetadataServiceServesNoDataBearingDebugSurface reads the real routing
-// table. A new route must be classified here before this passes, which is the
-// point: the decision is made deliberately, once, in a place a reviewer reads.
+// Reads the real routing table.
 func TestMetadataServiceServesNoDataBearingDebugSurface(t *testing.T) {
 	src, err := os.ReadFile("../../internal/server/server.go")
 	if err != nil {
@@ -86,8 +75,7 @@ func TestMetadataServiceServesNoDataBearingDebugSurface(t *testing.T) {
 		}
 	}
 
-	// The debug page itself: a template with no data in it. If it ever grows a
-	// store read, this is where that decision has to be made.
+	// The debug page is open, so it must not render store data.
 	home, err := os.ReadFile("../../internal/server/debughome.go")
 	if err != nil {
 		t.Fatal(err)

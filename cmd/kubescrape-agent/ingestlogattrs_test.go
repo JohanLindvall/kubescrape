@@ -2,13 +2,9 @@
 
 package main
 
-// The logAttributes half of the ingest log chain's wiring.
-//
-// logs.rules and logMetrics have always reached pushed logs; the EXTRACTOR is
-// what makes them agree with the tailer, because a rule that RENAMES a line key
-// (`attribute:` != `key:`, the documented canonical use) is what a rule key or
-// a metric label then selects on. Without it the same config selected one way
-// for a tailed line and another for the identical pushed one.
+// Pushed logs need the logAttributes extractor as tailed ones do: rules and
+// metric labels select on the renamed attribute, so without it one config selects
+// differently for a tailed and a pushed line.
 
 import (
 	"testing"
@@ -28,8 +24,6 @@ func TestStartIngestLiftsLogAttributesFromPushedLines(t *testing.T) {
 	out := &capIngestOut{}
 	p.out = out
 	p.attrBuilders = &attrs.Builders{}
-	// The same compiled extractor the tailer and journald get (compileConfig,
-	// config.go, builds it once and run() hands it to every producer).
 	ext, err := compileLogAttrs(&logattrs.Config{Rules: []logattrs.Rule{{Key: "user", Attribute: "app.user"}}})
 	if err != nil {
 		t.Fatal(err)

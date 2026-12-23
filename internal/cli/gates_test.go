@@ -30,10 +30,8 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// Both binaries' readiness loops run through WatchGates, so its contract is
-// pinned once: the pending list rides under `gates` (the metric label's
-// value), the first warning lands at the grace and the repeats are throttled,
-// and readiness is reported to the caller the poll after the last gate clears.
+// The pending gates are logged as `gates`, the first warning comes at the grace
+// and repeats are throttled, and readiness is reported once the last gate clears.
 func TestWatchGatesWarnsUnderGatesThenReportsReady(t *testing.T) {
 	var clear atomic.Bool
 	var buf lockedBuffer
@@ -64,8 +62,7 @@ func TestWatchGatesWarnsUnderGatesThenReportsReady(t *testing.T) {
 		case <-time.After(time.Millisecond):
 		}
 	}
-	// Past the first warning, polls keep coming; the hour-long ReWarn must hold
-	// every one of them back.
+	// More polls pass, and ReWarn must hold back every one of them.
 	time.Sleep(30 * time.Millisecond)
 	clear.Store(true)
 	var r result
@@ -88,8 +85,7 @@ func TestWatchGatesWarnsUnderGatesThenReportsReady(t *testing.T) {
 	}
 }
 
-// A process shut down with gates pending says so once and reports not-ready;
-// one shut down with nothing pending says nothing.
+// A shutdown with gates pending says so once; one with none pending says nothing.
 func TestWatchGatesReportsAShutdownBeforeReady(t *testing.T) {
 	for _, pending := range [][]string{{"metadata-service"}, nil} {
 		var buf lockedBuffer

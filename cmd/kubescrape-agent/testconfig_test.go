@@ -20,8 +20,7 @@ func writeFile(t *testing.T, dir, name, content string) string {
 	return p
 }
 
-// The harness runs scrub → enrich → rules → metrics in the tailer's order:
-// passing cases pass, and a deliberately wrong expectation fails the run.
+// The harness runs scrub, enrich, rules and metrics in the tailer's order.
 func TestRunConfigTests(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := writeFile(t, dir, "config.yaml", `
@@ -77,10 +76,8 @@ tests:
 	}
 }
 
-// Assertions about the LINE (severity, attributes, body) must hold even for a
-// record the rules DROP: the harness evaluates them on a rules-free pass of
-// the chain before taking the verdict, so a case can assert both "this parses
-// as error" and "this is dropped" at once.
+// Line assertions are evaluated on a pass without rules, so a case can assert
+// both how a record parses and that it is dropped.
 func TestRunConfigTestsAssertsOnDroppedRecords(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := writeFile(t, dir, "config.yaml", `
@@ -111,14 +108,8 @@ tests:
 	}
 }
 
-// The harness's transform seam must be wired the way run() wires it, emitter
-// included: `emit_metric` is a sanctioned verb, the harness exists as CI proof
-// of a transform edit, and an unwired emitter made every case of a script using
-// it fail with "no logMetrics section is configured" — naming the one section
-// that IS present, for a pair a real start runs correctly.
-//
-// The declared rule deliberately matches NO line, so the series can only have
-// been observed through the script's emit_metric and not by the per-line chain.
+// The harness must wire the emitter for emit_metric as run() does. The rule
+// matches no line, so only the script can have produced the series.
 func TestRunConfigTestsEvaluatesEmitMetric(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := writeFile(t, dir, "config.yaml", `
@@ -150,9 +141,7 @@ tests:
 	}
 }
 
-// runConfigTestsFor compiles cfg the way run() does before it reaches
-// -test-config (compileConfig), then runs the cases through what that
-// compiled — the harness never compiles a section of its own.
+// runConfigTestsFor compiles cfg as run() does and runs the cases on the result.
 func runConfigTestsFor(t *testing.T, cfg agentConfig, transformsFile, testsFile string) error {
 	t.Helper()
 	cc, err := compileConfig(cfg, transformsFile)

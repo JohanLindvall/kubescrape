@@ -9,9 +9,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// Every flag the shipped manifests pass to this binary must exist in its flag
-// set. A miss is not a typo an operator can work around — the process refuses
-// to start, so the whole DaemonSet CrashLoops. See package manifestcheck.
+// A manifest that passes an unknown flag makes every pod exit 2 at startup.
 func TestManifestFlagsAreDefined(t *testing.T) {
 	byFile, err := manifestcheck.Flags(manifestcheck.Dirs, true)
 	if err != nil {
@@ -29,19 +27,15 @@ func TestManifestFlagsAreDefined(t *testing.T) {
 	}
 }
 
-// Every flag the shipped manifests OFFER commented out (`#- -journald`) must
-// exist too: uncommenting the line is the documented way to enable those
-// pipelines, so an offer naming a renamed flag CrashLoops whoever follows the
-// docs, while every check over the live args stays green. See
-// manifestcheck.OfferedFlags.
+// Uncommenting an offered flag (`#- -journald`) is the documented way to enable a
+// pipeline, so the offers must name real flags too.
 func TestManifestFlagOffersAreDefined(t *testing.T) {
 	byFile, err := manifestcheck.OfferedFlags(manifestcheck.Dirs, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// deploy/ carries every opt-in per-node pipeline as a commented offer, so a
-	// scan that finds none has stopped matching the form rather than found a
-	// tree with nothing to check.
+	// deploy/ offers every opt-in per-node pipeline, so finding none means the scan
+	// no longer matches the form.
 	if len(byFile) == 0 {
 		t.Fatal("no commented-out flag offers found in the agent manifests; the check would pass vacuously")
 	}
@@ -55,11 +49,8 @@ func TestManifestFlagOffersAreDefined(t *testing.T) {
 	}
 }
 
-// The same assertion over the chart's RENDERED goldens (one per value
-// fixture). The source scan above reads templates line by line, so a flag a
-// template emits from a range loop or a computed define never reaches it; the
-// render is what the pod actually receives. A fixture that turns a pipeline on
-// is the only place its flags are rendered at all.
+// The source scan reads templates line by line and misses flags emitted by a loop
+// or a computed define; the rendered goldens show what the pod receives.
 func TestRenderedChartFlagsAreDefined(t *testing.T) {
 	byFile, err := manifestcheck.Flags(manifestcheck.RenderedDirs, true)
 	if err != nil {

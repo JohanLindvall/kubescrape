@@ -38,15 +38,9 @@ func TestDebugHomeRendersLinksAndEscapes(t *testing.T) {
 	}
 }
 
-// The homepage's claim — it "cannot list an endpoint this process does not
-// serve" — rests on where lines sit in debugMux, inside three conditionals
-// (the tailer, the scraper, the transforms). Nothing held it: the render test
-// above feeds hand-made links, and the route inventory in debugauth_test.go
-// audits registrations, not links. So this builds the REAL mux both ways —
-// every optional surface absent, then present — renders /debug through it and
-// resolves every advertised href against the same mux. No request is served
-// (mux.Handler only routes), so the streaming /debug/otlp needs no timeout, and
-// the zero-valued tailer/scraper/wrapper are only captured, never called.
+// Resolves every link the homepage advertises against the real mux, with the
+// optional surfaces absent and present. mux.Handler only routes, so the
+// zero-valued tailer, scraper and wrapper are never called.
 func TestDebugHomeLinksAreAllServed(t *testing.T) {
 	guard, err := newDebugGuard(context.Background(), "", slog.New(slog.DiscardHandler))
 	if err != nil {

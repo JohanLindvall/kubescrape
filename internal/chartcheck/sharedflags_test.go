@@ -16,26 +16,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// Three workloads run the agent binary — the DaemonSet, the events/Azure
-// singleton and the trace-tier StatefulSet — and all three take their exporter
-// from the ONE agent.otlp block, their log level, metrics and pprof listeners
-// from the same top-level values, and their -config from the same rendered
-// agent config. The flag lines were hand-copied into three templates and
-// DRIFTED three times (retry/max-send on the DaemonSet only; the log-metrics
-// knobs on the DaemonSet only; pprofListen missing from the singletons), each
-// time silently: a flag a workload does not render is that workload running on
-// the binary's default while the operator's value applies elsewhere.
-//
-// The -otlp-* and -logs-metrics-* blocks are now written once, as argument-block
-// helpers in _helpers.tpl (which the text-scanning guards read where they are
-// included: manifestcheck.ExpandIncludes). A helper removes the copies, not the
-// rule — a workload can still stop including one, and the log level and the
-// listeners are still per-template lines — so the RULE is pinned here, on the
-// rendered output: with every optional value set, the three render the same
-// shared flag NAMES; the DaemonSet and the singleton (which runs the same
-// logMetrics set) the same -logs-metrics-* names; the agent-binary set is every
-// -otlp-* flag the agent registers; and the metadata service renders every
-// -otlp-* flag the two binaries SHARE (cli.RegisterOTLPFlags).
+// Three workloads run the agent binary and take their exporter, log level,
+// listeners and -config from the same values. One that does not render a flag runs
+// on the binary's default, silently, while the operator's value applies elsewhere.
 func TestAgentBinaryWorkloadsRenderTheSameSharedFlags(t *testing.T) {
 	helm := helmBin(t)
 	vals, err := filepath.Abs(filepath.Join("testdata", "values", "everything.yaml"))
@@ -103,7 +86,6 @@ func TestAgentBinaryWorkloadsRenderTheSameSharedFlags(t *testing.T) {
 		t.Fatal("found no metadata-service Deployment")
 	}
 
-	// 1. The three agent-binary workloads render the same shared flag names.
 	var ref string
 	var refShared []string
 	for _, key := range mapKeys(agentBinary) {
@@ -118,7 +100,7 @@ func TestAgentBinaryWorkloadsRenderTheSameSharedFlags(t *testing.T) {
 		}
 	}
 
-	// 2. ... and that set is COMPLETE: every -otlp-* flag the agent registers.
+	// Comparing the workloads cannot see a flag missing from all three.
 	agentDoc, serviceDoc := flagsDocSections(t)
 	wantAgentOTLP := filterSorted(agentDoc, func(n string) bool { return strings.HasPrefix(n, "otlp-") })
 	if got := filterSorted(refShared, func(n string) bool { return strings.HasPrefix(n, "otlp-") }); !slices.Equal(got, wantAgentOTLP) {
@@ -126,8 +108,8 @@ func TestAgentBinaryWorkloadsRenderTheSameSharedFlags(t *testing.T) {
 			got, wantAgentOTLP)
 	}
 
-	// 3. The DaemonSet and the singleton run the same logMetrics set, so they
-	// render the same -logs-metrics-* knobs (the trace tier runs none).
+	// The DaemonSet and the singleton run the same logMetrics set; the trace tier runs
+	// none.
 	var ds, ev []string
 	for key, names := range agentBinary {
 		switch {
@@ -141,7 +123,6 @@ func TestAgentBinaryWorkloadsRenderTheSameSharedFlags(t *testing.T) {
 		t.Errorf("DaemonSet renders -logs-metrics-* %v, the events singleton %v; they run the same rules and must agree (and the fixture sets all three knobs)", ds, ev)
 	}
 
-	// 4. The metadata service renders every -otlp-* flag the two binaries share.
 	var wantShared []string
 	for _, n := range serviceDoc {
 		if strings.HasPrefix(n, "otlp-") && slices.Contains(agentDoc, n) {
@@ -191,8 +172,8 @@ func mapKeys(m map[string][]string) []string {
 	return out
 }
 
-// flagsDocSections returns the flag names docs/FLAGS.md (generated from the
-// registered flag sets) documents for the agent and for the metadata service.
+// flagsDocSections returns the flags the generated docs/FLAGS.md lists for each
+// binary.
 func flagsDocSections(t *testing.T) (agent, service []string) {
 	t.Helper()
 	b, err := os.ReadFile(flagsDocPath)

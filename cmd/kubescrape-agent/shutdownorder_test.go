@@ -66,6 +66,14 @@ func TestEveryCloseIsRegisteredBeforeTheProducerDrain(t *testing.T) {
 	if len(closes) == 0 {
 		t.Fatal("no Close defers found in run(); the check would pass vacuously")
 	}
+	// The drain is the EARLY RETURN's join. On the normal path the sequence has
+	// joined inline, and waiting for a wedged producer a second time spent the
+	// rest of the deadline after "shutdown complete" had been logged.
+	if d := text(drain); !strings.Contains(d, "shutdown.Begun()") ||
+		strings.Index(d, "shutdown.Begun()") > strings.Index(d, "cli.WaitFor(&wg") {
+		t.Errorf("%s: the producer drain does not stand down once the shutdown sequence has begun:\n%s",
+			fset.Position(drain.Pos()), d)
+	}
 	for _, c := range closes {
 		if c.Pos() > drain.Pos() {
 			t.Errorf("%s: registered after the producer drain, so LIFO closes it BEFORE the goroutines using it stop:\n%s",

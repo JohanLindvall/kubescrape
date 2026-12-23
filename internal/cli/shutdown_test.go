@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -62,5 +63,47 @@ func TestMainsTakeTheirLifetimeFromShutdownContext(t *testing.T) {
 		if !strings.Contains(src, "cli.ShutdownContext()") {
 			t.Errorf("%s does not take its lifetime from cli.ShutdownContext", path)
 		}
+	}
+}
+
+// Every wait and step of a shutdown takes its budget through ONE clamp: the full
+// limit before the sequence begins, what is left of the deadline when that is
+// less, and zero — never a negative — once it has been spent.
+func TestShutdownBudgetClampsToTheSharedDeadline(t *testing.T) {
+	const limit = 10 * time.Second
+	var buf strings.Builder
+	s := NewShutdown(time.Hour, slog.New(slog.NewTextHandler(&buf, nil)))
+	if got := s.Budget(limit); got != limit {
+		t.Errorf("before Begin: budget = %v, want the whole limit %v", got, limit)
+	}
+	s.Complete()
+	if buf.Len() != 0 {
+		t.Errorf("a sequence that never began reported on itself:\n%s", buf.String())
+	}
+
+	s.Begin()
+	if got := s.Budget(limit); got != limit {
+		t.Errorf("distant deadline: budget = %v, want the limit %v", got, limit)
+	}
+	s.by = time.Now().Add(2 * time.Second)
+	if got := s.Budget(limit); got <= 0 || got > 2*time.Second {
+		t.Errorf("near deadline: budget = %v, want what is left of it (0, 2s]", got)
+	}
+	if strings.Contains(buf.String(), "deadline exceeded") {
+		t.Errorf("warned about a deadline that still had budget:\n%s", buf.String())
+	}
+	s.by = time.Now().Add(-time.Second)
+	for range 3 {
+		if got := s.Budget(limit); got != 0 {
+			t.Errorf("spent deadline: budget = %v, want 0", got)
+		}
+	}
+	s.Complete()
+	out := buf.String()
+	if n := strings.Count(out, "shutdown deadline exceeded"); n != 1 {
+		t.Errorf("the blown deadline was reported %d times over 3 steps, want once:\n%s", n, out)
+	}
+	if !strings.Contains(out, "deadlineExceeded=true") {
+		t.Errorf("the summary does not say the deadline was blown:\n%s", out)
 	}
 }

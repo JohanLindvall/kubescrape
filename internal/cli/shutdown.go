@@ -4,6 +4,7 @@ package cli
 
 import (
 	"context"
+	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
@@ -69,3 +70,73 @@ func WaitFor(wg *sync.WaitGroup, budget time.Duration) bool {
 // not a wait: it exists only so that a spent budget still gets an honest answer,
 // and it cannot delay a shutdown that has budget left.
 const WaitForProbe = 10 * time.Millisecond
+
+// Shutdown is the ONE DEADLINE a main's whole shutdown sequence shares, rather
+// than a fixed budget per step. Summed literals could exceed the pod's
+// termination grace — each step is individually reasonable and the total is
+// not — after which the kubelet SIGKILLs mid-drain and the steps that had not
+// run yet lose their data anyway. Sharing a deadline means a slow step spends
+// the budget the later ones would have had, and nothing overruns.
+//
+// Until Begin is called nothing is racing a termination grace (an early return,
+// a listener that failed), and every step gets its full limit. For one
+// goroutine: the main's.
+type Shutdown struct {
+	total     time.Duration
+	log       *slog.Logger
+	start, by time.Time
+	blown     bool
+}
+
+// NewShutdown returns a sequence that may spend total once it begins.
+func NewShutdown(total time.Duration, log *slog.Logger) *Shutdown {
+	return &Shutdown{total: total, log: log}
+}
+
+// Begin anchors the deadline. Call it before the FIRST wait of the sequence,
+// the producers' join included: anchored after, that join is spent on top of the
+// total instead of out of it.
+func (s *Shutdown) Begin() {
+	s.log.Info("shutting down")
+	s.start = time.Now()
+	s.by = s.start.Add(s.total)
+}
+
+// Begun reports whether Begin was called.
+func (s *Shutdown) Begun() bool { return !s.by.IsZero() }
+
+// Budget is what one wait or step may spend: limit, clamped to what is left of
+// the deadline, and never below zero — a negative budget is not a wait but a
+// number in a log line that reads as one.
+//
+// A step reached with nothing left does not fail loudly: it gets a dead context
+// and returns instantly, so a blown deadline is otherwise indistinguishable from
+// a fast, clean shutdown while the final exports it cost are gone. Hence the
+// line, once: what is lost after the first zero is every step after it, and the
+// operator needs the fact, not a copy per step. So do not ask for a budget
+// nothing will spend.
+func (s *Shutdown) Budget(limit time.Duration) time.Duration {
+	if !s.Begun() {
+		return limit
+	}
+	budget := max(0, min(limit, time.Until(s.by)))
+	if budget == 0 && !s.blown {
+		s.blown = true
+		s.log.Warn("shutdown deadline exceeded; the remaining shutdown steps get no budget and their final exports are lost",
+			"budget", s.total)
+	}
+	return budget
+}
+
+// Complete logs how the shutdown FIT: an operator sizing
+// terminationGracePeriodSeconds, or reading a pod that was SIGKILLed, needs the
+// elapsed time against the budget, and Budget's warning fires only once it has
+// already been blown. Nothing may wait after it. Silent when the sequence never
+// began.
+func (s *Shutdown) Complete() {
+	if !s.Begun() {
+		return
+	}
+	s.log.Info("shutdown complete", "elapsed", time.Since(s.start).Round(time.Millisecond),
+		"budget", s.total, "deadlineExceeded", s.blown)
+}

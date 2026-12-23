@@ -467,7 +467,6 @@ func TestDefaultSetIsDocumented(t *testing.T) {
 	docs := []string{
 		"../../../README.md",
 		"../../../docs/CONFIGURATION-LOGS.md",
-		"../../../AGENTS.md",
 	}
 	for _, name := range defaultSet {
 		if _, ok := builtins[name]; !ok {

@@ -369,6 +369,7 @@ func (e *pendingEdge) edge(dims []EdgeDimension) Edge {
 // promote turns an expiring half-edge into a virtual-node edge when a peer
 // attribute named the side that never arrived.
 func (e *pendingEdge) promote() (Edge, bool) {
+	// Unlike Tempo, which names a missing caller "user", an unnamed side makes no edge.
 	if e.peer == "" || e.haveClient == e.haveServer {
 		return Edge{}, false
 	}

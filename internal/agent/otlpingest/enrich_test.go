@@ -1083,7 +1083,7 @@ func TestStolenLookupIDStillResolvesTheVictimsNamespace(t *testing.T) {
 	v, ok := a.Get("k8s.namespace.name")
 	if !ok || v.Str() != "payments" {
 		t.Fatalf("k8s.namespace.name = %q (present=%v), want %q — the documented residual changed; "+
-			"update SenderIdentityStrip's lookup-key bullet, the AGENTS.md ingest bullet and the "+
+			"update SenderIdentityStrip's lookup-key bullet, residual 1 in docs/CONFIGURATION.md and the "+
 			"kubescrape_ingest_identity_stripped_total help text to match", v.Str(), ok, "payments")
 	}
 }

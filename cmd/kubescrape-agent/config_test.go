@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -63,5 +64,26 @@ func TestSummaryPrintsEveryDeclaredSection(t *testing.T) {
 	}
 	if len(presentSections(agentConfig{})) != 0 {
 		t.Fatal("an empty config reported sections")
+	}
+}
+
+// Every agentConfig field must be in configSectionTable, in declaration order, with
+// a predicate that reads that field.
+func TestConfigSectionTableMatchesTheStruct(t *testing.T) {
+	typ := reflect.TypeFor[agentConfig]()
+	var want []string
+	for i := range typ.NumField() {
+		name, _, _ := strings.Cut(typ.Field(i).Tag.Get("json"), ",")
+		want = append(want, name)
+
+		var cfg agentConfig
+		f := reflect.ValueOf(&cfg).Elem().Field(i)
+		f.Set(reflect.New(f.Type().Elem()))
+		if got := presentSections(cfg); !slices.Equal(got, []string{name}) {
+			t.Errorf("with only %s set, presentSections = %q, want %q", typ.Field(i).Name, got, name)
+		}
+	}
+	if got := sectionNames(); !slices.Equal(got, want) {
+		t.Errorf("sectionNames() = %q\nagentConfig declares %q", got, want)
 	}
 }

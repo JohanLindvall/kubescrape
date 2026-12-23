@@ -73,8 +73,8 @@ func SizeCeilingNote(subject string, podBytes int) string {
 // has to name it, and it must read identically wherever it is reported.
 func MergedRelabelCeilingNote() string {
 	return fmt.Sprintf("; its metricRelabelings are only PARTLY applied — the merged chain for this URL is at "+
-		"the per-target ceiling of %d rules / %d bytes, and the refused rules filter nothing",
-		MaxRelabelChainRules, MaxRelabelChainBytes)
+		"the per-target ceiling of %d rules / %d bytes / %d cost units, and the refused rules filter nothing",
+		MaxRelabelChainRules, MaxRelabelChainBytes, MaxRelabelChainCost)
 }
 
 // MergedContributorCeilingNote is the ONE wording — a SUFFIX, appended to the

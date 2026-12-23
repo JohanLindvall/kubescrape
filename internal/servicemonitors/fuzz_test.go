@@ -131,7 +131,13 @@ func checkParsed(t *testing.T, ns string, eps []Endpoint) {
 			t.Fatalf("endpoint %d applies %d relabel rules, over the %d ceiling", i, len(ep.MetricRelabelings), maxRelabelRules)
 		}
 		chain := 0
-		for _, r := range ep.MetricRelabelings {
+		if len(ep.RelabelCosts) != len(ep.MetricRelabelings) {
+			t.Fatalf("endpoint %d carries %d costs for %d relabel rules", i, len(ep.RelabelCosts), len(ep.MetricRelabelings))
+		}
+		for j, r := range ep.MetricRelabelings {
+			if cost, _ := kubemeta.RelabelRegexCost(r.Regex); ep.RelabelCosts[j] != cost {
+				t.Fatalf("endpoint %d carries cost %d for a rule costing %d", i, ep.RelabelCosts[j], cost)
+			}
 			chain += RelabelRuleBytes(r.Regex, r.SourceLabels)
 			if r.Action != "keep" && r.Action != "drop" {
 				t.Fatalf("endpoint %d applies a %q rule; only lower-case keep/drop are applied", i, r.Action)

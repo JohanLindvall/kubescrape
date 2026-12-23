@@ -4244,7 +4244,8 @@ may spend that whole 8 KiB (the one shape that is legitimately large is a
 metric allowlist written as one `keep` rule with a long alternation); a
 **served target** may carry 128 rules totalling 16 KiB once every monitor that
 resolved to its URL has merged in (chains concatenate, so N monitors on one URL
-would otherwise multiply). The rule-count and chain-byte ceilings keep the
+would otherwise multiply), and may cost at most 32k units, measured as described
+below. The rule-count, chain-byte and chain-cost ceilings keep the
 PREFIX and refuse the rest — the excess filters nothing, which **fails open**
 for the refused tail: a `keep` that does not survive the cut was an allowlist,
 and without it the target exports what the allowlist excluded. A single rule
@@ -4258,7 +4259,10 @@ case-folded class ranges and `\p{…}` classes expand while parsing: 8 KiB of
 `a{1000}` compiles to over a million instructions) and charged the same way:
 16k units per endpoint's chain, one rule over them refuses the endpoint
 (`metricRelabelings.regex(oversize)`) and rules that overflow them together
-keep the prefix. An 8 KiB metric-name allowlist measures about half that. The
+keep the prefix. A served target's merged chain gets twice that, 32k units
+(32,768), so a few monitors with unusually expensive regexes on one URL can lose
+their last rules; plain-text chains within the rule and byte limits cost about
+17k at most and are not affected. An 8 KiB metric-name allowlist measures about half that. The
 parsing half is estimated from the text: a case-insensitive (`(?i)`) class
 range that ends above ASCII is charged for the characters it spans, whether its
 bounds are written directly or as `\x` or octal escapes, so a very wide one, or

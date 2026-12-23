@@ -58,8 +58,8 @@ var (
 		"Monitor endpoints whose auth/TLS conflicts with the monitor already holding the same URL on that pod (the holder's is served; the rest of the endpoint's configuration still merges). Increments once per target derivation, which the change-token memo skips while nothing changes: alert on increase over a long window, not on a short rate.", "kind")
 	// MonitorRelabelChainCapped counts monitor endpoints whose
 	// metricRelabelings were only PARTLY folded into the target holding their
-	// URL, because the merged chain reached scrape.MaxRelabelChainRules /
-	// MaxRelabelChainBytes. Series the refused rules asked to keep or drop are
+	// URL, because the merged chain reached scrape.MaxRelabelChainRules,
+	// MaxRelabelChainBytes or MaxRelabelChainCost. Series the refused rules asked to keep or drop are
 	// therefore NOT filtered, which is invisible in the data — the metrics
 	// simply arrive.
 	//
@@ -71,7 +71,7 @@ var (
 	// bound lives in internal/servicemonitors and reports itself through
 	// kubescrape_monitor_fields_ignored_total instead.
 	//
-	// A nonzero increase means either a genuinely enormous chain (fix the CR)
+	// A nonzero increase means either a genuinely enormous or expensive chain (fix the CR)
 	// or several monitors piling onto one URL (reconcile them). READ THE VALUE,
 	// NOT A SHORT RATE, for MonitorTargetShadowed's reason: it increments once
 	// per capped endpoint per target DERIVATION, which the change-token memo
@@ -79,7 +79,7 @@ var (
 	// long the cap has bound. Alert on increase over a long window; /v1/explain
 	// shows the current state.
 	MonitorRelabelChainCapped = Registry.CounterVec("kubescrape_monitor_relabel_chain_capped_total",
-		"Monitor endpoints whose metricRelabelings were partly refused because the merged chain for that scrape URL is at the per-target ceiling (the rules that fit are applied; the rest filter nothing). Increments once per target derivation, which the change-token memo skips while nothing changes: alert on increase over a long window, not on a short rate.", "kind")
+		"Monitor endpoints whose metricRelabelings were partly refused because the merged chain for that scrape URL is at the per-target ceiling on rules, bytes or regex cost (the rules that fit are applied; the rest filter nothing). Increments once per target derivation, which the change-token memo skips while nothing changes: alert on increase over a long window, not on a short rate.", "kind")
 	// MonitorContributorsCapped counts monitor endpoints whose configuration
 	// merged into the target already holding their URL but whose monitor NAME
 	// was refused from that target's contributor list (the wire-visible

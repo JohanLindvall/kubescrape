@@ -7,24 +7,9 @@ import (
 	"time"
 )
 
-// Bucket is the spans/second token bucket both samplers' rate caps are built
-// on (tracesample's maxSpansPerSecond, tailsample's rateLimiting policy and
-// each composite sub-policy's allocation). One refill core, three named
-// admission methods — the METHODS differ because the two callers' semantics
-// genuinely differ (all-or-nothing versus admit-with-debt), and a mode flag
-// would let a call site pick the wrong one silently.
-//
-// The bucket carries its own mutex, which is what both replaced copies did:
-// tracesample's fields were guarded by a Sampler-level mutex serving only
-// them (ExportTraces runs on concurrent ingest handlers), and tailsample's
-// bucket embedded one (Decide runs on the buffering layer's goroutine while
-// composite buckets are shared across policies). Callers pass now explicitly
-// — tailsample reads the clock once per decision, tracesample passes its
-// injectable clock — so the bucket itself never consults time.Now.
-//
-// Deliberately NOT unified here: the tailer's allowLine, whose per-file
-// token-bucket fields are unsynchronized on purpose (one sweep goroutine) and
-// whose pause/drop semantics are a different machine.
+// Bucket is the spans/second token bucket behind both samplers' rate caps. The
+// admission semantics are separate methods, not a mode flag, so a call site
+// cannot silently pick the wrong one. Safe for concurrent use.
 type Bucket struct {
 	mu     sync.Mutex
 	rate   float64
@@ -33,27 +18,17 @@ type Bucket struct {
 	last   time.Time
 }
 
-// NewBucket builds a bucket that starts FULL, with one second of headroom
-// floored at a single token: refill caps tokens at burst and admission needs
-// a whole token, so a burst equal to a fractional rate (0 < r < 1) could
-// never accumulate one and dropped 100% of spans forever — a total trace
-// outage rather than the configured cap. Both adopters carried that war story
-// separately; the floor lives here now.
+// NewBucket builds a bucket that starts full. The burst is floored at one token:
+// with a fractional rate as the burst, no whole token could ever accrue and
+// every span would be dropped.
 func NewBucket(rate float64) *Bucket {
 	burst := max(1, rate)
 	return &Bucket{rate: rate, burst: burst, tokens: burst}
 }
 
-// refillLocked banks the tokens accrued since the last operation (accruedLocked)
-// and moves `last` forward to now.
-//
-// `last` only ever moves forward: tracesample reads its clock OUTSIDE the
-// bucket mutex (concurrent ingest handlers, injectable-clock design), so two
-// handlers can reach refillLocked with out-of-order `now` values. Rewinding
-// `last` to a late handler's earlier `now` would bill the next caller for an
-// interval already banked; keeping the maximum makes the straggler a harmless
-// no-op instead. Tokens accrued equal rate × (max observed now − start), which
-// is exactly right.
+// refillLocked banks the tokens accrued since the last operation. last must only
+// move forward: concurrent callers read the clock outside the mutex, so now can
+// arrive out of order, and rewinding would bill an interval twice.
 func (b *Bucket) refillLocked(now time.Time) {
 	b.tokens = b.accruedLocked(now)
 	if now.After(b.last) {
@@ -61,15 +36,9 @@ func (b *Bucket) refillLocked(now time.Time) {
 	}
 }
 
-// accruedLocked is the token count the bucket WOULD hold at now, touching
-// nothing. It is the one spelling of the refill arithmetic: refillLocked banks
-// it, Peek only reads it, and the two must agree or a re-decision answers a
-// different question than the admission it stands in for.
-//
-// The first-call guard matters: with last still zero there is no elapsed
-// interval to bill, only the initial full burst. A NEGATIVE elapsed (an
-// out-of-order `now`, see refillLocked) is billed as zero: billing it would
-// DEBIT tokens, transiently misaccounting the rate cap.
+// accruedLocked is the token count the bucket would hold at now, changing
+// nothing. An out-of-order now counts as zero elapsed; billing it would debit
+// tokens.
 func (b *Bucket) accruedLocked(now time.Time) float64 {
 	if b.last.IsZero() {
 		return b.tokens
@@ -80,17 +49,14 @@ func (b *Bucket) accruedLocked(now time.Time) float64 {
 	return b.tokens
 }
 
-// admitsLocked is AdmitDebt's admission test over a token count: min(n, burst)
-// must be present (see AdmitDebt for why not n). Shared with Peek, which asks
-// the same question of tokens it has not banked.
+// admitsLocked is the admission test AdmitDebt and Peek must share.
 func (b *Bucket) admitsLocked(tokens, n float64) bool {
 	return tokens >= min(n, b.burst)
 }
 
-// TakeExact takes n tokens if the bucket holds them all, and reports whether
-// it did — agent/tracesample's semantics. All-or-nothing, so its fast path
-// either pays for the whole payload or hands it to the per-span path; a
-// partial take would let the two paths double-bill the same spans.
+// TakeExact takes n tokens if the bucket holds them all, and reports whether it
+// did. A partial take would make tracesample's per-span fallback bill the same
+// spans twice.
 func (b *Bucket) TakeExact(n float64, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -102,15 +68,9 @@ func (b *Bucket) TakeExact(n float64, now time.Time) bool {
 	return true
 }
 
-// AdmitDebt admits n if min(n, burst) tokens are present, charging the FULL n
-// — agent/tailsample's semantics, and the two halves are both deliberate.
-// Admission needs min(n, burst), NOT n: a trace with more spans than the
-// entire bucket could never fit, so a workload whose traces are bigger than
-// the per-second budget would be shut out permanently — a silent total loss
-// for exactly the deep traces most worth sampling. And the charge is the full
-// n, so an over-sized trace leaves the bucket in debt and the refill pays it
-// back before anything else is admitted: the long-run rate stays what the
-// operator configured, exceeded only in the instant, never on average.
+// AdmitDebt admits n if min(n, burst) tokens are present, and charges the full n.
+// Requiring n would shut out every trace larger than the burst for good; the debt
+// is refilled before anything else is admitted, so the long-run rate holds.
 func (b *Bucket) AdmitDebt(n float64, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -122,14 +82,9 @@ func (b *Bucket) AdmitDebt(n float64, now time.Time) bool {
 	return true
 }
 
-// Peek answers AdmitDebt's question WITHOUT spending anything —
-// agent/tailsample's re-decision of an already-charged trace (Trace.Charged):
-// the budget is a rate of spans leaving, and those spans were billed the
-// first time. It does not even bank the refill; leaving the bucket's state
-// entirely untouched is what makes a re-decision invisible to every trace
-// being decided for the first time. The refill arithmetic and the admission
-// test are AdmitDebt's own (accruedLocked, admitsLocked), so the two cannot
-// answer differently; TestPeekAgreesWithAdmitDebt pins it.
+// Peek answers AdmitDebt's question without changing any state, not even banking
+// the refill, for re-deciding a trace that already paid (tailsample's
+// Trace.Charged).
 func (b *Bucket) Peek(n float64, now time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()

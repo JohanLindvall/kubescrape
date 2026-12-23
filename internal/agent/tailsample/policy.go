@@ -18,14 +18,10 @@ import (
 )
 
 const (
-	// defaultRegexCacheSize bounds a stringAttribute regex cache when the
-	// config does not. Big enough that a per-route or per-status-code
-	// attribute never misses in practice, small enough to be uninteresting.
+	// defaultRegexCacheSize bounds a stringAttribute regex cache by default.
 	defaultRegexCacheSize = 1000
-	// maxRegexCacheKeyBytes: values longer than this are matched but never
-	// cached. The keys come off the wire, and a cache bounded only by ENTRY
-	// COUNT is not bounded in bytes — one instrumented service logging a
-	// megabyte-long attribute would pin a megabyte per distinct value.
+	// maxRegexCacheKeyBytes: longer values are matched but never cached. The
+	// keys come off the wire, so an entry count alone does not bound memory.
 	maxRegexCacheKeyBytes = 256
 )
 
@@ -33,40 +29,26 @@ const (
 type verdict uint8
 
 const (
-	// verdictAbstain: no opinion, the next policy decides. This is what "does
-	// not match" means, and also what an inconclusive evaluation means (a
-	// missing attribute, a wrongly-typed value, a trace with no timestamps) —
-	// see the package doc on why there is no error verdict.
+	// verdictAbstain: no match, or no way to tell; the next policy decides.
 	verdictAbstain verdict = iota
 	// verdictSample: keep the trace, stop evaluating.
 	verdictSample
 	// verdictVeto: drop the trace, stop evaluating. Only an inverted policy or
-	// a script whose decide(trace) returns False produces one, directly or by
-	// propagation through and/composite.
+	// a script returning False produces one, possibly through and/composite.
 	verdictVeto
 )
 
 // policy is one compiled entry of the list.
 type policy interface {
-	// eval returns its verdict; when a COMPOSING policy delegated the decision,
-	// the precomputed qualified name of the sub-policy that made it ("" means
-	// "attribute this to my own configured name"); and whether producing it SPENT
-	// a rate budget.
+	// eval returns its verdict, the qualified name of the sub-policy that decided
+	// ("" means this policy itself), and the rate buckets it spent. The spend must
+	// be reported even with an abstain; a refused charge spends nothing.
 	//
-	// The spend is reported even when the verdict is abstain — a rateLimiting
-	// sub-policy inside an `and` charges before a later sub-policy abstains — and
-	// it is what Decision.Charged carries to the assembler: what must not be
-	// billed twice is a bucket that actually moved, and a REFUSED charge moves
-	// none.
-	//
-	// now is the single clock reading of this decision, zero when no policy in
-	// the whole list needs one.
+	// now is the decision's single clock reading, zero when no policy needs one.
 	eval(t Trace, now time.Time) (v verdict, sub string, spent ChargedMask)
 }
 
-// namedPolicy pairs a compiled policy with the name a Decision reports. The
-// name lives out here rather than in every leaf struct so that a leaf carries
-// only what it evaluates.
+// namedPolicy pairs a compiled policy with the name a Decision reports.
 type namedPolicy struct {
 	name string
 	p    policy
@@ -93,21 +75,12 @@ func compilePolicies(list []PolicyConfig, sub bool, alloc *bucketAlloc) ([]named
 		if pc.Name == "" {
 			return nil, false, errPolicy(where, "name is required (it is what a Decision and its metric label report)")
 		}
-		// NoPolicyLabel ("none") is the metric label the buffering layer
-		// renders for the UNATTRIBUTED default drop, so a policy literally
-		// named that would share those counter objects and make
-		// kubescrape_tail_sampling_traces_total{policy="none"} conflate its
-		// decisions with every no-opinion drop. Refuse the reserved name rather
-		// than silently merge.
+		// It would share its counters with the unattributed default drop.
 		if pc.Name == NoPolicyLabel {
 			return nil, false, errPolicy(where, "%q is reserved (it is the metric label for the unattributed default drop); pick another name", NoPolicyLabel)
 		}
-		// A sub-policy is labelled "<composite>/<sub>", and a top-level name is
-		// a free string, so a policy called "outer/inner" produces the SAME
-		// metric label as composite "outer"'s sub-policy "inner" and their
-		// counters conflate — the identical failure the "none" reservation
-		// above prevents, reached through the qualified namespace instead of
-		// the reserved word.
+		// It would collide with a composite's "<composite>/<sub>" metric label
+		// and merge the two policies' counters.
 		if strings.Contains(pc.Name, "/") {
 			return nil, false, errPolicy(where, "a policy name may not contain '/': it is the separator for a composite's sub-policy metric label (\"<composite>/<sub>\"), so such a name can collide with one and merge their counters")
 		}
@@ -137,15 +110,12 @@ func policyWhere(sub bool, i int, name string) string {
 	return fmt.Sprintf("%s[%d] %q", kind, i, name)
 }
 
-// compilePolicy builds one policy and checks that exactly the body matching its
-// type is present.
 func compilePolicy(pc PolicyConfig, where string, sub bool, alloc *bucketAlloc) (policy, bool, error) {
 	if pc.Type == "" {
 		return nil, false, errPolicy(where, "type is required (one of %s)", strings.Join(allTypes(), ", "))
 	}
 	if !knownType(pc.Type) {
-		// Checked before the body, so a typo'd type reports the typo rather
-		// than "no <typo> body is set".
+		// Checked before the body, so a typo'd type is reported as such.
 		return nil, false, errPolicy(where, "unknown type %q (want one of %s)", pc.Type, strings.Join(allTypes(), ", "))
 	}
 	if err := checkBody(pc, where); err != nil {
@@ -192,8 +162,7 @@ func compilePolicy(pc PolicyConfig, where string, sub bool, alloc *bucketAlloc) 
 		p, err := compileComposite(pc.Name, where, pc.Composite, alloc)
 		return p, true, err
 	default:
-		// Unreachable: knownType gated the switch. Kept so that adding a type
-		// constant without a case here fails loudly rather than silently.
+		// Unreachable; catches a type added without a case here.
 		return nil, false, errPolicy(where, "type %q has no compiler", pc.Type)
 	}
 }
@@ -210,10 +179,8 @@ func knownType(t string) bool {
 	return slices.Contains(allTypes(), t)
 }
 
-// checkBody requires the body matching pc.Type and refuses any other. A body
-// belonging to a different type is never harmless config: it is a policy
-// somebody edited halfway, and reading past it silently (as the Collector does)
-// applies a rule nobody wrote.
+// checkBody requires the body matching pc.Type and refuses any other: a stray body
+// is a half-finished edit, and ignoring it would apply a rule nobody wrote.
 func checkBody(pc PolicyConfig, where string) error {
 	bodies := [...]struct {
 		typ     string
@@ -240,7 +207,7 @@ func checkBody(pc PolicyConfig, where string) error {
 		}
 	}
 	if pc.Type == TypeAlwaysSample || pc.Type == TypeScript {
-		return nil // alwaysSample and script have no body to require
+		return nil
 	}
 	if !own {
 		return errPolicy(where, "type is %q but no %q body is set", pc.Type, pc.Type)
@@ -261,9 +228,6 @@ func (alwaysPolicy) eval(Trace, time.Time) (verdict, string, ChargedMask) {
 // latencyPolicy keeps traces whose duration falls in [min,max].
 type latencyPolicy struct{ min, max time.Duration }
 
-// compileLatency parses both bounds. This is the ONLY place the duration
-// strings are read, so Validate (which compiles and discards) and New cannot
-// disagree about what "500ms" means or about which spellings are rejected.
 func compileLatency(where string, cfg *LatencyConfig) (policy, error) {
 	lower, err := cfg.threshold()
 	if err != nil {
@@ -283,10 +247,7 @@ func compileLatency(where string, cfg *LatencyConfig) (policy, error) {
 	return p, nil
 }
 
-// eval measures earliest start to latest end over the spans PRESENT — a lower
-// bound on the real duration whenever assembly is incomplete (see the package
-// doc). A trace with no usable timestamp abstains rather than counting as
-// zero-length: "we cannot tell" is not "it was fast".
+// eval abstains on a trace with no usable timestamp: "cannot tell" is not "fast".
 func (p *latencyPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask) {
 	d, ok := traceDuration(t)
 	if !ok {
@@ -300,9 +261,8 @@ func (p *latencyPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask
 
 // --- statusCode -------------------------------------------------------------
 
-// statusPolicy keeps traces where any span carries one of the wanted codes,
-// held as a bitmask over the three-valued ptrace.StatusCode so the check is one
-// shift and one AND per span.
+// statusPolicy keeps traces where any span carries one of the wanted codes, held
+// as a bitmask over ptrace.StatusCode.
 type statusPolicy struct{ mask uint8 }
 
 func compileStatusCode(where string, cfg *StatusCodeConfig) (policy, error) {
@@ -343,19 +303,14 @@ func (p *statusPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask)
 
 // --- stringAttribute --------------------------------------------------------
 
-// stringAttrPolicy matches a string attribute on any span (span attributes
-// first, resource attributes second — see StringAttributeConfig.Key).
+// stringAttrPolicy matches a string attribute on any span.
 type stringAttrPolicy struct {
 	key string
-	// exact is the non-regex value set. A map rather than a slice scan because
-	// the set is operator-sized but the LOOKUP is per span per trace, and a map
-	// probe with a string key allocates nothing.
+	// exact is the non-regex value set.
 	exact map[string]struct{}
 	res   []*regexp.Regexp
 	cache *regexCache
-	// invert turns a match into a veto. Note the asymmetry with the Collector,
-	// explained in the package doc: no match ABSTAINS here rather than sampling
-	// everything the rule does not name.
+	// invert turns a match into a veto; no match still abstains.
 	invert bool
 }
 
@@ -406,8 +361,6 @@ func (p *stringAttrPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedM
 	return verdictSample, "", 0
 }
 
-// matchValue is the valueMatcher half: a non-string value is not a match, not
-// an error — see StringAttributeConfig.Values for why no coercion happens.
 func (p *stringAttrPolicy) matchValue(v pcommon.Value) bool {
 	return v.Type() == pcommon.ValueTypeStr && p.match(v.Str())
 }
@@ -431,15 +384,8 @@ func (p *stringAttrPolicy) match(s string) bool {
 	return m
 }
 
-// regexCache memoizes regex results by attribute value.
-//
-// Bounded by a generational CLEAR rather than an LRU: an LRU costs a list node
-// and two pointer writes per hit to maintain recency, all under the same lock,
-// to buy a marginally better hit rate on a workload (a handful of hot route
-// names) where any policy is warm after a few hundred traces. A full clear at
-// the cap costs one cold period per cap-worth of distinct values and bounds the
-// map absolutely, which is the property that matters when the keys come off the
-// wire.
+// regexCache memoizes regex results by attribute value. It is bounded by clearing
+// it when full: an LRU would add work to every hit, under the lock, for little gain.
 type regexCache struct {
 	mu  sync.Mutex
 	max int
@@ -463,7 +409,7 @@ func (c *regexCache) put(s string, v bool) {
 	}
 	c.mu.Lock()
 	if len(c.m) >= c.max {
-		clear(c.m) // keeps the allocated buckets, drops the entries
+		clear(c.m)
 	}
 	c.m[s] = v
 	c.mu.Unlock()
@@ -472,12 +418,8 @@ func (c *regexCache) put(s string, v bool) {
 // --- numericAttribute -------------------------------------------------------
 
 // numericPolicy matches an int or double attribute within inclusive bounds. An
-// unset bound is the type's extreme, so the comparison is branchless.
-//
-// The double arm has bounds of its own: an unset side is an INFINITY there, not
-// float64 of the int64 extreme. float64(math.MaxInt64) is 2^63, so reusing the
-// int bounds made an open side closed at ±9.2e18 — a double above it (1e19,
-// +Inf) failed a maxValue the operator never set.
+// unset bound is the type's extreme, which for doubles must be an infinity:
+// float64(math.MaxInt64) would refuse larger doubles.
 type numericPolicy struct {
 	key        string
 	min, max   int64
@@ -507,11 +449,6 @@ func compileNumericAttribute(where string, cfg *NumericAttributeConfig) (policy,
 	return p, nil
 }
 
-// eval (through matchValue) accepts Int and Double values. The Collector reads
-// only Int; a double is accepted here because an SDK recording a duration or a
-// size as a float would otherwise never match a policy that looks correct, and
-// the widening comparison is exact for every magnitude either side can express
-// to within the float's own precision.
 func (p *numericPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask) {
 	if anySpanMatches(t, p.key, p) {
 		return verdictSample, "", 0
@@ -519,6 +456,8 @@ func (p *numericPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask
 	return verdictAbstain, "", 0
 }
 
+// matchValue also accepts doubles, which the Collector does not: an SDK recording
+// a size as a float would otherwise never match.
 func (p *numericPolicy) matchValue(v pcommon.Value) bool {
 	switch v.Type() {
 	case pcommon.ValueTypeInt:
@@ -570,19 +509,13 @@ func compileProbabilistic(where string, cfg *ProbabilisticConfig) (policy, error
 	if pct < 0 || pct > 100 {
 		return nil, errPolicy(where, "probabilistic.samplingPercentage %v is not in [0,100] (this is a percentage: half is 50, not 0.5)", pct)
 	}
-	// The FRACTION is passed (pct/100, divided here) so tracehash computes the
-	// threshold's float rounding identically for this policy and for
-	// tracesample's probability — that bit-identity is half the nesting
-	// contract (tracehash's package doc carries the whole of it).
+	// Must be pct/100: tracehash.Threshold needs the same rounding as
+	// tracesample's probability for the two stages to nest.
 	return &probPolicy{threshold: tracehash.Threshold(pct / 100)}, nil
 }
 
-// eval hashes the trace id against the threshold — tracehash.Keep, SHARED with
-// agent/tracesample, and sharing it is the point rather than a coincidence:
-// the same trace decides identically wherever and whenever it is judged (so a
-// re-decision after a retry, a restart or late spans reaches the same answer),
-// and the unsalted hash makes this stage NEST with the head sampler rather
-// than compound with it. See tracehash's package doc for the contract.
+// eval must share tracehash.Keep with agent/tracesample; see tracehash's nesting
+// contract.
 func (p *probPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask) {
 	if tracehash.Keep(t.TraceID, p.threshold) {
 		return verdictSample, "", 0
@@ -590,12 +523,9 @@ func (p *probPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask) {
 	return verdictAbstain, "", 0
 }
 
-// bucketAlloc hands each rate bucket its ChargedMask bit, in compile order,
-// and carries the compile-scoped injections (the script policy body) so
-// nested leaves inside and/composite reach them without another parameter on
-// every compile function. Buckets past the mask's width share the last bit
-// and degrade to the old single-bit behaviour among themselves — no
-// realistic policy list gets there.
+// bucketAlloc hands each rate bucket its ChargedMask bit, in compile order, and
+// carries the script body to nested policies. Buckets past the mask's width share
+// the last bit.
 type bucketAlloc struct {
 	bits   int
 	script func(Trace) (sample, abstain bool)
@@ -610,9 +540,8 @@ func (a *bucketAlloc) next() ChargedMask {
 	return ChargedMask(1) << i
 }
 
-// scriptPolicy delegates to the injected Starlark decide(trace): True
-// samples, False drops, None — and any script error, which the engine
-// reports as abstain — falls to the next policy.
+// scriptPolicy delegates to the injected decide(trace): True samples, False drops,
+// None or a script error abstains.
 type scriptPolicy struct {
 	fn func(Trace) (sample, abstain bool)
 }
@@ -633,7 +562,7 @@ func (p scriptPolicy) eval(t Trace, _ time.Time) (verdict, string, ChargedMask) 
 
 type ratePolicy struct {
 	b *tracehash.Bucket
-	// bit is this bucket's ChargedMask bit (bucketAlloc, compile order).
+	// bit is this bucket's ChargedMask bit.
 	bit ChargedMask
 }
 
@@ -644,13 +573,8 @@ func compileRateLimiting(where string, cfg *RateLimitingConfig, alloc *bucketAll
 	return &ratePolicy{b: tracehash.NewBucket(cfg.SpansPerSecond), bit: alloc.next()}, nil
 }
 
-// eval charges the whole trace, all or nothing: admitting the prefix of a trace
-// that happens to fit the remaining budget produces a trace that is worse than
-// either outcome.
-//
-// The charge happens only when this policy is REACHED, so an earlier policy
-// that samples spends nothing here — which is what makes "keep all errors, then
-// rate-limit the rest" mean what it reads like.
+// eval charges the whole trace, all or nothing: half a trace is worth less than
+// none. Only a trace that reaches this policy is charged.
 func (p *ratePolicy) eval(t Trace, now time.Time) (verdict, string, ChargedMask) {
 	admitted, spent := charge(p.b, p.bit, float64(len(t.Spans)), now, t.Charged)
 	if admitted {
@@ -659,22 +583,9 @@ func (p *ratePolicy) eval(t Trace, now time.Time) (verdict, string, ChargedMask)
 	return verdictAbstain, "", spent
 }
 
-// charge spends n against b — or, when THIS bucket's bit is set in the
-// trace's earlier spend (Trace.Charged), merely checks that it would fit. Per
-// bucket, not one bit for all: with several buckets a single bit let a
-// re-decision Peek a bucket the trace never paid, admitting its spans free
-// against a budget some other bucket's spend had set the bit for. A
-// re-decision must not bill the same trace twice: the budget is a rate of spans
-// leaving, and these spans were counted the first time. It reports whether the
-// trace was admitted and, separately, whether that answer SPENT anything: a
-// REFUSED admission moves no tokens, and an assembler told otherwise would
-// remember the trace as billed and never bill it.
-//
-// The bucket itself is tracehash.Bucket, shared with agent/tracesample's rate
-// cap; THIS package's semantics are AdmitDebt (admission needs min(n, burst),
-// the charge is the full n, so an over-sized trace goes into debt rather than
-// being shut out forever) and Peek (the state-untouched re-decision) — the
-// method docs carry the why.
+// charge spends n against b, or only checks that it fits when this bucket's bit
+// is already set (Trace.Charged). spent must stay zero on a refusal, or the
+// assembler would remember the trace as billed and never bill it.
 func charge(b *tracehash.Bucket, bit ChargedMask, n float64, now time.Time, already ChargedMask) (admitted bool, spent ChargedMask) {
 	if already&bit != 0 {
 		return b.Peek(n, now), 0
@@ -705,21 +616,15 @@ func compileAnd(where string, cfg *AndConfig, alloc *bucketAlloc) (policy, bool,
 	return &andPolicy{subs: ps}, needClock, nil
 }
 
-// eval requires every sub-policy to sample. A veto from any sub-policy
-// propagates as the AND's verdict rather than merely failing the conjunction:
-// an exclusion nested in an AND is still an exclusion, and letting a later
-// policy in the outer list resurrect the trace would make `and` a place where
-// vetoes go to die.
-//
-// Sub-policies are evaluated in order and the evaluation stops at the first one
-// that does not sample, so an operator can put the cheap discriminating test
-// first — and so a rateLimiting sub-policy placed last is charged only for
-// traces the rest of the conjunction already accepted.
+// eval propagates a veto rather than merely failing the conjunction: an exclusion
+// nested in an AND is still an exclusion. It stops at the first sub-policy that
+// does not sample, so a rateLimiting sub-policy placed last charges only traces
+// the others accepted.
 func (p *andPolicy) eval(t Trace, now time.Time) (verdict, string, ChargedMask) {
 	spent := ChargedMask(0)
 	for _, sub := range p.subs {
 		v, _, s := sub.eval(t, now)
-		spent |= s // a sub-policy that charged before a later one abstained still moved its bucket
+		spent |= s
 		switch v {
 		case verdictVeto:
 			return verdictVeto, "", spent
@@ -732,20 +637,17 @@ func (p *andPolicy) eval(t Trace, now time.Time) (verdict, string, ChargedMask) 
 
 // --- composite --------------------------------------------------------------
 
-// compositePolicy runs ordered sub-policies, each against its own slice of a
-// shared spans/second budget: the first sub-policy that both MATCHES and has
-// budget left decides. It is how an operator says "spend the first 50% of the
-// budget on errors, the next 25% on slow traces, whatever is left on the rest"
-// without those three rules competing for one bucket.
+// compositePolicy runs ordered sub-policies, each against its own share of a
+// spans/second budget.
 type compositePolicy struct{ subs []compositeSub }
 
 type compositeSub struct {
-	// name is the qualified "<composite>/<sub>" string, built at compile time:
-	// naming the author of a decision must not concatenate on the hot path.
+	// name is the qualified "<composite>/<sub>" string, built once because
+	// concatenating it per decision would allocate.
 	name string
 	p    policy
 	b    *tracehash.Bucket
-	// bit is b's ChargedMask bit (bucketAlloc, compile order).
+	// bit is b's ChargedMask bit.
 	bit ChargedMask
 }
 
@@ -783,10 +685,7 @@ func compileComposite(name, where string, cfg *CompositeConfig, alloc *bucketAll
 	return out, nil
 }
 
-// compositeOrder resolves policyOrder to indices into subs. An explicit order
-// must be a PERMUTATION of the sub-policy names: a partial list would leave
-// "and the rest, in some order" to be invented here, and a name that matches
-// nothing is a typo that would otherwise cost the operator a policy silently.
+// compositeOrder resolves policyOrder to indices into subs.
 func compositeOrder(where string, cfg *CompositeConfig, subs []namedPolicy) ([]int, error) {
 	if len(cfg.PolicyOrder) == 0 {
 		order := make([]int, len(subs))
@@ -825,11 +724,8 @@ func compositeOrder(where string, cfg *CompositeConfig, subs []namedPolicy) ([]i
 	return order, nil
 }
 
-// compositeShares resolves rateAllocation to a percentage per sub-policy.
-// Sub-policies with no entry split the leftover evenly (which is what makes the
-// Collector's own partial-allocation examples work); a leftover of zero with
-// unallocated policies left is an error, because the alternative is a
-// sub-policy that is configured, evaluated and can never sample.
+// compositeShares resolves rateAllocation to a percentage per sub-policy, splitting
+// the leftover evenly among those without an entry.
 func compositeShares(where string, cfg *CompositeConfig, subs []namedPolicy) (map[string]float64, error) {
 	shares := make(map[string]float64, len(subs))
 	known := make(map[string]struct{}, len(subs))
@@ -850,10 +746,7 @@ func compositeShares(where string, cfg *CompositeConfig, subs []namedPolicy) (ma
 		shares[ra.Policy] = ra.Percent
 		total += ra.Percent
 	}
-	// A tiny epsilon over 100 is float summation noise, not an over-allocation:
-	// three shares an operator wrote to total 100 (e.g. 33.33+33.33+33.34) sum
-	// to 100.00000000000001 in float64, and refusing that at startup is a
-	// confusing rejection of an arithmetically-correct config.
+	// Allow for float summation: 33.33+33.33+33.34 is just over 100.
 	if total > 100+1e-9 {
 		return nil, errPolicy(where, "composite.rateAllocation sums to %v%% (more than the whole budget)", total)
 	}
@@ -874,13 +767,9 @@ func compositeShares(where string, cfg *CompositeConfig, subs []namedPolicy) (ma
 	return shares, nil
 }
 
-// eval walks the sub-policies in order; the first that matches AND fits its own
-// budget decides, and is named in the Decision. A sub-policy that matches but is
-// over budget does NOT end the evaluation: the next sub-policy gets its chance,
-// which is what turns the allocation into "this class of trace gets at most this
-// much" instead of "this class of trace blocks the ones below it".
-//
-// A veto propagates immediately, for the reason andPolicy.eval gives.
+// eval lets the first sub-policy that matches and fits its own budget decide. One
+// that is over budget does not end the evaluation, so it cannot block those below
+// it. A veto propagates, as in andPolicy.
 func (p *compositePolicy) eval(t Trace, now time.Time) (verdict, string, ChargedMask) {
 	n := float64(len(t.Spans))
 	spent := ChargedMask(0)
@@ -902,8 +791,8 @@ func (p *compositePolicy) eval(t Trace, now time.Time) (verdict, string, Charged
 	return verdictAbstain, "", spent
 }
 
-// subNames reports the qualified names a composite can put in a Decision. Its
-// own configured name never appears in one — the sub-policy is what decided.
+// subNames reports the qualified names a composite can put in a Decision; its own
+// name never appears in one.
 func (p *compositePolicy) subNames() []string {
 	out := make([]string, 0, len(p.subs))
 	for i := range p.subs {

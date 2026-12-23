@@ -2,23 +2,11 @@
 
 package scrape
 
-// A NATIVE SIDECAR — an initContainer with restartPolicy: Always, the
-// recommended sidecar shape since Kubernetes 1.29 — declaring the same port
-// NAME as the app container. Service meshes do exactly this ("metrics" on the
-// proxy's 15020 beside the app's 9090), so it is not a corner case.
-//
-// kubemeta.Pod lists the containers in the SPEC's order, which puts
-// spec.initContainers FIRST (kubeconvert.FromPod), while
-// k8s.io/kubernetes/pkg/api/v1/pod.FindPort — what the endpoints/EndpointSlice
-// controller resolves a named targetPort with, and hence what Prometheus'
-// endpoints role and prometheus-operator's generated jobs scrape — iterates
-// spec.Containers ONLY. So a plain first-in-document-order walk scraped the
-// sidecar's port where the whole rest of the stack scrapes the app's: one pod,
-// one name, and kubescrape the only component with a different answer.
-//
-// The rule these tests pin: regular containers first, the init/ephemeral ones
-// only as a fallback for a name no regular container declares (containerPortByName's
-// doc carries the reasoning for both halves).
+// A native sidecar (an initContainer with restartPolicy: Always) may declare
+// the same port name as the app, and kubemeta.Pod lists it first. Regular
+// containers must win, with init and ephemeral ones only a fallback:
+// Kubernetes' FindPort, and so every EndpointSlice, looks at spec.containers
+// only.
 
 import (
 	"slices"
@@ -31,9 +19,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// sidecarPod is the mesh shape: the native sidecar comes FIRST in the document
-// (it is an initContainer) and declares "metrics" on 15020; the app declares
-// "metrics" on 9090.
+// sidecarPod declares "metrics" on the sidecar (15020), listed first, and on
+// the app (9090).
 func sidecarPod() kubemeta.Pod {
 	pod := basePod()
 	pod.Containers = []kubemeta.Container{
@@ -44,8 +31,6 @@ func sidecarPod() kubemeta.Pod {
 	return pod
 }
 
-// sidecarService reaches that name through a targetPort, like any Service in
-// front of a meshed workload.
 func sidecarService() *services.Service {
 	svc := baseService()
 	svc.Ports = []services.Port{{Name: "http", Port: 80, TargetPortName: "metrics"}}
@@ -53,8 +38,6 @@ func sidecarService() *services.Service {
 	return svc
 }
 
-// EVERY path resolves the APP's port, because that is the one FindPort returns
-// and therefore the one an EndpointSlice carries.
 func TestNativeSidecarDoesNotWinAPortNameFromTheAppContainer(t *testing.T) {
 	pod := sidecarPod()
 	svc := sidecarService()
@@ -77,8 +60,6 @@ func TestNativeSidecarDoesNotWinAPortNameFromTheAppContainer(t *testing.T) {
 	}
 }
 
-// The regular container wins wherever it sits in the document — the fix is not
-// "skip the first container", it is "prefer the regular ones".
 func TestRegularContainerWinsWhicheverOrderTheDocumentHasThem(t *testing.T) {
 	pod := sidecarPod()
 	slices.Reverse(pod.Containers) // app first, sidecar second
@@ -87,10 +68,8 @@ func TestRegularContainerWinsWhicheverOrderTheDocumentHasThem(t *testing.T) {
 	}
 }
 
-// A name NO regular container declares still resolves from the sidecar: that
-// is the case FindPort has no answer for at all, so nothing is contradicted,
-// and refusing it would silently stop scraping a metrics port a sidecar
-// legitimately owns.
+// FindPort has no answer for a name only a sidecar declares, so resolving it
+// contradicts nothing; refusing it would stop scraping that port.
 func TestSidecarOnlyPortNameStillResolves(t *testing.T) {
 	pod := basePod()
 	pod.Containers = []kubemeta.Container{
@@ -101,16 +80,14 @@ func TestSidecarOnlyPortNameStillResolves(t *testing.T) {
 	if got := targetPorts(PodTargets(pod)); !slices.Equal(got, []int32{15020}) {
 		t.Errorf("sidecar-only name resolved %v, want [15020]", got)
 	}
-	// Through a Service's targetPort too: one resolver, one answer.
 	svc := baseService()
 	svc.Ports = []services.Port{{Name: "http", Port: 80, TargetPortName: "mesh"}}
 	svc.Annotations[AnnotationPort] = "http"
 	if got := targetPorts(ServiceTargets(pod, svc)); !slices.Equal(got, []int32{15020}) {
 		t.Errorf("sidecar-only name through a Service resolved %v, want [15020]", got)
 	}
-	// And an EPHEMERAL container's declaration is the same fallback (a debug
-	// container attached to a running pod must not change what is scraped, but
-	// a name only it declares is still better than no target at all).
+	// An ephemeral container is the same fallback: attaching a debug container
+	// must not change what is scraped.
 	pod.Containers = []kubemeta.Container{
 		{Name: "debug", Type: "ephemeral", Ports: []kubemeta.ContainerPort{{Name: "dbg", Port: 7777}}},
 		{Name: "app", Type: "container", Ports: []kubemeta.ContainerPort{{Name: "http", Port: 8080}}},
@@ -121,10 +98,8 @@ func TestSidecarOnlyPortNameStillResolves(t *testing.T) {
 	}
 }
 
-// A Pod model whose containers carry no Type — a hand-built one, or a future
-// producer that leaves the field empty — keeps the plain document order it
-// always had. Sorting an unstamped container into the FALLBACK pass would be a
-// silent port change on exactly the pods nothing else can classify.
+// Containers with no Type keep document order: treating them as fallbacks would
+// silently change the port.
 func TestUntypedContainersKeepDocumentOrder(t *testing.T) {
 	pod := basePod()
 	pod.Containers = []kubemeta.Container{
@@ -137,9 +112,8 @@ func TestUntypedContainersKeepDocumentOrder(t *testing.T) {
 	}
 }
 
-// explain must say the same thing the derivation does, and say WHY the other
-// declaration lost — the target list shows one port and nothing in it mentions
-// the sidecar.
+// Explain must resolve the same port and say why the sidecar's declaration
+// lost.
 func TestExplainNamesTheRegularContainersPortForASidecarCollision(t *testing.T) {
 	pod := sidecarPod()
 	verdicts, annotated := ExplainPodPorts(pod)

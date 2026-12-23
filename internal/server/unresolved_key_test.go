@@ -2,13 +2,9 @@
 
 package server
 
-// The unresolved-endpoint warning's dedupe key is a security boundary, for the
-// reason internal/agent/promscrape's warnOnce spells out: the table is bounded
-// and SATURATION SUPPRESSES, so whatever can mint distinct keys can stop the
-// warning reporting anyone else's broken endpoint. A monitor's `port` spelling
-// is CR content — one object may declare as many endpoints as fit in it, each
-// naming a string of whatever length its author picked — so it belongs on the
-// line, clipped, and not in the key.
+// The warning's dedupe table is bounded and suppresses when full, so its key
+// must not contain CR content: one monitor with many port spellings would
+// silence every other's warning. The port belongs on the line, clipped.
 
 import (
 	"strconv"
@@ -21,8 +17,8 @@ func TestUnresolvedEndpointKeyIsIdentityNotCRContent(t *testing.T) {
 	pad := strings.Repeat("z", 300)
 	eps := make([]any, 0, endpoints)
 	for i := range endpoints {
-		// Every endpoint names a port no container declares, spelled
-		// differently and at a length the CR's author chose.
+		// Each endpoint names an undeclared port, spelled differently and at
+		// length.
 		eps = append(eps, map[string]any{"port": "typo-" + strconv.Itoa(i) + "-" + pad})
 	}
 	s, h := capWarnFixture(t, eps)

@@ -15,28 +15,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// store.GetContainer refuses to pay for the waiter protocol on behalf of a
-// lookup that cannot block ("A lookup that cannot block must not pay for the
-// waiter protocol", lookup.go): an already-done context skips the registration
-// rather than taking the exclusive lock twice for a channel nothing can wait
-// on. waitReady is the SPOT THAT IS REACHED FIRST and it did not carry the same
-// guard, so during the initial sync a `?wait=0` lookup parked, was counted
-// against the blocked-lookup cap, and could be shed by it.
-//
-// That is the agent's ordinary shape, not a hostile one: the cadvisor batcher
-// asks metaclient.Container(ctx, id, 0) — `?wait=0s` on the wire — and so do
-// two ingest-enricher paths, with -cadvisor on by default. So a restart of the
-// metadata service put every node's non-blocking lookups into the readiness
-// park alongside the blocking ones, where they can spend the slots the cap
-// exists to reserve for requests that actually wait, and each refusal moves
-// kubescrape_container_lookups_shed_total — the counter AGENTS.md deliberately
-// keeps apart from the drained one so that "a rolling update must not page like
-// an abuse event".
+// A `?wait=0` lookup cannot block, so during the initial sync it must not park,
+// count against the blocked-lookup cap or be shed by it. Agents send such
+// lookups routinely, and they would take the slots reserved for requests that
+// wait.
 func TestNonBlockingLookupsDoNotSpendTheReadinessParkBudget(t *testing.T) {
 	st := store.New(time.Minute, store.WithMaxWaiters(1))
-	// One slot, held below by a genuine blocking lookup: the cap is what makes
-	// a stolen slot observable. Everything asserted here is about the wait=0
-	// request, which must never be looking at this budget at all.
+	// One slot, held below by a blocking lookup, so a stolen slot is
+	// observable.
 	api := New(Config{
 		Store:    st,
 		Services: services.NewIndex(),
@@ -58,8 +44,6 @@ func TestNonBlockingLookupsDoNotSpendTheReadinessParkBudget(t *testing.T) {
 		return resp.StatusCode, string(b)
 	}
 
-	// The genuine blocking lookup: it parks on the readiness gate and holds the
-	// only slot until Drain answers it.
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		resp, err := client.Get(srv.URL + "/v1/containers/" + strings.Repeat("b", 64) + "?wait=30s")
@@ -79,9 +63,8 @@ func TestNonBlockingLookupsDoNotSpendTheReadinessParkBudget(t *testing.T) {
 	shedBefore := st.ShedLookups()
 	code, body := get("?wait=0")
 
-	// It is still a 503 — the caches are not synced, so a 404 would be a lie
-	// about a cache that has not been read yet — but it must be the SYNC's 503,
-	// not the cap's.
+	// Still a 503, since a 404 would claim an unread cache was read, but the
+	// sync's 503 and not the cap's.
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("wait=0 during the initial sync: status %d, want 503; body %q", code, body)
 	}
@@ -99,8 +82,7 @@ func TestNonBlockingLookupsDoNotSpendTheReadinessParkBudget(t *testing.T) {
 			"is the abuse signal, and every agent's ?wait=0 cadvisor lookup would move it through the whole of "+
 			"a rolling update", got)
 	}
-	// The blocking park is untouched: what was refused above must not have been
-	// the OTHER request's slot being released and retaken.
+	// The blocking lookup must still hold its slot.
 	if got := api.readyParked.Load(); got != 1 {
 		t.Errorf("readyParked = %d after the non-blocking lookup, want 1", got)
 	}
@@ -109,9 +91,7 @@ func TestNonBlockingLookupsDoNotSpendTheReadinessParkBudget(t *testing.T) {
 	wg.Wait()
 }
 
-// …and the guard must not cost the wait=0 lookup its slot-free path once the
-// caches ARE synced: with the cap full it is answered normally, because
-// waitReady returns before any of this.
+// Once synced, a wait=0 lookup is answered even with the cap full.
 func TestNonBlockingLookupIsUnaffectedOnceSynced(t *testing.T) {
 	st := store.New(time.Minute, store.WithMaxWaiters(1))
 	ready := make(chan struct{})

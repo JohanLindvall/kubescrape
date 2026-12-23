@@ -15,18 +15,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// A container lookup has TWO parking spots and -max-blocked-lookups promises to
-// bound "how many container lookups may be blocked waiting for metadata at
-// once". It used to bound one of them. The uncovered one was waitReady — the
-// readiness park, which holds a request for its whole wait budget while the
-// informer caches are still syncing — and that is the STARTUP window, when a
-// whole agent fleet is likeliest to be asking at once: measured, 1200
-// concurrent lookups all parked there at a cap of 4, 71 MB of parked handlers,
-// with the blocked-lookup gauge reading 0 the whole time.
-//
-// So the budget is one budget: the readiness park draws a slot from the store's
-// cap (Store.TryPark) and is refused the same way — 503 + Retry-After, counted
-// on kubescrape_container_lookups_shed_total.
+// -max-blocked-lookups bounds both parking spots. The readiness park, where a
+// whole fleet can wait during startup, draws its slots from the store's cap
+// (Store.TryPark) and is refused the same way: 503, Retry-After and the shed
+// counter.
 func TestLookupsParkedOnTheInitialSyncSpendTheBlockedLookupBudget(t *testing.T) {
 	const capacity = 4
 	const over = 6
@@ -48,9 +40,8 @@ func TestLookupsParkedOnTheInitialSyncSpendTheBlockedLookupBudget(t *testing.T) 
 		body       string
 		err        error
 	}
-	// A client timeout well under the 30s wait budget: a request that PARKS
-	// where it should have been refused has to come back as a failure with a
-	// message, not as a hung test.
+	// Shorter than the wait budget, so a request that parks when it should be
+	// refused fails instead of hanging the test.
 	client := &http.Client{Timeout: 10 * time.Second}
 	get := func(id string) result {
 		resp, err := client.Get(srv.URL + "/v1/containers/" + id + "?wait=30s")
@@ -62,8 +53,7 @@ func TestLookupsParkedOnTheInitialSyncSpendTheBlockedLookupBudget(t *testing.T) 
 		return result{code: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After"), body: string(b)}
 	}
 
-	// Fill the budget. These are legitimate: they park, and Drain answers them
-	// at the end.
+	// These park legitimately; Drain answers them at the end.
 	var wg sync.WaitGroup
 	for i := range capacity {
 		wg.Go(func() {
@@ -77,14 +67,13 @@ func TestLookupsParkedOnTheInitialSyncSpendTheBlockedLookupBudget(t *testing.T) 
 		}
 		time.Sleep(time.Millisecond)
 	}
-	// The gauge has to see them, or an operator watching pressure build reads 0
-	// through the entire window in which these are the only parked lookups.
+	// The gauge must include them, or an operator reads 0 while they are the
+	// only parked lookups.
 	if got := st.BlockedLookups(); got != capacity {
 		t.Errorf("BlockedLookups = %d while %d lookups sit in the readiness park: "+
 			"kubescrape_container_lookups_blocked is blind to the spot that is full", got, capacity)
 	}
 
-	// Everything past the budget is refused, retryably, and counted.
 	shedBefore := st.ShedLookups()
 	for i := range over {
 		got := get(strings.Repeat(string(rune('A'+i)), 64))
@@ -108,7 +97,7 @@ func TestLookupsParkedOnTheInitialSyncSpendTheBlockedLookupBudget(t *testing.T) 
 		t.Errorf("ShedLookups moved by %d, want %d: the refusal is the operator's only signal that the "+
 			"cap bound, and it must not depend on WHICH of the two spots the request had reached", got, over)
 	}
-	// The refusals must not have consumed budget of their own.
+	// A refusal must not consume budget.
 	if got := api.readyParked.Load(); got != capacity {
 		t.Errorf("readyParked = %d after %d refusals, want %d: a refused lookup parked anyway", got, over, capacity)
 	}
@@ -117,14 +106,12 @@ func TestLookupsParkedOnTheInitialSyncSpendTheBlockedLookupBudget(t *testing.T) 
 	wg.Wait()
 }
 
-// …and the slot is RETURNED. A readiness park that leaked its slot would shed
-// every later lookup for the life of the process — the caches sync, the parks
-// drain, and the cap stays spent.
+// A readiness park that leaked its slot would shed later lookups for the life
+// of the process.
 func TestReadinessParksReturnTheirSlot(t *testing.T) {
 	st := store.New(time.Minute, store.WithMaxWaiters(1))
-	// Resolvable, so once the caches "sync" the lookup is ANSWERED rather than
-	// parking again in the store: what is under test is the slot the readiness
-	// park took, and a second park would hold one legitimately.
+	// Resolvable, so after the sync the lookup is answered instead of parking
+	// again in the store and holding a slot legitimately.
 	addPod(st)
 	ready := make(chan struct{})
 	api := New(Config{

@@ -2,16 +2,9 @@
 
 package server
 
-// The metadata service is a fleet-wide dependency, so every refusal it makes
-// has to be visible in its own logs and metrics: the agent on the other end
-// sees a status code and nothing else, and most of these refusals end the same
-// way — a target scraped without the credential its CR declares, or a pod that
-// is simply absent from a target list.
-//
-// These tests pin the two halves the campaign asks for: a COUNTER for the rate
-// and a LOG LINE for the context a counter cannot carry (which ref, which
-// monitor, which pod), throttled where the condition can repeat per agent per
-// cycle.
+// An agent sees only a status code, so every refusal must be visible here: a
+// counter for the rate, and a log line, throttled where it can repeat, for
+// which ref, monitor or pod.
 
 import (
 	"context"
@@ -36,9 +29,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// authFixture builds a scrape-auth server with a recording logger. secrets or
-// monitors may be nil, which is what the two "the feature is off" refusals
-// need.
+// authFixture builds a scrape-auth server with a recording logger. Nil secrets
+// or monitors turn that half of the feature off.
 func authFixture(t *testing.T, sec SecretReader, monitors *servicemonitors.Index) (*httptest.Server, *recordingHandler) {
 	t.Helper()
 	h := &recordingHandler{}
@@ -58,9 +50,9 @@ func authFixture(t *testing.T, sec SecretReader, monitors *servicemonitors.Index
 	return srv, h
 }
 
-// An agent only asks for a credential because a monitor target THIS SERVICE
-// served it names one, so a service that cannot serve credentials at all is a
-// two-sided misconfiguration whose whole consequence is up=0 on the other end.
+// An agent asks only for a credential this service's own target names, so a
+// service that cannot serve any is misconfigured, and shows only as up=0 on the
+// agent.
 func TestScrapeAuthDisabledIsCountedAndNamed(t *testing.T) {
 	srv, h := authFixture(t, nil, nil)
 	before := obs.ScrapeAuthFailures.WithLabelValues("disabled").Value()
@@ -80,9 +72,8 @@ func TestScrapeAuthDisabledIsCountedAndNamed(t *testing.T) {
 	}
 }
 
-// The 401 is the shape a -scrape-auth-token-file mismatch takes, and it was the
-// one refusal on this route with neither a counter nor a line. What it must
-// NEVER carry is the credential itself.
+// A -scrape-auth-token-file mismatch shows up as this 401. The report must
+// never carry the credential.
 func TestScrapeAuthUnauthorizedIsCountedWithoutLeakingTheToken(t *testing.T) {
 	const wrong = "definitely-not-the-token"
 	for _, tc := range []struct {
@@ -108,8 +99,7 @@ func TestScrapeAuthUnauthorizedIsCountedWithoutLeakingTheToken(t *testing.T) {
 			if !strings.Contains(lines[0], "credential="+tc.credential) {
 				t.Errorf("line does not distinguish a missing credential from a wrong one: %s", lines[0])
 			}
-			// The security boundary: neither the presented token nor the
-			// configured one may appear anywhere in the logs.
+			// Neither the presented nor the configured token may be logged.
 			for _, l := range h.lines {
 				if strings.Contains(l, wrong) || strings.Contains(l, testScrapeToken) {
 					t.Fatalf("a bearer token reached the log: %s", l)
@@ -119,10 +109,9 @@ func TestScrapeAuthUnauthorizedIsCountedWithoutLeakingTheToken(t *testing.T) {
 	}
 }
 
-// The allowlist miss is the one an operator cannot guess: it means the INDEX
-// disagrees with the target the agent was served (a monitor that failed to
-// parse, or one refused by -monitor-namespaces), not that the Secret is
-// missing.
+// An allowlist miss means the index disagrees with the served target, for
+// example a monitor that failed to parse or was refused by -monitor-namespaces,
+// not that the Secret is missing.
 func TestScrapeAuthAllowlistMissIsCountedAndNamesTheRef(t *testing.T) {
 	srv, h := authFixture(t, erroringSecrets{value: "v"}, servicemonitors.NewIndex())
 	before := obs.ScrapeAuthFailures.WithLabelValues("not_allowed").Value()
@@ -142,22 +131,20 @@ func TestScrapeAuthAllowlistMissIsCountedAndNamesTheRef(t *testing.T) {
 			t.Errorf("line is missing %q: %s", want, lines[0])
 		}
 	}
-	// Throttled per ref: an agent re-asks every scrape cycle.
 	for range 20 {
 		get(t, srv.URL+"/v1/scrape-auth/tenant/creds/token", "Bearer "+testScrapeToken)
 	}
 	if got := len(h.matching("no indexed monitor endpoint")); got != 1 {
 		t.Errorf("21 requests for one ref logged %d times; the throttle is not holding", got)
 	}
-	// …and a DIFFERENT ref is not masked by the first.
 	get(t, srv.URL+"/v1/scrape-auth/tenant/other/token", "Bearer "+testScrapeToken)
 	if got := len(h.matching("no indexed monitor endpoint")); got != 2 {
 		t.Errorf("a second ref logged %d lines total, want 2", got)
 	}
 }
 
-// -scrape-auth-secrets without -servicemonitors can never serve anything: the
-// allowlist is built from indexed monitors.
+// The allowlist is built from indexed monitors, so without -servicemonitors
+// nothing can be served.
 func TestScrapeAuthWithoutMonitorsIsCounted(t *testing.T) {
 	srv, h := authFixture(t, erroringSecrets{value: "v"}, nil)
 	before := obs.ScrapeAuthFailures.WithLabelValues("no_monitors").Value()
@@ -173,9 +160,8 @@ func TestScrapeAuthWithoutMonitorsIsCounted(t *testing.T) {
 	}
 }
 
-// The path-segment refusal is the re-cutting guard. No agent this repo ships
-// can produce one, which is exactly why a rate on it is worth seeing — and why
-// the caller-supplied value must be clipped before it reaches a log line.
+// No shipped agent sends a bad segment, so a rate here matters. The caller's
+// value must be clipped before it is logged.
 func TestScrapeAuthBadSegmentIsCountedAndClipped(t *testing.T) {
 	srv, h := authFixture(t, erroringSecrets{value: "v"}, servicemonitors.NewIndex())
 	before := obs.ScrapeAuthFailures.WithLabelValues("bad_request").Value()
@@ -208,10 +194,9 @@ func TestClipSegmentMarksWhatItCut(t *testing.T) {
 	}
 }
 
-// A container lookup that BLOCKED for its whole budget and one that missed
-// instantly are the same 404 to the HTTP counter, and they mean opposite
-// things: the second says the store never learned about a container an agent is
-// holding log lines for right now.
+// A lookup that blocked for its whole budget and an instant miss are the same
+// 404 to the HTTP counter, but only the first means the store never learned
+// about a container an agent has logs for.
 func TestContainerLookupTimeoutIsCountedAndNamed(t *testing.T) {
 	h := &recordingHandler{}
 	s := New(Config{
@@ -236,8 +221,7 @@ func TestContainerLookupTimeoutIsCountedAndNamed(t *testing.T) {
 		t.Errorf("the line does not name the container id: %s", lines[0])
 	}
 
-	// A ?wait=0 poll — the cadvisor and ingest shape — never blocked, so it
-	// must not be counted as a timeout however often it misses.
+	// A ?wait=0 lookup never blocked, so it must not count as a timeout.
 	before = obs.ContainerLookupTimeouts.Value()
 	for range 5 {
 		get(t, srv.URL+"/v1/containers/containerd://def456?wait=0", "")
@@ -247,7 +231,6 @@ func TestContainerLookupTimeoutIsCountedAndNamed(t *testing.T) {
 	}
 }
 
-// selfServer serves /v1/self for a store holding one pod at 10.1.2.3.
 func selfServer(t *testing.T) (*httptest.Server, *recordingHandler) {
 	t.Helper()
 	h := &recordingHandler{}
@@ -268,10 +251,9 @@ func selfServer(t *testing.T) (*httptest.Server, *recordingHandler) {
 	return srv, h
 }
 
-// The forwarding-header refusal is deliberate and it costs a working
-// deployment (a mesh sidecar in the caller's own netns lands here), so the
-// service must say that it happened — the agent's side only records that the
-// by-name fallback ran.
+// The refusal is deliberate but affects working deployments, such as a caller
+// with a mesh sidecar, and the agent only records that its by-name fallback
+// ran, so it must be reported here.
 func TestSelfForwardedRefusalIsCountedAndNamed(t *testing.T) {
 	srv, h := selfServer(t)
 	before := obs.SelfLookupRefused.WithLabelValues("forwarded").Value()
@@ -301,15 +283,13 @@ func TestSelfForwardedRefusalIsCountedAndNamed(t *testing.T) {
 	}
 }
 
-// A caller whose address owns no live pod (hostNetwork, SNAT) is EXPECTED and
-// recovers through the by-name fallback, so it is counted and deliberately not
-// logged — the counter is how an operator tells that population from an
-// attribution outage.
+// A caller owning no live pod (hostNetwork, SNAT) is expected and recovers by
+// name, so it is counted but not logged.
 func TestSelfUnresolvedIsCountedAndNotLogged(t *testing.T) {
 	srv, h := selfServer(t)
 	before := obs.SelfLookupRefused.WithLabelValues("no_pod").Value()
 
-	// The test client connects over loopback, which owns no pod in the store.
+	// The test client connects over loopback, which owns no pod here.
 	if status, _ := get(t, srv.URL+"/v1/self", ""); status != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", status)
 	}
@@ -321,8 +301,8 @@ func TestSelfUnresolvedIsCountedAndNotLogged(t *testing.T) {
 	}
 }
 
-// capWarnFixture is capFixture with a logger: one pod, one Service, one
-// ServiceMonitor whose endpoints all resolve to distinct URLs on it.
+// capWarnFixture is capFixture with a logger: one pod, one Service and one
+// ServiceMonitor with the given endpoints.
 func capWarnFixture(t *testing.T, eps []any) (*Server, *recordingHandler) {
 	t.Helper()
 	h := &recordingHandler{}
@@ -350,9 +330,8 @@ func capWarnFixture(t *testing.T, eps []any) (*Server, *recordingHandler) {
 	return s, h
 }
 
-// kubescrape_scrape_targets_capped_total's help sends the operator to
-// /v1/explain — which needs a pod NAME the counter cannot supply. A refused
-// endpoint is otherwise indistinguishable from one nobody configured.
+// The counter's help sends the operator to /v1/explain, which needs the pod
+// name only this warning supplies.
 func TestPerPodCeilingWarnsWithThePodToInspect(t *testing.T) {
 	const endpoints = scrape.MaxPortsPerPod + 4
 	eps := make([]any, 0, endpoints)
@@ -375,8 +354,7 @@ func TestPerPodCeilingWarnsWithThePodToInspect(t *testing.T) {
 		}
 	}
 
-	// Throttled by WORKLOAD: every agent poll re-derives this, and so does
-	// every replica of the same misconfiguration.
+	// Throttled by workload: every poll and every replica re-derives it.
 	for range 10 {
 		s.nodeTargets("node1")
 	}
@@ -385,10 +363,8 @@ func TestPerPodCeilingWarnsWithThePodToInspect(t *testing.T) {
 	}
 }
 
-// An endpoint naming a port the pod does not declare is the commonest
-// ServiceMonitor mistake and was the least visible outcome on the whole
-// derivation: prometheus-operator emits no config for it either, so there is no
-// failing scrape, no up=0 and no counter — the pod is just missing.
+// An endpoint naming an undeclared port causes no failing scrape and no up=0;
+// the pod is just missing, so it must be warned about.
 func TestUnresolvedMonitorEndpointIsWarnedAndThrottled(t *testing.T) {
 	s, h := capWarnFixture(t, []any{map[string]any{"port": "typo-metrics"}})
 
@@ -414,10 +390,9 @@ func TestUnresolvedMonitorEndpointIsWarnedAndThrottled(t *testing.T) {
 	}
 }
 
-// An endpoint naming NEITHER port nor targetPort already rides
-// Endpoint.Ignored ("port(unset)"), which the metadata service logs once per
-// changed monitor and counts. Reporting it here as well would say the same
-// thing per pod per cycle.
+// An endpoint naming neither port nor targetPort is already logged and counted
+// as "port(unset)" once per changed monitor; warning here would repeat it per
+// pod.
 func TestEndpointNamingNoPortAtAllIsNotWarnedTwice(t *testing.T) {
 	s, h := capWarnFixture(t, []any{map[string]any{"path": "/metrics"}})
 	s.nodeTargets("node1")
@@ -426,10 +401,8 @@ func TestEndpointNamingNoPortAtAllIsNotWarnedTwice(t *testing.T) {
 	}
 }
 
-// /v1/explain derives through the same accumulator and must stay read-only:
-// the two warnings it would otherwise duplicate are the ones an operator
-// following the metric's own help text would trigger by hand, on the very pods
-// they are investigating.
+// Explain uses the same accumulator and must stay read-only, or an operator
+// investigating a pod triggers its warnings.
 func TestExplainEmitsNeitherNewWarning(t *testing.T) {
 	const endpoints = scrape.MaxPortsPerPod + 4
 	eps := make([]any, 0, endpoints)
@@ -447,9 +420,8 @@ func TestExplainEmitsNeitherNewWarning(t *testing.T) {
 	}
 }
 
-// The scrape-auth throttles that are keyless are keyless because the condition
-// is a property of the PROCESS. They must still be independent of each other,
-// or fixing one would hide the next.
+// Keyless throttles must be independent of each other, or one condition would
+// hide the next.
 func TestKeylessScrapeAuthThrottlesDoNotMaskEachOther(t *testing.T) {
 	h := &recordingHandler{}
 	s := New(Config{Log: slog.New(h)})
@@ -470,8 +442,8 @@ func TestKeylessScrapeAuthThrottlesDoNotMaskEachOther(t *testing.T) {
 	}
 }
 
-// The store's two write-lock anomalies are counters and not logs (nothing may
-// log under that lock), so the counters are the whole signal and have to move.
+// Nothing may log under the store's write lock, so these counters are the whole
+// signal.
 func TestStoreCountsAMissedDeleteAndAContestedPodIP(t *testing.T) {
 	st := store.New(time.Minute)
 	pod := func(name, uid, ip string) *corev1.Pod {
@@ -483,8 +455,8 @@ func TestStoreCountsAMissedDeleteAndAContestedPodIP(t *testing.T) {
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: ip},
 		}
 	}
-	// A recreation whose predecessor's Delete never arrived: the same
-	// namespace/name under a new UID, with the old record still live.
+	// A recreation whose predecessor's delete never arrived: the same name
+	// under a new UID.
 	st.UpsertPod(pod("web-0", "uid-a", "10.1.2.3"))
 	if n := st.NameReuses(); n != 0 {
 		t.Fatalf("a first upsert counted %d name reuses", n)
@@ -494,15 +466,14 @@ func TestStoreCountsAMissedDeleteAndAContestedPodIP(t *testing.T) {
 		t.Errorf("NameReuses = %d, want 1", n)
 	}
 
-	// Two LIVE pods reporting one address: the recycle race. The terminating
-	// hand-off — the ordinary way an address is released — is deliberately not
-	// counted, so this must be the only one.
+	// Two live pods reporting one address. A terminating pod handing its
+	// address over is not counted.
 	before := st.ContestedPodIPs()
 	st.UpsertPod(pod("other", "uid-c", "10.1.2.4"))
 	if moved := st.ContestedPodIPs() - before; moved != 1 {
 		t.Errorf("ContestedPodIPs moved by %d, want 1", moved)
 	}
-	// A pod merely re-asserting an address it already holds is not a contest.
+	// Re-asserting an address already held is not a contest.
 	before = st.ContestedPodIPs()
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -516,8 +487,6 @@ func TestStoreCountsAMissedDeleteAndAContestedPodIP(t *testing.T) {
 	}
 }
 
-// The Service index carries the same missed-delete guard, and the same
-// invisibility before this.
 func TestServicesCountsAMissedDelete(t *testing.T) {
 	ix := services.NewIndex()
 	svc := func(uid string) *corev1.Service {
@@ -535,8 +504,6 @@ func TestServicesCountsAMissedDelete(t *testing.T) {
 	}
 }
 
-// A response this process cannot serialise is a bug that answers 500 forever,
-// and it used to be visible only as an HTTP status counter.
 func TestEncodeFailureIsReportedOnce(t *testing.T) {
 	h := &recordingHandler{}
 	s := New(Config{Log: slog.New(h)})
@@ -555,12 +522,9 @@ func TestEncodeFailureIsReportedOnce(t *testing.T) {
 	}
 }
 
-// writeJSON streams, so an unencodable value is discovered only after the 200
-// has gone out. That report is the SERVER's — through its own logger and its
-// own throttle — and says the client got a truncated body rather than a 500.
-// writeJSON used to be a package function with a second, package-level
-// reporter logging through slog.Default, which a Server built with Config.Log
-// never saw and which shared one throttle across every Server in the process.
+// writeJSON streams, so an unencodable value is found after the 200 is sent.
+// The report must go through the Server's own logger and throttle and say the
+// body was truncated.
 func TestStreamedEncodeFailureIsReportedThroughTheServer(t *testing.T) {
 	h := &recordingHandler{}
 	s := New(Config{Log: slog.New(h)})
@@ -580,7 +544,6 @@ func TestStreamedEncodeFailureIsReportedThroughTheServer(t *testing.T) {
 	}
 }
 
-// failingMarshaler fails the way a broken model field would.
 type failingMarshaler struct{}
 
 func (failingMarshaler) MarshalJSON() ([]byte, error) { return nil, errors.New("nope") }
@@ -589,9 +552,8 @@ func TestUnencodableTellsTheValueFromTheConnection(t *testing.T) {
 	if unencodable(context.Canceled) {
 		t.Error("a connection error was classified as an unserialisable value")
 	}
-	// A REAL encoding/json failure, not a hand-built error value: what is
-	// being pinned is that errors.As reaches the types this package asks for,
-	// and encoding/json wraps a marshaller's own error in *json.MarshalerError.
+	// A real encoding/json failure: json wraps the marshaller's error in
+	// *json.MarshalerError, which errors.As must reach.
 	_, err := json.Marshal(failingMarshaler{})
 	if err == nil {
 		t.Fatal("encoding a failing marshaller succeeded")
@@ -601,9 +563,7 @@ func TestUnencodableTellsTheValueFromTheConnection(t *testing.T) {
 	}
 }
 
-// Two bad segments are refused for the FIRST one in path order, every time:
-// the segments used to be walked off a map, so the 400 named whichever the
-// map yielded first.
+// The first bad segment in path order must be the one named, every time.
 func TestScrapeAuthBadSegmentsAreRefusedInPathOrder(t *testing.T) {
 	srv, _ := authFixture(t, erroringSecrets{value: "v"}, servicemonitors.NewIndex())
 	for range 20 {

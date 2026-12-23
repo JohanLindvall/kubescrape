@@ -2,10 +2,8 @@
 
 package server
 
-// The URL dedup keeps two targets apart that the EXPORTED identity cannot:
-// one host:port, two paths. scrape/instance.go carries the argument for
-// serving both rather than merging one away; this file is the behaviour —
-// both served, and the collision named where an operator will find it.
+// Two paths on one host:port are two URLs but one exported identity. Both are
+// served, and the collision is reported; scrape/instance.go says why.
 
 import (
 	"context"
@@ -30,7 +28,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// recordingHandler keeps every emitted record's message and attributes.
 type recordingHandler struct {
 	mu    sync.Mutex
 	lines []string
@@ -66,11 +63,9 @@ func (h *recordingHandler) matching(substr string) []string {
 	return out
 }
 
-// twoPathsOnOnePort builds the CRD-free shape: a pod annotated for scraping on
-// container port 9090 with the default /metrics path, selected by a Service
-// annotated for scraping with a DIFFERENT path whose targetPort is that same
-// container port. Two URLs, one host:port — and no monitors involved, so this
-// is reachable on any cluster with no prometheus-operator CRDs at all.
+// twoPathsOnOnePort annotates a pod for /metrics on 9090 and a Service
+// selecting it for another path on the same container port. No monitors are
+// involved, so any cluster can reach this shape.
 func twoPathsOnOnePort(t *testing.T, log *slog.Logger) *Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -113,10 +108,8 @@ func twoPathsOnOnePort(t *testing.T, log *slog.Logger) *Server {
 	})
 }
 
-// Both targets are SERVED. Dropping one would be silent data loss —
-// indistinguishable from an application that stopped exporting those series —
-// and both declarations were written on purpose. This pins the decision, so a
-// later "fix" that dedupes by host:port has to argue with a test.
+// Dropping either target would be silent data loss: both were declared on
+// purpose. So do not dedup by host:port.
 func TestCollidingTargetsAreBothServed(t *testing.T) {
 	h := &recordingHandler{}
 	srv := httptest.NewServer(twoPathsOnOnePort(t, slog.New(h)).Handler())
@@ -138,9 +131,8 @@ func TestCollidingTargetsAreBothServed(t *testing.T) {
 	}
 }
 
-// ...and the collision is NAMED. Every other symptom is anonymous: `up`
-// alternating 0 and 1 at one timestamp, or a backend rejecting a duplicate
-// sample — neither of which names the pod or the two paths.
+// The collision must be named: its other symptoms, such as `up` alternating at
+// one timestamp, name neither the pod nor the paths.
 func TestCollidingTargetsAreWarnedAbout(t *testing.T) {
 	h := &recordingHandler{}
 	srv := httptest.NewServer(twoPathsOnOnePort(t, slog.New(h)).Handler())
@@ -165,10 +157,8 @@ func TestCollidingTargetsAreWarnedAbout(t *testing.T) {
 	}
 }
 
-// The collision is a STEADY state re-derived on every target derivation of
-// every node holding one of the pods, so the line is throttled — otherwise
-// the notice is a flood proportional to fleet size and gets filtered out, which
-// is the same as not warning at all.
+// The collision is re-derived on every request for every node holding the pod,
+// so the line must be throttled.
 func TestCollisionWarningIsThrottledAcrossRequests(t *testing.T) {
 	h := &recordingHandler{}
 	s := twoPathsOnOnePort(t, slog.New(h))
@@ -182,8 +172,7 @@ func TestCollisionWarningIsThrottledAcrossRequests(t *testing.T) {
 	}
 }
 
-// An ordinary multi-port pod must not be warned about: two container ports are
-// two exported instances, which is what host:port buys.
+// Two container ports are two exported instances.
 func TestTwoPortsAreNotWarnedAbout(t *testing.T) {
 	h := &recordingHandler{}
 	st := store.New(time.Minute)
@@ -218,9 +207,6 @@ func TestTwoPortsAreNotWarnedAbout(t *testing.T) {
 	}
 }
 
-// /v1/explain is the operator's "why is this pod (not) scraped?" — it listed
-// both targets and said nothing about their collapsing onto one identity, which
-// is the one thing about this pod's targets that is wrong.
 func TestExplainNamesTheCollidingTargets(t *testing.T) {
 	srv := httptest.NewServer(twoPathsOnOnePort(t, slog.New(slog.DiscardHandler)).Handler())
 	t.Cleanup(srv.Close)
@@ -249,11 +235,7 @@ func TestExplainNamesTheCollidingTargets(t *testing.T) {
 	}
 }
 
-// ...and it reports the SAME collisions the served list has, because it reads
-// them off the same dedup. explain exists to explain what nodeTargets serves;
-// a second implementation shaped like the first is the drift
-// explain_parity_test.go was written after, and sameExplainTarget there does
-// not compare this field.
+// Explain must report the collisions of the served list.
 func TestExplainCollisionsMatchTheServedList(t *testing.T) {
 	s := twoPathsOnOnePort(t, slog.New(slog.DiscardHandler))
 	doc, _ := s.explainPod("default", "web-1")
@@ -281,8 +263,6 @@ func TestExplainCollisionsMatchTheServedList(t *testing.T) {
 	}
 }
 
-// A pod with one target must not carry the field at all — omitempty, so the
-// overwhelming majority of documents are unchanged.
 func TestExplainOmitsCollidesWithWhenNothingCollides(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{
@@ -315,13 +295,9 @@ func TestExplainOmitsCollidesWithWhenNothingCollides(t *testing.T) {
 	}
 }
 
-// A pod-annotation target displacing a service-annotation one for the same URL
-// carries strictly LESS than what it displaces: it has no Service, so
-// promscrape's fillTargetResource stamps no k8s.service.name and no
-// k8s.service.uid, and every sample of that endpoint loses the service join —
-// while the SAME cluster with only the Service annotated keeps both attributes.
-// This is the loss TestPodMonitorUpgradeKeepsTheServiceMetadata diagnosed on
-// the replace path, on the arm that keeps the holder instead.
+// A pod-annotation target that wins over a service-annotation one for the same
+// URL must keep its Service, or every sample loses k8s.service.name and
+// k8s.service.uid.
 func TestPodAnnotationWinnerKeepsTheServiceMetadata(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{
@@ -383,12 +359,9 @@ func TestPodAnnotationWinnerKeepsTheServiceMetadata(t *testing.T) {
 	}
 }
 
-// deploymentResolver resolves a ReplicaSet owner into the chain the real
-// owners.Resolver returns — [ReplicaSet, Deployment] — because that chain is
-// what makes attrs.ServiceName derive ONE service.name, and therefore one job,
-// for every replica of a workload. stubResolver returns the refs verbatim, so a
-// fixture using it gives each replica a job of its own and cannot exercise
-// anything below.
+// deploymentResolver resolves a ReplicaSet to [ReplicaSet, Deployment], as
+// owners.Resolver does. That gives every replica of a workload one job;
+// stubResolver would give each its own.
 type deploymentResolver struct{ stubResolver }
 
 func (r deploymentResolver) Resolve(ns string, refs []metav1.OwnerReference) ([]kubemeta.Owner, int) {
@@ -406,8 +379,7 @@ func (r deploymentResolver) Resolve(ns string, refs []metav1.OwnerReference) ([]
 }
 
 // replicaPod is one replica of the "web" Deployment, annotated for scraping on
-// port. With hostNetwork set, ip is the NODE's address and every replica on
-// that node reports the same one — which is the whole point of the pairs below.
+// port. With hostNetwork, ip is the node's address, shared by its replicas.
 func replicaPod(name, ip, port string, hostNetwork bool) *corev1.Pod {
 	ctrl := true
 	return &corev1.Pod{
@@ -435,16 +407,9 @@ func replicaPod(name, ip, port string, hostNetwork bool) *corev1.Pod {
 	}
 }
 
-// THE STRONGEST FORM of the collision, and the one a pod-scoped scan could not
-// see: two hostNetwork REPLICAS of one workload, annotated for one port. They
-// share the node's address, and being replicas they share the Deployment, so
-// they share the job — and their URLs are identical, so unlike two paths on one
-// port not even url.full distinguishes the two exports.
-//
-// The port needs no bind: the target's port is the ANNOTATION's. Both targets
-// are served (the URL dedup is per pod) and the agent scrapes both — its
-// scheduleKey comment says so — so `up` for this workload arrives twice per
-// cycle at one (job, instance) with disagreeing values.
+// Two hostNetwork replicas of one workload share the node's address, the job
+// and even the URL. The URL dedup is per pod, so both are served and scraped,
+// and `up` arrives twice per cycle for one (job, instance).
 func TestTwoHostNetworkReplicasOfOneWorkloadAreWarnedAbout(t *testing.T) {
 	h := &recordingHandler{}
 	st := store.New(time.Minute)
@@ -478,11 +443,8 @@ func TestTwoHostNetworkReplicasOfOneWorkloadAreWarnedAbout(t *testing.T) {
 	}
 }
 
-// ...and the bound on that: two DIFFERENT workloads sharing the node's address
-// on one annotated port collide on `instance` and NOT on `job`, so their series
-// stay distinct and nothing is warned about. Warning here would be false in the
-// message's own words, and it is the shape with real false positives — two
-// hostNetwork DaemonSets annotated for one well-known port.
+// Two different workloads on one address have different jobs, so their series
+// stay distinct and a warning would be false.
 func TestTwoHostNetworkWorkloadsSharingAnAddressAreNotWarnedAbout(t *testing.T) {
 	h := &recordingHandler{}
 	st := store.New(time.Minute)
@@ -505,10 +467,8 @@ func TestTwoHostNetworkWorkloadsSharingAnAddressAreNotWarnedAbout(t *testing.T) 
 	}
 }
 
-// misconfiguredWorkload is n replicas of ONE Deployment, each annotated for
-// /metrics on 9090 and each selected by a Service annotated for
-// /actuator/prometheus on the same container port: n pods, 2n targets, n
-// collisions, ONE configuration mistake.
+// misconfiguredWorkload is n replicas of one Deployment, each with two paths on
+// one container port: 2n targets and n collisions from one mistake.
 func misconfiguredWorkload(t *testing.T, log *slog.Logger, n int, gen string) *Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -535,16 +495,9 @@ func misconfiguredWorkload(t *testing.T, log *slog.Logger, n int, gen string) *S
 	})
 }
 
-// ONE mistake is ONE line, whatever the replica count and however often the
-// pods are replaced. Keying the throttle on the pod and its address made this
-// 20 lines, and 20 more the instant a rollout gave the replicas new names and
-// new IPs — a table of 40 for one annotation to fix. That is the flood the
-// throttle exists to prevent, and it is the third time this repo has recorded
-// the mistake (see collisionWarnKey).
-//
-// The workload owner is what collapses them: it is in the job, it is not in the
-// pod's name and it outlives every pod under it — the same property that makes
-// the agent's warnTarget key on a Deployment rather than on a URL.
+// One mistake is one line, whatever the replica count and however often pods
+// are replaced. The throttle must key on the workload, not the pod or its
+// address, or every rollout repeats the flood.
 func TestOneMisconfiguredWorkloadIsOneWarningAcrossReplicasAndRollouts(t *testing.T) {
 	h := &recordingHandler{}
 	s := misconfiguredWorkload(t, slog.New(h), 20, "1")
@@ -553,7 +506,7 @@ func TestOneMisconfiguredWorkloadIsOneWarningAcrossReplicasAndRollouts(t *testin
 	if len(targets) != 40 {
 		t.Fatalf("served %d targets, want 40 (20 replicas x 2 paths)", len(targets))
 	}
-	// The DETECTION must find all twenty; only the reporting is throttled.
+	// All twenty must be detected; only the reporting is throttled.
 	var scan scrape.InstanceScan
 	if n := len(scan.Collisions(targets)); n != 20 {
 		t.Fatalf("found %d collisions in the served list, want 20 — the throttle assertion below would be vacuous", n)
@@ -565,8 +518,7 @@ func TestOneMisconfiguredWorkloadIsOneWarningAcrossReplicasAndRollouts(t *testin
 		t.Errorf("throttle table holds %d keys for one mistake, want 1", n)
 	}
 
-	// The rollout: 20 new pod names, 20 new pod IPs, same annotations. Nothing
-	// an operator has to fix has changed, so there is nothing new to say.
+	// A rollout: new pod names and IPs, the same annotations.
 	rolled := misconfiguredWorkload(t, slog.New(h), 20, "2")
 	rolled.warnCollide = s.warnCollide // the same process, the same table
 	if _, built := rolled.nodeTargets("node1"); !built {
@@ -580,13 +532,13 @@ func TestOneMisconfiguredWorkloadIsOneWarningAcrossReplicasAndRollouts(t *testin
 	}
 }
 
-// A SECOND, genuinely different mistake still gets its own line: the key is the
-// configuration, so a different port under the same job is a different key.
+// A different port under the same job is a different mistake, with its own
+// line.
 func TestASecondCollidingPortIsItsOwnWarning(t *testing.T) {
 	h := &recordingHandler{}
 	st := store.New(time.Minute)
-	// One pod annotated for two ports, each of which also carries a Service
-	// path — two independent collisions on one pod.
+	// Each of the two ports also carries a Service path: two collisions on one
+	// pod.
 	p := replicaPod("web-abc-1", "10.244.1.1", "9090,9100", false)
 	p.Spec.Containers[0].Ports = append(p.Spec.Containers[0].Ports,
 		corev1.ContainerPort{Name: "second", ContainerPort: 9100})
@@ -619,12 +571,8 @@ func TestASecondCollidingPortIsItsOwnWarning(t *testing.T) {
 	}
 }
 
-// The repo's own corpus holds a colliding shape, and it is worth saying so
-// deliberately rather than leaving it to be rediscovered: server_test.go's
-// TestNodeTargetsFromServiceMonitor puts two ServiceMonitor endpoints — /stats
-// and /metrics — on one container port of default/mon-web-1, which is this
-// defect with monitors instead of annotations. Two CRs, neither of them wrong
-// on its own, are all it takes.
+// Two endpoints on one container port collide without annotations too, as in
+// TestNodeTargetsFromServiceMonitor.
 func TestTwoMonitorEndpointsOnOnePortCollide(t *testing.T) {
 	var scan scrape.InstanceScan
 	p := kubemeta.Pod{Namespace: "default", Name: "mon-web-1"}

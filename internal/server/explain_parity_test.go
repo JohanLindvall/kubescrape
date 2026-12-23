@@ -2,23 +2,13 @@
 
 package server
 
-// /v1/explain promises one thing above all: it walks the SAME decision chain
-// nodeTargets walks, so the explanation cannot describe a target list the
-// server does not serve. This file is that promise as a test, driven over the
-// variable the two paths disagreed on — the number of matched SERVICES.
+// Explain must describe the targets nodeTargets serves. Both sweep a monitor's
+// endpoints once per Service selecting the pod, and MergeMonitorEndpoint is a
+// fold, so a repeated offer must be suppressed on both paths. One Service
+// cannot show a difference; these tests vary the count.
 //
-// Both paths sweep a monitor's endpoints once per Service selecting the pod,
-// and scrape.MergeMonitorEndpoint is a FOLD. nodeTargets suppresses the repeat
-// with monitorOffers; explain did not, so on the second Service a monitor whose
-// chain equalled the holder's ORIGINAL chain no longer equalled the ACCUMULATED
-// one, the merge counted it as a contribution, and explain reported a
-// `monitors` list the served target did not have. With ONE Service the fold IS
-// the union, which is why every earlier explain test agreed.
-//
-// The comparison is deliberately over the DERIVED targets, not over the
-// document's summary of them: the divergence reaches the wire through the
-// contributor list, but it starts in the merged relabel chain, which the
-// document does not carry (explainPod returns both for exactly this reason).
+// They compare the derived targets, because the document leaves out the merged
+// relabel chain.
 
 import (
 	"fmt"
@@ -34,8 +24,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// summarise renders a served target the way the document does, so the two can
-// be compared as the wire shows them.
+// summarise renders served targets the way the document does.
 func summarise(ts []kubemeta.ScrapeTarget) []explainTarget {
 	out := make([]explainTarget, 0, len(ts))
 	for _, t := range ts {
@@ -44,8 +33,8 @@ func summarise(ts []kubemeta.ScrapeTarget) []explainTarget {
 	return out
 }
 
-// describe renders a target's merge-visible content: everything the fold
-// touches (chain, cadence, auth) plus the identity it is keyed by.
+// describe renders the target's identity and everything the merge touches:
+// chain, cadence and auth.
 func describe(t kubemeta.ScrapeTarget) string {
 	chain := make([]string, len(t.MetricRelabelings))
 	for i, r := range t.MetricRelabelings {
@@ -56,8 +45,7 @@ func describe(t kubemeta.ScrapeTarget) string {
 		t.Interval, t.ScrapeTimeout, t.AuthSecret)
 }
 
-// assertParity compares what /v1/explain derived for the pod against what the
-// node's target list serves for it, target for target.
+// assertParity compares explain's targets for the pod with the node's list.
 func assertParity(t *testing.T, s *Server) {
 	t.Helper()
 	doc, explained := s.explainPod("default", "web-1")
@@ -67,9 +55,8 @@ func assertParity(t *testing.T, s *Server) {
 		t.Fatalf("explain derived %d targets, the node list serves %d:\nexplain %v\nserved  %v",
 			len(explained), len(served), summarise(explained), summarise(served))
 	}
-	// nodeTargets sorts its result; explain lists in encounter order. Sort both
-	// by URL — every fixture here collapses to one URL per pod, so this only
-	// removes the ordering difference, never a content one.
+	// nodeTargets sorts and explain lists in encounter order. Every fixture
+	// here has one URL per pod, so sorting by URL hides no content difference.
 	byURL := func(a, b kubemeta.ScrapeTarget) int { return strings.Compare(a.URL, b.URL) }
 	e, sv := slices.Clone(explained), slices.Clone(served)
 	slices.SortStableFunc(e, byURL)
@@ -79,9 +66,6 @@ func assertParity(t *testing.T, s *Server) {
 			t.Errorf("explain and the served target list disagree about a target:\nexplain %s\nserved  %s", got, want)
 		}
 	}
-	// And the document itself, which is what an operator reads. Sorted the same
-	// way: the document lists in encounter order, the node response sorts, and
-	// only the CONTENT is the promise.
 	got := slices.Clone(doc.Targets)
 	slices.SortStableFunc(got, func(a, b explainTarget) int { return strings.Compare(a.URL, b.URL) })
 	if want := summarise(sv); !slices.EqualFunc(got, want, sameExplainTarget) {
@@ -97,12 +81,9 @@ func sameExplainTarget(a, b explainTarget) bool {
 		slices.Equal(a.Monitors, b.Monitors)
 }
 
-// The parity itself, over the Service counts that make the fold repeat, and
-// over the three relations two monitors' chains can be in. EQUAL is the case
-// the bug hid behind: the merge skips a chain identical to the holder's, so at
-// one Service sm-b contributed nothing and was absent from `monitors` — while
-// at two Services the holder's chain had already grown, the equality test
-// failed, and explain listed a contributor the served target does not have.
+// Equal chains are the sensitive case: the merge skips a chain identical to the
+// holder's, but a repeat through a second Service meets the holder's already
+// grown chain.
 func TestExplainAgreesWithTheServedTargetsAcrossMatchingServices(t *testing.T) {
 	chains := map[string][]unionMonitor{
 		"equal": {
@@ -117,21 +98,20 @@ func TestExplainAgreesWithTheServedTargetsAcrossMatchingServices(t *testing.T) {
 			{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*")}}}},
 			{"sm-b", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("drop", "b_.*")}}}},
 		},
-		// Three monitors, one of them bare: a bare endpoint merges silently and
-		// must stay out of the contributor list on BOTH paths.
+		// A bare endpoint must stay out of the contributor list on both paths.
 		"with-a-bare-monitor": {
 			{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*")}}}},
 			{"sm-b", []map[string]any{{"port": "http"}}},
 			{"sm-c", []map[string]any{{"port": "http", "interval": "10s"}}},
 		},
-		// The one group a single scrape cannot honour twice. explain must not
-		// serve a different credential than the node list does.
+		// A single scrape cannot honour both credentials; both paths must pick
+		// the same one.
 		"conflicting-auth": {
 			{"sm-a", []map[string]any{{"port": "http", "bearerTokenSecret": map[string]any{"name": "tok-a", "key": "token"}}}},
 			{"sm-b", []map[string]any{{"port": "http", "bearerTokenSecret": map[string]any{"name": "tok-b", "key": "token"}}}},
 		},
-		// One-sided auth: the holder has none, so the second monitor's group is
-		// ADOPTED — a contribution, and one both paths must report identically.
+		// The holder has no auth, so the second monitor's is adopted, which
+		// counts as a contribution.
 		"adopted-auth": {
 			{"sm-a", []map[string]any{{"port": "http"}}},
 			{"sm-b", []map[string]any{{"port": "http", "bearerTokenSecret": map[string]any{"name": "tok-b", "key": "token"}}}},
@@ -146,10 +126,8 @@ func TestExplainAgreesWithTheServedTargetsAcrossMatchingServices(t *testing.T) {
 	}
 }
 
-// Over HTTP, both routes as an operator meets them: the in-process assertions
-// above compare what explainPod DERIVES, and this is what keeps the handler's
-// projection of it honest — a future handler that re-derived its own targets
-// instead of calling explainPod would pass every test above.
+// Over HTTP, so a handler that derived its own targets instead of calling
+// explainPod would fail.
 func TestExplainRouteAgreesWithTheTargetsRoute(t *testing.T) {
 	s := unionServer(t, 2, []unionMonitor{
 		{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*"), rule("drop", "b_.*")}}}},
@@ -179,10 +157,9 @@ func TestExplainRouteAgreesWithTheTargetsRoute(t *testing.T) {
 	}
 }
 
-// The contributor list is what reached the wire, so it is asserted on its own
-// value rather than only against the other path: a shared bug would make both
-// sides agree on the wrong answer. `equal` chains contribute nothing (the
-// second monitor lost nothing), and the union of disjoint ones lists both.
+// The list is also asserted by value, since a shared bug would make both paths
+// agree on a wrong one. Equal chains contribute nothing; disjoint ones list
+// both.
 func TestExplainContributorListIsTheUnionWhateverTheServiceCount(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -212,10 +189,8 @@ func TestExplainContributorListIsTheUnionWhateverTheServiceCount(t *testing.T) {
 	}
 }
 
-// The per-endpoint verdicts must say what happened, and a repeat is not a
-// merge: the second Service's offer of the SAME declaration is honoured through
-// the first and folds nothing. Reporting "merged into the target already held"
-// there described a fold the server does not perform.
+// A second Service's offer of the same declaration folds nothing, so its
+// verdict must not say "merged".
 func TestExplainReportsARepeatedOfferAsAlreadyFolded(t *testing.T) {
 	doc, _ := unionServer(t, 2, []unionMonitor{
 		{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*")}}}},
@@ -225,7 +200,6 @@ func TestExplainReportsARepeatedOfferAsAlreadyFolded(t *testing.T) {
 	if len(doc.Services) != 2 {
 		t.Fatalf("want two matched Services, got %+v", doc.Services)
 	}
-	// First Service: sm-a claims the URL, sm-b merges into it.
 	first := doc.Services[0].Monitors
 	if len(first) != 2 {
 		t.Fatalf("first service monitors = %+v, want two endpoint verdicts", first)
@@ -236,7 +210,7 @@ func TestExplainReportsARepeatedOfferAsAlreadyFolded(t *testing.T) {
 	if want := "merged into the target already held"; !strings.Contains(first[1].Note, want) {
 		t.Errorf("second monitor's verdict = %q, want it to say %q", first[1].Note, want)
 	}
-	// Second Service: both are repeats, and neither folds anything.
+	// Second Service: both are repeats.
 	for _, em := range doc.Services[1].Monitors {
 		if !em.Resolved || em.URL == "" {
 			t.Errorf("repeat verdict %+v: the endpoint still resolves through this Service", em)
@@ -247,21 +221,9 @@ func TestExplainReportsARepeatedOfferAsAlreadyFolded(t *testing.T) {
 	}
 }
 
-// Parity is about the VERDICTS, not about the telemetry: /v1/explain derives
-// through the same targetDedup as nodeTargets, and the package comment, README
-// and AGENTS.md all promise it moves none of that DERIVATION's decision
-// counters (the owner/namespace enrichment it shares with /v1/pods still counts
-// resolve failures, as that route does). It leaked exactly one —
-// the ceiling refusal inside targetDedup.add, which the two sibling decision
-// signals on this same derivation (obs.TargetIdentityCollisions via
-// reportInstanceCollision, obs.MonitorTargetShadowed via the auth-conflict
-// report) escape only because explain does not CALL them. The counter is
-// per-derivation on the served path, so a dashboard or an operator following
-// the metric's own help text ("see /v1/explain for the pod") manufactured a
-// rate that tracked how often the question was asked.
-//
-// The served half is asserted beside it: the suppression must be the
-// diagnostic's, not the counter's retirement.
+// Explain must not move the derivation's decision counters, or asking the
+// question manufactures the rate it is asked about. The served path must still
+// count.
 func TestExplainMovesNoCappedCounterWhileTheServedPathStillDoes(t *testing.T) {
 	const endpoints = 20
 	eps := make([]any, 0, endpoints)
@@ -279,13 +241,10 @@ func TestExplainMovesNoCappedCounterWhileTheServedPathStillDoes(t *testing.T) {
 	if moved := obs.ScrapeTargetsCapped.Value() - before; moved != 0 {
 		t.Errorf("three /v1/explain requests moved kubescrape_scrape_targets_capped_total by %v; it must move none", moved)
 	}
-	// ... and the document still reports every refusal, which is what the
-	// counter's help text sends the operator here for.
 	if want := endpoints - scrape.MaxPortsPerPod; doc.CappedTargets != want {
 		t.Errorf("doc.cappedTargets = %d, want %d", doc.CappedTargets, want)
 	}
 
-	// The control: one real derivation counts the same refusals.
 	before = obs.ScrapeTargetsCapped.Value()
 	if _, ok := s.nodeTargets("node1"); !ok {
 		t.Fatal("nodeTargets returned not-ok")

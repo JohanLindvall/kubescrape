@@ -138,7 +138,6 @@ func TestContainerEndpoint(t *testing.T) {
 		t.Fatalf("namespace metadata = %+v", md.Pod.NamespaceMetadata)
 	}
 
-	// Prefixed and URL-escaped forms also resolve.
 	getJSON(t, srv.URL+"/v1/containers/containerd%3A%2F%2Fcafe01", http.StatusOK, nil)
 	getJSON(t, srv.URL+"/v1/containers/docker://cafe01", http.StatusOK, nil)
 }
@@ -155,12 +154,9 @@ func TestContainerNotFound(t *testing.T) {
 	getJSON(t, srv.URL+"/v1/containers/nope?wait=0", http.StatusNotFound, nil)
 }
 
-// A lookup for a container the store does not know yet PARKS, and the pod
-// upsert that names it releases it with the answer. The pod is added only once
-// the lookup is observed parked (store.BlockedLookups): a sleep racing the
-// request let a slow GET arrive after the upsert and pass on a plain index hit
-// without ever touching the blocking wait this is named for. MaxWait is long
-// so a loaded machine cannot turn the park into a timeout either.
+// The pod is added only once the lookup is observed parked, so a slow request
+// cannot arrive after the upsert and pass as a plain hit. MaxWait is long so a
+// loaded machine does not time the park out.
 func TestContainerWaitsForLateMetadata(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := httptest.NewServer(New(Config{
@@ -287,7 +283,6 @@ func TestNodeTargets(t *testing.T) {
 
 func TestNodeTargetsFromService(t *testing.T) {
 	st := store.New(time.Minute)
-	// The pod is NOT annotated for scraping itself.
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "svc-web-1",
@@ -347,7 +342,6 @@ func TestNodeTargetsFromService(t *testing.T) {
 
 func TestNodeTargetsFromServiceMonitor(t *testing.T) {
 	st := store.New(time.Minute)
-	// Neither the pod nor the service carries prometheus.io annotations.
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:            "mon-web-1",
@@ -392,34 +386,28 @@ func TestNodeTargetsFromServiceMonitor(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// NOTE: the two monitors below put /stats and /metrics on ONE container
-	// port of default/mon-web-1, so this fixture is also an exported-identity
-	// collision (see scrape/instance.go) and trips its warning. That is
-	// deliberate — it is the shape two innocent CRs produce — and
-	// TestTwoMonitorEndpointsOnOnePortCollide pins it as such; keep them in
-	// step if this fixture's paths or ports change.
-	//
-	// Selects the service across namespaces via its port name.
+	// Selects the service across namespaces via its port name. The two monitors
+	// below put /stats and /metrics on one container port, so this fixture also
+	// collides on exported identity; TestTwoMonitorEndpointsOnOnePortCollide
+	// pins that, so keep them in step.
 	upsertMonitor("web", map[string]any{
 		"selector":          map[string]any{"matchLabels": map[string]any{"team": "obs"}},
 		"namespaceSelector": map[string]any{"any": true},
 		"endpoints":         []any{map[string]any{"port": "http-metrics", "path": "stats"}},
 	})
-	// Same service, targetPort override by container-port name; same URL as a
-	// direct pod target would produce.
+	// targetPort override by container-port name.
 	upsertMonitor("web-direct", map[string]any{
 		"selector":          map[string]any{"matchLabels": map[string]any{"team": "obs"}},
 		"namespaceSelector": map[string]any{"any": true},
 		"endpoints":         []any{map[string]any{"targetPort": "metrics"}},
 	})
-	// Label mismatch: never selected.
 	upsertMonitor("other", map[string]any{
 		"selector":          map[string]any{"matchLabels": map[string]any{"team": "other"}},
 		"namespaceSelector": map[string]any{"any": true},
 		"endpoints":         []any{map[string]any{"port": "http-metrics"}},
 	})
-	// Namespace mismatch: defaults to the monitor's own namespace, which
-	// does not contain the service.
+	// The selector defaults to the monitor's own namespace, which lacks the
+	// service.
 	upsertMonitor("own-ns-only", map[string]any{
 		"selector":  map[string]any{"matchLabels": map[string]any{"team": "obs"}},
 		"endpoints": []any{map[string]any{"port": "http-metrics", "path": "/never"}},
@@ -461,10 +449,8 @@ func TestNodeTargetsFromServiceMonitor(t *testing.T) {
 	}
 }
 
-// The monitor→services match map is O(monitors × services) and identical for
-// every node, so it is rebuilt when — and only when — one of the two indexes it
-// derives from changes. Never for a node with no pods, never twice for two
-// requests over an unchanged cluster, and always after a change.
+// The monitor-to-Service map is O(monitors × services) and the same for every
+// node, so it is rebuilt only when one of the two indexes changes.
 func TestMonitoredServicesRebuiltOnIndexChange(t *testing.T) {
 	for _, cacheTTL := range []time.Duration{30 * time.Second, 0} {
 		t.Run(cacheTTL.String(), func(t *testing.T) {
@@ -484,16 +470,13 @@ func TestMonitoredServicesRebuiltOnIndexChange(t *testing.T) {
 			srv := httptest.NewServer(s.Handler())
 			t.Cleanup(srv.Close)
 
-			// A node with no pods must not trigger the build at all.
 			getJSON(t, srv.URL+"/v1/nodes/empty-node/targets", http.StatusOK, nil)
 			if n := s.monBuilds.Load(); n != 0 {
 				t.Fatalf("builds after empty-node request = %d, want 0", n)
 			}
 
-			// Repeat requests over an unchanged cluster share ONE build. This is
-			// what -metadata-cache-ttl=0 used to lose: the knob selected both the
-			// HTTP cache lifetime and this memo's, so an operator disabling client
-			// caching for freshness rebuilt the whole cross product per request.
+			// Requests over an unchanged cluster share one build, also with
+			// -metadata-cache-ttl=0.
 			for range 3 {
 				getJSON(t, srv.URL+"/v1/nodes/node1/targets", http.StatusOK, nil)
 			}
@@ -501,7 +484,7 @@ func TestMonitoredServicesRebuiltOnIndexChange(t *testing.T) {
 				t.Fatalf("builds after three requests = %d, want 1", n)
 			}
 
-			// A new monitor rebuilds — immediately, not up to a TTL later.
+			// A new monitor rebuilds immediately.
 			if err := monitors.Upsert(&unstructured.Unstructured{Object: map[string]any{
 				"metadata": map[string]any{"name": "m", "namespace": "default"},
 				"spec": map[string]any{
@@ -516,7 +499,7 @@ func TestMonitoredServicesRebuiltOnIndexChange(t *testing.T) {
 				t.Fatalf("builds after a monitor upsert = %d, want 2", n)
 			}
 
-			// And so does a new Service: the map is a match between the two.
+			// So does a new Service.
 			svcs.Upsert(&corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: types.UID("svc-uid")},
 				Spec: corev1.ServiceSpec{
@@ -529,7 +512,6 @@ func TestMonitoredServicesRebuiltOnIndexChange(t *testing.T) {
 				t.Fatalf("builds after a service upsert = %d, want 3", n)
 			}
 
-			// Still nothing rebuilds without a change.
 			getJSON(t, srv.URL+"/v1/nodes/node1/targets", http.StatusOK, nil)
 			if n := s.monBuilds.Load(); n != 3 {
 				t.Fatalf("builds after an unchanged request = %d, want 3", n)
@@ -559,9 +541,8 @@ func TestCacheHeadersAndRevalidation(t *testing.T) {
 		t.Fatal("no ETag")
 	}
 
-	// A conditional GET with the matching ETag returns 304. Per RFC 9110 the
-	// header is a comma-separated list, a weak W/ prefix still matches, and
-	// "*" matches any representation.
+	// Per RFC 9110 the header is a list, a weak W/ tag matches, and "*" matches
+	// anything.
 	conditional := func(t *testing.T, ifNoneMatch string, want int) {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/v1/containers/cafe01", nil)
@@ -627,16 +608,13 @@ func TestPodByIPEndpoint(t *testing.T) {
 	}
 	getJSON(t, srv.URL+"/v1/pod-ips/10.9.9.9", http.StatusNotFound, nil)
 
-	// Deleted pods never resolve by IP (the address is recycled).
+	// A deleted pod's address may be recycled, so it never resolves.
 	st.DeletePod("pod-uid")
 	getJSON(t, srv.URL+"/v1/pod-ips/10.1.2.3", http.StatusNotFound, nil)
 }
 
-// The metadata API handler serves no /metrics. The Prometheus exposition lives
-// on its own listener (-metrics-listen, obs.ServeMetrics): Go runtime/process
-// metrics always, plus the kubescrape_* Registry metrics through the Dump
-// bridge when the OTLP self-metrics push is off (-self-metrics-interval=0) —
-// see internal/obs's runtime.go and TestRuntimeHandlerInternalToggle.
+// The Prometheus exposition has its own listener (-metrics-listen), so the API
+// handler must not serve /metrics.
 func TestNoPrometheusExpositionEndpoint(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := testServer(t, st, closedChan())
@@ -651,9 +629,8 @@ func TestNoPrometheusExpositionEndpoint(t *testing.T) {
 	}
 }
 
-// addTargetPod adds one more scrapeable pod on node1, with several annotated
-// ports so a node's target list is long enough for map-iteration order to show
-// up if the response were not sorted before hashing.
+// addTargetPod adds a scrapeable pod on node1 with several ports, so that an
+// unsorted target list would show map iteration order.
 func addTargetPod(st *store.Store, i int) {
 	name := fmt.Sprintf("api-%d", i)
 	st.UpsertPod(&corev1.Pod{
@@ -678,15 +655,8 @@ func addTargetPod(st *store.Store, i int) {
 	})
 }
 
-// TestEntityTagIsFixedWidthHex pins the ETag rendering, whose whole job is to
-// be injective in the digest.
-//
-// The digest is 128 bits and the tag renders it as exactly 32 hex digits, high
-// half first. Zero-PADDING is the load-bearing part: the obvious two-FormatUint
-// spelling drops leading zeros, so a digest whose low half is small would
-// render the same tag as a completely different digest — a 304 served for a
-// body that changed, which is precisely the failure the width was widened to
-// avoid. A leading-zero half is not exotic at 1-in-16 per digit.
+// The tag is the 128-bit digest as exactly 32 hex digits. Without zero-padding
+// two digests could render alike, and a changed body would get a 304.
 func TestEntityTagIsFixedWidthHex(t *testing.T) {
 	seen := map[string]string{}
 	for i := range 20000 {
@@ -706,9 +676,8 @@ func TestEntityTagIsFixedWidthHex(t *testing.T) {
 		seen[tag] = string(body)
 	}
 
-	// A digest half with leading zeros must still occupy its full 16 digits.
-	// Asserted on the renderer directly, since finding a body that hashes to a
-	// small half is not something a test should search for.
+	// Asserted on the renderer, since a body hashing to a small half is hard to
+	// find.
 	if got := formatTag(xxh3.Uint128{Hi: 1, Lo: 2}); got != `"00000000000000010000000000000002"` {
 		t.Fatalf("formatTag of a small digest = %s, want both halves zero-padded", got)
 	}

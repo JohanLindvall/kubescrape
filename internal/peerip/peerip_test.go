@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for the canonical form the pod-IP index is keyed by. Both users — the
-// metadata service attributing a /v1/self caller and the agent's peer-IP ingest
-// fallback — look the result up in that one index, so they have to agree byte
-// for byte; this is the single implementation they share.
 package peerip
 
 import (
@@ -33,13 +29,8 @@ func TestPeerIPCanonicalises(t *testing.T) {
 	}
 }
 
-// Canonical is the same normalisation on a bare address — it is what the store
-// keys the index WITH, so From's output and a kubelet's status.podIP land on
-// one key. An address that does not parse stays itself: it is still a key, and
-// both sides have to agree on it too.
-// The `peer` log key's value: the same canonical IP the index keys on, so a
-// grep for one sender matches every line about it — and a raw address, clipped,
-// only when there is no IP to extract.
+// The `peer` log value is the index key, so a grep for one sender matches every
+// line about it; the raw address appears, clipped, only when there is no IP.
 func TestForLogRendersTheCanonicalIPOrTheClippedRawAddress(t *testing.T) {
 	t.Parallel()
 	long := "@" + strings.Repeat("x", 200)
@@ -74,19 +65,15 @@ func TestCanonical(t *testing.T) {
 		}
 	}
 
-	// The two must agree: what From hands a lookup is what Canonical made the
-	// key.
+	// From must return the key Canonical made, or a lookup misses the index.
 	if got, want := From("[::ffff:10.1.2.3]:34512"), Canonical("::ffff:10.1.2.3"); got != want {
 		t.Errorf("From = %q but the index key is %q", got, want)
 	}
 }
 
-// Canonical runs twice per pod upsert inside the store's exclusive write lock
-// (podAddresses, for every address plus the host IP), so it must not allocate
-// on the shapes that path actually sees: an already-canonical address, and the
-// empty string every pod with no status.hostIP hands it.
-// Deliberately NOT t.Parallel, unlike the rest of this package: an
-// AllocsPerRun measurement must never run beside another test.
+// Canonical runs twice per pod upsert under the store's exclusive write lock,
+// so it must not allocate for a canonical address or an empty one. Not
+// t.Parallel: AllocsPerRun must not run beside another test.
 func TestCanonicalIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -101,12 +88,11 @@ func TestCanonicalIsAllocationFree(t *testing.T) {
 	}
 }
 
-// sink defeats the dead-store elimination that would let an allocation-free
-// claim hold vacuously.
+// sink keeps the result live, so the call is not eliminated.
 var sink string
 
-// ForwardingHeader indexes the header map directly, so a name that is not in
-// net/http's canonical form would never match and its refusal would never fire.
+// ForwardingHeader indexes the header map directly, so a name not in net/http's
+// canonical form would never match.
 func TestForwardingHeaderNamesAreCanonical(t *testing.T) {
 	t.Parallel()
 	names := ForwardingHeaders()
@@ -120,8 +106,7 @@ func TestForwardingHeaderNamesAreCanonical(t *testing.T) {
 	}
 }
 
-// PRESENCE is the evidence: an empty value is a hop that declared itself and
-// wrote nothing, and must be refused like a populated one.
+// An empty value is still a hop that declared itself, and must be refused.
 func TestForwardingHeaderIsDecidedByPresence(t *testing.T) {
 	t.Parallel()
 	if got := ForwardingHeader(http.Header{"Accept": {"*/*"}}); got != "" {

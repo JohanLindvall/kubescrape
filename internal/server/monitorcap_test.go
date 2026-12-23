@@ -24,18 +24,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// The per-pod target ceiling has to hold on EVERY door, not just the pod
-// annotation. A ServiceMonitor's endpoint list is the second door and needs no
-// annotation on the pod at all: endpoints with distinct paths resolve to
-// distinct URLs, so the URL dedup does not collapse them and each materialises
-// a target embedding the WHOLE pod. Capping only the annotation door left this
-// open and the O(N²) response with it (measured 20.8 MiB at 1024 endpoints,
-// multiplied per pod the Service selects).
+// The ceiling must hold on every door. Monitor endpoints need no pod
+// annotation, and distinct paths make distinct URLs the dedup does not
+// collapse, each embedding the whole pod.
 func TestMonitorEndpointsCannotExceedThePerPodCeiling(t *testing.T) {
 	const endpoints = 400
 
 	st := store.New(time.Minute)
-	// A pod with a large annotation, so an uncapped response is visibly huge.
+	// A large annotation, so an uncapped response is visibly huge.
 	filler := strings.Repeat("x", 8<<10)
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

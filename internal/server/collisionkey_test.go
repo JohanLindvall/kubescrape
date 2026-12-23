@@ -13,13 +13,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// The collision warning's key names the colliding CONFIGURATION — job, port and
-// the set of declarations — so one mistake is one line whatever its replica
-// count. It was written member by member, and identical hostNetwork replicas of
-// one workload on one node each contribute one identical member: the key
-// changed (and grew) with the per-node replica count, so nodes running
-// different counts, and every reschedule that changed a count, minted a fresh
-// key and a fresh warning inside the throttle window for one annotation.
+// The warning's key names the colliding configuration, not its members:
+// identical hostNetwork replicas must not mint a new key, and a new warning,
+// whenever a node's replica count changes.
 func TestHostNetworkReplicaCountDoesNotMintANewCollisionKey(t *testing.T) {
 	h := &recordingHandler{}
 	build := func(replicas int) (*Server, []scrape.InstanceCollision) {
@@ -49,7 +45,7 @@ func TestHostNetworkReplicaCountDoesNotMintANewCollisionKey(t *testing.T) {
 			"of colliding declarations, not one entry per replica", len(k2), len(k3))
 	}
 
-	// End to end: one process, one table, two replica counts — one line.
+	// One table, two replica counts: one line.
 	h.mu.Lock()
 	h.lines = nil
 	h.mu.Unlock()

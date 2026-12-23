@@ -12,9 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// bombMonitor parses a real ServiceMonitor CR through the real parse door, so
-// the test exercises what an API-server-delivered object does rather than a
-// hand-built Endpoint the door never saw.
+// bombMonitor goes through the real parser, so the tests see what an object
+// from the API server would produce.
 func bombMonitor(t *testing.T, ep map[string]any) servicemonitors.Endpoint {
 	t.Helper()
 	m, err := servicemonitors.Parse(&unstructured.Unstructured{Object: map[string]any{
@@ -38,16 +37,9 @@ func bombService() *services.Service {
 	}
 }
 
-// THE ATTACK, end to end through the derivation the singleton runs: ONE
-// cluster-wide ServiceMonitor with a 1 MiB `path` and no metricRelabelings
-// yielded ONE target of 2,097,625 bytes (the path is copied into t.URL AND
-// t.Path), embedded once per matched pod in /v1/nodes/{node}/targets — which is
-// re-derived and re-marshalled on every agent poll, since writeCached must
-// build the body to hash the ETag.
-//
-// Reverse-patch check: dropping the `ep.Refused != ""` arm from
-// monitorEndpoint AND the enforceFieldBounds call in servicemonitors restores
-// the 2 MiB target and this fails.
+// A path is copied into every target's URL and Path, so an oversized one in a
+// single cluster-wide monitor would be multiplied by every matched pod on every
+// agent poll.
 func TestOversizeMonitorPathYieldsNoTarget(t *testing.T) {
 	ep := bombMonitor(t, map[string]any{"port": "http", "path": "/" + strings.Repeat("a", 1<<20)})
 	svc := bombService()
@@ -58,8 +50,7 @@ func TestOversizeMonitorPathYieldsNoTarget(t *testing.T) {
 	if _, ok := MonitorTargetURL(basePod(), svc, ep); ok {
 		t.Errorf("the identity half still resolves the endpoint: the dedup would hold a URL for a target nobody serves")
 	}
-	// And /v1/explain says WHY, naming the field rather than the port (which
-	// the endpoint did name) and never the value.
+	// Explain names the refused field, never its value.
 	note := MonitorEndpointNote(basePod(), svc, ep)
 	if !strings.Contains(note, "path") || !strings.Contains(note, "REFUSED") {
 		t.Errorf("explain does not name the refusal: %q", note)
@@ -69,8 +60,7 @@ func TestOversizeMonitorPathYieldsNoTarget(t *testing.T) {
 	}
 }
 
-// The PodMonitor half of the same door: it resolves through a different
-// function (podMonitorEndpoint), which is exactly how a sibling stays open.
+// A PodMonitor resolves through a different function, podMonitorEndpoint.
 func TestOversizePodMonitorPathYieldsNoTarget(t *testing.T) {
 	ep := bombMonitor(t, map[string]any{"port": "metrics", "path": "/" + strings.Repeat("a", 1<<20)})
 	if ts := PodMonitorTargets(basePod(), "tenant/bomb", ep); len(ts) != 0 {
@@ -84,8 +74,8 @@ func TestOversizePodMonitorPathYieldsNoTarget(t *testing.T) {
 	}
 }
 
-// A refused endpoint carries no credential either, so /v1/scrape-auth cannot be
-// asked to serve one for a target that does not exist.
+// A refused endpoint carries no credential, so /v1/scrape-auth cannot serve one
+// for a target that does not exist.
 func TestRefusedEndpointCarriesNoAuthMaterial(t *testing.T) {
 	ep := bombMonitor(t, map[string]any{
 		"port": "http", "path": "/" + strings.Repeat("a", 1<<20),
@@ -96,14 +86,8 @@ func TestRefusedEndpointCarriesNoAuthMaterial(t *testing.T) {
 	}
 }
 
-// The ANNOTATION door, which the finding names as the sibling: prometheus.io/
-// path is attacker-supplied by anyone who can annotate a pod or a Service, and
-// the API server bounds it only at the 256 KiB total-annotations limit — two
-// orders of magnitude above any real path, then multiplied by the targets the
-// pod produces.
-//
-// Reverse-patch check: making defaultSchemePath return true unconditionally
-// restores a target whose URL alone is a quarter-megabyte.
+// Anyone who can annotate a pod or Service controls prometheus.io/path, which
+// the API server bounds only by the 256 KiB annotations limit.
 func TestOversizePathAnnotationYieldsNoTarget(t *testing.T) {
 	long := "/" + strings.Repeat("a", MaxTargetPathBytes)
 	pod := basePod()
@@ -112,8 +96,7 @@ func TestOversizePathAnnotationYieldsNoTarget(t *testing.T) {
 		b, _ := json.Marshal(ts)
 		t.Fatalf("pod door produced %d target(s), %d bytes", len(ts), len(b))
 	}
-	// Explain must refuse the same door, or /v1/explain answers "why is my port
-	// not scraped?" with "it is".
+	// Explain must refuse it too, or it reports the port as scraped.
 	verdicts, annotated := ExplainPodPorts(pod)
 	if !annotated || len(verdicts) != 1 || len(verdicts[0].Ports) != 0 ||
 		!strings.Contains(verdicts[0].Note, "over the ceiling") {
@@ -131,8 +114,7 @@ func TestOversizePathAnnotationYieldsNoTarget(t *testing.T) {
 	}
 }
 
-// An ordinary path is untouched at every door, including one right at the
-// ceiling: a bound that refused real configuration would be the worse outage.
+// Ordinary paths are untouched, up to and including the ceiling.
 func TestOrdinaryPathsAreUnaffectedAtEveryDoor(t *testing.T) {
 	pod := basePod()
 	pod.Annotations[AnnotationPath] = "/" + strings.Repeat("a", MaxTargetPathBytes-1)
@@ -150,11 +132,7 @@ func TestOrdinaryPathsAreUnaffectedAtEveryDoor(t *testing.T) {
 	}
 }
 
-// The two doors must not disagree about what a path is: servicemonitors
-// enforces its own ceiling at parse time and scrape enforces this one at
-// resolution, so a path the parse door ADMITS must be one this door serves.
-// (The relabel ceilings are held together the same way — the parse-time bound
-// is strictly under the merged one.)
+// A path the monitor parser admits must be one this package serves.
 func TestMonitorPathDoorIsNoLooserThanTheAnnotationDoor(t *testing.T) {
 	ep := bombMonitor(t, map[string]any{"port": "http", "path": "/" + strings.Repeat("a", MaxTargetPathBytes*2)})
 	if ep.Refused == "" {

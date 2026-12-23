@@ -18,8 +18,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// A PodMonitor selects pods directly: no Service, no annotations — the
-// endpoint's container-port name resolves against the pod spec.
+// A PodMonitor needs no Service and no annotations: its port name resolves
+// against the pod spec.
 func TestNodeTargetsFromPodMonitor(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{

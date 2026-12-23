@@ -8,12 +8,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The explain half must resolve the same PORTS the derivation does, dedupe
-// included: podPorts routes every resolution through an `add` that admits a
-// number once, and the explanation did not — so an entry list or a container
-// set naming one port twice affirmed two targets where the server serves one.
-// Parity here is the package's own notion: resolvedPorts(verdicts) ==
-// len(PodTargets(pod)).
+// Explain must dedupe ports as the derivation does, or it affirms a target the
+// server does not serve.
 func TestExplainPodPortsParityOnDuplicateResolutions(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -26,8 +22,8 @@ func TestExplainPodPortsParityOnDuplicateResolutions(t *testing.T) {
 		}},
 		{"two-names-one-number", func() kubemeta.Pod {
 			pod := basePod()
-			// Two names on one containerPort: legal, and both entries resolve
-			// to 8080.
+			// Two names on one containerPort are legal; both entries resolve to
+			// 8080.
 			pod.Containers[0].Ports = append(pod.Containers[0].Ports, kubemeta.ContainerPort{Name: "admin", Port: 8080})
 			pod.Annotations[AnnotationPort] = "web,admin"
 			return pod
@@ -39,9 +35,8 @@ func TestExplainPodPortsParityOnDuplicateResolutions(t *testing.T) {
 		}},
 		{"declared-twice-no-annotation", func() kubemeta.Pod {
 			pod := basePod()
-			// One container may declare a number twice (two names, or two
-			// protocols); the API server validates only name uniqueness within
-			// a container.
+			// Two names or protocols may share a number: the API server
+			// validates only name uniqueness within a container.
 			pod.Containers[0].Ports = append(pod.Containers[0].Ports, kubemeta.ContainerPort{Name: "admin", Port: 8080})
 			delete(pod.Annotations, AnnotationPort)
 			return pod
@@ -55,7 +50,6 @@ func TestExplainPodPortsParityOnDuplicateResolutions(t *testing.T) {
 				t.Errorf("explain claims %d resolving ports, the derivation serves %d targets: %+v",
 					got, want, verdicts)
 			}
-			// Every explained port must be one the derivation actually serves.
 			served := map[int32]bool{}
 			for _, p := range podPorts(nil, pod, nil) {
 				served[p] = true

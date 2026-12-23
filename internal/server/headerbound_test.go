@@ -13,23 +13,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// `/v1/containers/{id}?wait=` PARKS a handler for up to MaxWait, and the store
-// caps how many may park at once so that an unauthenticated route cannot exhaust
-// the process. That cap is a COUNT, and a count bounds memory only while each
-// parked request costs about the same — which net/http's 1 MiB MaxHeaderBytes
-// default made false: measured, one parked lookup carrying the widest header
-// block that default admits retains 4.09 MB.
-//
-// maxHeaderBytes is one of the two things that make it true again (the other is
-// releaseParkedHead, measured by waitercost_test.go). The refusal is net/http's
-// own 431, before any handler runs — which is also why it is invisible to
-// kubescrape_http_requests_total: nothing in this process sees the request.
+// The store caps how many lookups may park, which bounds memory only if each
+// costs little. maxHeaderBytes and releaseParkedHead (waitercost_test.go)
+// ensure that. The refusal is net/http's own 431, so no handler runs and
+// kubescrape_http_requests_total does not count it.
 func TestOversizedRequestHeadersAreRefused(t *testing.T) {
 	srv := newAPI(store.New(time.Minute), time.Second).HTTPServer(":0")
 	base := listenAndServe(t, srv)
 
-	// Comfortably over the bound and far under net/http's 1 MiB default, so
-	// this fails the moment MaxHeaderBytes goes back to being unset.
+	// Over our bound but far under net/http's 1 MiB default, so an unset
+	// MaxHeaderBytes fails here.
 	req, err := http.NewRequest(http.MethodGet, base+"/v1/containers/abc?wait=0", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -46,11 +39,8 @@ func TestOversizedRequestHeadersAreRefused(t *testing.T) {
 	}
 }
 
-// The bound has to stay well clear of what this API legitimately sends, or it
-// turns an agent's ordinary poll into a 431 nothing retries out of. Nothing
-// below the byte bound is refused any more — a width refusal could never bound
-// the cost it was written for (see maxHeaderBytes), so wide-but-small requests
-// are served, and the parked cost is bounded by releasing the head instead.
+// The bound must stay clear of what this API legitimately receives: an agent
+// does not recover from a 431. Only bytes are bounded, not the header count.
 func TestOrdinaryRequestHeadersArePassed(t *testing.T) {
 	srv := newAPI(store.New(time.Minute), time.Second).HTTPServer(":0")
 	base := listenAndServe(t, srv)
@@ -60,9 +50,8 @@ func TestOrdinaryRequestHeadersArePassed(t *testing.T) {
 		set  func(http.Header)
 	}{
 		{
-			// The fattest header this API legitimately carries: a ServiceAccount
-			// JWT on the authenticated route (~1 KB), plus an ETag and the usual
-			// furniture.
+			// A ServiceAccount JWT (~1 KB) plus an ETag is the largest header
+			// this API needs.
 			name: "an agent's poll",
 			set: func(h http.Header) {
 				h.Set("Authorization", "Bearer "+strings.Repeat("t", 2<<10))
@@ -71,9 +60,7 @@ func TestOrdinaryRequestHeadersArePassed(t *testing.T) {
 			},
 		},
 		{
-			// A service mesh plus a tracing sidecar plus a browser's own
-			// furniture: several times what this API sees, and none of it a
-			// reason to refuse.
+			// A service mesh plus a tracing sidecar.
 			name: "a mesh's worth of forwarding headers",
 			set: func(h http.Header) {
 				for i := range 128 {
@@ -104,9 +91,7 @@ func TestOrdinaryRequestHeadersArePassed(t *testing.T) {
 	}
 }
 
-// A 431 must not cost the caller its connection budget in a way that hides the
-// answer: the response is a real one, so a client sees the status rather than a
-// reset. (net/http writes it and closes; this pins that we get to read it.)
+// The client must be able to read the 431, rather than see a reset.
 func TestOversizedHeaderRefusalIsAReadableResponse(t *testing.T) {
 	srv := newAPI(store.New(time.Minute), time.Second).HTTPServer(":0")
 	base := listenAndServe(t, srv)

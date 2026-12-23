@@ -2,12 +2,9 @@
 
 package scrape
 
-// merge_guard_test.go holds MergeMonitorEndpoint's hand-written field lists —
-// the bare gate and the auth/TLS adopt — to the one classification in
-// merge.go (endpointMergeClass). TestEveryEndpointFieldReachesTheTarget forces
-// a new Endpoint field into stampEndpoint; nothing but this file forces it
-// into the merge, and a mergeable field the gate cannot see is silently
-// dropped on every URL two monitors share.
+// These tests hold MergeMonitorEndpoint's hand-written field lists to
+// endpointMergeClass in merge.go. A mergeable field the bare gate misses is
+// silently dropped on every URL two monitors share.
 
 import (
 	"reflect"
@@ -19,9 +16,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// Every servicemonitors.Endpoint field must be classified — in exactly one
-// class, by map construction — and every classified name must still be a
-// field, so a rename cannot leave a stale entry vouching for nothing.
+// Every Endpoint field must be classified, and every classified name must still
+// be a field.
 func TestEveryEndpointFieldIsClassifiedForTheMerge(t *testing.T) {
 	typ := reflect.TypeFor[servicemonitors.Endpoint]()
 	fields := map[string]bool{}
@@ -43,10 +39,7 @@ func TestEveryEndpointFieldIsClassifiedForTheMerge(t *testing.T) {
 }
 
 // classifiedLeaves is endpointMergeClass with the embedded auth/TLS group
-// expanded into its own fields: the group is ONE entry in the classification
-// (it is compared and assigned whole), but the guards below exercise every
-// field of it individually, so a field the struct compare somehow could not
-// see would still fail here.
+// expanded, so each of its fields is exercised individually.
 func classifiedLeaves(t *testing.T) map[string]mergeClass {
 	t.Helper()
 	out := map[string]mergeClass{}
@@ -68,8 +61,8 @@ func classifiedLeaves(t *testing.T) map[string]mergeClass {
 	return out
 }
 
-// endpointCarryingOnly fabricates an endpoint whose ONLY set field is the
-// named one — the shape a merge-gate omission turns into silent loss.
+// endpointCarryingOnly returns an endpoint whose only set field is the named
+// one.
 func endpointCarryingOnly(t *testing.T, field string) *servicemonitors.Endpoint {
 	t.Helper()
 	ep := &servicemonitors.Endpoint{}
@@ -77,8 +70,8 @@ func endpointCarryingOnly(t *testing.T, field string) *servicemonitors.Endpoint 
 	return ep
 }
 
-// setEndpointField handles the kinds Endpoint carries today; a field of a new
-// kind must extend this rather than dodge the guard.
+// setEndpointField handles the kinds Endpoint carries; extend it for a field of
+// a new kind.
 func setEndpointField(t *testing.T, ep *servicemonitors.Endpoint, field, sentinel string) {
 	t.Helper()
 	v := reflect.ValueOf(ep).Elem().FieldByName(field)
@@ -99,9 +92,8 @@ func setEndpointField(t *testing.T, ep *servicemonitors.Endpoint, field, sentine
 	}
 }
 
-// targetCarriesString walks every string the target carries, the PROMOTED
-// auth/TLS fields included — a top-level walk would stop at the embedded
-// struct and report a carried sentinel as lost.
+// targetCarriesString checks every string on the target, promoted auth/TLS
+// fields included.
 func targetCarriesString(tgt kubemeta.ScrapeTarget, sentinel string) bool {
 	v := reflect.ValueOf(tgt)
 	for _, sf := range reflect.VisibleFields(v.Type()) {
@@ -115,11 +107,9 @@ func targetCarriesString(tgt kubemeta.ScrapeTarget, sentinel string) bool {
 	return false
 }
 
-// For each classified field, an endpoint carrying ONLY that field must get
-// what its class declares: mergeable fields pass the bare gate, contribute,
-// and land on the target (auth adopted whole, one-sided); inert fields read as
-// bare and leave the holder untouched. A mergeable field the gate misses
-// fails HERE, not as up=0 in production.
+// An endpoint carrying only one field must get what its class declares: a
+// mergeable field contributes and lands on the target, an inert one leaves the
+// holder untouched.
 func TestMergeHonoursEveryClassifiedField(t *testing.T) {
 	for field, class := range classifiedLeaves(t) {
 		t.Run(field, func(t *testing.T) {
@@ -170,16 +160,15 @@ func TestMergeHonoursEveryClassifiedField(t *testing.T) {
 	}
 }
 
-// A holder and an endpoint differing in any SINGLE auth/TLS field must
-// conflict with the holder's group kept whole — never a re-adoption, and never
-// a mix of the two monitors' material.
+// A difference in any one auth/TLS field must conflict and keep the holder's
+// group whole, never mixing two monitors' material.
 func TestEachDeclaredAuthFieldConflictsWhenDiffering(t *testing.T) {
 	for _, f := range reflect.VisibleFields(reflect.TypeFor[kubemeta.ScrapeAuth]()) {
 		field := f.Name
 		if f.Type.Kind() != reflect.String {
-			// A zero bool cannot express a second, differing one-field
-			// endpoint; InsecureSkipVerify's conflict arm is pinned in
-			// TestMergeAuthIdenticalKeepsConflictingReports.
+			// A bool cannot express a second, differing one-field endpoint;
+			// TestMergeAuthIdenticalKeepsConflictingReports covers
+			// InsecureSkipVerify.
 			continue
 		}
 		t.Run(field, func(t *testing.T) {

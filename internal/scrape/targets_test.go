@@ -108,8 +108,8 @@ func TestPodTargetsSkipped(t *testing.T) {
 		"no pod IP":                 func(p *kubemeta.Pod) { p.PodIP = "" },
 		"succeeded":                 func(p *kubemeta.Pod) { p.Phase = "Succeeded" },
 		"failed":                    func(p *kubemeta.Pod) { p.Phase = "Failed" },
-		// Draining: the phase stays Running and the IP is still reported, but
-		// the container is being torn down — scraping it only produces up=0.
+		// The phase stays Running and the IP is still reported while the pod
+		// drains; scraping it only produces up=0.
 		"terminating": func(p *kubemeta.Pod) {
 			now := time.Now()
 			p.DeletionTimestamp = &now
@@ -207,8 +207,8 @@ func TestServiceTargetsPortSelection(t *testing.T) {
 	}
 }
 
-// A service port annotation overflowing int32 must be skipped, not truncated
-// into a value that matches a real service port.
+// An overflowing port annotation must be skipped, not truncated into a real
+// service port.
 func TestServiceTargetsPortOverflowSkipped(t *testing.T) {
 	svc := baseService()
 	// 4294967376 == 2^32 + 80: truncation would select service port 80.
@@ -266,7 +266,6 @@ func TestMonitorTargets(t *testing.T) {
 	pod := basePod()
 	svc := monitorService()
 
-	// Service-port name -> named container port.
 	ts := MonitorTargets(pod, svc, "mon/m1", servicemonitors.Endpoint{Port: "metrics"})
 	if len(ts) != 1 {
 		t.Fatalf("targets = %+v", ts)
@@ -279,7 +278,7 @@ func TestMonitorTargets(t *testing.T) {
 		t.Fatalf("service info = %+v", tg.Service)
 	}
 
-	// Numeric targetPort override + scheme/path handling (missing leading /).
+	// Numeric targetPort, https, and a path missing its leading slash.
 	tp := intstr.FromInt32(8080)
 	ts = MonitorTargets(pod, svc, "mon/m1", servicemonitors.Endpoint{
 		TargetPort: &tp, Scheme: "https", Path: "custom",
@@ -288,14 +287,12 @@ func TestMonitorTargets(t *testing.T) {
 		t.Fatalf("targetPort target = %+v", ts)
 	}
 
-	// Named targetPort resolves against container ports.
 	tpn := intstr.FromString("web")
 	ts = MonitorTargets(pod, svc, "mon/m1", servicemonitors.Endpoint{TargetPort: &tpn})
 	if len(ts) != 1 || ts[0].URL != "http://10.0.0.5:8080/metrics" {
 		t.Fatalf("named targetPort target = %+v", ts)
 	}
 
-	// Unresolvable ports and nil services yield nothing.
 	if ts := MonitorTargets(pod, svc, "m", servicemonitors.Endpoint{Port: "nope"}); ts != nil {
 		t.Fatalf("unknown service port = %+v", ts)
 	}
@@ -307,7 +304,6 @@ func TestMonitorTargets(t *testing.T) {
 		t.Fatalf("nil service = %+v", ts)
 	}
 
-	// Deleted or IP-less pods are never targets.
 	gone := basePod()
 	now := time.Now()
 	gone.DeletedAt = &now
@@ -316,9 +312,8 @@ func TestMonitorTargets(t *testing.T) {
 	}
 }
 
-// TestMonitorPodPortOverflowSkipped pins the int32-truncation fix: a
-// string-typed targetPort past int32 (or the port range) must be skipped,
-// not wrapped into a valid-looking port.
+// A string targetPort past the port range must be skipped, not wrapped into a
+// valid port.
 func TestMonitorPodPortOverflowSkipped(t *testing.T) {
 	for _, bad := range []string{"4294967297", "99999999", "0", "-1"} {
 		tp := intstr.FromString(bad)

@@ -2,16 +2,10 @@
 
 package server
 
-// The merge is exercised HERE, against the real nodeTargets loop, because the
-// loop is the other half of the mechanism: scrape.MergeMonitorEndpoint is a
-// FOLD and this file's subject is how many times each declaration is folded.
-// The number of matched SERVICES is the variable, since the loop walks a
-// monitor's endpoints once per Service that monitor selects — a pod behind a
-// headless Service plus a ClusterIP Service (or a per-shard Service) has that
-// shape in any real cluster. These properties were pinned once in
-// internal/scrape against a hand-copied miniature of this loop, which is
-// exactly the layer that cannot show the bug: with ONE Service the fold is
-// already the union.
+// These run against the real nodeTargets loop, because it decides how often
+// each declaration is folded: it walks a monitor's endpoints once per Service
+// the monitor selects. With one Service the fold is trivially the union, so the
+// tests vary the number of Services.
 
 import (
 	"encoding/json"
@@ -35,7 +29,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// unionMonitor is one ServiceMonitor and the endpoints it declares.
 type unionMonitor struct {
 	name      string
 	endpoints []map[string]any
@@ -45,10 +38,9 @@ func rule(action, regex string) map[string]any {
 	return map[string]any{"action": action, "sourceLabels": []any{"__name__"}, "regex": regex}
 }
 
-// unionServer builds a pod selected by nServices Services that ALL translate
-// the monitors' endpoint port to the same container port — so every monitor
-// endpoint resolves to one URL through every Service, which is the collision
-// the merge exists for and the repeat the offer dedup exists for.
+// unionServer builds a pod selected by nServices Services that all map the
+// endpoint port to one container port, so every endpoint resolves to one URL
+// through every Service.
 func unionServer(t testing.TB, nServices int, mons []unionMonitor) *Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -103,9 +95,8 @@ func unionServer(t testing.TB, nServices int, mons []unionMonitor) *Server {
 	})
 }
 
-// unionTarget serves the node's targets over HTTP and returns the single one
-// every fixture here collapses to, plus the raw body and ETag (the merge must
-// not make either depend on how the objects arrived).
+// unionTarget returns the node's single target, plus the raw body and ETag,
+// neither of which may depend on the order objects arrived in.
 func unionTarget(t testing.TB, s *Server) (dedupTarget, string, string) {
 	t.Helper()
 	srv := httptest.NewServer(s.Handler())
@@ -134,7 +125,6 @@ func unionTarget(t testing.TB, s *Server) (dedupTarget, string, string) {
 	return out.Targets[0], string(body), resp.Header.Get("ETag")
 }
 
-// chainOf renders a served relabel chain compactly for comparison.
 func chainOf(tg dedupTarget) []string {
 	out := make([]string, len(tg.MetricRelabelings))
 	for i, r := range tg.MetricRelabelings {
@@ -143,11 +133,8 @@ func chainOf(tg dedupTarget) []string {
 	return out
 }
 
-// The merged chain is the UNION of the monitors' chains, however many Services
-// carry the collision into the merge — the API's promise, and what a single
-// Service already produced. Two Services served it doubled and three tripled,
-// because the loop offers each endpoint once per Service and the merge appends
-// what it is given.
+// The merged chain is the union of the monitors' chains, however many Services
+// offer each endpoint.
 func TestMergedChainIsTheUnionAcrossMatchingServices(t *testing.T) {
 	mons := []unionMonitor{
 		{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*")}}}},
@@ -163,10 +150,8 @@ func TestMergedChainIsTheUnionAcrossMatchingServices(t *testing.T) {
 			if wantMon := []string{"default/sm-a", "default/sm-b"}; !slices.Equal(tg.Monitors, wantMon) {
 				t.Errorf("monitors = %v, want %v", tg.Monitors, wantMon)
 			}
-			// Neither the Service count nor the upsert order may reach the
-			// wire: the ETag is a body hash, so a body that moved would defeat
-			// every agent's 304 on the one route that re-sends the node's whole
-			// pod set.
+			// The body, and so the ETag, must not depend on the Service count
+			// or upsert order, or agents' 304 revalidation fails.
 			reversed := slices.Clone(mons)
 			slices.Reverse(reversed)
 			_, body2, etag2 := unionTarget(t, unionServer(t, n, reversed))
@@ -177,12 +162,8 @@ func TestMergedChainIsTheUnionAcrossMatchingServices(t *testing.T) {
 	}
 }
 
-// A monitor whose chain HAPPENS to appear inside the merged chain still made
-// its own declaration, so it is still a contributor: `monitors` is documented
-// as absent only when Monitor alone describes the target, and a consumer reads
-// a missing entry as "that CR did not resolve here". Both shapes below were
-// dropped from the list by a merge that tested whether the chain appeared as a
-// contiguous run of the accumulated one.
+// A monitor whose chain happens to appear inside the merged chain is still a
+// contributor: a missing entry reads as "that CR did not resolve here".
 func TestChainThatIsARunOfTheMergedChainStillContributes(t *testing.T) {
 	t.Run("shorter-prefix", func(t *testing.T) {
 		tg, _, _ := unionTarget(t, unionServer(t, 1, []unionMonitor{
@@ -196,8 +177,7 @@ func TestChainThatIsARunOfTheMergedChainStillContributes(t *testing.T) {
 			t.Errorf("chain = %v, want %v", chainOf(tg), want)
 		}
 	})
-	// The live shape: a third monitor whose two rules span the seam between the
-	// first two monitors' chains.
+	// The third monitor's rules span the seam between the first two chains.
 	t.Run("spanning-the-seam", func(t *testing.T) {
 		tg, _, _ := unionTarget(t, unionServer(t, 2, []unionMonitor{
 			{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a1"), rule("keep", "a2")}}}},
@@ -213,9 +193,8 @@ func TestChainThatIsARunOfTheMergedChainStillContributes(t *testing.T) {
 	})
 }
 
-// Two monitors that declare exactly the same chain get it ONCE and the second
-// is not a contributor: nothing of its declaration was lost, which is the same
-// rule a bare colliding endpoint follows.
+// An identical chain is served once and the second monitor is not listed:
+// nothing of its declaration was lost.
 func TestIdenticalChainsMergeSilently(t *testing.T) {
 	tg, _, _ := unionTarget(t, unionServer(t, 2, []unionMonitor{
 		{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("drop", "x_.*")}}}},
@@ -229,10 +208,9 @@ func TestIdenticalChainsMergeSilently(t *testing.T) {
 	}
 }
 
-// ONE monitor's two endpoints on one URL are two declarations and both are
-// honoured — the offer dedup keys on the DECLARATION, not on the monitor, or
-// the second endpoint would vanish. It is still one monitor, so `monitors`
-// stays absent, and a second Service changes nothing.
+// Two endpoints of one monitor on one URL are two declarations, both honoured,
+// so the offer dedup must key on the declaration. It is still one monitor, so
+// `monitors` stays absent.
 func TestOneMonitorTwoEndpointsOnOneURLContributeBoth(t *testing.T) {
 	mon := []unionMonitor{{"sm-a", []map[string]any{
 		{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*")}},
@@ -254,8 +232,8 @@ func TestOneMonitorTwoEndpointsOnOneURLContributeBoth(t *testing.T) {
 	}
 }
 
-// One monitor reaching the pod through N Services is ONE declaration offered N
-// times: its own chain, once, and no contributor list.
+// One declaration offered through N Services: its chain once, and no
+// contributor list.
 func TestOneMonitorThroughManyServicesKeepsItsOwnChain(t *testing.T) {
 	tg, _, _ := unionTarget(t, unionServer(t, 3, []unionMonitor{
 		{"sm-a", []map[string]any{{"port": "http", "metricRelabelings": []any{rule("keep", "a_.*"), rule("drop", "b_.*")}}}},
@@ -268,11 +246,8 @@ func TestOneMonitorThroughManyServicesKeepsItsOwnChain(t *testing.T) {
 	}
 }
 
-// One shadowed monitor is ONE loss, however many Services carried its endpoint
-// into the merge. The counter used to move once per matching Service (1/2/3 at
-// 1/2/3 Services) while the throttled warning beside it fired once — so the
-// metric disagreed with its own log line, and an alert on it read the number
-// of Services selecting the pod as a number of conflicting CRs.
+// A shadowed monitor counts once, not once per matching Service, so the metric
+// agrees with its log line.
 func TestShadowedMonitorIsCountedOncePerRequest(t *testing.T) {
 	mons := []unionMonitor{
 		{"sm-a", []map[string]any{{"port": "http", "bearerTokenSecret": map[string]any{"name": "tok-a", "key": "token"}}}},
@@ -292,10 +267,8 @@ func TestShadowedMonitorIsCountedOncePerRequest(t *testing.T) {
 	}
 }
 
-// The primitive itself: a repeat of the same declaration at the same URL is
-// suppressed, and NOTHING else is — a different URL and a different
-// declaration are different offers, and a new pod starts over (two hostNetwork
-// pods share the node IP and every URL on it).
+// Only an exact repeat, the same declaration at the same URL, is suppressed. A
+// new pod starts over: hostNetwork pods share the node IP and every URL on it.
 func TestMonitorOffersSuppressesOnlyExactRepeats(t *testing.T) {
 	epA := &servicemonitors.Endpoint{Port: "http"}
 	epB := &servicemonitors.Endpoint{Port: "http"} // same VALUE, other declaration
@@ -323,11 +296,9 @@ func TestMonitorOffersSuppressesOnlyExactRepeats(t *testing.T) {
 	}
 }
 
-// The offer dedup keys on (URL, declaration), and the URL half is load-bearing:
-// ONE endpoint legitimately resolves to two different pod ports through two
-// Services that spell its port differently, and those are two targets. Keying
-// on the declaration alone would serve the first and silently drop the second
-// — a pod scraped on one of the two ports its monitor asked for.
+// One endpoint can resolve to two pod ports through two Services, and both are
+// targets. An offer dedup keyed on the declaration alone would silently drop
+// the second.
 func TestOneEndpointResolvingToTwoURLsServesBoth(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{
@@ -386,10 +357,8 @@ func TestOneEndpointResolvingToTwoURLsServesBoth(t *testing.T) {
 	}
 }
 
-// The marginal cost of a colliding monitor is what the URL pre-check exists to
-// bound, and the offer dedup runs on that same per-(pod, monitor, Service)
-// path: this is the shape that regressed to 111µs at 50 monitors and 397µs at
-// 100 when the merge scanned the accumulated chain for a matching run.
+// The cost of each extra monitor colliding on one URL, on the per-(pod,
+// monitor, Service) path.
 func BenchmarkNodeTargetsCollidingMonitors(b *testing.B) {
 	for _, n := range []int{50, 100} {
 		b.Run(fmt.Sprintf("%d-monitors", n), func(b *testing.B) {

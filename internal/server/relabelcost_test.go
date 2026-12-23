@@ -18,8 +18,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// collidingMonitors indexes one ServiceMonitor per chain, all resolving to the
-// one URL of relabelBombFixture's pod, in chain order.
 func collidingMonitors(t *testing.T, chains [][]any) *servicemonitors.Index {
 	t.Helper()
 	monitors := servicemonitors.NewIndex()
@@ -59,7 +57,8 @@ func TestCollidingMonitorsCannotAddUpToAnExpensiveRelabelChain(t *testing.T) {
 	chains := make([][]any, monitorCount)
 	regexes := make([]string, monitorCount)
 	for i := range chains {
-		// Just under one endpoint's whole budget, in about 100 bytes.
+		// Just under one endpoint's whole cost budget, in about 100 bytes, so
+		// the cost limit binds long before the rule and byte limits.
 		regexes[i] = fmt.Sprintf("m%03d", i) + strings.Repeat("a{1000}", 16)
 		chains[i] = []any{map[string]any{
 			"action": "drop", "sourceLabels": []any{"__name__"}, "regex": regexes[i],
@@ -99,8 +98,6 @@ func TestCollidingMonitorsCannotAddUpToAnExpensiveRelabelChain(t *testing.T) {
 	}
 }
 
-// PodMonitors reach the merge through their own offer, and each URL has its
-// own budget.
 func TestCollidingPodMonitorsShareOneCostBudgetPerURL(t *testing.T) {
 	st, svcs := relabelBombFixture(t, 2)
 	monitors := servicemonitors.NewIndex()
@@ -129,8 +126,8 @@ func TestCollidingPodMonitorsShareOneCostBudgetPerURL(t *testing.T) {
 	}
 }
 
-// The cost limit must not bind before the rule and byte limits do on chains
-// whose cost follows from their text.
+// The cost limit must not bind before the rule and byte limits on plain-text
+// chains.
 func TestPlainTextRelabelChainsAreNotCappedByCost(t *testing.T) {
 	const rulesPerMonitor = 64
 	chains := make([][]any, 2)

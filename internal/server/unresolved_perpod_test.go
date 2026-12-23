@@ -18,16 +18,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// A ServiceMonitor that selects TWO Services in front of one pod offers each
-// endpoint through both — the ordinary shape is a ClusterIP Service and a
-// headless one sharing labels — and an endpoint naming a port only one of them
-// declares still yields the pod's target. The unresolved-endpoint warning used
-// to fire per (Service, endpoint), inside the per-Service loop, so it said "the
-// pod is simply absent from the target list" about a pod the same response was
-// serving, and took the monitor's 30-minute throttle slot away from a pod that
-// genuinely was absent. The verdict is per POD: only an endpoint that resolved
-// through NONE of the pod's Services is reported. Both orders, since the
-// matched Services are walked by name and the failing one may come first.
+// A monitor may select two Services in front of one pod, with only one
+// declaring the port. The pod still gets its target, so only an endpoint that
+// resolves through none of its Services may be reported. Both orders are
+// tested, because Services are walked by name.
 func TestEndpointResolvingThroughAnotherSelectedServiceIsNotWarned(t *testing.T) {
 	for _, sibling := range []string{"a-headless", "web-headless"} {
 		t.Run(sibling, func(t *testing.T) {
@@ -51,8 +45,7 @@ func TestEndpointResolvingThroughAnotherSelectedServiceIsNotWarned(t *testing.T)
 		})
 	}
 
-	// And an endpoint that resolves through NEITHER Service is still reported,
-	// once, for the pod.
+	// An endpoint resolving through neither Service is reported once.
 	s, h := capWarnFixture(t, []any{map[string]any{"port": "typo-metrics"}})
 	headless := monitorSelectedService()
 	headless.Name, headless.UID = "web-headless", "web-headless-uid"
@@ -65,8 +58,8 @@ func TestEndpointResolvingThroughAnotherSelectedServiceIsNotWarned(t *testing.T)
 	}
 }
 
-// unresolvedFleet is pods replicas behind monitorSelectedService, selected by
-// one ServiceMonitor with the given endpoints.
+// unresolvedFleet is pods replicas behind one Service, selected by one
+// ServiceMonitor with the given endpoints.
 func unresolvedFleet(t *testing.T, pods int, eps []any) *Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -91,13 +84,9 @@ func unresolvedFleet(t *testing.T, pods int, eps []any) *Server {
 	})
 }
 
-// The warning's throttle key is (kind, monitor) — no pod, no port — so inside
-// one derivation every question after the first for a key has a known answer.
-// Asking the dedupe table anyway built the key, read the clock and took the
-// table's mutex (shared by every derivation in the fleet) once per pod per
-// unresolved endpoint: measured at 128 broken endpoints x 110 pods, 14,098
-// allocations and about half the derivation's time. The derivation's cost on
-// this path must not grow with pods x endpoints.
+// The throttle key is (kind, monitor), so a derivation must ask the dedupe
+// table, whose mutex all derivations share, once per monitor and not per pod
+// and endpoint.
 func TestUnresolvedEndpointCostDoesNotGrowWithPodsTimesEndpoints(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("allocation counts are meaningless under -race")
@@ -109,16 +98,14 @@ func TestUnresolvedEndpointCostDoesNotGrowWithPodsTimesEndpoints(t *testing.T) {
 			eps = append(eps, map[string]any{"port": "typo-" + strconv.Itoa(i)})
 		}
 		s := unresolvedFleet(t, pods, eps)
-		// Warm: the monitor memo, and the one line the throttle allows.
+		// Warm the monitor memo and spend the one line the throttle allows.
 		if targets, _ := s.nodeTargets("node1"); len(targets) != 0 {
 			t.Fatalf("the fixture must resolve to nothing; got %d targets", len(targets))
 		}
 		return testing.AllocsPerRun(10, func() { s.nodeTargets("node1") })
 	}
 	one, many := allocs(1), allocs(64)
-	// The per-pod scratch grows once per derivation (a slice of the failed
-	// endpoints), never once per (pod, endpoint): 30 x 63 extra questions put
-	// ~1,900 allocations here.
+	// The scratch grows once per derivation, never per (pod, endpoint).
 	if many > one+16 {
 		t.Errorf("a derivation over %d pods costs %.0f allocations with 64 unresolved endpoints against %.0f with one: "+
 			"the throttle is being asked per (pod, endpoint) rather than once per monitor", pods, many, one)

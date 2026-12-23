@@ -17,8 +17,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// strconvParsePort is parsePort's DEFINITION: what it was before it was
-// hand-written, and what it must keep accepting, exactly.
+// strconvParsePort defines the entries parsePort must accept.
 func strconvParsePort(entry string) (int32, bool) {
 	n, err := strconv.ParseInt(entry, 10, 32)
 	if err != nil || n < 1 || n > 65535 {
@@ -27,10 +26,8 @@ func strconvParsePort(entry string) (int32, bool) {
 	return int32(n), true
 }
 
-// parsePortEdgeCases are the inputs where a hand-written decimal reader is
-// likeliest to part company with strconv: signs, leading zeros, the range
-// boundaries, int32 overflow, and every non-decimal spelling ParseInt refuses
-// in base 10.
+// parsePortEdgeCases are where a hand-written reader is likeliest to differ
+// from strconv.
 var parsePortEdgeCases = []string{
 	"", "+", "-", "++80", "+-80", "-+80", "80", "+80", "-80", "-0", "+0", "0",
 	"00", "000080", "+000080", "1", "65535", "65536", "065535", "99999",
@@ -40,10 +37,8 @@ var parsePortEdgeCases = []string{
 	strings.Repeat("0", 4096) + "80", strings.Repeat("9", 4096),
 }
 
-// parsePort is hand-written so a REJECTED entry costs no allocation, which is
-// the whole reason it is not a strconv call — and the one thing that must not
-// change with it is the accepted set: "+80" and "000080" are ports today, and
-// a stricter reader would stop scraping them.
+// parsePort is hand-written so a rejected entry does not allocate. The accepted
+// set must stay strconv's: "+80" and "000080" are valid ports.
 func TestParsePortAgreesWithStrconv(t *testing.T) {
 	for _, in := range parsePortEdgeCases {
 		gotN, gotOK := parsePort(in)
@@ -73,11 +68,9 @@ func FuzzParsePortAgreesWithStrconv(f *testing.F) {
 	})
 }
 
-// A rejected entry is the COMMON case — every named entry ("metrics") is one —
-// so it must cost nothing; strconv's error path allocated a *NumError and a
-// copy of the input per entry.
-// portSink and portOKSink keep parsePort's results live, so the compiler cannot
-// drop the call and make the allocation budget below vacuous.
+// A rejected entry is the common case (every named entry is one), so it must
+// not allocate. The sinks keep the results live, so the calls are not
+// eliminated.
 var (
 	portSink   int32
 	portOKSink bool
@@ -101,10 +94,8 @@ func clipForLog(s string) string {
 	return s
 }
 
-// listEntries is the derivation's lazy reader and cli.SplitList the one every
-// other comma list goes through; they must yield the same entries, or the
-// derivation and /v1/explain (which still materialises the list) disagree
-// about what an annotation says.
+// The derivation reads lazily with listEntries, explain uses cli.SplitList;
+// they must yield the same entries.
 func TestListEntriesMatchesSplitList(t *testing.T) {
 	for _, in := range []string{
 		"", ",", " , ,", "a", "a,b", " a , b ", "a,,b", ",a,", "a, ,b", "\ta\t,\nb\n",
@@ -116,7 +107,7 @@ func TestListEntriesMatchesSplitList(t *testing.T) {
 			t.Errorf("listEntries(%q) = %q, cli.SplitList = %q", in, got, want)
 		}
 	}
-	// And an early stop is honoured: the derivation breaks out at its ceiling.
+	// The derivation stops early at its ceiling.
 	n := 0
 	for range listEntries("a,b,c,d") {
 		if n++; n == 2 {
@@ -128,10 +119,9 @@ func TestListEntriesMatchesSplitList(t *testing.T) {
 	}
 }
 
-// nestedLoopSelection is selectServicePorts as it was: every (entry, port)
-// match in entry order, repeats included, through strconv. The new selection
-// must equal it with each Service port's REPEATS removed (first occurrence
-// kept) — the order ServiceTargets consumes it in, and therefore the targets.
+// nestedLoopSelection is the reference selection: every (entry, port) match in
+// entry order, repeats included. selectServicePorts must equal it with each
+// port's repeats removed, first occurrence kept.
 func nestedLoopSelection(svc *services.Service) []int {
 	var out []int
 	for _, entry := range cli.SplitList(svc.Annotations[AnnotationPort]) {
@@ -145,9 +135,7 @@ func nestedLoopSelection(svc *services.Service) []int {
 	return out
 }
 
-// nestedLoopServiceTargets is ServiceTargets as it was, over the nested loop's
-// selection (repeats and all) — the targets the fixed derivation must still
-// serve, in the same order.
+// nestedLoopServiceTargets is the reference for ServiceTargets, order included.
 func nestedLoopServiceTargets(pod kubemeta.Pod, svc *services.Service) []kubemeta.ScrapeTarget {
 	if svc.Annotations[AnnotationScrape] != "true" || !Scrapeable(pod) {
 		return nil
@@ -186,11 +174,9 @@ func nestedLoopServiceTargets(pod kubemeta.Pod, svc *services.Service) []kubemet
 	return targets
 }
 
-// randomSelectionCase builds a Service and a pod out of a SMALL alphabet, so
-// names and numbers collide constantly — repeated entries, ports sharing a
-// name or a number, a name that is also a number's spelling — and port counts
-// on both sides of indexServicePortsOver, so the linear scan and the index are
-// both exercised.
+// randomSelectionCase draws from a small alphabet so names and numbers collide
+// often, with port counts on both sides of indexServicePortsOver so the scan
+// and the index both run.
 func randomSelectionCase(r *rand.Rand) (kubemeta.Pod, *services.Service) {
 	names := []string{"", "a", "b", "http", "metrics", "80", "0x50"}
 	numbers := []int32{1, 80, 443, 8080, 9090, 65535}
@@ -228,12 +214,8 @@ func randomSelectionCase(r *rand.Rand) (kubemeta.Pod, *services.Service) {
 	return pod, svc
 }
 
-// The selection keeps each Service port at most once, in the order the entries
-// first name it, and goes through an index past indexServicePortsOver ports.
-// Neither may change an answer: over randomised inputs built to collide, the
-// selection must be the nested loop's with repeats removed, and ServiceTargets
-// — through both ServiceTargets and a memoised ServiceDoor, the server's path —
-// must serve exactly what the nested loop served.
+// The indexed, deduplicated selection must give the reference's answer, through
+// both ServiceTargets and the memoised ServiceDoor the server uses.
 func TestServicePortSelectionMatchesTheNestedLoop(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	for i := range 20000 {
@@ -266,8 +248,8 @@ func TestServicePortSelectionMatchesTheNestedLoop(t *testing.T) {
 	}
 }
 
-// hostilePortList is a prometheus.io/port value of n bytes (up to the
-// per-value annotation ceiling) repeating one entry.
+// hostilePortList is a prometheus.io/port value of about n bytes repeating one
+// entry.
 func hostilePortList(entry string, n int) string {
 	var b strings.Builder
 	for b.Len()+len(entry)+1 <= n {
@@ -279,14 +261,9 @@ func hostilePortList(entry string, n int) string {
 	return b.String()
 }
 
-// A Service's prometheus.io/port list is tenant-authored and up to
-// kubemeta.MaxAnnotationValueBytes long, and ServiceTargets runs once per
-// (pod, matched Service) on every node-targets derivation. So its cost must be
-// bounded by the Service's PORTS, never by the list's ENTRIES: an 8 KiB
-// `8,8,...,8` used to cost ~3 MB and milliseconds per call to yield one target
-// (the selection kept every repeat), and an 8 KiB `x,x,...` ~8,000 allocations
-// (strconv's error path, once per rejected entry). Both must cost what a
-// one-entry list costs.
+// The port list is tenant-authored, up to kubemeta.MaxAnnotationValueBytes, and
+// walked per (pod, Service) on every derivation. Its cost must follow the
+// Service's ports, not the list's entries.
 func TestServiceTargetsCostIsBoundedByPortsNotEntries(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("allocation counts are meaningless under -race")
@@ -319,7 +296,7 @@ func TestServiceTargetsCostIsBoundedByPortsNotEntries(t *testing.T) {
 				len(ann), entry+","+entry+",...", got, baseline)
 		}
 	}
-	// And the pod-annotation door, which walks the same kind of list.
+	// The pod-annotation door walks the same kind of list.
 	podAnn := basePod()
 	podAnn.Annotations[AnnotationPort] = "9090"
 	one := testing.AllocsPerRun(20, func() { PodTargets(podAnn) })
@@ -332,11 +309,8 @@ func TestServiceTargetsCostIsBoundedByPortsNotEntries(t *testing.T) {
 	}
 }
 
-// Explain lists one verdict per DISTINCT annotation entry and folds a repeat
-// into its first occurrence, because the derivation resolves a repeat to
-// nothing new — and one formatted verdict per repeat of a ~4,000-entry
-// tenant-authored list is what an unauthenticated request could make this
-// materialise. A distinct entry must still get its own verdict.
+// Explain gives one verdict per distinct entry: one per repeat would let an
+// unauthenticated request materialise thousands from a tenant's list.
 func TestExplainFoldsRepeatedPortEntries(t *testing.T) {
 	pod := basePod()
 	pod.Annotations[AnnotationPort] = "9090, metrics,9090,9090,web"
@@ -360,18 +334,14 @@ func TestExplainFoldsRepeatedPortEntries(t *testing.T) {
 	if !strings.Contains(sv[0].Note, "a repeat adds no target") || len(sv[0].Ports) == 0 {
 		t.Errorf("service: the repeated entry lost its resolution or its fold note: %+v", sv[0])
 	}
-	// The explanation and the derivation still agree on what is served.
 	if got, want := resolvedPorts(sv), len(ServiceTargets(pod, svc)); got != want {
 		t.Errorf("service: explain claims %d resolving ports, the derivation serves %d", got, want)
 	}
 }
 
-// prometheus-operator's Scheme enum admits HTTP/HTTPS as well as http/https,
-// and its own SchemeHTTPS constant is the upper-case spelling. The monitor
-// doors must fold it, or `scheme: HTTPS` is served as plaintext http:// — an
-// up=0 target with tlsConfig silently unused and any credential sent in the
-// clear. Anything else still falls back to http, and the annotation door stays
-// case-sensitive (documented lower-case, like Prometheus' relabel regex).
+// prometheus-operator admits HTTPS as well as https. Without folding, `scheme:
+// HTTPS` would be scraped as plaintext, sending any credential in the clear.
+// The annotation door stays case-sensitive.
 func TestMonitorSchemeIsCaseInsensitive(t *testing.T) {
 	pod := basePod()
 	svc := monitorService()
@@ -402,10 +372,8 @@ func TestMonitorSchemeIsCaseInsensitive(t *testing.T) {
 	}
 }
 
-// BenchmarkSelectServicePortsWide is the entries x ports product the index
-// removes: a ~4,000-entry list against a 1,000-port Service, both
-// tenant-authored, where no entry matches so nothing cuts the walk short. The
-// nested loop measured 31.8 ms per call at this shape, per (pod, Service).
+// BenchmarkSelectServicePortsWide matches no entry of a ~4,000-entry list
+// against a 1,000-port Service, so nothing cuts the walk short.
 func BenchmarkSelectServicePortsWide(b *testing.B) {
 	svc := baseService()
 	svc.Ports = nil

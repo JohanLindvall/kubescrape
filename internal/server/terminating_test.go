@@ -2,9 +2,6 @@
 
 package server
 
-// A terminating pod (deletionTimestamp set, phase still Running for the whole
-// grace period) must leave the scrape targets — but stay fully resolvable.
-
 import (
 	"net/http"
 	"testing"
@@ -18,9 +15,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// upsertWebPod stores the annotated pod addPod builds, optionally marked for
-// deletion. The resourceVersion changes so the store does not short-circuit
-// the second upsert as a resync.
+// upsertWebPod stores addPod's annotated pod, optionally marked for deletion.
+// The resourceVersion must change, or the store treats the upsert as a resync.
 func upsertWebPod(st *store.Store, rv string, deletionTS *metav1.Time) {
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -40,8 +36,8 @@ func upsertWebPod(st *store.Store, rv string, deletionTS *metav1.Time) {
 			Containers: []corev1.Container{{Name: "app", Image: "img"}},
 		},
 		Status: corev1.PodStatus{
-			// A draining pod keeps reporting Running with its IP and a Ready
-			// condition until the kubelet finishes tearing it down.
+			// A draining pod reports Running, with its IP and Ready, until the
+			// kubelet has torn it down.
 			Phase:      corev1.PodRunning,
 			PodIP:      "10.1.2.3",
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
@@ -63,11 +59,9 @@ func nodeTargets(t *testing.T, url string) []kubemeta.ScrapeTarget {
 	return resp.Targets
 }
 
-// Scraping a draining pod produces nothing but connection failures for the
-// length of the grace period — `up=0` churn on every rollout. Prometheus'
-// endpoints discovery drops terminating endpoints; so do we. The pod must
-// nevertheless stay resolvable by container ID, UID and name: its last log
-// lines are still being shipped and have to be attributable.
+// Scraping a draining pod only yields up=0 on every rollout, so it leaves the
+// targets, as in Prometheus. It must stay resolvable, because its last log
+// lines are still being shipped.
 func TestTerminatingPodLeavesTargetsButStaysResolvable(t *testing.T) {
 	st := store.New(time.Minute)
 	upsertWebPod(st, "1", nil)
@@ -77,7 +71,7 @@ func TestTerminatingPodLeavesTargetsButStaysResolvable(t *testing.T) {
 		t.Fatalf("live pod targets = %+v, want 1", got)
 	}
 
-	// The pod is deleted gracefully: deletionTimestamp set, phase unchanged.
+	// A graceful delete: deletionTimestamp set, phase unchanged.
 	deletionTS := metav1.NewTime(time.Now())
 	upsertWebPod(st, "2", &deletionTS)
 
@@ -85,8 +79,8 @@ func TestTerminatingPodLeavesTargetsButStaysResolvable(t *testing.T) {
 		t.Fatalf("terminating pod still yields targets: %+v", got)
 	}
 
-	// ... but every metadata lookup still resolves it, with the timestamp
-	// visible on the wire and the tombstone marker still unset.
+	// Every lookup still resolves it, with the timestamp served and the
+	// tombstone marker unset.
 	var md kubemeta.ContainerMetadata
 	getJSON(t, srv.URL+"/v1/containers/cafe01", http.StatusOK, &md)
 	if md.Pod.Name != "web-abc-xyz" || md.Container.Name != "app" {
@@ -113,9 +107,8 @@ func TestTerminatingPodLeavesTargetsButStaysResolvable(t *testing.T) {
 	}
 }
 
-// Readiness rides along as metadata: a pod failing its readiness probes is
-// reported not-ready but is STILL scraped (Prometheus scrapes not-ready
-// endpoints too — that is how you see why they are unhealthy).
+// A not-ready pod is still scraped, as in Prometheus: its metrics show why it
+// is unhealthy.
 func TestNotReadyPodStillYieldsTargets(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{

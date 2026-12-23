@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for the lookup handlers (handlers.go): wait budgets, and the
-// metadata response caching (Cache-Control/ETag, httpcache.go) they serve
-// through.
 package server
 
 import (
@@ -17,9 +14,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// A client-supplied wait must only ever SHORTEN the server budget. Both the
-// duration form and the plain-seconds form (including values that would
-// overflow naive Duration arithmetic) clamp to MaxWait.
+// A client's wait may only shorten the server's budget, in both the duration
+// and the plain-seconds form.
 func TestWaitClampsToMaxWait(t *testing.T) {
 	st := store.New(time.Minute)
 	const maxWait = 50 * time.Millisecond
@@ -39,12 +35,10 @@ func TestWaitClampsToMaxWait(t *testing.T) {
 	}
 }
 
-// Hostile/degenerate wait values: rejected or degraded, never a long block.
 func TestWaitParameterEdgeCases(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := testServer(t, st, closedChan())
 
-	// Rejected outright.
 	for _, q := range []string{
 		"wait=-3600",                // negative seconds
 		"wait=-9223372037",          // negative overflow: wraps positive in the naive multiplication
@@ -55,7 +49,7 @@ func TestWaitParameterEdgeCases(t *testing.T) {
 	} {
 		getJSON(t, srv.URL+"/v1/containers/nope?"+q, http.StatusBadRequest, nil)
 	}
-	// wait=0 degrades to a non-blocking miss.
+	// wait=0 is a non-blocking miss.
 	start := time.Now()
 	getJSON(t, srv.URL+"/v1/containers/nope?wait=0", http.StatusNotFound, nil)
 	if elapsed := time.Since(start); elapsed > time.Second {
@@ -63,9 +57,7 @@ func TestWaitParameterEdgeCases(t *testing.T) {
 	}
 }
 
-// The ETag must be stable across identical responses (map-key JSON ordering
-// is deterministic in encoding/json); a changing ETag would defeat every
-// metaclient revalidation.
+// A changing ETag would defeat every client revalidation.
 func TestETagStableAcrossIdenticalResponses(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
@@ -93,8 +85,8 @@ func TestETagStableAcrossIdenticalResponses(t *testing.T) {
 	}
 }
 
-// CacheTTL 0 disables the whole conditional-request surface: no ETag header,
-// and If-None-Match (even "*") is ignored — always a full 200.
+// CacheTTL 0 disables conditional requests: no ETag, and If-None-Match is
+// ignored, even "*".
 func TestCacheTTLZeroDisables304(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
@@ -115,8 +107,7 @@ func TestCacheTTLZeroDisables304(t *testing.T) {
 	}
 }
 
-// If-None-Match may carry a LIST of entity tags, and weak comparison (W/) must
-// match. Both work.
+// If-None-Match may be a list, and weak tags must match.
 func TestIfNoneMatchMultipleETags(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
@@ -131,16 +122,11 @@ func TestIfNoneMatchMultipleETags(t *testing.T) {
 	} {
 		condGet(t, srv.URL+"/v1/containers/cafe01", hdr, http.StatusNotModified)
 	}
-	// A non-matching list is a full 200.
 	condGet(t, srv.URL+"/v1/containers/cafe01", `"nope", W/"other"`, http.StatusOK)
 }
 
-// etagMatches runs on every cached revalidation of every unauthenticated
-// metadata route, over a header the client wrote: splitting it into a slice
-// first cost an allocation per request, and a header of nothing but commas
-// (bounded only by MaxHeaderBytes) a ~200 KB transient one. Matching,
-// non-matching and hostile lists alike must allocate nothing — and still
-// answer what the list says.
+// etagMatches runs on every revalidation of unauthenticated routes over a
+// client-written header, so no list may make it allocate.
 func TestETagMatchesIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector adds bookkeeping allocations")
@@ -167,11 +153,8 @@ func TestETagMatchesIsAllocationFree(t *testing.T) {
 	}
 }
 
-// max-age has second granularity, so a sub-second -metadata-cache-ttl used to
-// truncate to "max-age=0" — which tells the client to cache NOTHING (the
-// opposite of a short cache) while the server still hashed an ETag per
-// response. Any non-zero TTL must round up to at least a second; TTL 0 disables
-// caching before the header is written (TestCacheTTLZeroDisables304).
+// max-age has second granularity, and a sub-second TTL truncated to 0 would
+// tell the client to cache nothing. Any non-zero TTL rounds up to a second.
 func TestSubSecondCacheTTLRoundsUp(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
@@ -218,22 +201,10 @@ func condGet(t *testing.T, url, inm string, want int) string {
 	return resp.Header.Get("ETag")
 }
 
-// A node-targets 304 answered from the ETag memo must never extend a client's
-// entitlement past the memo's builtAt+TTL. builtAt is refreshed by WHOEVER
-// rebuilds the list (a second agent during a rolling update, an operator's
-// curl, a restarted client), so a revalidation can arrive from a client whose
-// own copy dates from an earlier window; re-stamping a full max-age on a memo
-// already almost a TTL old would let that client serve its copy for ~2×TTL
-// after the list changed. The 304 must grant only the remaining window
-// (floored — rounding up would over-promise), and once nothing remains the
-// store must be consulted.
-// The wall-clock fallback, which is what runs when a deployment has not wired
-// every change-token source (see Config.OwnerGeneration). Its arithmetic is
-// unchanged and still has to hold: without a token the memo cannot know a store
-// write happened, so staleness is bounded by builtAt+TTL and a 304 hands out
-// only what remains of that window. With the token wired this scenario does not
-// arise at all — the change at t=3 is noticed immediately, which is what
-// TestNodeTargetsMemoRebuildsWhenAnySourceChanges pins.
+// Without a change token (Config.OwnerGeneration unset) the memo cannot see a
+// store write, so staleness is bounded by builtAt+TTL. Any requester may
+// refresh builtAt, so a 304 must grant only the remaining window, rounded down:
+// a full max-age would let a client serve its copy for ~2×TTL after a change.
 func TestNodeTargetsMemo304GrantsOnlyTheRemainingTTLWithoutAChangeToken(t *testing.T) {
 	s := targetsFixture{pods: 3, cacheTTL: 10 * time.Second, noOwnerGen: true}.build(t)
 	base := time.Now()
@@ -255,29 +226,24 @@ func TestNodeTargetsMemo304GrantsOnlyTheRemainingTTLWithoutAChangeToken(t *testi
 		return resp.StatusCode, resp.Header.Get("Cache-Control"), resp.Header.Get("ETag")
 	}
 
-	// t=0: client A takes the 200 and its full 10s window.
+	// t=0: client A gets the 200 and its 10s window.
 	etag := getETag(t, url, "")
 	if etag == "" {
 		t.Fatal("no ETag on the first response")
 	}
 
-	// t=2: a second requester with no validator rebuilds the unchanged list,
-	// refreshing the memo's builtAt to t=2.
+	// t=2: another requester rebuilds the unchanged list, so builtAt is t=2.
 	now = base.Add(2 * time.Second)
 	if got := getETag(t, url, ""); got != etag {
 		t.Fatalf("unchanged list renamed: %q -> %q", etag, got)
 	}
 	builds := s.targetBuilds.Load()
 
-	// t=3: the node's target list actually changes. With no change token the
-	// memo does not notice — it is bounded by time, not invalidated by store
-	// writes. That is precisely the limitation the token removes.
+	// t=3: the list changes, which the memo cannot notice.
 	addPod(s.store)
 
-	// t=10: client A's window lapsed; it revalidates. The memo (age 8s) still
-	// answers 304 — up-to-TTL staleness is the trade the memo makes — but the
-	// grant is the REMAINING 2s, not a fresh 10: max-age=10 here would entitle
-	// A to the t=0 list until t=20, ~2×TTL after the change at t=3.
+	// t=10: client A revalidates. The memo is 8s old and still answers 304, but
+	// may grant only the remaining 2s.
 	now = base.Add(10 * time.Second)
 	status, cc, _ := revalidate(t, etag)
 	if status != http.StatusNotModified {
@@ -290,10 +256,8 @@ func TestNodeTargetsMemo304GrantsOnlyTheRemainingTTLWithoutAChangeToken(t *testi
 		t.Errorf("builds = %d, want %d: a memo 304 must not derive the response", n, builds)
 	}
 
-	// t=11.5: 500ms of the memo's window remain, which floors to no grant at
-	// all — the memo counts as expired, the store is consulted, and the changed
-	// list becomes a 200 under a new tag. Client A's total entitlement never
-	// passed t=12 = builtAt+TTL.
+	// t=11.5: the remaining 500ms floors to nothing, so the store is consulted
+	// and the changed list served.
 	now = base.Add(11*time.Second + 500*time.Millisecond)
 	status, _, newTag := revalidate(t, etag)
 	if status != http.StatusOK {
@@ -307,8 +271,8 @@ func TestNodeTargetsMemo304GrantsOnlyTheRemainingTTLWithoutAChangeToken(t *testi
 	}
 }
 
-// A plain-integer ?wait= with a SUB-SECOND MaxWait must clamp to MaxWait, not
-// truncate to zero whole seconds (which silently made the lookup non-blocking).
+// An integer ?wait= with a sub-second MaxWait must clamp to MaxWait, not
+// truncate to zero and stop blocking.
 func TestWaitBudgetSubSecondMaxWait(t *testing.T) {
 	s := New(Config{MaxWait: 700 * time.Millisecond})
 	for _, tc := range []struct {
@@ -332,12 +296,9 @@ func TestWaitBudgetSubSecondMaxWait(t *testing.T) {
 	}
 }
 
-// /v1/pod-ips 200s must carry NO freshness lifetime even with a CacheTTL
-// configured: the IP index exists for immediacy (IPs recycle), and a cached
-// entry would let metaclient re-serve the OLD owner of a recycled IP for up to
-// the TTL. It is spelled `no-store` rather than left blank — silence lets a
-// shared cache store and heuristically freshen the response anyway. The
-// pod-name/uid endpoints keep their cache headers.
+// Pod IPs recycle, so a cached /v1/pod-ips answer could name the previous
+// owner. It must say `no-store`: without it a shared cache may store the
+// response anyway. The pod-name and uid routes stay cacheable.
 func TestPodByIPUncached(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
@@ -363,14 +324,9 @@ func TestPodByIPUncached(t *testing.T) {
 	}
 }
 
-// The two routes whose answers must never be stored say so EXPLICITLY, on
-// misses as well as hits. A response with no explicit freshness information is
-// storable and heuristically freshenable by a shared cache (RFC 9111 4.2.2),
-// and 404 is one of the statuses that applies to (RFC 9110 15.1) — so "we sent
-// no Cache-Control" was never the same as "do not store this". What that cost:
-// a cached /v1/pod-ips answer outlives the pod that took the recycled address,
-// and a cached /v1/self answer — the one response that names its CALLER —
-// hands the first asker's identity to the next.
+// Misses must say no-store too: a shared cache may heuristically store a 404
+// with no Cache-Control. A cached /v1/pod-ips answer can outlive the pod, and a
+// cached /v1/self answer gives one caller's identity to another.
 func TestNoStoreOnCallerAndPodIPRoutes(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st) // owns 10.1.2.3; nothing owns the loopback address the test client calls from
@@ -382,9 +338,8 @@ func TestNoStoreOnCallerAndPodIPRoutes(t *testing.T) {
 	}{
 		{"/v1/pod-ips/10.1.2.3", "no-store", http.StatusOK},
 		{"/v1/pod-ips/10.9.9.9", "no-store", http.StatusNotFound},
-		// The /v1/self 200 stays privately CACHEABLE on purpose (private +
-		// max-age + ETag makes a self-attributes re-read a 304); only its 404,
-		// which carries no lifetime at all, needs the explicit refusal.
+		// A /v1/self 200 stays privately cacheable; only its 404 needs the
+		// refusal.
 		{"/v1/self", "private, no-store", http.StatusNotFound},
 	} {
 		resp, err := http.Get(srv.URL + tc.path)
@@ -403,21 +358,13 @@ func TestNoStoreOnCallerAndPodIPRoutes(t *testing.T) {
 	}
 }
 
-// The node-targets route carries the writeCached treatment like the other
-// metadata 200s: a stable ETag across identical requests (the target order
-// must be deterministic — PodsOnNode iterates a map) and a 304 on
-// If-None-Match, so agents stop re-downloading every pod document on the
-// node each scrape cycle when nothing changed.
+// The target order must be deterministic, since PodsOnNode iterates a map, or
+// the ETag changes and agents download every pod document each cycle.
 func TestNodeTargetsCachedWithStableETag(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
-	// MANY pods, each with several annotated ports. The property under test is
-	// that the response is SORTED before hashing, because PodsOnNode iterates a
-	// map and Go randomizes map order per range — with a single pod and a
-	// single target the slice is trivially ordered and the test could not fail
-	// however the handler behaved, which is what it did for its whole life.
-	// Enough targets that an unsorted body would differ across requests with
-	// overwhelming probability.
+	// Many pods with several ports each: with one target an unsorted body would
+	// look stable.
 	for i := range 12 {
 		addTargetPod(st, i)
 	}
@@ -436,7 +383,7 @@ func TestNodeTargetsCachedWithStableETag(t *testing.T) {
 	}
 	condGet(t, url, etag, http.StatusNotModified)
 
-	// With caching disabled (TTL 0) the route stays a plain 200, no ETag.
+	// With TTL 0 the route is a plain 200 without an ETag.
 	plain := cachingServer(t, st, 0)
 	if e := condGet(t, plain.URL+"/v1/nodes/node1/targets", "", http.StatusOK); e != "" {
 		t.Fatalf("TTL 0 must not stamp an ETag, got %q", e)

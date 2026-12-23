@@ -2,12 +2,8 @@
 
 package server
 
-// sortTargets replaced a sort.Slice over the served list with an index
-// permutation, for the reason its doc comment gives: the element is 616 bytes
-// and embeds the pod document. A permutation applied wrongly does not fail
-// loudly — it duplicates one target and drops another, which reads downstream
-// as a pod that stopped being scraped — so the order is pinned against the
-// sort it replaced, and the permutation is pinned as a permutation.
+// sortTargets sorts an index and permutes, because the element is large. A
+// wrong permutation silently duplicates one target and drops another.
 
 import (
 	"fmt"
@@ -19,13 +15,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// sortTargetsKey renders the four fields the order is defined on.
 func sortTargetsKey(t *kubemeta.ScrapeTarget) string {
 	return t.URL + "\x00" + t.Monitor + "\x00" + t.Source + "\x00" + t.Pod.UID
 }
 
-// randomTargets builds a list with heavy key collisions on every prefix of the
-// order, so the tiebreaks are exercised rather than skipped by a distinct URL.
+// randomTargets makes keys collide on every prefix of the order, so the
+// tiebreaks are exercised.
 func randomTargets(r *rand.Rand, n int) []kubemeta.ScrapeTarget {
 	out := make([]kubemeta.ScrapeTarget, n)
 	for i := range out {
@@ -39,9 +34,8 @@ func randomTargets(r *rand.Rand, n int) []kubemeta.ScrapeTarget {
 	return out
 }
 
-// The order must be exactly the one sort.Slice produced. The comparator is a
-// TOTAL order (the pod UID is the final tiebreak), so an unstable sort's answer
-// is unique and the two are directly comparable.
+// The comparator is a total order (pod UID last), so sort.Slice's answer is
+// unique and directly comparable.
 func TestSortTargetsMatchesTheSortItReplaced(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	for _, n := range []int{0, 1, 2, 3, 7, 110, 513} {
@@ -62,16 +56,14 @@ func TestSortTargetsMatchesTheSortItReplaced(t *testing.T) {
 	}
 }
 
-// A permutation must MOVE elements, never duplicate or lose them: the failure
-// mode of a wrong cycle walk is a served list that still has the right length
-// and the right ETag shape while one pod's target has silently become a copy
-// of another's.
+// A wrong cycle walk keeps the length right while one target becomes a copy of
+// another.
 func TestSortTargetsIsAPermutation(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	for _, n := range []int{1, 2, 5, 64, 200} {
 		in := randomTargets(r, n)
-		// Stamp a unique marker on each element, in a field the order does not
-		// read, so a duplicate is visible even among equal sort keys.
+		// A marker in a field the order ignores shows duplicates among equal
+		// keys.
 		for i := range in {
 			in[i].Address = fmt.Sprintf("marker-%d", i)
 		}
@@ -97,8 +89,6 @@ func TestSortTargetsIsAPermutation(t *testing.T) {
 	}
 }
 
-// permuteTargets is the half that has no comparator to hide behind: given an
-// explicit permutation it must apply exactly that one.
 func TestPermuteTargetsAppliesTheIndex(t *testing.T) {
 	for _, idx := range [][]int32{
 		{0, 1, 2, 3},       // identity

@@ -26,23 +26,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// fatPodFixture builds a store holding `pods` pods whose DOCUMENT measures
-// roughly bulkBytes, each with a prometheus.io/port list of `ports` distinct
-// numeric entries — the shape scrape.MaxTargetBytesPerPod exists for.
-//
-// The bulk rides on LABELS, and that is the point of this fixture rather than an
-// incidental choice. Annotations used to be the lever and no longer are:
-// kubemeta.MaxAnnotationBytes bounds one object's annotations at 16 KiB, so the
-// 200 KiB inventory blob this file was written around is now refused at the
-// source and named in the pod's own kubescrape.io/annotations-omitted. Labels
-// are NOT bounded and deliberately so — they are selection input (Service
-// selectors, PodMonitor selectors), and no filter can know which label a
-// selector needs, so refusing one would silently change what is scraped rather
-// than how large the answer is. Each label here is a shape the API server
-// accepts (a ≤63-byte value under a qualified key); only their COUNT is large,
-// which Kubernetes bounds only through the object's ~1.5 MiB ceiling. So this is
-// still something a tenant with edit rights in ONE namespace can create, and it
-// is what the byte ceiling has left to bind on.
+// fatPodFixture builds `pods` pods whose documents are about bulkBytes, each
+// listing `ports` numeric ports. The bulk is in labels: annotations are bounded
+// at the source by kubemeta.MaxAnnotationBytes, but labels are selection input,
+// so refusing one could change what is scraped.
 func fatPodFixture(t *testing.T, pods, bulkBytes, ports int) (*store.Store, *services.Index) {
 	t.Helper()
 	var portList strings.Builder
@@ -52,8 +39,8 @@ func fatPodFixture(t *testing.T, pods, bulkBytes, ports int) (*store.Store, *ser
 		}
 		portList.WriteString(strconv.Itoa(9000 + p))
 	}
-	// ~90 bytes of document per label: a 21-byte key, a 63-byte value (the API
-	// server's maximum) and the JSON framing between them.
+	// A 21-byte key, a 63-byte value (the API server's maximum) and JSON
+	// framing.
 	const perLabel = 21 + 63 + 6
 	labels := map[string]string{"app": "web"}
 	for i := range bulkBytes / perLabel {
@@ -96,29 +83,10 @@ func fatPodFixture(t *testing.T, pods, bulkBytes, ports int) (*store.Store, *ser
 	return st, svcs
 }
 
-// THE ATTACK: a tenant with edit rights in ONE namespace puts 200 KiB of
-// legitimate-looking metadata on a pod, sets prometheus.io/scrape=true and
-// lists 16 ports. Every ScrapeTarget embeds the WHOLE pod document by value, so
-// the node-targets response re-marshals those 200 KiB once per target.
-//
-// The metadata is LABELS here (see fatPodFixture): the annotation route into a
-// fat document is closed at the source by kubemeta.MaxAnnotationBytes, and
-// labels are the honest remainder — unbounded on purpose, because they are
-// selection input. So this ceiling still has work to do, and this is the shape
-// that reaches it.
-//
-// MEASURED through the real derivation with every OTHER ceiling on this path
-// fully respected (MaxTargetPathBytes, the per-endpoint and merged relabel
-// chains, MaxContributorsPerTarget): 16 targets, a 3,283,798-byte body. Ten such
-// pods on a node is ~33 MB per GET /v1/nodes/{node}/targets, re-derived and
-// re-marshalled on every agent poll of that node, in the singleton the chart
-// requests 128Mi for and deliberately gives no memory limit. The change-token
-// memo answers a revalidation 304 only while nothing the node's list reads has
-// changed; a pod change on the node, or a Service, monitor or owner edit
-// anywhere in the cluster (the same tenant can make one at will), rebuilds it,
-// and writeCached must BUILD the body to hash its ETag.
-// scrape.MaxPortsPerPod cannot see it: 16 targets is exactly what it admits,
-// and its own comment models the per-target cost as "the ~2 KiB pod document".
+// Every target embeds the whole pod document, so a fat pod with many ports
+// multiplies into the response, which is rebuilt whenever anything it reads
+// changes. MaxPortsPerPod bounds only the count. A tenant with edit rights in
+// one namespace can create this pod.
 func TestFatPodAnnotationCannotMultiplyIntoTheNodeTargetsDocument(t *testing.T) {
 	const bulk = 200 << 10
 	st, svcs := fatPodFixture(t, 1, bulk, scrape.MaxPortsPerPod)
@@ -129,20 +97,18 @@ func TestFatPodAnnotationCannotMultiplyIntoTheNodeTargetsDocument(t *testing.T) 
 		bulk>>10, scrape.MaxPortsPerPod, len(targets), len(body),
 		scrape.MaxPortsPerPod, scrape.MaxPortsPerPod*len(body))
 
-	// At LEAST one: the pod's annotations are legitimate data and the ceiling
-	// bounds the MULTIPLIER, never the workload (see MaxTargetBytesPerPod).
+	// At least one: the ceiling bounds the multiplier, never the workload.
 	if len(targets) == 0 {
 		t.Fatal("a pod with large but honest annotations was refused every target; the byte ceiling must " +
 			"bound the multiplier, not stop scraping a workload that did nothing wrong")
 	}
-	// The budget plus ONE unconditional first target is the whole bound. Two
-	// pod documents of slack covers the first target and the response framing.
+	// The budget plus one unconditional first target; two pod documents of
+	// slack cover that and the framing.
 	if want := scrape.MaxTargetBytesPerPod + 2*bulk; len(body) > want {
 		t.Errorf("node targets document is %d bytes for ONE pod (ceiling %d + the unconditional first target "+
 			"= %d); a fat pod document must not multiply by the pod's port count", len(body), scrape.MaxTargetBytesPerPod, want)
 	}
-	// Fail CLOSED and DIAGNOSABLE: a refused target is an endpoint that is NOT
-	// scraped, and it is indistinguishable from one that was never configured.
+	// A refused target looks like one never configured, so it must be counted.
 	if got := obs.ScrapeTargetsCapped.Value() - before; got == 0 {
 		t.Error("targets were refused without moving kubescrape_scrape_targets_capped_total")
 	}
@@ -151,9 +117,8 @@ func TestFatPodAnnotationCannotMultiplyIntoTheNodeTargetsDocument(t *testing.T) 
 	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
 		t.Fatal(err)
 	}
-	// /v1/explain has to say it was refused for SIZE, not for count: "over the
-	// per-pod ceiling of 16 targets" against a pod serving one would send an
-	// operator looking for fifteen missing ports that do not exist.
+	// Explain must say it was refused for size: the count wording would send an
+	// operator looking for ports that do not exist.
 	if parsed.CappedTargetsBySize == 0 {
 		t.Errorf("/v1/explain reports %d capped targets but none by SIZE: %s", parsed.CappedTargets, truncateDoc(doc))
 	}
@@ -164,23 +129,18 @@ func TestFatPodAnnotationCannotMultiplyIntoTheNodeTargetsDocument(t *testing.T) 
 	if !strings.Contains(doc, "per-pod ceiling of "+strconv.Itoa(scrape.MaxTargetBytesPerPod)+" bytes") {
 		t.Errorf("/v1/explain does not carry the size-ceiling wording: %s", truncateDoc(doc))
 	}
-	// And it must not become the unbounded path itself: it walks the same
-	// accumulator, is unauthenticated, and any pod in the cluster can issue
-	// that ~100-byte GET in a loop. It carries no pod document at all, so the
-	// bound is far below the served response.
+	// Explain is unauthenticated and walks the same accumulator, so it must
+	// stay small; it carries no pod document.
 	if len(doc) > 64<<10 {
 		t.Errorf("/v1/explain document is %d bytes for one fat pod; it echoes clipped annotations only", len(doc))
 	}
 }
 
-// The pod's FIRST target is unconditional, even when its document ALONE is over
-// the whole budget. Annotations are legitimate attribution data that operators
-// rely on, and a ceiling that silently stopped scraping a workload for being
-// verbose would be a worse failure than the one it prevents — the multiplier is
-// the problem, not the pod.
+// A pod's first target is unconditional, even when its document alone exceeds
+// the budget: the ceiling must not stop scraping a verbose workload.
 func TestAPodOverTheWholeByteBudgetStillGetsOneTarget(t *testing.T) {
-	// Larger than the entire per-pod budget, so even the first target's own
-	// cost exceeds it: only the unconditional arm can serve this pod.
+	// Larger than the whole budget, so only the unconditional arm can serve
+	// this pod.
 	st, svcs := fatPodFixture(t, 1, scrape.MaxTargetBytesPerPod+(64<<10), 4)
 	_, targets := fetchTargets(t, st, svcs, servicemonitors.NewIndex())
 	if len(targets) != 1 {
@@ -189,9 +149,7 @@ func TestAPodOverTheWholeByteBudgetStillGetsOneTarget(t *testing.T) {
 	}
 }
 
-// A pod under the byte ceiling is untouched by it: the ordinary case must reach
-// scrape.MaxPortsPerPod exactly as before. At the ~2 KiB document
-// MaxPortsPerPod models, all 16 targets fit eight times over.
+// An ordinary pod must reach MaxPortsPerPod.
 func TestOrdinaryPodIsUnaffectedByTheByteCeiling(t *testing.T) {
 	st, svcs := fatPodFixture(t, 1, 512, scrape.MaxPortsPerPod)
 	_, targets := fetchTargets(t, st, svcs, servicemonitors.NewIndex())
@@ -209,13 +167,11 @@ func TestOrdinaryPodIsUnaffectedByTheByteCeiling(t *testing.T) {
 	}
 }
 
-// The COUNT ceiling must still read as a count ceiling: a small pod declaring
-// more ports than MaxPortsPerPod gets the ports wording, no size wording, and
-// nothing on the size fields. The two refusals have different remedies.
+// The count ceiling must read as one, with nothing on the size fields: the two
+// have different remedies.
 func TestCountCeilingIsNotReportedAsASizeCeiling(t *testing.T) {
-	// A SMALL pod document, so only the count ceiling can bind — and two doors,
-	// because the pod-annotation door pre-caps at MaxPortsPerPod itself: the
-	// annotation fills the sixteen slots and the monitors arrive at a full
+	// A small document, so only the count ceiling binds. The pod annotation
+	// caps itself at MaxPortsPerPod, so monitors are needed to overfill the
 	// accumulator.
 	st, svcs := fatPodFixture(t, 1, 512, scrape.MaxPortsPerPod)
 	idx := servicemonitors.NewIndex()
@@ -249,11 +205,8 @@ func TestCountCeilingIsNotReportedAsASizeCeiling(t *testing.T) {
 	}
 }
 
-// The byte ceiling must not make the response depend on the order the monitors
-// happened to be indexed in: the document is hashed into an ETag every agent on
-// the node revalidates against, so an order-sensitive body defeats the 304 path
-// outright — the property the contributor ceiling established and every later
-// ceiling inherits.
+// The body is hashed into the ETag, so what the byte ceiling refuses must not
+// depend on indexing order.
 func TestByteCeilingKeepsTheBodyStableAcrossUpsertOrder(t *testing.T) {
 	const monitors = 24
 	fetch := func(reverse bool) (string, string, int) {
@@ -269,9 +222,8 @@ func TestByteCeilingKeepsTheBodyStableAcrossUpsertOrder(t *testing.T) {
 			}
 		}
 		for _, i := range order {
-			// Distinct paths, so each monitor resolves to its OWN url and
-			// materialises a target rather than merging into a held one: the
-			// byte budget binds on the new-URL arm.
+			// Distinct paths, so each monitor makes its own target instead of
+			// merging.
 			if err := idx.Upsert(&unstructured.Unstructured{Object: map[string]any{
 				"metadata": map[string]any{"name": "sm-" + strconv.Itoa(1000+i), "namespace": "default"},
 				"spec": map[string]any{
@@ -307,10 +259,8 @@ func TestByteCeilingKeepsTheBodyStableAcrossUpsertOrder(t *testing.T) {
 
 	fwdBody, fwdETag, fwdN := fetch(false)
 	revBody, revETag, revN := fetch(true)
-	// The BYTE ceiling has to actually bind, or the stability assertion is
-	// vacuous — and "fewer than the monitors offered" is not enough, since the
-	// COUNT ceiling would refuse them too. A 40 KiB document admits six targets
-	// against the 256 KiB budget, well short of MaxPortsPerPod.
+	// The byte ceiling must bind, not the count ceiling, or the stability
+	// assertion is vacuous.
 	if fwdN >= scrape.MaxPortsPerPod {
 		t.Fatalf("the byte ceiling did not bind: %d targets served from %d monitors, which is the count "+
 			"ceiling (%d) doing the work", fwdN, monitors, scrape.MaxPortsPerPod)
@@ -321,13 +271,8 @@ func TestByteCeilingKeepsTheBodyStableAcrossUpsertOrder(t *testing.T) {
 	}
 }
 
-// The budget charges the WHOLE target document, not only the pod it embeds —
-// which is the difference between a fifth ceiling and a backstop. Every
-// per-target string is inside it the day it is added, whether or not anyone
-// gives it a bound of its own: two pods with IDENTICAL documents must serve
-// different numbers of targets when one pod's targets each carry a 2 KiB path
-// and a 7 KiB relabel chain — both individually legal, both far under their own
-// per-field ceilings.
+// The budget charges the whole target, not only the pod in it, so per-target
+// strings that are each legal still cannot multiply unbounded.
 func TestPerTargetStringsAreChargedNotJustThePodDocument(t *testing.T) {
 	const monitors = 24
 	serve := func(fat bool) int {
@@ -336,10 +281,7 @@ func TestPerTargetStringsAreChargedNotJustThePodDocument(t *testing.T) {
 		for i := range monitors {
 			ep := map[string]any{"port": "http", "path": "/m" + strconv.Itoa(i)}
 			if fat {
-				// Inside every per-field ceiling: the path under
-				// scrape.MaxTargetPathBytes, the chain under the per-endpoint
-				// parse bound. The point is precisely that legal fields still
-				// multiply.
+				// Both stay under their own ceilings.
 				ep["path"] = "/m" + strconv.Itoa(i) + "/" + strings.Repeat("p", 1900)
 				ep["metricRelabelings"] = relabelRules(28, 240)
 			}

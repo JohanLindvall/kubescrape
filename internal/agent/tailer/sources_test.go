@@ -263,6 +263,7 @@ func TestPlainMultilineJoinsAcrossRotation(t *testing.T) {
 		Name:    "host",
 		Include: []string{filepath.Join(dir, "app.log")},
 	}}, true) // plain + multiline
+	holdAcrossRotation(tl)
 	stop := startTailer(t, tl)
 	defer stop()
 
@@ -283,7 +284,7 @@ func TestPlainMultilineJoinsAcrossRotation(t *testing.T) {
 		"    raise RuntimeError('boom')",
 		"trailing normal line")
 
-	waitFor(t, func() bool { j, _ := plainTrace(exp); return j == 1 }, "traceback joined across rotation")
+	waitFor(t, func() bool { return hasRecord(exp.get(), "trailing normal line") }, "the line after the traceback")
 	if j, n := plainTrace(exp); j != 1 || n != 1 {
 		t.Fatalf("plain traceback joined=%d count=%d (want 1/1): %q", j, n, exp.get())
 	}

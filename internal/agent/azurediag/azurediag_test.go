@@ -102,8 +102,7 @@ func (f *fakeSource) poll(ctx context.Context) ([][]byte, bool, error) {
 	p := f.polls[0]
 	f.polls = f.polls[1:]
 	f.polled++
-	// A nil poll stands for an errors-only fetch: no records, no error, and
-	// not healthy — see pollResult.
+	// A nil poll stands for an errors-only fetch, which proves nothing.
 	return p, p != nil, nil
 }
 
@@ -484,24 +483,8 @@ func TestRulesDropAzureLogs(t *testing.T) {
 	}
 }
 
-func TestReadyAfterFirstPoll(t *testing.T) {
-	ready := make(chan struct{})
-	src := newFakeSource([][]byte{}) // one empty poll, then blocks
-	r := newTestReader(Config{Exporter: &captureExporter{}, Ready: func() { close(ready) }}, src)
-	ctx := t.Context()
-	go r.Run(ctx)
-	select {
-	case <-ready:
-	case <-time.After(2 * time.Second):
-		t.Fatal("ready was not signalled after the first poll")
-	}
-}
-
-// The readiness half of the scoped-fetch-error classification: an errors-only
-// fetch no longer fails the poll (a per-topic problem must not tear the group
-// down), so the gate has to be held closed by the poll's HEALTHY flag instead.
-// Otherwise an identity that can consume nothing reports ready and the
-// azure-eventhub gate stops meaning anything.
+// An errors-only fetch does not fail the poll, so it must not pass for a working
+// consumer either.
 func TestErrorOnlyPollDoesNotClearReadiness(t *testing.T) {
 	// Two errors-only fetches, then a real one.
 	src := newFakeSource(nil, nil, [][]byte{[]byte(logEnvelope)})

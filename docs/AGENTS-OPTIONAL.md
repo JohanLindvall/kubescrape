@@ -100,6 +100,16 @@ refresh early, back off failures and never serve an expired token. Invalidate
 the token when rebuilding after fatal group/cluster authorization errors.
 Do not introduce Azure SDK dependencies for these flows.
 
+The client's poll does not return for an empty fetch, and neither an assignment,
+a successful fetch nor an error-free poll proves read permission. The reader is
+ready once a record is received, the broker accepted a commit for every
+assigned partition (check each partition's code), or the group settled with no
+partition for this member. Re-commit an existing commit unchanged. Retry failed
+starting positions only on the exporting goroutine, only before the first
+record and only for partitions still owned, so that no newer commit is rewound.
+Readiness latches: a rebalance or rebuilt consumer does not clear it, while an
+unproven consumer starts over.
+
 Decode records strictly and classify each record independently. Logs retain
 their record JSON and run the full log chain; scrub resultDescription too.
 The ARM envelope is authoritative for resource identity, so remove redundant
@@ -109,5 +119,4 @@ and azure.event_category distinct.
 Preaggregated metric windows export gauges for count/total/minimum/maximum/
 average, with the timegrain on data points. Preserve cloud.resource_id verbatim;
 normalize subscription/group/type/name identity as defined in `resourceid.go`.
-Resource name/group determine service identity. Readiness clears on the first
-poll. Untagged calls into this package must not relink it into every variant.
+Resource name/group determine service identity. Untagged calls into this package must not relink it into every variant.

@@ -7,12 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/backoff"
+	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
@@ -51,29 +54,197 @@ func startOffset(mode string, started time.Time) kgo.Offset {
 	return kgo.NewOffset().AfterMilli(started.UnixMilli())
 }
 
-// starter fixes where newly assigned partitions begin.
+// commits is a group commit per topic and partition.
+type commits map[string]map[int32]kgo.EpochOffset
+
+func (c commits) set(topic string, partition int32, at kgo.EpochOffset) {
+	if c[topic] == nil {
+		c[topic] = map[int32]kgo.EpochOffset{}
+	}
+	c[topic][partition] = at
+}
+
+const (
+	// proveEvery is how often an unproven reader checks whether it is proven.
+	proveEvery = time.Second
+	// defaultEmptySettle is how long a member must own nothing before that is
+	// its share. A joining member first owns nothing while the others learn of
+	// it, by a heartbeat, and give partitions up.
+	defaultEmptySettle = 15 * time.Second
+	// startWarnEvery re-warns while a starting position cannot be fixed.
+	startWarnEvery = 5 * time.Minute
+)
+
+type topicPartition struct {
+	topic     string
+	partition int32
+}
+
+// owned is one partition assigned to this member.
+type owned struct {
+	// offset is where the partition starts; it is not known until fetched.
+	offset  kgo.Offset
+	fetched bool
+	// committed is whether the broker accepted a commit of offset.
+	committed bool
+}
+
+// starter fixes where newly assigned partitions begin, and thereby finds out
+// whether the reader can work: a client without read permission is assigned
+// partitions and fetches without an error, but its commits are refused.
 type starter struct {
 	log *slog.Logger
 	// start is the client's ConsumeStartOffset, which is how it marks a
 	// partition without a commit.
-	start   kgo.Offset
-	mode    string
-	started time.Time
+	start       kgo.Offset
+	mode        string
+	started     time.Time
+	emptySettle time.Duration
+
+	// mu is held across a commit, so that a partition is not handed to another
+	// member while its starting position is still being committed.
+	mu         sync.Mutex
+	joined     bool
+	emptySince time.Time
+	owned      map[topicPartition]*owned
+	warn       logdedupe.Throttle
+	retryAt    time.Time
+	retryDelay time.Duration
+}
+
+func (s *starter) assigned(added map[string][]int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.joined {
+		s.joined, s.emptySince = true, time.Now()
+	}
+	if s.owned == nil {
+		s.owned = map[topicPartition]*owned{}
+	}
+	for topic, partitions := range added {
+		for _, partition := range partitions {
+			s.owned[topicPartition{topic, partition}] = &owned{}
+		}
+	}
+}
+
+func (s *starter) revoked(gone map[string][]int32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.owned) == 0 {
+		return
+	}
+	for topic, partitions := range gone {
+		for _, partition := range partitions {
+			delete(s.owned, topicPartition{topic, partition})
+		}
+	}
+	s.emptySince = time.Now()
+}
+
+// lost is revoked for a member that has also left the group.
+func (s *starter) lost(gone map[string][]int32) {
+	s.revoked(gone)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.joined = false
+}
+
+// prove reports whether the reader has proved that it can work: the broker
+// accepted a commit for every partition it owns, or it settled without any. A
+// commit that existed is committed again as it is, and a starting position that
+// could not be committed is retried.
+//
+// Only the goroutine that exports may call it, and only before the first record:
+// it would rewind an exported position.
+func (s *starter) prove(ctx context.Context, cl *kgo.Client) bool {
+	if !s.mu.TryLock() {
+		return false // an assignment is being fixed
+	}
+	defer s.mu.Unlock()
+	if !s.joined {
+		return false
+	}
+	if len(s.owned) == 0 {
+		return time.Since(s.emptySince) >= s.emptySettle
+	}
+	if s.proven() {
+		return true
+	}
+	if time.Now().Before(s.retryAt) {
+		return false
+	}
+	open := map[string]map[int32]kgo.Offset{}
+	for tp, o := range s.owned {
+		if o.committed || !o.fetched {
+			continue
+		}
+		if open[tp.topic] == nil {
+			open[tp.topic] = map[int32]kgo.Offset{}
+		}
+		open[tp.topic][tp.partition] = o.offset
+	}
+	if len(open) == 0 {
+		return false
+	}
+	rctx, cancel := context.WithTimeout(ctx, commitTimeout)
+	defer cancel()
+	err := s.fix(rctx, cl, open, true)
+	s.retryDelay = backoff.Double(s.retryDelay)
+	s.retryAt = time.Now().Add(s.retryDelay)
+	if err != nil && ctx.Err() == nil {
+		s.report(err, s.warn.Allow(startWarnEvery))
+	}
+	return s.proven()
+}
+
+func (s *starter) proven() bool {
+	for _, o := range s.owned {
+		if !o.committed {
+			return false
+		}
+	}
+	return len(s.owned) > 0
+}
+
+func (s *starter) report(err error, warn bool) {
+	obs.AzureCommitErrors.Inc()
+	if warn {
+		s.log.Warn("fixing the starting position of event hubs partitions failed; until a commit succeeds, "+
+			"records that arrive during a restart are skipped", "error", err)
+	}
 }
 
 // adjust replaces the offset of every partition that has no usable commit with
 // an exact one, and commits it, so that a restart before the first export
-// resumes there. A usable commit is left alone.
+// resumes there. A usable commit is never moved.
 //
 // A partition whose position cannot be looked up keeps the offset the client
 // chose; one that cannot be committed still starts at its exact offset. Neither
 // fails the assignment, which would stop every other hub of the namespace.
-func (s starter) adjust(ctx context.Context, cl *kgo.Client, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+func (s *starter) adjust(ctx context.Context, cl *kgo.Client, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	lctx, cancel := context.WithTimeout(ctx, positionTimeout)
 	defer cancel()
+	err := s.fix(lctx, cl, offsets, false)
+	if ctx.Err() != nil {
+		return nil, ctx.Err() // the group session ended; the next one starts over
+	}
+	s.retryDelay, s.retryAt = proveEvery, time.Time{}
+	if err != nil {
+		s.retryAt = time.Now().Add(s.retryDelay)
+		s.warn.Allow(startWarnEvery) // the retries of this failure stay quiet
+		s.report(err, true)
+	}
+	return offsets, nil
+}
 
-	first, last, sinceStart, lookupErr := s.lookup(lctx, cl, offsets)
-	fixed := position{}
+// fix makes offsets exact, commits them and records the outcome. A usable
+// commit is committed again only if recommit is set.
+func (s *starter) fix(ctx context.Context, cl *kgo.Client, offsets map[string]map[int32]kgo.Offset, recommit bool) error {
+	first, last, sinceStart, lookupErr := s.lookup(ctx, cl, offsets)
+	at := commits{}
 	for topic, partitions := range offsets {
 		for partition, offset := range partitions {
 			start, haveStart := first.get(topic, partition)
@@ -82,53 +253,47 @@ func (s starter) adjust(ctx context.Context, cl *kgo.Client, offsets map[string]
 				continue
 			}
 			if offset != s.start {
-				committed := offset.EpochOffset().Offset
-				if committed >= start && committed <= end {
+				commit := offset.EpochOffset()
+				if commit.Offset >= start && commit.Offset <= end {
+					if recommit {
+						at.set(topic, partition, commit)
+					}
 					continue
 				}
 				obs.AzureOffsetResets.Inc()
 				s.log.Warn("event hubs committed offset is not in the log: it expired, or the hub was truncated or recreated; "+
 					"resuming at the oldest retained record, so a gap or duplicates are possible",
-					"topic", topic, "partition", partition, "committed", committed, "logStart", start, "logEnd", end)
-				fixed.set(topic, partition, start)
+					"topic", topic, "partition", partition, "committed", commit.Offset, "logStart", start, "logEnd", end)
+				partitions[partition] = kgo.NewOffset().At(start)
+			} else if s.mode == StartBeginning {
+				partitions[partition] = kgo.NewOffset().At(start)
+			} else if since, ok := sinceStart.get(topic, partition); !ok {
 				continue
+			} else if since < 0 { // no record since the process started
+				partitions[partition] = kgo.NewOffset().At(end)
+			} else {
+				partitions[partition] = kgo.NewOffset().At(since)
 			}
-			if s.mode == StartBeginning {
-				fixed.set(topic, partition, start)
-				continue
-			}
-			at, ok := sinceStart.get(topic, partition)
-			if !ok {
-				continue
-			}
-			if at < 0 { // no record since the process started
-				at = end
-			}
-			fixed.set(topic, partition, at)
-		}
-	}
-	for topic, partitions := range fixed {
-		for partition, offset := range partitions {
-			offsets[topic][partition] = kgo.NewOffset().At(offset)
+			at.set(topic, partition, partitions[partition].EpochOffset())
 		}
 	}
 
-	commitErr := commitPosition(lctx, cl, fixed)
-	if ctx.Err() != nil {
-		return nil, ctx.Err() // the group session ended; the next one starts over
+	accepted, commitErr := commitPosition(ctx, cl, at)
+	for topic, partitions := range offsets {
+		for partition, offset := range partitions {
+			if o := s.owned[topicPartition{topic, partition}]; o != nil {
+				_, ok := accepted[topic][partition]
+				o.offset, o.fetched, o.committed = offset, true, ok
+			}
+		}
 	}
-	if err := errors.Join(lookupErr, commitErr); err != nil {
-		obs.AzureCommitErrors.Inc()
-		s.log.Warn("fixing the starting position of event hubs partitions failed; until the first export is committed, "+
-			"records that arrive during a restart are skipped", "error", err)
-	}
-	return offsets, nil
+	return errors.Join(lookupErr, commitErr)
 }
 
 // lookup lists the bounds of every partition and, in end mode, the first record
 // since the process started. The end is listed before sinceStart: in the other
 // order a record arriving between the two would be skipped.
-func (s starter) lookup(ctx context.Context, cl *kgo.Client, offsets map[string]map[int32]kgo.Offset) (first, last, sinceStart position, err error) {
+func (s *starter) lookup(ctx context.Context, cl *kgo.Client, offsets map[string]map[int32]kgo.Offset) (first, last, sinceStart position, err error) {
 	first, startErr := listOffsets(ctx, cl, offsets, listStart)
 	last, endErr := listOffsets(ctx, cl, offsets, listEnd)
 	var sinceErr error
@@ -176,19 +341,12 @@ func listOffsets(ctx context.Context, cl *kgo.Client, of map[string]map[int32]kg
 	return out, errors.Join(errs...)
 }
 
-// commitPosition commits exact offsets. It is nil only if the broker accepted
-// every partition: a refused one is reported by its own code under a successful
-// response.
-func commitPosition(ctx context.Context, cl *kgo.Client, at position) error {
-	offsets := make(map[string]map[int32]kgo.EpochOffset, len(at))
-	for topic, partitions := range at {
-		offsets[topic] = make(map[int32]kgo.EpochOffset, len(partitions))
-		for partition, offset := range partitions {
-			offsets[topic][partition] = kgo.EpochOffset{Epoch: -1, Offset: offset}
-		}
-	}
+// commitPosition commits exact offsets and returns those the broker accepted. A
+// refused partition is reported by its own code under a successful response.
+func commitPosition(ctx context.Context, cl *kgo.Client, at commits) (accepted commits, err error) {
+	accepted = commits{}
 	var errs []error
-	cl.CommitOffsetsSync(ctx, offsets, func(_ *kgo.Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
+	cl.CommitOffsetsSync(ctx, at, func(_ *kgo.Client, req *kmsg.OffsetCommitRequest, resp *kmsg.OffsetCommitResponse, err error) {
 		if err != nil {
 			errs = append(errs, err)
 			return
@@ -205,11 +363,13 @@ func commitPosition(ctx context.Context, cl *kgo.Client, at position) error {
 			for _, p := range t.Partitions {
 				if err := kerr.ErrorForCode(p.ErrorCode); err != nil {
 					errs = append(errs, partitionError(topic, p.Partition, err))
+					continue
 				}
+				accepted.set(topic, p.Partition, at[topic][p.Partition])
 			}
 		}
 	})
-	return errors.Join(errs...)
+	return accepted, errors.Join(errs...)
 }
 
 func partitionError(topic string, partition int32, err error) error {

@@ -177,8 +177,11 @@ const defaultTopicPattern = "^insights-.*"
 
 // kafkaSource wraps a kgo client as a source.
 type kafkaSource struct {
-	cl  *kgo.Client
-	log *slog.Logger
+	cl    *kgo.Client
+	log   *slog.Logger
+	start *starter
+	// proven is whether this consumer has proved that it can work.
+	proven bool
 	// fetchWarn throttles the per-fetch error line by (topic, partition). An
 	// identity without read permission on one hub of a namespace produces the
 	// SAME error on every poll for as long as the deployment lives, and the
@@ -251,7 +254,10 @@ func newKafkaSource(cfg *Config) (source, error) {
 	if started.IsZero() {
 		started = time.Now()
 	}
-	start := starter{log: log, start: startOffset(k.Start, started), mode: k.Start, started: started}
+	start := &starter{log: log, start: startOffset(k.Start, started), mode: k.Start, started: started, emptySettle: cfg.emptySettle}
+	if start.emptySettle == 0 {
+		start.emptySettle = defaultEmptySettle
+	}
 	// The group is joined before NewClient has returned the client that the
 	// callback needs.
 	opened := make(chan *kgo.Client, 1)
@@ -290,18 +296,21 @@ func newKafkaSource(cfg *Config) (source, error) {
 	// (a missed heartbeat), which is worth a Warn where a revoke is not.
 	opts = append(opts,
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+			start.assigned(assigned)
 			n := countPartitions(assigned)
 			total := assignedPartitions.Add(int64(n))
 			log.Info("event hubs partitions assigned", "group", k.Group, "topics", topicList(assigned),
 				"partitions", n, "assignedTotal", total)
 		}),
 		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+			start.revoked(revoked)
 			n := countPartitions(revoked)
 			total := assignedPartitions.Add(-int64(n))
 			log.Info("event hubs partitions revoked (rebalance)", "group", k.Group, "topics", topicList(revoked),
 				"partitions", n, "assignedTotal", total)
 		}),
 		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+			start.lost(lost)
 			n := countPartitions(lost)
 			total := assignedPartitions.Add(-int64(n))
 			log.Warn("event hubs partitions lost: the group gave this member up without a rebalance handshake; they are reassigned by the next one",
@@ -321,20 +330,45 @@ func newKafkaSource(cfg *Config) (source, error) {
 	log.Info("event hubs consumer opened", "brokers", strings.Join(k.Brokers, ","),
 		"topics", topicSelection(k), "group", k.Group, "mechanism", describeMechanism(k),
 		"startMode", startOrDefault(k.Start))
-	return &kafkaSource{cl: cl, log: log, fetchWarn: logdedupe.New(fetchWarnKeys, fetchWarnEvery)}, nil
+	return &kafkaSource{cl: cl, log: log, start: start, fetchWarn: logdedupe.New(fetchWarnKeys, fetchWarnEvery)}, nil
 }
 
-// poll blocks for the next fetch and returns the message values.
 func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
+	for !s.proven {
+		// The client does not return for an empty fetch, so a quiet hub is
+		// polled for a limited time.
+		pctx, cancel := context.WithTimeout(ctx, proveEvery)
+		fetches := s.cl.PollFetches(pctx)
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		s.proven = fetches.NumRecords() > 0 || s.start.prove(ctx, s.cl)
+		if !timedOut(fetches) {
+			msgs, err := pollResult(fetches, s.log, s.fetchWarn)
+			return msgs, s.proven && err == nil, err
+		}
+		if s.proven {
+			return nil, true, nil
+		}
+	}
 	fetches := s.cl.PollFetches(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	return pollResult(fetches, s.log, s.fetchWarn)
+	msgs, err := pollResult(fetches, s.log, s.fetchWarn)
+	return msgs, err == nil, err
 }
 
-// pollResult separates a fetch's records from its errors, classifies the
-// errors by SCOPE, and reports whether the fetch was a real one.
+// timedOut reports whether a poll ended because its context expired, which the
+// client returns as a single unscoped error.
+func timedOut(fetches kgo.Fetches) bool {
+	errs := fetches.Errors()
+	return fetches.NumRecords() == 0 && len(errs) == 1 && errs[0].Topic == "" && errs[0].Err == context.DeadlineExceeded
+}
+
+// pollResult separates a fetch's records from its errors and classifies the
+// errors by SCOPE.
 //
 // kgo delivers EVERY partition-level notification through the same record-less
 // shape — addFakeReadyForDraining builds a Fetch with no records and
@@ -354,16 +388,8 @@ func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
 // kgo retries it, and the rest of the namespace keeps streaming. Only a
 // condition no further fetch can clear does (see fatalFetchErr) — a closed
 // client, or a credential refused for the whole namespace.
-//
-// healthy is false whenever a fetch carried errors and NO records. By the
-// records alone such a fetch is indistinguishable from a clean empty poll, so
-// the caller must not clear the azure-eventhub readiness gate on it — that is
-// how a consumer which can never consume is kept from reporting ready without
-// also tearing the group down over it.
-func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (msgs [][]byte, healthy bool, err error) {
-	var seen bool
+func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (msgs [][]byte, err error) {
 	fetches.EachRecord(func(rec *kgo.Record) {
-		seen = true
 		if len(rec.Value) > 0 {
 			msgs = append(msgs, rec.Value)
 		}
@@ -399,9 +425,9 @@ func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (m
 		}
 	}
 	if fatal != nil {
-		return nil, false, fatal
+		return nil, fatal
 	}
-	return msgs, seen || len(errs) == 0, nil
+	return msgs, nil
 }
 
 // warnAllow asks the throttle whether this fetch error may log. A nil table

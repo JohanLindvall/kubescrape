@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -376,6 +377,39 @@ func TestCacheHitShallowCopyIsolation(t *testing.T) {
 	}
 	if p2.Name != "web" || p2.Labels["app"] != "web" {
 		t.Fatalf("cache corrupted by caller mutation: %+v", p2)
+	}
+}
+
+// A result served by a hit or by a 304 is the caller's own struct too, not the cache's.
+func TestCachedResultsAreCopies(t *testing.T) {
+	s := newSrv(t)
+	s.etag, s.maxAge = `"v1"`, "60"
+	s.body = `{"name":"web","uid":"u1"}`
+	c := New(Config{Base: s.URL, Timeout: 5 * time.Second})
+	now := time.Now()
+	c.now = func() time.Time { return now }
+	for _, step := range []struct {
+		name    string
+		advance time.Duration
+		hits    int64
+	}{
+		{"fetch", 0, 1},
+		{"hit", 0, 1},
+		{"not modified", 2 * time.Minute, 2},
+		{"hit after not modified", 0, 2},
+	} {
+		now = now.Add(step.advance)
+		p, err := c.PodByUID(t.Context(), "u1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := s.hits.Load(); n != step.hits {
+			t.Fatalf("%s: server hits = %d, want %d", step.name, n, step.hits)
+		}
+		if p.Name != "web" {
+			t.Fatalf("%s: name = %q; an earlier caller's write reached the cache", step.name, p.Name)
+		}
+		p.Name = "CLOBBERED"
 	}
 }
 
@@ -912,18 +946,18 @@ func TestCacheTypeMismatchRefetches(t *testing.T) {
 	ctx := context.Background()
 	u := c.base + "/v1/pods/ns/web"
 
-	var first kubemeta.Pod
-	if err := c.get(ctx, u, request{}, &first); err != nil {
+	if _, err := getObject[kubemeta.Pod](ctx, c, u, request{}); err != nil {
 		t.Fatal(err)
 	}
 	if n := s.hits.Load(); n != 1 {
 		t.Fatalf("hits = %d after populate, want 1", n)
 	}
 
-	var other struct {
+	type nameOnly struct {
 		Name string `json:"name"`
 	}
-	if err := c.get(ctx, u, request{}, &other); err != nil {
+	other, err := getObject[nameOnly](ctx, c, u, request{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if other.Name != "web" {
@@ -939,14 +973,53 @@ func TestCacheTypeMismatchRefetches(t *testing.T) {
 		t.Fatalf("re-fetch sent If-None-Match %q; it must not revalidate an entry it cannot decode", cond)
 	}
 
-	var again struct {
-		Name string `json:"name"`
-	}
-	if err := c.get(ctx, u, request{}, &again); err != nil {
+	again, err := getObject[nameOnly](ctx, c, u, request{})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if n := s.hits.Load(); n != 2 || again.Name != "web" {
 		t.Fatalf("hits = %d, name = %q; the re-fetch should have cached the new type", n, again.Name)
+	}
+}
+
+// An entry of the caller's type, stored between the mismatch and the write lock, survives.
+func TestCacheTypeMismatchKeepsConcurrentReplacement(t *testing.T) {
+	if testrace.Enabled {
+		t.Skip("replaces the entry under a read lock while the lookup waits for the write lock, which the race detector cannot order")
+	}
+	const key = "http://metadata.test/v1/pod-uids/u1"
+	c := New(Config{Base: "http://metadata.test"})
+	c.http.Transport = responseTransport(func(*http.Request) (*http.Response, error) {
+		// Not cacheable, so the response cannot replace a wrongly dropped entry.
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Cache-Control": {"no-store"}},
+			Body: io.NopCloser(strings.NewReader(`{"name":"web"}`))}, nil
+	})
+	expires := time.Now().Add(time.Hour)
+	c.cache[key] = cacheEntry{decoded: &kubemeta.NodeMetadata{}, expires: expires, used: time.Now()}
+
+	c.mu.RLock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.PodByUID(context.Background(), "u1")
+		done <- err
+	}()
+	// TryRLock fails once the lookup is waiting for the write lock.
+	for deadline := time.Now().Add(10 * time.Second); c.mu.TryRLock(); time.Sleep(time.Millisecond) {
+		c.mu.RUnlock()
+		if time.Now().After(deadline) {
+			c.mu.RUnlock()
+			t.Fatal("the lookup never asked for the write lock")
+		}
+	}
+	replacement := &kubemeta.Pod{Name: "newer"}
+	c.cache[key] = cacheEntry{decoded: replacement, expires: expires, used: time.Now()}
+	c.mu.RUnlock()
+
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := c.cache[key].decoded; got != replacement {
+		t.Fatalf("cached value = %v; the lookup dropped an entry of its own type", got)
 	}
 }
 

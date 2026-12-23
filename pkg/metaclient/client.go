@@ -40,7 +40,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -330,15 +329,6 @@ func (c *Client) NodeTargets(ctx context.Context, node string) ([]kubemeta.Scrap
 	return resp.Targets, nil
 }
 
-// getObject fetches the resource cached under key into a fresh T.
-func getObject[T any](ctx context.Context, c *Client, key string, req request) (*T, error) {
-	v := new(T)
-	if err := c.get(ctx, key, req, v); err != nil {
-		return nil, err
-	}
-	return v, nil
-}
-
 // request carries what a lookup sends beside its cache key.
 type request struct {
 	// authed marks the one authenticated route, /v1/scrape-auth.
@@ -358,28 +348,35 @@ func (r request) requestURL(key string) string {
 	return key + "?wait=" + r.wait.String()
 }
 
-// get fetches the resource cached under key into v. key is the request URL
-// WITHOUT a query; req carries the rest.
-func (c *Client) get(ctx context.Context, key string, req request, v any) error {
-	entry, cached, fresh := c.lookupEntry(key, v)
+// getObject fetches the resource cached under key into a fresh T. key is the
+// request URL WITHOUT a query; req carries the rest.
+func getObject[T any](ctx context.Context, c *Client, key string, req request) (*T, error) {
+	value, entry, fresh := lookupEntry[T](c, key)
 	if fresh {
 		c.observe(OutcomeCached)
-		copyDecoded(v, entry.decoded)
-		return nil
+		return shallowCopy(value), nil
 	}
-	return c.fetch(ctx, req.requestURL(key), key, entry, cached, req.authed, v)
+	return fetch(ctx, c, req.requestURL(key), key, entry, value, req.authed)
 }
 
-// fetch performs the HTTP request (revalidating with the entry's ETag when
-// cached), stores a cacheable 200, and decodes into v.
-func (c *Client) fetch(ctx context.Context, u, key string, entry cacheEntry, cached, authed bool, v any) error {
+// shallowCopy gives a caller its own struct, so that writing its fields cannot
+// reach the cache's.
+func shallowCopy[T any](v *T) *T {
+	out := *v
+	return &out
+}
+
+// fetch performs the HTTP request, stores a cacheable 200, and returns the
+// decoded body. cached is entry's value, or nil when there is no entry; an
+// entry with an ETag is revalidated.
+func fetch[T any](ctx context.Context, c *Client, u, key string, entry cacheEntry, cached *T, authed bool) (*T, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		// Config.Observe is called once per lookup, so every exit must report.
 		c.observe(OutcomeError)
-		return err
+		return nil, err
 	}
-	if cached && entry.etag != "" {
+	if cached != nil && entry.etag != "" {
 		req.Header.Set("If-None-Match", entry.etag)
 	}
 	// Only the secret-bearing endpoint gets the token.
@@ -392,7 +389,7 @@ func (c *Client) fetch(ctx context.Context, u, key string, entry cacheEntry, cac
 	resp, err := c.http.Do(req)
 	if err != nil {
 		c.observe(OutcomeError)
-		return err
+		return nil, err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -405,14 +402,12 @@ func (c *Client) fetch(ctx context.Context, u, key string, entry cacheEntry, cac
 	}
 
 	switch {
-	case resp.StatusCode == http.StatusNotModified && cached && entry.etag != "":
+	case resp.StatusCode == http.StatusNotModified && cached != nil && entry.etag != "":
 		// Refresh only the entry this request validated: a concurrent fetch may
 		// have stored a newer one.
 		c.refreshEntry(key, entry, expires)
 		c.observe(OutcomeNotModified)
-		// lookupEntry only reports cached for an entry of v's type.
-		copyDecoded(v, entry.decoded)
-		return nil
+		return shallowCopy(cached), nil
 	case resp.StatusCode == http.StatusOK:
 		if expires.IsZero() {
 			c.refreshEntry(key, entry, expires)
@@ -424,34 +419,29 @@ func (c *Client) fetch(ctx context.Context, u, key string, entry cacheEntry, cac
 		body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 		if err != nil {
 			c.observe(OutcomeError)
-			return fmt.Errorf("metaclient: reading %s: %w", u, err)
+			return nil, fmt.Errorf("metaclient: reading %s: %w", u, err)
 		}
 		if len(body) > maxResponseBytes {
-			return c.undecodable(u, body, fmt.Errorf("response exceeds %d bytes", maxResponseBytes))
+			return nil, c.undecodable(u, body, fmt.Errorf("response exceeds %d bytes", maxResponseBytes))
 		}
-		if !expires.IsZero() {
-			// Decode into a value the CACHE owns, not into v, which the caller
-			// may overwrite.
-			dec := reflect.New(reflect.TypeOf(v).Elem())
-			if err := json.Unmarshal(body, dec.Interface()); err != nil {
-				return c.undecodable(u, body, err)
-			}
-			c.mu.Lock()
-			c.cache[key] = cacheEntry{decoded: dec.Interface(), etag: resp.Header.Get("ETag"), expires: expires, used: c.now()}
-			dropped, held := c.evictLocked()
-			c.mu.Unlock()
-			// Report with the lock RELEASED: a log write can block, and c.mu
-			// would then stall every concurrent lookup.
-			c.reportEviction(dropped, held)
+		dec := new(T)
+		if err := json.Unmarshal(body, dec); err != nil {
+			return nil, c.undecodable(u, body, err)
+		}
+		if expires.IsZero() {
 			c.observe(OutcomeOK)
-			reflect.ValueOf(v).Elem().Set(dec.Elem())
-			return nil
+			return dec, nil
 		}
-		if err := json.Unmarshal(body, v); err != nil {
-			return c.undecodable(u, body, err)
-		}
+		c.mu.Lock()
+		c.cache[key] = cacheEntry{decoded: dec, etag: resp.Header.Get("ETag"), expires: expires, used: c.now()}
+		dropped, held := c.evictLocked()
+		c.mu.Unlock()
+		// Report with the lock RELEASED: a log write can block, and c.mu
+		// would then stall every concurrent lookup.
+		c.reportEviction(dropped, held)
 		c.observe(OutcomeOK)
-		return nil
+		// The CACHE owns dec now.
+		return shallowCopy(dec), nil
 	default:
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		if resp.StatusCode == http.StatusNotFound {
@@ -467,7 +457,7 @@ func (c *Client) fetch(ctx context.Context, u, key string, entry cacheEntry, cac
 					"url", u, "status", resp.StatusCode)
 			}
 		}
-		return &StatusError{Code: resp.StatusCode, URL: u, Body: strings.TrimSpace(string(body))}
+		return nil, &StatusError{Code: resp.StatusCode, URL: u, Body: strings.TrimSpace(string(body))}
 	}
 }
 

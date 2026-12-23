@@ -2,10 +2,9 @@
 
 package otlpingest
 
-// The rendering-size estimate (logchain.go) may never UNDER-charge: it decides
-// whether a structured body from an unauthenticated sender is materialised
-// through AsString, and everything downstream — enrichment's regexes,
-// log-metrics label extraction, the rules — reads that rendering.
+// The rendering-size estimate (logchain.go) may never under-charge: it decides
+// whether an unauthenticated sender's structured body is rendered through
+// AsString.
 
 import (
 	"fmt"
@@ -17,9 +16,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// hostileStrings are the shapes whose JSON rendering costs more than their
-// bytes. The last two are what the estimate missed: pdata does no UTF-8
-// validation on decode, so arbitrary bytes reach a body string.
+// hostileStrings are shapes whose JSON rendering costs more than their bytes.
+// pdata does not validate UTF-8 on decode, so arbitrary bytes reach a body
+// string.
 var hostileStrings = map[string]string{
 	"plain":       strings.Repeat("a", 1000),
 	"quotes":      strings.Repeat(`"`, 1000),
@@ -33,13 +32,11 @@ var hostileStrings = map[string]string{
 	"u2029":       strings.Repeat(" ", 300),
 	"mixed":       strings.Repeat("a\xff\"\n \x00", 200),
 	"multibyte":   strings.Repeat("é🙂", 300),
-	"html":        strings.Repeat("<&>", 300), // HTML escaping is OFF: 1x
+	"html":        strings.Repeat("<&>", 300), // HTML escaping is off: 1x
 }
 
-// The invariant, checked against the REAL renderer in both positions a string
-// can occupy. A key was charged len() flat and never went through escapedLen at
-// all, which put the exact 6x undercharge escapedLen exists to prevent back in
-// the one position that skipped it.
+// Checked against the real renderer in both positions a string can occupy:
+// value and key.
 func TestEscapedLenNeverUnderchargesTheRenderer(t *testing.T) {
 	for name, s := range hostileStrings {
 		est := escapedLen(s)
@@ -61,8 +58,8 @@ func TestEscapedLenNeverUnderchargesTheRenderer(t *testing.T) {
 	}
 }
 
-// The bytes arm has the same invariant: base64 rounds UP, and the truncating
-// estimate came in low for every value that is not a multiple of three.
+// base64 rounds up, so a truncating estimate is low for any length that is not
+// a multiple of three.
 func TestBytesEstimateNeverUnderchargesBase64(t *testing.T) {
 	for n := range 32 {
 		v := pcommon.NewValueMap()
@@ -76,10 +73,8 @@ func TestBytesEstimateNeverUnderchargesBase64(t *testing.T) {
 	}
 }
 
-// The whole estimate, not just its string arm: random value trees, checked
-// against the real renderer. This is what keeps the arms that model FRAMING
-// honest — the map braces, the per-entry quotes and comma, the `null` an empty
-// bytes value renders as — none of which the string cases above can see.
+// Random value trees against the real renderer, which cover the framing:
+// braces, quotes, commas, and the `null` of an empty bytes value.
 func TestRenderedSizeEstimateNeverUnderchargesTheRenderer(t *testing.T) {
 	rnd := rand.New(rand.NewSource(20260818)) // fixed seed: a failure must be reproducible
 	strs := []string{"", "a", `"`, "\n", "\x00", "\xff", " ", "é", strings.Repeat("k", 17)}
@@ -101,12 +96,9 @@ func TestRenderedSizeEstimateNeverUnderchargesTheRenderer(t *testing.T) {
 		case n == 2:
 			return pcommon.NewValueInt(int64(rnd.Intn(1 << 30)))
 		case n == 3:
-			// Not rnd.Float64(): that is non-negative and effectively never
-			// lands in [1e-6, 1e-5), which is the one band where encoding/json
-			// takes its 'f' branch and a SIGN costs a 25th character. A
-			// positive value there renders exactly the charged width, so the
-			// old generator passed on the boundary without ever touching the
-			// side that could fail.
+			// Not rnd.Float64(): a negative value in [1e-6, 1e-5) is where
+			// encoding/json uses its 'f' format and the sign costs a 25th
+			// character, and Float64 almost never lands there.
 			switch rnd.Intn(3) {
 			case 0:
 				return pcommon.NewValueDouble(-rnd.Float64() * 1e-5)
@@ -140,14 +132,9 @@ func TestRenderedSizeEstimateNeverUnderchargesTheRenderer(t *testing.T) {
 	}
 }
 
-// The scalar arm is the one the random tree above structurally CANNOT fail on:
-// its bools (5 rendered), ints (20 at worst) and byte values over-charge by
-// enough to mask a per-entry shortfall in a sibling. A body that is ALL scalars
-// of the widest-rendering shape accumulates it instead — which is how the
-// estimate came to be one byte short per entry for a NEGATIVE float64 in
-// [1e-6, 1e-5), the only band where encoding/json takes its 'f' branch rather
-// than 'e' and a sign buys a 25th character. 30k entries turn that into a ~3%
-// breach of a bound documented as hard.
+// The random tree's bools, ints and bytes over-charge enough to hide a
+// per-entry shortfall elsewhere. A body of only the widest-rendering scalar, a
+// negative float64 in [1e-6, 1e-5), accumulates it.
 func TestScalarChargeCoversTheWidestRenderedNumber(t *testing.T) {
 	const entries = 30000
 	m := pcommon.NewValueMap()
@@ -164,9 +151,8 @@ func TestScalarChargeCoversTheWidestRenderedNumber(t *testing.T) {
 	}
 }
 
-// End to end: the guard has to BIND — chainBody must refuse a body whose
-// rendering blows the bound, in either position, rather than returning a
-// string many times maxChainBodyBytes.
+// chainBody must refuse a body whose rendering exceeds the bound, in either
+// position.
 func TestHostileBodyRenderingIsRefusedByTheBound(t *testing.T) {
 	const fill = maxChainBodyBytes - 4096 // a body the estimate would pass at 1x
 	for name, tc := range map[string]struct{ key, val string }{
@@ -185,10 +171,8 @@ func TestHostileBodyRenderingIsRefusedByTheBound(t *testing.T) {
 	}
 }
 
-// The other half of correctness: an ordinary body still goes through, and the
-// estimate is not so conservative that real structured logs stop being
-// enriched. \n, \r and \t used to be charged 6 bytes each — three times what
-// they render as — which is a multi-line body refused at a third of the bound.
+// Over-charging
+// , \r and \t would refuse ordinary multi-line bodies well below the bound.
 func TestOrdinaryStructuredBodyStillPassesTheBound(t *testing.T) {
 	lr := plog.NewLogRecord()
 	m := lr.Body().SetEmptyMap()

@@ -2,11 +2,9 @@
 
 package otlpsplit
 
-// The COMMON path here is the one that does not split: every export measures
-// its payload's exact proto size to decide, and only an over-cap payload pays
-// anything more. These benchmarks are about that decision's cost on the shapes
-// producers actually emit — a tailer flush, a promscrape chunk, a KSM split —
-// with the splitting path measured beside it for scale.
+// Every export measures its payload's exact proto size to decide whether to
+// split, so that decision is the common path. These benchmark it on the shapes
+// producers emit, with the splitting path beside it for scale.
 
 import (
 	"fmt"
@@ -32,8 +30,7 @@ func benchResource(a pcommon.Map, i int) {
 	a.PutStr("k8s.cluster.name", "eu-west-1-prod")
 }
 
-// benchLogs is a tailer flush: a resource per file, records carrying a real
-// log line.
+// benchLogs is a tailer flush: a resource per file.
 func benchLogs(resources, records int) plog.Logs {
 	ld := plog.NewLogs()
 	for r := range resources {
@@ -50,8 +47,8 @@ func benchLogs(resources, records int) plog.Logs {
 	return ld
 }
 
-// benchMetrics is a promscrape chunk (one resource, many points) or a KSM
-// split (many resources, few points each).
+// benchMetrics is a promscrape chunk (one resource, many points) or a
+// kube-state-metrics split (many resources, few points each).
 func benchMetrics(resources, metricsN, points int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	for r := range resources {
@@ -74,7 +71,7 @@ func benchMetrics(resources, metricsN, points int) pmetric.Metrics {
 	return md
 }
 
-// The decision alone, on payloads that fit: this is what every export pays.
+// What every export pays: the decision alone, on payloads that fit.
 func BenchmarkFitsLogs(b *testing.B) {
 	for _, c := range []struct {
 		name      string
@@ -119,10 +116,8 @@ func BenchmarkFitsMetrics(b *testing.B) {
 	}
 }
 
-// What the SIZE decision costs against the MARSHAL the exporter runs on the
-// same payload straight afterwards. The size walk is unavoidable — the cap is
-// on encoded bytes — so the only question this answers is how large a fraction
-// of the send path it is.
+// The size walk against the marshal that follows it. The cap is on encoded
+// bytes, so the walk is unavoidable.
 func BenchmarkSizeVsMarshal(b *testing.B) {
 	ld := benchLogs(8, 256)
 	b.Run("size", func(b *testing.B) {
@@ -156,7 +151,6 @@ func BenchmarkSizeVsMarshal(b *testing.B) {
 	})
 }
 
-// The splitting path, for scale: a payload well past the cap.
 func BenchmarkSplitLogs(b *testing.B) {
 	ld := benchLogs(8, 4000) // ~12x the cap
 	size := logMarshaler.LogsSize(ld)

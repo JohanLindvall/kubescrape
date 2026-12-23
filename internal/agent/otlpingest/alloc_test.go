@@ -2,10 +2,8 @@
 
 package otlpingest
 
-// Allocation budgets for the ingest request path, ENFORCED here rather than
-// only reported by a benchmark (a benchmark cannot fail a build). They skip
-// under -race, whose bookkeeping allocations would make any ceiling either
-// meaningless or wide enough to let a real regression through.
+// Allocation budgets for the ingest request path, enforced here because a
+// benchmark cannot fail a build.
 
 import (
 	"bytes"
@@ -25,9 +23,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// autoDecisionPush is the shape the auto-mode decision walks: one resource
-// naming itself, N data points naming the same object by a different id kind
-// (an SDK labelling its own metrics), so every point is visited and none is
+// autoDecisionPush has one resource naming itself and N data points naming the
+// same object by a different id kind, so every point is visited and none is
 // foreign.
 func autoDecisionPush(points int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
@@ -44,8 +41,8 @@ func autoDecisionPush(points int) pmetric.Metrics {
 	return md
 }
 
-// The auto-mode decision walks every data point of a push (a 16 MiB HTTP push has
-// ~270k), so it may allocate per distinct id but not per point.
+// The decision walks every data point of a push, so it may allocate per
+// distinct id but not per point.
 func TestAutoDecisionWalkAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -61,15 +58,13 @@ func TestAutoDecisionWalkAllocationBudget(t *testing.T) {
 			t.Fatal("this payload must take the resource branch; the budget below measures the wrong walk")
 		}
 	})
-	// The per-request cache and its one materialised token, not a per-point cost.
 	if want := 20.0; got > want {
 		t.Errorf("decision over %d data points allocates %.0f times, want <= %.0f (it was one per point)", points, got, want)
 	}
 }
 
-// The peer-IP fallback is OPT-IN and off by default, yet its not-applicable
-// answer minted a fresh empty map — two allocations — for every id-less
-// resource of every push, and memoised nothing, so each one paid again.
+// The peer-IP fallback is off by default, so its not-applicable answer must
+// cost nothing: every id-less resource of every push asks.
 func TestPeerFallbackNotApplicableIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -90,10 +85,8 @@ func TestPeerFallbackNotApplicableIsAllocationFree(t *testing.T) {
 
 var builtSink pcommon.Map
 
-// buildFor deep-copied the attribute map of a resource it had just built and
-// never shared, doubling the allocations of every resolved attribution (34 ->
-// 17 on this pod). A built map is read-only by contract (emptyAttrs), so the
-// resource's own map is the answer: buildFor may cost no more than the build.
+// A built map is read-only by contract (emptyAttrs), so buildFor returns the
+// resource's own map and may cost no more than the build.
 func TestBuildForDoesNotCopyTheMapItBuilt(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -123,20 +116,15 @@ func TestBuildForDoesNotCopyTheMapItBuilt(t *testing.T) {
 	}
 }
 
-// A gzipped HTTP push built a fresh klauspost reader per request — its 32 KiB
-// window plus huffman tables, ~37 kB, dropped on the floor per push — while the
-// gRPC arm in the same process decompressed through otlpexport's POOLED codec
-// readers. The HTTP arm (BodyReader, which the trace tier's internal hop shares)
-// now decompresses through the same codec, so what a gzipped read costs beyond
-// an identity read of the same payload is the per-message wrapper and nothing
-// the size of a decompressor.
+// The HTTP arm decompresses through the pooled codec readers. A fresh gzip
+// reader per request would cost ~37 kB, so a gzipped read may cost only a
+// small per-message wrapper more than an identity read.
 func TestGzipBodyReadUsesThePooledDecompressor(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
 	}
-	// Small, so the destination buffer is ONE allocation on both arms (the
-	// gzip arm has no usable size hint and grows by doubling past 511 bytes):
-	// what remains of the difference is the decompressor.
+	// Small, so the destination buffer is one allocation on both arms and what
+	// remains of the difference is the decompressor.
 	raw, err := oneLog().MarshalProto()
 	if err != nil {
 		t.Fatal(err)
@@ -182,9 +170,8 @@ func TestGzipBodyReadUsesThePooledDecompressor(t *testing.T) {
 
 var reqCacheSink *reqCache
 
-// Most pushes write to ONE of the request cache's maps. The probe memo and the
-// counted-outcome marker are filled only on their own paths, so allocating them
-// up front cost every push the maps it does not use.
+// Most pushes write to only one of the request cache's maps; the others are
+// filled on their own paths, so allocate them lazily.
 func TestNewReqCacheDoesNotPreallocateUnusedMaps(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -195,9 +182,8 @@ func TestNewReqCacheDoesNotPreallocateUnusedMaps(t *testing.T) {
 	}
 }
 
-// idLessPush is the plain-SDK sender's shape: one resource with no container
-// id or pod uid (no container detector), and points labelled only with the
-// application's own dimensions.
+// idLessPush is a plain SDK's push: a resource with no container id or pod
+// uid, and points with only application labels.
 func idLessPush(points int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -213,12 +199,9 @@ func idLessPush(points int) pmetric.Metrics {
 	return md
 }
 
-// Auto mode — the default — kept a push on the resource branch only when EVERY
-// resource carried an id, so the id-less sender above was demoted to the
-// splitter. The split's answer for it is the resource branch's (every point
-// lands in the "" group, whose copied resource takes the same peer fallback and
-// merge), bought with a copy of every point: measured 50,038 allocations for
-// these 10k points against 1 on the resource branch.
+// An id-less push whose points name no object gets the same answer from the
+// resource branch as from the splitter, which would copy every point. Auto
+// mode must keep it on the resource branch.
 func TestAutoModeKeepsAnIDLessPushOnTheResourceBranch(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -240,8 +223,7 @@ func TestAutoModeKeepsAnIDLessPushOnTheResourceBranch(t *testing.T) {
 			"branch; it was ~5 per point on the splitter)", got, points, want)
 	}
 
-	// The demotion that IS needed still happens: an id-less resource with a
-	// point naming an object has to split.
+	// An id-less resource with a point naming an object has to split.
 	md.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(points-1).
 		Attributes().PutStr("k8s.pod.uid", "pod-uid-2")
 	if e.resourceModeSuffices(ctx, newReqCache(), md) {
@@ -249,9 +231,9 @@ func TestAutoModeKeepsAnIDLessPushOnTheResourceBranch(t *testing.T) {
 	}
 }
 
-// idPerPointPush is the datapoint-mode sender's shape: one resource naming
-// itself by container id, and every point naming the same object by BOTH id
-// kinds — the case where resolvableToken builds a candidate token per kind.
+// idPerPointPush has one resource naming itself, and every point naming the
+// same object by both id kinds, so resolvableToken builds a candidate token
+// per kind.
 func idPerPointPush(points int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -268,12 +250,8 @@ func idPerPointPush(points int) pmetric.Metrics {
 	return md
 }
 
-// The split path used to build every DATA POINT's id token as a `prefix + v`
-// concatenation, which escapes and allocates — once or twice per point, the
-// largest non-pdata allocator on that path (~24% of its objects). Tokens are interned
-// per request now (reqCache.token), so each distinct id is materialised once
-// per push and a point costs only the output slot its move allocates (the
-// ceiling TestSplitMovesPointsRatherThanCopyingThem holds for id-less points).
+// Id tokens are interned per request (reqCache.token), so each distinct id is
+// built once per push and a point costs only its output slot.
 func TestSplitTokenIsBuiltOncePerIDNotPerPoint(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -302,11 +280,9 @@ func TestSplitTokenIsBuiltOncePerIDNotPerPoint(t *testing.T) {
 	}
 }
 
-// The splitter MOVES each point into its output group rather than copying it:
-// nothing reads the input after the split, and a copy was a second, uncharged
-// instance of every point (attributes and exemplars included) resident beside
-// the decoded input until the handler returned. What is left per point is the
-// output slot pdata's AppendEmpty allocates.
+// The splitter moves each point: a copy would be a second, uncharged instance
+// of every point beside the decoded input. What is left per point is the slot
+// pdata's AppendEmpty allocates.
 func TestSplitMovesPointsRatherThanCopyingThem(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")

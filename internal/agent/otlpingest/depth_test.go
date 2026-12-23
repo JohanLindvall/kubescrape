@@ -2,13 +2,10 @@
 
 package otlpingest
 
-// The wire-SHAPE guard (depth.go): a body that is inside every size cap and
-// decodes perfectly, and whose decoding costs unbounded goroutine stack.
-//
-// The payloads here are hand-built protobuf rather than pdata objects, because
-// the whole point is what the DECODER does with bytes it has not seen yet — and
-// because building 200 000 nested pdata values would recurse in the test before
-// it recursed in the receiver.
+// The wire-shape guard (depth.go) refuses a body that is inside every size cap
+// but nests too deep, before the decoder recurses into it. Payloads are hand-built
+// protobuf: building nested pdata values that deep would recurse in the test
+// itself.
 
 import (
 	"bytes"
@@ -40,27 +37,20 @@ func protoField(dst []byte, num int, payload []byte) []byte {
 	return append(dst, payload...)
 }
 
-// anyValueEmptyString is AnyValue{string_value: ""} — a chain ending in this
-// one decodes. anyValueTruncatedString claims five bytes it does not carry, so
-// a chain ending in THAT one fails at its deepest point, after pdata has
-// already spent every level of stack getting there.
+// anyValueEmptyString is AnyValue{string_value: ""}, so a chain ending in it
+// decodes. anyValueTruncatedString claims five bytes it does not carry, so a
+// chain ending in it fails only after pdata has descended every level.
 var (
 	anyValueEmptyString     = []byte{1<<3 | 2, 0}
 	anyValueTruncatedString = []byte{1<<3 | 2, 5}
 )
 
-// nestedAnyValue builds an AnyValue nesting `levels` array_value levels deep,
-// which is the shape pdata's AnyValue <-> ArrayValue decoders recurse through.
-// `inner` is the innermost AnyValue's payload; the two above are the only ones
-// used, and they must be the same length so the size arithmetic below is shared.
-//
-// Sizes are computed first and the bytes written outermost-first, because the
-// obvious inside-out build copies the whole payload once per level — O(n^2),
-// and at the 200 000 levels this file needs that is hours, not seconds.
+// nestedAnyValue nests an AnyValue `levels` array_value levels deep around
+// `inner`. Sizes are computed first and bytes written outermost-first, because
+// an inside-out build copies the payload once per level.
 func nestedAnyValue(levels int, inner []byte) []byte {
 	uvarintLen := func(n int) int { return len(binary.AppendUvarint(nil, uint64(n))) }
-	// size[i] is the byte length of an AnyValue nesting i levels; size[0] is
-	// the innermost AnyValue{string_value: ""}.
+	// size[i] is the byte length of an AnyValue nesting i levels.
 	size := make([]int, levels+1)
 	size[0] = len(inner)
 	for i := range levels {
@@ -78,15 +68,12 @@ func nestedAnyValue(levels int, inner []byte) []byte {
 	return append(out, inner...)
 }
 
-// deepLogsRequest wraps a nested body in a legal ExportLogsServiceRequest.
 func deepLogsRequest(levels int) []byte {
 	return logsRequestAround(nestedAnyValue(levels, anyValueEmptyString))
 }
 
 // deepLogsRequestFailingDeep is the same chain with its innermost value
-// truncated: pdata descends every level and only then unwinds an error, which
-// is the reject-AFTER-recursion shape the guard exists for and the one no
-// destination-based measurement can see (decodedDepth says why).
+// truncated: pdata descends every level and only then returns an error.
 func deepLogsRequestFailingDeep(levels int) []byte {
 	return logsRequestAround(nestedAnyValue(levels, anyValueTruncatedString))
 }
@@ -98,15 +85,14 @@ func logsRequestAround(body []byte) []byte {
 	return protoField(nil, 1, rl)   // ExportLogsServiceRequest
 }
 
-// deepestDecodable is the deepest array chain pdata itself still decodes: its
-// RecursionLimit of 100 nested value messages holds the body's AnyValue plus two
-// per level. The guard refuses from 48 levels (5 + 2x48 wire levels), so this
-// chain is past the guard and inside the decoder, which is the only place a
-// walk that stopped early can be told apart from a decoder that refused.
+// deepestDecodable is the deepest array chain pdata still decodes: its
+// RecursionLimit of 100 holds the body's AnyValue plus two per level. The
+// guard refuses from 48 levels (5 + 2x48 wire levels), so this chain separates
+// a walk that stopped early from a decoder that refused.
 const deepestDecodable = 49
 
-// Both edges of that window, so a pdata bump that moves its limit is reported
-// here rather than by the bypass tests going vacuous.
+// Pins both edges of that window, so a pdata release that moves its limit
+// fails here instead of making the bypass tests vacuous.
 func TestDeepestDecodableChainIsPastTheGuardAndInsidePdata(t *testing.T) {
 	deep := deepLogsRequest(deepestDecodable)
 	if err := checkNesting(deep); err == nil {
@@ -121,16 +107,14 @@ func TestDeepestDecodableChainIsPastTheGuardAndInsidePdata(t *testing.T) {
 	}
 }
 
-// The guard has to bind on a payload the decoder would otherwise accept, and
-// leave an ordinary one alone. The depth arithmetic is the part worth pinning:
-// the OTLP envelope costs 5 wire levels before a sender's own structure starts
-// and each nested value costs 3 more, so the bound must sit well above both.
+// The guard must refuse a deep payload that every size cap admits and leave an
+// ordinary one alone. The OTLP envelope costs 5 wire levels and each nested
+// value 2 or 3 more, so the bound must sit well above both.
 func TestDeeplyNestedPayloadIsRefusedBeforeItIsDecoded(t *testing.T) {
-	shallow := deepLogsRequest(4) // ~17 wire levels: an ordinary structured body
+	shallow := deepLogsRequest(4) // 13 wire levels: an ordinary structured body
 	if err := checkNesting(shallow); err != nil {
 		t.Fatalf("an ordinary nested body was refused: %v", err)
 	}
-	// It really is a legal payload: the guard is refusing shape, not garbage.
 	req := plogotlp.NewExportRequest()
 	if err := req.UnmarshalProto(shallow); err != nil {
 		t.Fatalf("the fixture is not decodable OTLP: %v", err)
@@ -147,10 +131,8 @@ func TestDeeplyNestedPayloadIsRefusedBeforeItIsDecoded(t *testing.T) {
 	}
 }
 
-// Exactly where the bound binds, so a future "simplification" of the walk
-// cannot quietly move it. maxNestingDepth counts WIRE levels.
+// maxNestingDepth counts wire levels.
 func TestNestingBoundIsExactlyMaxNestingDepth(t *testing.T) {
-	// A chain of N length-delimited levels, each a bare submessage.
 	chain := func(levels int) []byte {
 		b := protoField(nil, 1, nil)
 		for i := 1; i < levels; i++ {
@@ -166,17 +148,15 @@ func TestNestingBoundIsExactlyMaxNestingDepth(t *testing.T) {
 	}
 }
 
-// The walk is a shape PROBE, not a validator: anything it cannot parse is a
-// leaf. A body of arbitrary bytes must never be refused for its shape — the
-// decoder owns that verdict and answers the same 400.
+// The walk is a shape probe, not a validator: anything it cannot parse is a
+// leaf, and the decoder owns the verdict on it.
 func TestUnparseableBytesAreALeafNotARefusal(t *testing.T) {
 	for name, b := range map[string][]byte{
 		"empty":     {},
 		"text":      []byte(`{"level":"debug","msg":"hello"}`),
 		"truncated": deepLogsRequest(3)[:7],
-		// Wire types 3/4. The walk scans straight through them (see the group
-		// arm) rather than stopping, and two bare group tags carry no nesting,
-		// so the verdict is unchanged: a leaf, not a refusal.
+		// Wire types 3 and 4. The walk scans through them, and two bare group
+		// tags carry no nesting.
 		"groups": {0x0b, 0x0c},
 	} {
 		if err := checkNesting(b); err != nil {
@@ -185,9 +165,8 @@ func TestUnparseableBytesAreALeafNotARefusal(t *testing.T) {
 	}
 }
 
-// End to end on the HTTP arm: the refusal happens at the DOOR (BodyReader), so
-// the trace tier's internal hop — the other user of that seam — is covered by
-// the same code, and the push is answered 400 and counted.
+// The refusal happens in BodyReader, which the trace tier's internal hop also
+// uses. The push is answered 400 and counted.
 func TestHTTPDeepPayloadIsRefusedAtTheDoorAndCounted(t *testing.T) {
 	exp := &captureExporter{}
 	srv := httpTestServer(t, exp)
@@ -212,8 +191,6 @@ func TestHTTPDeepPayloadIsRefusedAtTheDoorAndCounted(t *testing.T) {
 	}
 }
 
-// A normal push over the same door still works, which is the other half of the
-// guard being correct: it must refuse the shape, not the traffic.
 func TestHTTPOrdinaryNestedBodyStillRoundTrips(t *testing.T) {
 	exp := &captureExporter{}
 	srv := httpTestServer(t, exp)
@@ -241,9 +218,8 @@ func TestHTTPOrdinaryNestedBodyStillRoundTrips(t *testing.T) {
 	}
 }
 
-// rawProto is a message that carries wire bytes verbatim. It implements the
-// same (structural) interface pdata's codec keys on, so the client marshals
-// exactly the bytes below and the server's codec takes the OTLP path.
+// rawProto carries wire bytes verbatim. It implements the structural interface
+// pdata's codec keys on, so the server's codec takes the OTLP path.
 type rawProto struct{ b []byte }
 
 func (r *rawProto) SizeProto() int              { return len(r.b) }
@@ -253,8 +229,8 @@ func (r *rawProto) UnmarshalProto(b []byte) error {
 	return nil
 }
 
-// The gRPC arm decodes BEFORE the interceptor, so the guard has to ride the
-// codec. This drives a real grpc.Server wired exactly as Run wires it.
+// The gRPC arm decodes before the interceptor, so the guard has to live in the
+// codec.
 func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 	s := NewServer(ServerConfig{
 		Enricher: newEnricher(newMeta(), MetricsAuto),
@@ -264,8 +240,9 @@ func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The nesting half of what Run wires (codecOption adds the decoded charge,
-	// whose claims only an interceptor collects — decodedsize_test.go drives that).
+	// Only the nesting half of what Run wires: codecOption adds the decoded
+	// charge, whose claims need an interceptor to collect them
+	// (decodedsize_test.go).
 	srv := grpc.NewServer(NestingGuardOption(s.noteTooDeep))
 	plogotlp.RegisterGRPCServer(srv, &logsGRPC{s: s})
 	go func() { _ = srv.Serve(lis) }()
@@ -281,8 +258,7 @@ func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 	defer cancel()
 
 	before := obs.IngestBodyRejected.WithLabelValues(reasonTooDeep).Value()
-	// 400k levels is 3.5 MiB — inside grpc-go's own 4 MiB message cap, which is
-	// the point: every existing bound admits it.
+	// 3.5 MiB, inside grpc-go's 4 MiB message cap, so no size bound refuses it.
 	deep := &rawProto{b: deepLogsRequest(400000)}
 	if len(deep.b) > maxIngestGRPCMessage {
 		t.Fatalf("fixture is %d bytes, past the %d gRPC message cap", len(deep.b), maxIngestGRPCMessage)
@@ -299,20 +275,16 @@ func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 		t.Errorf("kubescrape_ingest_body_rejected_total{reason=too_deep} moved %v, want 1", got)
 	}
 
-	// The same server still serves an ordinary push: the guard is a targeted
-	// refusal, not collateral damage on the codec.
+	// The same server still serves an ordinary push.
 	client := plogotlp.NewGRPCClient(conn)
 	if _, err := client.Export(ctx, oneLog()); err != nil {
 		t.Fatalf("ordinary push through the guarded codec: %v", err)
 	}
 }
 
-// --- the walk must not stop where the decoder does not ---
-//
-// Each case below is a prefix the DECODER skips. A walk that stops on one admits
-// the whole remaining buffer, the deep chain included, unwalked.
+// Each case below is a prefix the decoder skips. A walk that stops on one
+// admits the whole remaining buffer unwalked.
 
-// concatBytes is the corpus builder; the fixtures are tiny and built per case.
 func concatBytes(parts ...[]byte) []byte {
 	var out []byte
 	for _, p := range parts {
@@ -321,13 +293,11 @@ func concatBytes(parts ...[]byte) []byte {
 	return out
 }
 
-// wireTag spells one field header.
 func wireTag(num, wire uint64) []byte { return binary.AppendUvarint(nil, num<<3|wire) }
 
-// tenByteVarint spells v in the 10-byte non-canonical encoding whose final byte
-// is 2 — the exact shape encoding/binary.Uvarint calls an overflow and pdata's
-// ConsumeVarint accepts (it bounds the LENGTH at ten bytes and shifts the top
-// byte's excess bits out, so the value is unchanged). v must fit in 63 bits.
+// tenByteVarint spells v in a 10-byte non-canonical encoding whose final byte
+// is 2: encoding/binary.Uvarint calls it an overflow, while pdata's
+// ConsumeVarint bounds only the length and accepts it. v must fit in 63 bits.
 func tenByteVarint(v uint64) []byte {
 	out := make([]byte, 0, 10)
 	for range 9 {
@@ -337,37 +307,32 @@ func tenByteVarint(v uint64) []byte {
 	return append(out, 0x02)
 }
 
-// hostileWrappers are byte sequences pdata SKIPS: unknown fields, spelled in
-// every shape the wire format allows.
+// hostileWrappers are unknown fields pdata skips, in every shape the wire
+// format allows.
 func hostileWrappers() map[string][]byte {
 	return map[string][]byte{
-		// ConsumeUnknown returns to the field loop, which decodes everything after.
 		"empty group":         concatBytes(wireTag(100, 3), wireTag(100, 4)),
 		"nested empty groups": concatBytes(wireTag(100, 3), wireTag(101, 3), wireTag(101, 4), wireTag(100, 4)),
-		// A group holding a field: ConsumeUnknown consumes that field and
-		// returns at its end, so the parent resumes there — the walk has to
-		// land on the same offset.
+		// ConsumeUnknown returns at the end of the group's field, so the parent
+		// resumes there and the walk has to land on the same offset.
 		"group holding a varint": concatBytes(wireTag(100, 3), wireTag(101, 0), []byte{0x01}),
 		"group holding bytes":    concatBytes(wireTag(100, 3), wireTag(101, 2), []byte{0x03, 'a', 'b', 'c'}),
 		// The three varint positions, each non-canonically ten bytes long.
 		"10-byte tag":           concatBytes(tenByteVarint(100<<3), []byte{0x00}), // field 100, VARINT
 		"10-byte varint value":  concatBytes(wireTag(100, 0), tenByteVarint(1)),
 		"10-byte length prefix": concatBytes(wireTag(100, 2), tenByteVarint(0)),
-		// The plain unknown-field shapes.
-		"unknown fixed64": concatBytes(wireTag(100, 1), make([]byte, 8)),
-		"unknown fixed32": concatBytes(wireTag(100, 5), make([]byte, 4)),
-		"unknown bytes":   concatBytes(wireTag(100, 2), []byte{0x02, 'h', 'i'}),
+		"unknown fixed64":       concatBytes(wireTag(100, 1), make([]byte, 8)),
+		"unknown fixed32":       concatBytes(wireTag(100, 5), make([]byte, 4)),
+		"unknown bytes":         concatBytes(wireTag(100, 2), []byte{0x02, 'h', 'i'}),
 	}
 }
 
-// A group prefix in front of a 200 000-level body: ~1.6 MB on the wire, inside
-// every cap this receiver has. That fixture is only walked, never decoded, since
-// pdata's own limit would refuse it; that pdata reads past the prefix is shown on
-// the deepest chain it does decode.
+// A group prefix in front of a 200 000-level body, inside every size cap. That
+// fixture is only walked, since pdata's own limit would refuse it; the deepest
+// chain pdata does decode shows it reads past the prefix.
 func TestGroupPrefixCannotBypassTheDepthGuard(t *testing.T) {
 	prefix := concatBytes(wireTag(100, 3), wireTag(100, 4)) // START_GROUP, END_GROUP
 
-	// The load-bearing fact: the prefix does not stop the DECODER.
 	decodable := concatBytes(prefix, deepLogsRequest(deepestDecodable))
 	if err := plogotlp.NewExportRequest().UnmarshalProto(decodable); err != nil {
 		t.Fatalf("pdata refuses a group-prefixed payload (%v); if that is now true the walk owes it nothing, "+
@@ -386,9 +351,8 @@ func TestGroupPrefixCannotBypassTheDepthGuard(t *testing.T) {
 	}
 }
 
-// The siblings: three varint positions where encoding/binary.Uvarint stops and
-// pdata's ConsumeVarint does not, plus the group shapes that resume mid-group.
-// Each is its own bypass of the same bound.
+// Varint positions where encoding/binary.Uvarint stops and pdata's
+// ConsumeVarint does not, plus group shapes that resume mid-group.
 func TestHostileWrappersCannotBypassTheDepthGuard(t *testing.T) {
 	deep := deepLogsRequest(deepestDecodable)
 	if err := checkNesting(deep); err == nil {
@@ -396,7 +360,6 @@ func TestHostileWrappersCannotBypassTheDepthGuard(t *testing.T) {
 	}
 	for name, w := range hostileWrappers() {
 		evil := concatBytes(w, deep)
-		// The wrapper is only interesting while pdata really does read past it.
 		if err := plogotlp.NewExportRequest().UnmarshalProto(evil); err != nil {
 			t.Errorf("%s: pdata now refuses this shape (%v); the case is vacuous and needs re-deriving from "+
 				"pdata's internal/proto/unmarshal.go, not deleting", name, err)
@@ -409,29 +372,22 @@ func TestHostileWrappersCannotBypassTheDepthGuard(t *testing.T) {
 	}
 }
 
-// maxDecodedDepthUnderTheBound is the deepest decoded value nesting a payload
-// the guard ADMITS can reach. maxNestingDepth counts WIRE levels: the OTLP
-// envelope spends 4 of them before a LogRecord's body (request -> resource_logs
-// -> scope_logs -> log_records), the body's own AnyValue is the 5th, and every
-// further decoded level costs at least 2 more (AnyValue -> ArrayValue ->
-// AnyValue; a map costs 3). So an admitted body decodes to at most this, and
-// anything past it is a payload the walk was supposed to refuse.
+// maxDecodedDepthUnderTheBound is the deepest decoded value nesting an
+// admitted payload can reach. The envelope spends 4 wire levels before a
+// LogRecord's body, the body's AnyValue is the 5th, and each further decoded
+// level costs at least 2 (AnyValue -> ArrayValue -> AnyValue; a map costs 3).
 const maxDecodedDepthUnderTheBound = 1 + (maxNestingDepth-5)/2
 
-// decodedDepth reports the deepest value nesting pdata's decoder actually built
-// out of b: 1 for a scalar body, one more per array/map level, 0 if it never
-// reached a log record at all.
+// decodedDepth reports the deepest value nesting pdata built out of b: 1 for a
+// scalar body, one more per array or map level, 0 if it never reached a log
+// record.
 //
-// The decode ERROR is deliberately discarded: a payload pdata rejects only AFTER
-// recursing has already spent the stack, so filtering on acceptance would skip the
-// case most worth catching. A partial descent is measurable because every repeated
-// message field APPENDS its element and then decodes INTO it, so a completed
-// sibling survives a later one's failure.
+// The decode error is discarded, because a payload rejected after recursing
+// has already spent the stack. A completed sibling survives a later one's
+// failure, so a partial descent is measurable.
 //
-// BLIND SPOT: a chain that fails DURING its own descent leaves nothing behind,
-// since AnyValue's oneof arms assign only after the nested decode returns nil.
-// TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint covers that shape through
-// the chain's observable twin.
+// Blind spot: a chain that fails during its own descent leaves nothing behind.
+// TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint covers that shape.
 func decodedDepth(b []byte) int {
 	req := plogotlp.NewExportRequest()
 	_ = req.UnmarshalProto(b)
@@ -474,21 +430,18 @@ func valueDepth(v pcommon.Value) int {
 	return 1 + deepest
 }
 
-// The property the individual cases are instances of: for a corpus of hostile
-// wrappers in every position, ANYTHING PDATA RECURSES DEEPLY INTO THE WALK HAS
-// REFUSED. A suffix or an interleaving proves the walk resumes at the decoder's
-// offset rather than merely surviving the wrapper. The filter is the DECODED DEPTH,
-// not the verdict (decodedDepth says why).
+// Anything pdata recurses deeply into, the walk must have refused. The suffix
+// and interleaved shapes prove the walk resumes at the decoder's offset. The
+// filter is the decoded depth, not the decoder's verdict (see decodedDepth).
 func TestNothingPdataRecursesIntoCanEndTheWalkEarly(t *testing.T) {
 	deep := deepLogsRequest(deepestDecodable)
-	// Non-vacuity for the MEASUREMENT: it has to see the chain, at the depth
-	// the fixture builds, or every case below is skipped rather than passed.
+	// The measurement has to see the chain, or every case below is skipped.
 	if got, want := decodedDepth(deep), deepestDecodable+1; got != want {
 		t.Fatalf("decodedDepth of the deepest decodable chain = %d, want %d: the measurement no longer sees the chain "+
 			"it filters on, so this test would silently stop asserting anything", got, want)
 	}
-	// Non-vacuity for the THRESHOLD: the deepest payload the guard admits sits
-	// exactly at it, so it is tight rather than slack enough to skip the corpus.
+	// The deepest admitted payload sits exactly at the threshold, so it is not
+	// slack enough to skip the corpus.
 	edge := deepLogsRequest(maxDecodedDepthUnderTheBound - 1)
 	if err := checkNesting(edge); err != nil {
 		t.Fatalf("the deepest admissible chain was refused (%v): maxDecodedDepthUnderTheBound is derived from "+
@@ -510,7 +463,7 @@ func TestNothingPdataRecursesIntoCanEndTheWalkEarly(t *testing.T) {
 				"pair":   concatBytes(w, other, deep),
 			} {
 				if decodedDepth(b) <= maxDecodedDepthUnderTheBound {
-					continue // the decoder never got into the chain; the walk owes nothing
+					continue // the decoder never got into the chain
 				}
 				deepCases++
 				if err := checkNesting(b); err == nil {
@@ -526,16 +479,10 @@ func TestNothingPdataRecursesIntoCanEndTheWalkEarly(t *testing.T) {
 	}
 }
 
-// The shape no destination-based measurement can see, and therefore the one the
-// property test above would silently skip: a chain that fails at its DEEPEST
-// point. pdata descends every level and only then unwinds an error, so the
-// stack is spent exactly as if it had succeeded, while the destination it
-// leaves behind measures 1.
-//
-// The evidence that pdata reads past a given wrapper is taken from the chain's
-// OBSERVABLE twin — the same wrapper in front of a well-formed chain, whose
-// depth the destination does report — and then applied to the unobservable one,
-// which carries byte-for-byte the same prefix.
+// A chain that fails at its deepest point spends the stack but leaves a
+// destination of depth 1, so the property test above skips it. The same
+// wrapper in front of a well-formed chain shows whether pdata reads past it,
+// and that evidence is applied to the failing chain.
 func TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint(t *testing.T) {
 	blind := deepLogsRequestFailingDeep(deepestDecodable)
 	if err := plogotlp.NewExportRequest().UnmarshalProto(blind); err == nil {
@@ -552,7 +499,7 @@ func TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint(t *testing.T) {
 	covered := 0
 	for name, w := range hostileWrappers() {
 		if decodedDepth(concatBytes(w, deepLogsRequest(deepestDecodable))) <= maxDecodedDepthUnderTheBound {
-			continue // pdata does not read past this wrapper, so it owes nothing behind it
+			continue // pdata does not read past this wrapper
 		}
 		covered++
 		if err := checkNesting(concatBytes(w, blind)); err == nil {
@@ -565,13 +512,12 @@ func TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint(t *testing.T) {
 	}
 }
 
-// FuzzNestingWalkHasNoBypass is the property above over ARBITRARY bytes around
-// the chain, since a corpus only proves the shapes someone thought of. decodedDepth
-// is the oracle, and the chain's blind twin rides along on the same evidence, as in
-// TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint.
+// FuzzNestingWalkHasNoBypass is the property above over arbitrary bytes around
+// the chain, with decodedDepth as the oracle and the failing chain checked on
+// the same evidence.
 //
-// Deliberately NOT a varint oracle against protowire: consumeVarint mirrors
-// pdata's LENGTH-only rule, which protowire's overflow check rejects by design.
+// Do not use protowire as a varint oracle: consumeVarint mirrors pdata's
+// length-only rule, which protowire's overflow check rejects.
 func FuzzNestingWalkHasNoBypass(f *testing.F) {
 	for _, w := range hostileWrappers() {
 		f.Add(w, []byte(nil))
@@ -583,7 +529,7 @@ func FuzzNestingWalkHasNoBypass(f *testing.F) {
 		b := concatBytes(prefix, deep, suffix)
 		d := decodedDepth(b)
 		if d <= maxDecodedDepthUnderTheBound {
-			return // the decoder never got into the chain; the walk owes nothing
+			return // the decoder never got into the chain
 		}
 		if err := checkNesting(b); err == nil {
 			t.Fatalf("pdata recurses %d levels into this %d-byte payload (prefix %x, suffix %x) and the walk "+
@@ -596,10 +542,9 @@ func FuzzNestingWalkHasNoBypass(f *testing.F) {
 	})
 }
 
-// The other direction, and the reason a blanket refusal of groups was rejected:
-// the walk is schema-free and descends into strings, and `{` is field 15
-// START_GROUP. Refusing the shape would answer 400 to every JSON log body past
-// the prune threshold.
+// The walk descends into strings, and `{` is field 15 START_GROUP, so refusing
+// groups outright would answer 400 to every JSON log body past the prune
+// threshold.
 func TestOrdinaryTextBodiesAreStillALeaf(t *testing.T) {
 	for name, line := range map[string]string{
 		"json":   `{"level":"info","msg":"` + strings.Repeat("a request was served ", 40) + `"}`,
@@ -618,9 +563,8 @@ func TestOrdinaryTextBodiesAreStillALeaf(t *testing.T) {
 	}
 }
 
-// The walk runs on the receive path of an unauthenticated listener, once per
-// push, over the whole body. The file's own doc calls it allocation-free; this
-// is what keeps that true across a rewrite of the wire reader.
+// The walk runs once per push over the whole body, on an unauthenticated
+// listener.
 func TestNestingWalkIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector adds bookkeeping allocations; widening the ceiling would let a real one through")
@@ -635,18 +579,16 @@ func TestNestingWalkIsAllocationFree(t *testing.T) {
 	}
 }
 
-// The worst-case shape depth.go quotes the cost of: no length-delimited field
-// below the wrappers, so nothing is refused or pruned and every two-byte field is
-// parsed. Re-measure before quoting a number: one machine gave 23-31 ms depending
-// on what else it was doing.
+// The worst-case shape: no length-delimited field below the wrappers, so
+// nothing is refused or pruned and every two-byte field is parsed.
 func BenchmarkNestingWalkFlatBody(b *testing.B) {
 	body := wrapped(maxNestingDepth, flatVarintFields(15<<20))
 	if len(body) > maxIngestBody {
 		b.Fatalf("fixture is %d bytes, past the %d body cap: the shape only matters while a sender can push it",
 			len(body), maxIngestBody)
 	}
-	// Admitted, which is what makes it the worst case: a refusal would abort
-	// the walk after a couple of bytes per level and never touch the filler.
+	// Admitted, which makes it the worst case: a refusal would abort the walk
+	// before the filler.
 	if err := checkNesting(body); err != nil {
 		b.Fatalf("the fixture is refused (%v), so it measures the abort path, not the scan", err)
 	}
@@ -656,10 +598,8 @@ func BenchmarkNestingWalkFlatBody(b *testing.B) {
 	}
 }
 
-// flatVarintFields is n bytes of `field 1, VARINT 0` — two bytes per field, no
-// nesting anywhere, nothing the walk can prune or refuse. Wire type 0 is the
-// zero low bits of the tag and the value is zero too, so only the tag's field
-// number has to be written.
+// flatVarintFields is n bytes of `field 1, VARINT 0`, two bytes per field,
+// which the walk can neither prune nor refuse. Only the tag byte is non-zero.
 func flatVarintFields(n int) []byte {
 	b := make([]byte, n)
 	for i := 0; i+1 < n; i += 2 {
@@ -669,10 +609,9 @@ func flatVarintFields(n int) []byte {
 }
 
 // wrapped nests payload inside `levels` bare `field 1, LEN` submessages,
-// outermost first (the inside-out build would copy the payload once per level).
-// It puts the filler at the deepest level the guard admits, which is where a
-// sender would put it: pdata stops descending after a handful of levels and
-// treats the rest as one string, so the walk is left scanning alone.
+// outermost first (an inside-out build would copy the payload once per level).
+// The filler sits at the deepest level the guard admits, where only the walk
+// still scans it.
 func wrapped(levels int, payload []byte) []byte {
 	uvarintLen := func(n int) int { return len(binary.AppendUvarint(nil, uint64(n))) }
 	size := make([]int, levels+1)
@@ -688,12 +627,10 @@ func wrapped(levels int, payload []byte) []byte {
 	return append(out, payload...)
 }
 
-// consumeVarint's one-byte fast path has to be indistinguishable from the loop it
-// short-circuits: disagreeing with pdata about a varint is a bypass of the bound.
-// Exhaustive over every input short enough to enumerate, plus the long shapes pdata
-// and encoding/binary disagree about.
+// The one-byte fast path has to match the loop it short-circuits: disagreeing
+// with pdata about a varint is a bypass of the bound. Covers every short input
+// plus the long shapes pdata and encoding/binary disagree about.
 func TestConsumeVarintFastPathMatchesTheLoop(t *testing.T) {
-	// The loop alone, without the fast path.
 	reference := func(b []byte) (uint64, int) {
 		var num uint64
 		for shift, i := uint(0), 0; ; shift, i = shift+7, i+1 {

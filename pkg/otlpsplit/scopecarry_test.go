@@ -2,21 +2,15 @@
 
 package otlpsplit
 
-// Part-count regressions for the big-resource split.
+// Part-count bounds for the big-resource split:
 //
-// Both properties are about the SCOPE loop, and both were measured as
-// amplification against the ideal ceil(bytes/cap):
+// 1. a chunk carries across scope boundaries, so many small scopes (an SDK's
+//    one per instrumentation library) do not each cost a part;
+// 2. the per-chunk fixed cost counts the current scope only: counting every
+//    scope could exceed the cap and make each leaf its own part.
 //
-//  1. a chunk carries across scope boundaries, so the part count is not
-//     max(ceil(bytes/cap), scopes) — the OTel-SDK shape (one ScopeLogs per
-//     instrumentation library) hit exactly that;
-//  2. the per-chunk fixed cost counts the CURRENT scope only, not every scope
-//     of the resource — once that over-count exceeded the cap the
-//     always-take-one guard made every single leaf its own part.
-//
-// Both are performance, not correctness: the assertions here bound the part
-// count while the shared invariants (every part within the cap, no leaf lost)
-// are re-checked alongside so a "fix" cannot buy parts with over-cap chunks.
+// The cap and no-leaf-lost checks run alongside, so parts cannot be saved with
+// over-cap chunks.
 
 import (
 	"fmt"
@@ -28,12 +22,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// idealParts is the floor any splitter can reach: the payload's bytes over the
-// cap. The tests allow generous slack over it — the point is the ORDER, not an
-// exact packing.
+// idealParts is the payload's bytes over the cap. The tests allow slack over
+// it: the order matters, not an exact packing.
 func idealParts(size, maxBytes int) int { return (size + maxBytes - 1) / maxBytes }
-
-// --- 1. chunks carry across scope boundaries ---
 
 func TestSplitLogsCarriesChunksAcrossScopes(t *testing.T) {
 	const (
@@ -41,7 +32,7 @@ func TestSplitLogsCarriesChunksAcrossScopes(t *testing.T) {
 		perScope   = 8
 		bodyBytes  = 4000
 		maxBytes   = 512 << 10
-		slackParts = 2 // packing slack over the byte-ideal
+		slackParts = 2 // over the byte-ideal
 	)
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
@@ -159,13 +150,9 @@ func TestSplitMetricsCarriesChunksAcrossScopes(t *testing.T) {
 	}
 }
 
-// --- 2. the per-chunk base counts the current scope only ---
-
-// buildFatScopeLogs is the shape a `logAttributes` rule with `target: scope`
-// on a long field produces: many scopes, each carrying a large scope
-// ATTRIBUTE, with ordinary records. Measured from a copy holding every scope's
-// framing, the per-chunk base exceeded the cap outright and every record
-// became its own part.
+// buildFatScopeLogs is what a `logAttributes` rule with `target: scope` on a
+// long field produces: many scopes, each with a large attribute, and ordinary
+// records.
 func buildFatScopeLogs(scopes, perScope, scopeAttrBytes, bodyBytes int) plog.Logs {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
@@ -192,8 +179,6 @@ func TestSplitLogsBaseCountsOnlyTheCurrentScope(t *testing.T) {
 	if size <= maxBytes {
 		t.Fatalf("test payload (%d bytes) does not exceed the cap", size)
 	}
-	// The old base — every scope's framing — alone exceeded the cap, which is
-	// what turned the always-take-one guard into one part per record.
 	parts := Logs(ld, maxBytes)
 	if want := idealParts(size, maxBytes) + 2; len(parts) > want {
 		t.Errorf("%d parts for %d bytes at a %d cap; want <= %d (a chunk must be charged for the scope it holds, not for every scope of the resource)",

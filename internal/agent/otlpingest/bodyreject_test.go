@@ -2,21 +2,10 @@
 
 package otlpingest
 
-// Refusals at the OTLP/HTTP door. A malformed body, an oversize body, a wrong
-// media type and an unimplemented Content-Encoding were each answered with the
-// right status and counted by NOTHING — on listeners that are unauthenticated
-// by design, which makes "nobody is pushing" and "everybody is pushing wrong"
-// the same picture from the outside.
-//
-// The tests below pin the counting, the per-reason throttled warn and — just as
-// importantly — that the RESPONSES did not change while the observability was
-// added.
-//
-// They also pin the line between the reasons that accuse the sender and the one
-// that does not. An upload that ENDED — a killed pod, a rolled deployment, an
-// SDK export timeout — is not a request that is wrong, and counting it as
-// "malformed" under a Warn saying "retrying it will not help" was two false
-// statements per evicted pod.
+// Refusals at the OTLP/HTTP door. The listeners are unauthenticated, so a
+// refusal that is not counted makes "nobody is pushing" and "everybody is
+// pushing wrong" look the same. An upload that ended early (a killed pod, an
+// SDK timeout) must not be counted or logged as the sender's mistake.
 
 import (
 	"bytes"
@@ -48,9 +37,8 @@ func bodyRejectCount(reason string) float64 {
 	return obs.IngestBodyRejected.WithLabelValues(reason).Value()
 }
 
-// snapshotRejects reads every reason at once: a refusal must move ONE of them,
-// and the others must stay put (a reason that catches everything is no better
-// than no label at all).
+// snapshotRejects reads every reason at once: a refusal must move exactly one
+// of them.
 func snapshotRejects() map[string]float64 {
 	m := make(map[string]float64, len(bodyRejectReasons))
 	for _, r := range bodyRejectReasons {
@@ -72,10 +60,8 @@ func gzipped(tb testing.TB, b []byte) []byte {
 	return out.Bytes()
 }
 
-// The four refusals that mean the sender's REQUEST is wrong, each counted under
-// its own reason and each still answered with the status it always was. (The
-// fifth reason, aborted, is the sender's upload ending rather than its request
-// being wrong, and has its own tests further down.)
+// The four refusals that mean the sender's request is wrong. The fifth reason,
+// aborted, is an upload that ended and has its own tests below.
 func TestBodyRefusalsAreCountedByReasonAndKeepTheirStatus(t *testing.T) {
 	const limit = 64
 	cases := []struct {
@@ -144,25 +130,14 @@ func TestBodyRefusalsAreCountedByReasonAndKeepTheirStatus(t *testing.T) {
 	}
 }
 
-// compressedOnlyOverCap builds a gzip body that is over the cap in the
-// COMPRESSED direction and inside it once decompressed — the only payload shape
-// that can exercise the cap on the UPLOAD, because it is the only one the
-// decompressed cap cannot also refuse.
-//
-// The obvious payload is repetitive text compressed small, and it is over BOTH
-// caps at once: the zip-bomb guard on the decompressed size answers 413 for it
-// unaided, which is why the tests below used to pass with cappedReader deleted
-// outright — as did the whole package. Random bytes are what deflate cannot
-// shrink; it falls back to a stored block and the gzip header, block framing
-// and trailer are pure growth, so nothing but the cap on the uploaded bytes can
-// refuse this body.
-//
-// Both premises are asserted rather than assumed — a compression ratio is the
-// library's business, and if either stops holding these tests must say so
-// instead of quietly going back to proving nothing.
+// compressedOnlyOverCap builds a gzip body over the cap compressed and inside
+// it once decompressed. Only that shape exercises the cap on uploaded bytes:
+// compressible text over the cap is also refused by the decompressed cap.
+// Random bytes do not shrink, so the gzip framing is pure growth. Both
+// premises are asserted, since the ratio is the library's business.
 func compressedOnlyOverCap(tb testing.TB, max int64) []byte {
 	tb.Helper()
-	// A few bytes under the cap, so the decompressed guard has no claim on it.
+	// A few bytes under the cap, so the decompressed guard cannot refuse it.
 	raw := make([]byte, max-4)
 	if _, err := mathrand.New(mathrand.NewSource(1)).Read(raw); err != nil {
 		tb.Fatal(err)
@@ -177,10 +152,8 @@ func compressedOnlyOverCap(tb testing.TB, max int64) []byte {
 	return gz
 }
 
-// The cap is on the UPLOAD as well as on what it decompresses to — a sender
-// that gzips must not be able to push past it — and the refusal's CLASS is not
-// what it looks like: the gzip reader fails because WE truncated the stream, so
-// it is answered and counted as too_large rather than as a malformed payload.
+// The gzip reader fails because the cap truncated the stream, so the refusal
+// is too_large, not malformed.
 func TestOversizeCompressedBodyCountsAsTooLargeNotMalformed(t *testing.T) {
 	const limit = 64
 	br := newIngestBodyReader(limit, nil, discardLogger())
@@ -203,10 +176,9 @@ func TestOversizeCompressedBodyCountsAsTooLargeNotMalformed(t *testing.T) {
 	}
 }
 
-// The byte-budget refusal is the receiver protecting itself, it is RETRYABLE,
-// and it belongs to kubescrape_ingest_rejected_total with the other admission
-// bounds. Folding it into the door counter would put a back-pressure signal in
-// the series an operator reads as "senders are misconfigured".
+// The byte-budget refusal is retryable back-pressure and belongs to
+// kubescrape_ingest_rejected_total, not to the counter that means "senders are
+// misconfigured".
 func TestBudgetRefusalStaysOnTheAdmissionCounter(t *testing.T) {
 	br := newIngestBodyReader(1<<20, &byteBudget{limit: 8}, discardLogger())
 	r := httptest.NewRequest("POST", "/v1/logs", bytes.NewReader(bytes.Repeat([]byte{0x0a}, 4096)))
@@ -226,17 +198,12 @@ func TestBudgetRefusalStaysOnTheAdmissionCounter(t *testing.T) {
 	}
 }
 
-// ...and it keeps that class when a transport failure lands in the SAME Read.
-// budgetReader returns errBufferBudget for a Read that delivered bytes and an
-// error together, so a peer going away exactly as the budget fills reaches the
-// classifier carrying both facts. The receiver's own decision has to win: read
-// as an aborted upload instead, the refusal was answered with the abort status
-// rather than 429, carried no Retry-After, and moved the door counter in place
-// of kubescrape_ingest_rejected_total — the back-pressure signal vanishing
-// exactly when the receiver is under the pressure it measures.
+// budgetReader can return errBufferBudget for a Read that also carried a
+// transport failure. The receiver's own decision has to win, or the refusal
+// loses its 429, its Retry-After and its place on
+// kubescrape_ingest_rejected_total.
 func TestBudgetRefusalKeepsItsClassWhenTheUploadAlsoAborted(t *testing.T) {
-	// limit 1 refuses the first granule, so the refusal lands on the same Read
-	// the transport fails on rather than a later one.
+	// limit 1 refuses the first granule, on the same Read the transport fails.
 	br := newIngestBodyReader(1<<20, &byteBudget{limit: 1}, discardLogger())
 	r := httptest.NewRequest("POST", "/v1/logs", &abortingBody{err: syscall.ECONNRESET})
 	r.Header.Set("Content-Type", "application/x-protobuf")
@@ -264,9 +231,8 @@ func TestBudgetRefusalKeepsItsClassWhenTheUploadAlsoAborted(t *testing.T) {
 	}
 }
 
-// abortingBody delivers bytes and fails in the SAME Read, which is what makes
-// the two facts coincide: requestBody records the transport failure while
-// budgetReader refuses the bytes that Read just delivered.
+// abortingBody delivers bytes and fails in the same Read, so the budget
+// refusal and the transport failure coincide.
 type abortingBody struct{ err error }
 
 func (b *abortingBody) Read(p []byte) (int, error) {
@@ -276,9 +242,9 @@ func (b *abortingBody) Read(p []byte) (int, error) {
 	return len(p), b.err
 }
 
-// The warn names the peer — the whole point on an unauthenticated listener is
-// telling a misconfigured sender apart from a probe — and repeats at most once
-// per reason per window, because a misconfigured sender retries forever.
+// The warn names the peer, to tell a misconfigured sender from a probe, and
+// repeats at most once per reason per window, because such a sender retries
+// forever.
 func TestDoorRefusalWarnsOncePerReasonAndNamesThePeer(t *testing.T) {
 	var logged bytes.Buffer
 	br := newIngestBodyReader(64, nil, slog.New(slog.NewTextHandler(&logged, nil)))
@@ -301,8 +267,7 @@ func TestDoorRefusalWarnsOncePerReasonAndNamesThePeer(t *testing.T) {
 		t.Errorf("the warning does not name the peer, which is the only way to find the sender:\n%s", logged.String())
 	}
 
-	// A DIFFERENT reason is a different condition and must not be suppressed by
-	// the first one's window.
+	// A different reason must not be suppressed by the first one's window.
 	enc := httptest.NewRequest("POST", "/v1/logs", strings.NewReader("payload"))
 	enc.Header.Set("Content-Type", "application/x-protobuf")
 	enc.Header.Set("Content-Encoding", "deflate")
@@ -314,9 +279,8 @@ func TestDoorRefusalWarnsOncePerReasonAndNamesThePeer(t *testing.T) {
 	}
 }
 
-// The counting lives in the shared BodyReader, so it must reach the real
-// receiver without the handlers doing anything: end-to-end through the ingest
-// server's own HTTP door.
+// The shared BodyReader's counting must reach the ingest server's own HTTP
+// door.
 func TestServerDoorRefusalIsCounted(t *testing.T) {
 	srv := httpTestServer(t, &captureExporter{})
 	req, err := http.NewRequest("POST", srv.URL+"/v1/logs", strings.NewReader("this is not gzip"))
@@ -344,19 +308,13 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 }
 
-// --- the upload that ENDED rather than arrived ---
-//
-// A killed pod, a rolling deployment, an SDK cancelling its own export: the
-// sender goes away with the body half sent. Nothing about the request was
-// wrong, and the retry that follows is exactly right — so counting it as
-// "malformed" and warning that "the sender's request is wrong and retrying it
-// will not help" is two false statements per evicted pod. These tests pin the
-// three shapes a transport failure actually takes here (measured against a real
-// net/http server), the one that must NOT be reclassified, and the silence.
+// An upload that ended rather than arrived is not a wrong request, and the
+// sender's retry is right, so it is neither counted as malformed nor warned
+// about. The tests below use the shapes a transport failure takes against a
+// real net/http server.
 
-// doorServer serves the ingest server's REAL /v1/logs handler and reports when
-// a handler has returned: a counter read that races the upload it is about
-// would be a test that passes for the wrong reason.
+// doorServer serves the real /v1/logs handler and reports when a handler has
+// returned, so a counter read cannot race the upload.
 func doorServer(t *testing.T, readTimeout time.Duration) (addr string, served <-chan struct{}, logged *bytes.Buffer) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -380,8 +338,7 @@ func doorServer(t *testing.T, readTimeout time.Duration) (addr string, served <-
 	return srv.Listener.Addr().String(), done, &buf
 }
 
-// waitServed blocks until a handler has returned. A refusal that never reaches
-// a handler at all would otherwise hang the test binary instead of failing it.
+// waitServed fails the test, rather than hanging it, when no handler returns.
 func waitServed(t *testing.T, served <-chan struct{}) {
 	t.Helper()
 	select {
@@ -392,7 +349,7 @@ func waitServed(t *testing.T, served <-chan struct{}) {
 }
 
 // rawPost writes a request head and a partial body over a raw socket, then
-// hands the connection to finish — which is where each abort shape happens.
+// lets finish abort the connection.
 func rawPost(t *testing.T, addr, head string, body []byte, finish func(*net.TCPConn)) {
 	t.Helper()
 	c, err := net.Dial("tcp", addr)
@@ -448,9 +405,9 @@ func TestAbortedUploadIsNotCountedAsMalformed(t *testing.T) {
 			},
 		},
 		{
-			// A gzip upload that stops mid-stream: the decompressor reports the
-			// same io.ErrUnexpectedEOF a corrupt payload would, so only the
-			// layer the error came from can tell these apart.
+			// The decompressor reports the same io.ErrUnexpectedEOF a corrupt
+			// payload would, so only the layer the error came from tells them
+			// apart.
 			name:   "peer closes mid-gzip",
 			head:   "POST /v1/logs HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-protobuf\r\nContent-Encoding: gzip\r\nContent-Length: 4096\r\n\r\n",
 			body:   gzipped(t, bytes.Repeat([]byte("a log line worth compressing "), 200))[:64],
@@ -475,16 +432,15 @@ func TestAbortedUploadIsNotCountedAsMalformed(t *testing.T) {
 			}
 		})
 	}
-	// Not one Warn for any of them: a rolling deployment produces one of these
-	// per evicted pod, there is nothing to fix, and the sender retries.
+	// A rolling deployment produces one of these per evicted pod, and there is
+	// nothing to fix.
 	if strings.Contains(logged.String(), "refused an OTLP/HTTP push") {
 		t.Errorf("an aborted upload warned; the line asserts the sender is wrong and it is not:\n%s", logged.String())
 	}
 }
 
-// The counterexample, and the reason the classifier is not just "the read
-// failed": a request whose CHUNKED FRAMING is invalid is a request that really
-// is wrong. It fails in the same place and must keep its own reason.
+// Invalid chunked framing fails in the same place but is a wrong request, so
+// it must keep its own reason.
 func TestMalformedFramingIsNotAnAbort(t *testing.T) {
 	addr, served, _ := doorServer(t, 0)
 	before := snapshotRejects()
@@ -500,12 +456,8 @@ func TestMalformedFramingIsNotAnAbort(t *testing.T) {
 	}
 }
 
-// otlpRetryableStatuses is the OTLP/HTTP spec's retryable set, verbatim: those
-// four codes "SHOULD be retried" and "All other 4xx or 5xx response status
-// codes MUST NOT be retried". BodyErrorStatus's comment cites this list, so it
-// lives here as a value the tests check the answer against rather than as a
-// claim in prose — the previous version of that comment said 408 was in the
-// set, and nothing could contradict it.
+// otlpRetryableStatuses is the OTLP/HTTP spec's whole retryable set; every
+// other 4xx or 5xx, 408 included, MUST NOT be retried.
 var otlpRetryableStatuses = []int{
 	http.StatusTooManyRequests,    // 429
 	http.StatusBadGateway,         // 502
@@ -517,11 +469,8 @@ func isOTLPRetryable(code int) bool {
 	return slices.Contains(otlpRetryableStatuses, code)
 }
 
-// A retryable status, not 400 and not 408. On a full disconnect nothing reads
-// the status — but a half-closed peer does (and so does any proxy in between),
-// and for those the answer decides whether an intact batch is resent or thrown
-// away: everything outside the four codes above, 408 included, tells a
-// conformant SDK to drop it.
+// A half-closed peer or a proxy still reads the status, and any code outside
+// the retryable set tells an SDK to drop an intact batch.
 func TestAbortedUploadAnswersRetryableStatus(t *testing.T) {
 	addr, served, _ := doorServer(t, 0)
 	c, err := net.Dial("tcp", addr)
@@ -552,13 +501,9 @@ func TestAbortedUploadAnswersRetryableStatus(t *testing.T) {
 	}
 }
 
-// The status is not a matter of taste, and it has to satisfy TWO senders. The
-// SPEC's list governs every third-party SDK pushing at the unauthenticated
-// application ports; this repo's own exporter governs the internal hop, which
-// shares this mapping and is where a dropped batch costs data. 400 fails both
-// (it is permanent in the spec and in otlpexport.IsPermanent's list), and 408
-// fails the first — it is outside the spec's four codes, which is why the
-// answer is not merely "some 4xx that reads like a timeout".
+// The status must satisfy both the spec's list, which third-party SDKs follow,
+// and otlpexport.IsPermanent, which governs the internal hop that shares this
+// mapping. 400 fails both; 408 fails the first.
 func TestTheAbortStatusIsRetryableToThisReposOwnSender(t *testing.T) {
 	abort := fmt.Errorf("%w: %w", errClientAborted, io.ErrUnexpectedEOF)
 	got := BodyErrorStatus(abort)
@@ -576,9 +521,7 @@ func TestTheAbortStatusIsRetryableToThisReposOwnSender(t *testing.T) {
 	}
 }
 
-// The unit-level classifier, one shape per error identity. The end-to-end tests
-// above prove these are the errors a real server produces; this one proves each
-// is classified without needing a socket to produce it.
+// One shape per error identity, without needing a socket to produce it.
 func TestTransportErrorsClassifyAsAborted(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -614,11 +557,9 @@ func TestTransportErrorsClassifyAsAborted(t *testing.T) {
 	}
 }
 
-// The gzip HEADER read is a second, separate place a body can fail, three
-// statements above the one the tests above exercise: an upload that stops
-// before ten bytes have arrived never reaches the decompressed read at all.
-// Both sites have to classify, or a sender that dies early is guilty and one
-// that dies late is not.
+// The gzip header read is a separate place a body can fail: an upload that
+// stops within ten bytes never reaches the decompressed read. Both sites have
+// to classify.
 func TestUploadCutShortInsideTheGzipHeaderIsAnAbort(t *testing.T) {
 	br := newIngestBodyReader(1<<20, nil, discardLogger())
 	r := httptest.NewRequest("POST", "/v1/logs", &failingBody{err: io.ErrUnexpectedEOF})
@@ -637,13 +578,10 @@ func TestUploadCutShortInsideTheGzipHeaderIsAnAbort(t *testing.T) {
 	}
 }
 
-// The backstop, and its limit. The identity list classifies the shapes a real
-// net/http server was measured producing; a transport that fails some other way
-// (an HTTP/2 stream reset, a future net error) is caught by the request CONTEXT,
-// which net/http cancels when the peer goes away. It is consulted ONLY for a
-// failure that came from the transport: a probe that hangs up the moment it has
-// sent a complete malformed body must keep its reason, or the counter that
-// exists to see probes would stop seeing them.
+// A transport failure of an unknown shape is an abort if the request context,
+// which net/http cancels when the peer goes away, is done. The context is
+// consulted only for transport failures: a probe that hangs up after a
+// complete malformed body must keep its reason.
 func TestUnrecognisedTransportFailureIsAnAbortOnlyWhenTheClientIsGone(t *testing.T) {
 	odd := errors.New("stream error: stream ID 3; CANCEL")
 	for _, tc := range []struct {
@@ -681,10 +619,8 @@ func TestUnrecognisedTransportFailureIsAnAbortOnlyWhenTheClientIsGone(t *testing
 	}
 }
 
-// An error that is NOT a transport failure keeps its class even though it
-// surfaced from the same read: the classifier asks which LAYER failed, and a
-// gzip stream that is corrupt in the middle of a body that arrived whole is the
-// sender's payload being wrong.
+// The classifier asks which layer failed: a corrupt gzip stream in a body that
+// arrived whole is a malformed payload.
 func TestCorruptGzipFromAnIntactUploadStaysMalformed(t *testing.T) {
 	br := newIngestBodyReader(1<<20, nil, discardLogger())
 	gz := gzipped(t, bytes.Repeat([]byte("payload "), 500))
@@ -721,12 +657,8 @@ func (f *failingBody) Read(p []byte) (int, error) {
 	return 0, f.err
 }
 
-// --- the defect three lines below the instrumented read ---
-
-// A body that decompresses and reads fine and then is not OTLP protobuf is the
-// same door and the same reason. It was answered 400 and counted by NOTHING
-// while the read seam above it owned a reason label literally called
-// "malformed".
+// A body that reads fine but is not OTLP protobuf is refused at the same door
+// under the same reason.
 func TestUndecodablePayloadIsCountedAtTheDoor(t *testing.T) {
 	srv := httpTestServer(t, &captureExporter{})
 	before := snapshotRejects()
@@ -750,8 +682,7 @@ func TestUndecodablePayloadIsCountedAtTheDoor(t *testing.T) {
 	}
 }
 
-// ...and a payload that DOES decode still counts nothing, or the counter would
-// measure traffic instead of refusals.
+// A payload that decodes counts nothing.
 func TestDecodablePayloadCountsNothing(t *testing.T) {
 	srv := httpTestServer(t, &captureExporter{})
 	ld := plog.NewLogs()
@@ -776,13 +707,9 @@ func TestDecodablePayloadCountsNothing(t *testing.T) {
 	}
 }
 
-// --- the authenticated internal hop ---
-
-// The trace tier serves the unauthenticated application ports AND the
-// authenticated internal hop in ONE process. The counter means "an application
-// push was refused at a listener nothing authenticates"; sibling-shard traffic
-// admitted only with a bearer token must not land in the series an operator
-// reads as "somebody out there is pushing wrong".
+// The trace tier serves the application ports and the authenticated internal
+// hop in one process. The counter means "refused at an unauthenticated
+// listener", so sibling-shard traffic must not move it.
 func TestInternalHopBodyReaderIsNotOnTheApplicationCounter(t *testing.T) {
 	br := NewBodyReader(64) // what cmd/kubescrape-agent/sgreceiver.go builds
 	cases := []func() *http.Request{
@@ -822,8 +749,7 @@ func TestInternalHopBodyReaderIsNotOnTheApplicationCounter(t *testing.T) {
 	}
 }
 
-// The refusals themselves are unchanged there — only the observation is. The
-// 413-for-an-over-cap-gzip fix is the reason this hop shares the reader at all.
+// Only the observation differs on the internal hop, not the statuses.
 func TestInternalHopKeepsItsStatuses(t *testing.T) {
 	const limit = 64
 	br := NewBodyReader(limit)

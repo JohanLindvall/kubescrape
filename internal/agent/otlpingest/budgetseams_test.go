@@ -2,11 +2,6 @@
 
 package otlpingest
 
-// Regression tests for the SEAMS between the per-request budgets: the lookup
-// allowance the auto-mode decision spends on probes is also the allowance the
-// sender's own attribution needs, and the decision's two halves cost wildly
-// different amounts.
-
 import (
 	"context"
 	"fmt"
@@ -20,13 +15,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// A push whose data points name thousands of unresolvable ids must still
-// attribute the SENDER. The auto-mode decision probes every distinct point id
-// (an unresolvable one is deliberately not evidence of anything, so the walk
-// does not stop), and probes used to charge the same allowance the resource's
-// own attribution is paid from — so a resource carrying a perfectly resolvable
-// container.id came out unenriched, counted unresolved, indistinguishable from
-// an id the cluster never had. Any pod could do it to itself with one label.
+// Probing the ids of a push's data points must not spend the allowance the
+// resource's own attribution is paid from, or a sender with thousands of
+// unresolvable point ids comes out unenriched itself.
 func TestAttributionSurvivesABudgetExhaustingProbeWalk(t *testing.T) {
 	meta := &recordingMeta{fakeMeta: newMeta()}
 	e := NewEnricher(Config{Meta: meta, MetricsMode: MetricsAuto})
@@ -57,12 +48,9 @@ func TestAttributionSurvivesABudgetExhaustingProbeWalk(t *testing.T) {
 	}
 }
 
-// The decision's cheap half must run to completion before its expensive half
-// starts: one id-LESS resource whose point names an object settles the whole
-// push (it has to split), so no other resource's data points are worth walking
-// for FOREIGN ids — and that walk is what spends the lookup budget, on probes
-// whose answer cannot change the outcome. The cheap half asks only whether an
-// id is PRESENT, which costs no lookup.
+// One id-less resource whose point names an object settles the push: it has to
+// split. That check needs no lookup, so it must finish before the walk for
+// foreign ids, which spends the lookup budget.
 func TestResourceIDPassPrecedesThePointWalk(t *testing.T) {
 	meta := &recordingMeta{fakeMeta: newMeta()}
 	e := NewEnricher(Config{Meta: meta, MetricsMode: MetricsAuto, Wait: 3 * time.Second})
@@ -77,10 +65,8 @@ func TestResourceIDPassPrecedesThePointWalk(t *testing.T) {
 		dp.SetIntValue(1)
 		dp.Attributes().PutStr("container.id", fmt.Sprintf("bogus-%d", i))
 	}
-	// The decisive resource: no container id and no pod uid of its own, but a
-	// point naming an object — so resource mode cannot suffice whatever rm0's
-	// points say. (An id-less resource whose points name nothing does NOT
-	// decide: the resource branch attributes it exactly as the split would.)
+	// No id of its own but a point naming an object, so resource mode cannot
+	// suffice whatever rm0's points say.
 	rm1 := md.ResourceMetrics().AppendEmpty()
 	rm1.Resource().Attributes().PutStr("service.name", "no-id-here")
 	dp := rm1.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().
@@ -90,8 +76,8 @@ func TestResourceIDPassPrecedesThePointWalk(t *testing.T) {
 
 	e.EnrichMetrics(context.Background(), md)
 
-	// A wait-free container lookup is a resolvability PROBE (attribution carries
-	// Config.Wait), and no probe may be issued for a decision already made.
+	// A wait-free container lookup is a probe (attribution carries
+	// Config.Wait), and none may be issued for a decision already made.
 	for id, waits := range meta.waits {
 		for _, w := range waits {
 			if w == 0 {
@@ -101,9 +87,8 @@ func TestResourceIDPassPrecedesThePointWalk(t *testing.T) {
 	}
 }
 
-// blockingMeta parks every waited container lookup for its FULL requested
-// wait — the metadata service's behaviour for an id that never appears — and
-// records the waits it was granted, in order.
+// blockingMeta parks every waited container lookup for its full wait, as the
+// metadata service does for an id that never appears, and records the waits.
 type blockingMeta struct {
 	*fakeMeta
 	mu    sync.Mutex
@@ -120,8 +105,7 @@ func (b *blockingMeta) Container(ctx context.Context, id string, wait time.Durat
 	return b.fakeMeta.Container(ctx, id, wait)
 }
 
-// ghostLogs is one ResourceLogs per distinct never-to-resolve container id —
-// the shape whose every attribution lookup parks for the full wait.
+// ghostLogs is one ResourceLogs per distinct container id that never resolves.
 func ghostLogs(ids int) plog.Logs {
 	ld := plog.NewLogs()
 	for i := range ids {
@@ -132,15 +116,10 @@ func ghostLogs(ids int) plog.Logs {
 	return ld
 }
 
-// The count budget bounds how many lookups one push may issue; it never
-// bounded TIME. With a non-default -ingest-metadata-wait each distinct
-// fabricated id parked its attribution lookup for the full wait, serially,
-// inside the handler — the in-flight slot (and, on HTTP, the byte-budget
-// charge) held for count x wait, sender-controlled via the distinct-id count.
-// The wait-time budget clamps the total: the granted waits can never sum past
-// lookupWaitBudgetFactor x Wait (each waited call elapses at least what it was
-// granted), later lookups run wait-free, and none of it costs the count
-// budget a lookup.
+// The count budget does not bound time: each fabricated id would park for the
+// full wait, serially, while the handler holds its slot and byte charge. Total
+// waits are clamped to lookupWaitBudgetFactor x Wait, and later lookups run
+// wait-free.
 func TestWaitBudgetBoundsARequestsBlockedTime(t *testing.T) {
 	const wait = 25 * time.Millisecond
 	const ids = 12
@@ -168,15 +147,14 @@ func TestWaitBudgetBoundsARequestsBlockedTime(t *testing.T) {
 	if zeroed == 0 {
 		t.Error("no lookup ran wait-free: the push should have exhausted the wait budget")
 	}
-	// Wall-clock sanity with generous slack: unbounded stacking is ids x wait.
+	// Generous slack: unbounded stacking is ids x wait.
 	if limit := time.Duration(ids-2) * wait; elapsed >= limit {
 		t.Errorf("the handler blocked %v; the budget bounds it well under %v", elapsed, limit)
 	}
 }
 
-// The budget exists for the hostile many-id shape; a push resolving ONE id —
-// the legitimate case, an app racing the kubelet posting its own id — must be
-// granted the full configured wait, unclamped.
+// A push resolving one id, such as an app racing the kubelet with its own,
+// must be granted the full configured wait.
 func TestSingleIDPushKeepsItsFullWait(t *testing.T) {
 	const wait = 5 * time.Millisecond
 	meta := &blockingMeta{fakeMeta: newMeta()}
@@ -197,10 +175,8 @@ func TestSingleIDPushKeepsItsFullWait(t *testing.T) {
 	}
 }
 
-// The budget is charged by time actually ELAPSED, never by waits requested: a
-// lookup that returns immediately — the wait releases the moment the id
-// appears — leaves the budget intact for the ids that genuinely park. A
-// requested-wait charge would zero every id past the fourth here.
+// The budget is charged by time elapsed, not waits requested, so lookups that
+// return at once leave it intact for the ids that park.
 func TestFastLookupsSpendNoWaitBudget(t *testing.T) {
 	const wait = 250 * time.Millisecond
 	const ids = 20

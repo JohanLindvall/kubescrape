@@ -2,13 +2,10 @@
 
 package otlpingest
 
-// The operator's resourceAttributes config changes what the builder RENDERS,
-// never what an id RESOLVES to. sameObject, the auto-mode demotion and the
-// enriched/unresolved tally read the lookup result (idResult), so a config
-// like defaults: false or disable: [k8s.pod.uid] cannot flip an attribution
-// decision — reading the filtered rendering made a sender labelling points
-// with its own pod uid look FOREIGN, demoted it to the split path, and let the
-// overwrite destroy the identity it chose.
+// The resourceAttributes config changes what the builder renders, never what
+// an id resolves to. Attribution decisions read the lookup result (idResult):
+// reading the filtered rendering would make a sender labelling points with its
+// own pod uid look foreign and split it.
 
 import (
 	"context"
@@ -42,9 +39,8 @@ func disableUIDBuilder(t *testing.T) *attrs.Builder {
 	return b
 }
 
-// A sender whose points name its OWN pod must stay on the resource path in
-// auto mode regardless of what the attribute filter renders — the same
-// contract TestAutoModeKeepsTheSendersOwnIdentity pins for the default config.
+// The contract of TestAutoModeKeepsTheSendersOwnIdentity, whatever the
+// attribute filter renders.
 func TestFilteredBuilderDoesNotDemoteTheSendersOwnPoints(t *testing.T) {
 	meta := &fakeMeta{
 		containers: map[string]*kubemeta.ContainerMetadata{
@@ -79,10 +75,8 @@ func TestFilteredBuilderDoesNotDemoteTheSendersOwnPoints(t *testing.T) {
 	}
 }
 
-// A lookup that resolves must count enriched even when the filter renders no
-// attributes for it: unresolved is the attribution-health signal, and a
-// rendering config must not turn a healthy fleet into a permanent unresolved
-// stream.
+// A lookup that resolves counts as enriched even when the filter renders no
+// attributes: unresolved is the attribution-health signal.
 func TestResolvedLookupCountsEnrichedUnderFilteredBuilder(t *testing.T) {
 	enriched := obs.Ingested.WithLabelValues("enriched").Value()
 	unresolved := obs.Ingested.WithLabelValues("unresolved").Value()

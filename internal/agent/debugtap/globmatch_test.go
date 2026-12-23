@@ -2,14 +2,9 @@
 
 package debugtap
 
-// An attribute filter is matched on the EXPORTING goroutine against names and
-// values a sender chose. The matcher used to neutralize '/' in BOTH operands on
-// every comparison — the pattern, fixed for the stream's life, and the value,
-// the sender's length — so a `*nginx*` filter over a pushed 4 MiB '/'-dense
-// value cost ~200 ms per resource (a copy, then path.Match's backtracking),
-// several times the render the tap is budgeted for. Compiled once, a literal is
-// ==, a `*`-only glob is a substring scan, and only a `?`/class/escape glob
-// still copies a '/'-bearing operand.
+// Attribute filters run on the exporting goroutine against names and values a
+// sender chose, so the compiled matcher must not copy or backtrack over a
+// large value for the common literal and `*`-only globs.
 
 import (
 	"path"
@@ -51,9 +46,8 @@ func FuzzCompiledGlobMatchesItsDefinition(f *testing.F) {
 		f.Add(seed[0], seed[1])
 	}
 	f.Fuzz(func(t *testing.T, pat, s string) {
-		// A NUL is where the definition was WRONG: it aliased a NUL in the
-		// name to a '/' in the pattern, which the compiled literal and `*`
-		// forms no longer do.
+		// The definition aliases a NUL in the name to a '/' in the pattern; the
+		// compiled literal and `*` forms do not.
 		if strings.ContainsRune(pat, 0) || strings.ContainsRune(s, 0) {
 			return
 		}
@@ -66,8 +60,8 @@ func FuzzCompiledGlobMatchesItsDefinition(f *testing.F) {
 	})
 }
 
-// The NUL aliasing the definition carried: a literal '/' in a pattern matched
-// a NUL in a name. The compiled literal and `*` forms compare the bytes.
+// The compiled literal and `*` forms compare the bytes, unlike
+// neutralizedPathMatch.
 func TestCompiledGlobDoesNotAliasNULToSlash(t *testing.T) {
 	for _, pat := range []string{"a/b", "a/*"} {
 		if compileGlob(pat).match("a\x00b") {
@@ -76,8 +70,8 @@ func TestCompiledGlobDoesNotAliasNULToSlash(t *testing.T) {
 	}
 }
 
-// The case the change exists for: a wide filter over a sender-sized,
-// '/'-dense Str value must neither copy it nor render anything.
+// A wide filter over a sender-sized, '/'-dense value must neither copy it nor
+// render anything.
 func TestWideFilterOverALargeStringIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
@@ -105,8 +99,6 @@ func TestWideFilterOverALargeStringIsAllocationFree(t *testing.T) {
 	}
 }
 
-// BenchmarkWideFilterLargeString is the probe the change was measured with:
-// `*nginx*` against one 4 MiB '/'-dense value.
 func BenchmarkWideFilterLargeString(b *testing.B) {
 	attrs := pcommon.NewMap()
 	attrs.PutStr("service.name", strings.Repeat("a/", 2<<20))

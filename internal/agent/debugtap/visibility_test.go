@@ -20,10 +20,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 )
 
-// syncBuffer is a log sink a test may read while the handler goroutine writes
-// to it. The attach/detach lines are emitted on net/http's connection
-// goroutine, so a bare bytes.Buffer here is a data race in the TEST — which the
-// race detector reports as a failure of the code under test.
+// syncBuffer is a locked log sink: attach and detach are logged on net/http's
+// connection goroutine while the test reads.
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
@@ -48,20 +46,15 @@ func captureLog(t *testing.T) *syncBuffer {
 	old := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(old) })
-	// The attach and refusal gates are package-level (a Throttle holds an
-	// atomic, so they are pointers a test replaces rather than assigns over).
-	// A test that captures the log wants to read the FIRST line of each
-	// condition, not whatever an earlier test left of the window.
+	// The gates are package-level, so replace them: an earlier test may have
+	// spent the window.
 	streamAttaches = &logdedupe.Throttle{}
 	streamRefusals = &logdedupe.Throttle{}
 	return logged
 }
 
-// An attached stream is a STANDING cost on the exporting goroutine — for the
-// tailer, the single sweep goroutine serving every log file on the node — that
-// lasts until a human disconnects. A forgotten `curl` is therefore a
-// performance incident whose only trace, before this, was the agent getting
-// slower; the attach/detach pair is what makes it findable in the log.
+// An attached stream is a standing cost on the exporting goroutine until its
+// reader disconnects, so the log must make a forgotten one findable.
 func TestStreamAttachAndDetachAreLogged(t *testing.T) {
 	logged := captureLog(t)
 	tap := New(&fakeInner{})
@@ -91,9 +84,8 @@ func TestStreamAttachAndDetachAreLogged(t *testing.T) {
 	}
 }
 
-// The 503 tells the CALLER it was refused; it cannot tell them why, because
-// the reason is the other four sessions they cannot see. The refusal belongs
-// in the agent's log beside the attach lines that name them.
+// The refused caller cannot see the other sessions, so the refusal belongs in
+// the agent's log beside the attach lines that name them.
 func TestStreamRefusalIsLogged(t *testing.T) {
 	logged := captureLog(t)
 	tap := New(&fakeInner{})
@@ -115,11 +107,9 @@ func TestStreamRefusalIsLogged(t *testing.T) {
 	}
 }
 
-// A marshal failure and "nothing matched this subscriber's filters" are the
-// same thing on the wire — no line — so the tap has to tell them apart itself
-// or an operator reads a broken render as an idle agent. The failure cannot be
-// provoked through the public API (pdata this process built always marshals),
-// so the seam is exercised directly.
+// On the wire a marshal failure looks the same as no match, so the tap must
+// report it. Pdata built in this process always marshals, so the seam is
+// exercised directly.
 func TestRenderFailureIsReportedAndNoMatchIsNot(t *testing.T) {
 	logged := captureLog(t)
 	tap := New(&fakeInner{})
@@ -129,24 +119,21 @@ func TestRenderFailureIsReportedAndNoMatchIsNot(t *testing.T) {
 	}
 	defer unsub()
 
-	// No match: silent, and nothing queued.
 	tap.offer(sigLogs, func(*subscriber) ([]byte, *renderFailure) { return nil, nil })
 	if out := logged.String(); strings.Contains(out, "rendering a payload") {
 		t.Fatalf("a no-match render was reported as a failure:\n%s", out)
 	}
 
-	// A failure: reported once, naming the signal and the error.
 	fail := &renderFailure{signal: "metrics", err: context.DeadlineExceeded}
-	// The gate is process-wide, so claim a fresh window rather than depending
-	// on no sibling test having spent it.
+	// The gate is process-wide; claim a fresh window.
 	marshalWarns = &logdedupe.Throttle{}
 	tap.offer(sigMetrics, func(*subscriber) ([]byte, *renderFailure) { return nil, fail })
 	out := logged.String()
 	if !strings.Contains(out, "rendering a payload") || !strings.Contains(out, "signal=metrics") {
 		t.Fatalf("the render failure was not reported:\n%s", out)
 	}
-	// Throttled: a payload that fails to marshal fails on every export, so the
-	// second one inside the window must stay quiet.
+	// A payload that fails to marshal fails on every export, so the second one
+	// inside the window stays quiet.
 	before := strings.Count(out, "rendering a payload")
 	tap.offer(sigMetrics, func(*subscriber) ([]byte, *renderFailure) { return nil, fail })
 	if got := strings.Count(logged.String(), "rendering a payload"); got != before {
@@ -154,8 +141,7 @@ func TestRenderFailureIsReportedAndNoMatchIsNot(t *testing.T) {
 	}
 }
 
-// The renderers report a marshal error rather than folding it into the
-// no-match answer; this pins the two-valued contract the reporting depends on.
+// A marshal error must not be folded into the no-match answer.
 func TestRenderersDistinguishNoMatchFromFailure(t *testing.T) {
 	tap := New(&fakeInner{})
 	sub := &subscriber{signals: sigAll, sample: 100, filters: []attrFilter{newAttrFilter("nope", "*")}}
@@ -173,10 +159,8 @@ func TestRenderersDistinguishNoMatchFromFailure(t *testing.T) {
 	}
 }
 
-// The stream RESETS its own drop tally each time it tells its reader about it
-// (Swap), so the detach line needs a tally nothing resets — otherwise a
-// session that spent its life dropping payloads signs off with dropped=0,
-// which is the opposite of what happened.
+// The stream swaps its own drop tally to zero each time it reports, so the
+// detach line needs a tally nothing resets.
 func TestDetachTallyIsNotResetByTheOnStreamReport(t *testing.T) {
 	sub := &subscriber{signals: sigAll, sample: 100, ch: make(chan []byte, 1)}
 	sub.drop()
@@ -189,11 +173,8 @@ func TestDetachTallyIsNotResetByTheOnStreamReport(t *testing.T) {
 	}
 }
 
-// A refusal is a STATE, not an event: the slots are taken and will stay taken
-// until a human closes a session. Nothing rate-limits the requests being
-// refused — a client retrying `curl` in a loop, or the built-in UI's Start
-// button — so an unthrottled line at the cap is a flood proportional to the
-// retry rate, and it buries the one line that says who is holding the slots.
+// Nothing rate-limits refused requests, so an unthrottled line would flood at
+// the client's retry rate and bury the attach lines.
 func TestRepeatedStreamRefusalsAreThrottled(t *testing.T) {
 	logged := captureLog(t)
 	tap := New(&fakeInner{})
@@ -215,27 +196,24 @@ func TestRepeatedStreamRefusalsAreThrottled(t *testing.T) {
 	if n := strings.Count(out, "refusing a /debug/otlp stream"); n != 1 {
 		t.Fatalf("want one throttled refusal line for eight refused requests, got %d:\n%s", n, out)
 	}
-	// One line per window has to carry the whole story, so it names how many
-	// streams are held and how long the oldest has been held.
+	// One line per window names how many streams are held and for how long.
 	if !strings.Contains(out, "streams=4") || !strings.Contains(out, "oldest=") {
 		t.Errorf("the refusal does not say who is holding the slots:\n%s", out)
 	}
 }
 
-// Same argument one level up: the cap bounds how many streams may be attached
-// AT ONCE and says nothing about the RATE, so a reconnecting client would emit
-// an Info pair per request. The pair is throttled TOGETHER — a "detached" whose
-// "attached" was suppressed reads as a stream that was never there.
+// The cap bounds concurrent streams, not the rate of reconnects. The pair is
+// throttled together: a "detached" without its "attached" reads as a stream
+// that was never there.
 func TestRepeatedStreamAttachesAreThrottled(t *testing.T) {
 	logged := captureLog(t)
 	tap := New(&fakeInner{})
 	srv := httptest.NewServer(http.HandlerFunc(tap.ServeHTTP))
 	defer srv.Close()
 
-	// connect opens a stream, waits until it is attached and the banner has
-	// been written, then closes it and waits for the slot to come back. The
-	// body must be closed before any assertion: srv.Close() waits for the
-	// handler, so a Fatal with the stream still open hangs the test.
+	// connect opens a stream, waits for the banner, closes it and waits for the
+	// slot to come back. Close the body before any assertion: srv.Close() waits
+	// for the handler, so a Fatal with the stream open hangs the test.
 	connect := func() {
 		t.Helper()
 		resp, err := http.Get(srv.URL + "?signal=logs")

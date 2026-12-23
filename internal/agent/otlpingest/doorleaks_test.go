@@ -2,8 +2,8 @@
 
 package otlpingest
 
-// What an unauthenticated listener gives back, and what it allocates on the way
-// to refusing something. Both are the sender's to drive, so both are bounded.
+// What an unauthenticated listener gives back, and what it allocates while
+// refusing. The sender drives both, so both are bounded.
 
 import (
 	"bytes"
@@ -33,13 +33,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 )
 
-// --- F09-3: the clip must bound EVERY rendering of a sender-supplied header ---
-
-// noteRejected clips the two Content-* headers into its own fields, and then
-// logs the error beside them — and the errors this door raises formatted the
-// SAME header verbatim, so the bound was walked around by the one attribute
-// nobody clipped. The reader's returned error is also what WriteBodyError puts
-// in the response body, so an unclipped one is echoed to the sender too.
+// The refusal's error is logged and also echoed in the response body by
+// WriteBodyError, so it must carry the offending header clipped, never
+// verbatim.
 func TestDoorRefusalErrorsCarryOnlyAClippedHeaderValue(t *testing.T) {
 	huge := strings.Repeat("Z", 256*1024)
 	cases := []struct {
@@ -65,9 +61,8 @@ func TestDoorRefusalErrorsCarryOnlyAClippedHeaderValue(t *testing.T) {
 					"which is both the log line the clip exists to bound and the body the sender is sent",
 					len(err.Error()))
 			}
-			// The diagnosis has to survive the bound: a refusal that no longer
-			// names the offending value is worse than a long one. (The encoding
-			// arm reports the FOLDED token, which is the value it matched on.)
+			// The refusal must still name the offending value. The encoding arm
+			// reports the folded token it matched on.
 			if !strings.Contains(strings.ToUpper(err.Error()), "ZZZ") {
 				t.Errorf("the refusal dropped the value instead of clipping it: %v", err)
 			}
@@ -78,12 +73,10 @@ func TestDoorRefusalErrorsCarryOnlyAClippedHeaderValue(t *testing.T) {
 	}
 }
 
-// --- F09-7: content-coding tokens are case-insensitive (RFC 9110 8.4.1) ---
+// Content-coding tokens are case-insensitive (RFC 9110 8.4.1).
 
-// A proxy or SDK that title-cases its header values was answered a PERMANENT
-// 400 and lost every batch, while the Content-Type check one line above folded
-// case for free inside mime.ParseMediaType. `x-gzip` is the same coding under
-// its pre-RFC-2616 name.
+// A proxy or SDK that title-cases header values must not lose every batch to a
+// permanent 400. `x-gzip` is the older name of the same coding.
 func TestContentEncodingIsMatchedCaseInsensitively(t *testing.T) {
 	exp := &captureExporter{}
 	s := NewServer(ServerConfig{Enricher: newEnricher(newMeta(), MetricsAuto), Exporter: exp})
@@ -125,8 +118,7 @@ func TestContentEncodingIsMatchedCaseInsensitively(t *testing.T) {
 		t.Errorf("forwarded %d payloads, want 6", len(exp.logs))
 	}
 
-	// The CONTROL: a coding this receiver genuinely does not implement is still
-	// refused, so the fold is a fold and not a blanket accept.
+	// A coding this receiver does not implement is still refused.
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/logs", bytes.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
@@ -143,21 +135,18 @@ func TestContentEncodingIsMatchedCaseInsensitively(t *testing.T) {
 	}
 }
 
-// --- F09-6: a forward failure names no collector ---
-
 type failingExporter struct{ err error }
 
 func (f *failingExporter) ExportLogs(context.Context, plog.Logs) error          { return f.err }
 func (f *failingExporter) ExportMetrics(context.Context, pmetric.Metrics) error { return f.err }
 
-// The endpoint URL, the collector's resolved address, its own response body and
-// — with routing on — every tenant destination's error were rendered into the
-// sender's 503 body and gRPC status, on listeners that authenticate nothing.
-// The sender can do exactly one thing with a forward failure, which is honour
-// the status; the detail belongs on the operator's side of the door.
+// The listeners authenticate nothing, so a forward failure must not tell the
+// sender the endpoint URL, the collector's address or response body, or a
+// tenant destination's error. The sender needs only the status; the detail
+// goes to the log.
 func TestForwardFailureTellsTheSenderNothingAboutTheCollector(t *testing.T) {
-	// The two shapes that actually reach here: net/http's rendering of a failed
-	// POST (endpoint + resolved address) and the collector's own response body.
+	// net/http's rendering of a failed POST (endpoint and resolved address),
+	// and the collector's own response body.
 	secrets := []string{
 		"otel-collector.monitoring", "10.96.4.7", "tenant-b-endpoint", "s3cr3t-detail",
 	}
@@ -214,8 +203,6 @@ func TestForwardFailureTellsTheSenderNothingAboutTheCollector(t *testing.T) {
 			body, _ := io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
 
-			// The STATUS is unchanged: it is the whole of what the sender needs
-			// and the only thing it can act on.
 			if resp.StatusCode != tc.httpCode {
 				t.Errorf("HTTP status = %d, want %d", resp.StatusCode, tc.httpCode)
 			}
@@ -229,7 +216,6 @@ func TestForwardFailureTellsTheSenderNothingAboutTheCollector(t *testing.T) {
 				t.Error("the sender was told nothing at all; the fixed text is a replacement, not a removal")
 			}
 
-			// The gRPC arm answers the same way.
 			gerr := grpcExportLogs(s, ld)
 			if gerr == nil {
 				t.Fatal("the gRPC arm did not fail")
@@ -247,7 +233,7 @@ func TestForwardFailureTellsTheSenderNothingAboutTheCollector(t *testing.T) {
 				}
 			}
 
-			// And the detail is not lost — it is on the operator's side.
+			// The detail is in the operator's log.
 			out := buf.String()
 			if !strings.Contains(out, "otel-collector.monitoring") && !strings.Contains(out, "s3cr3t-detail") {
 				t.Errorf("the failure detail reached neither the sender nor the log: %s", out)
@@ -256,14 +242,11 @@ func TestForwardFailureTellsTheSenderNothingAboutTheCollector(t *testing.T) {
 	}
 }
 
-// The one thing the redaction must NOT drop. otlpexport.RetryableStatus relays
-// an upstream ResourceExhausted only because it carries RetryInfo, and both the OTel SDK and
-// the Collector drop a batch on a bare one — so rebuilding the status through
-// status.Error, rather than from its proto, would turn a retryable back-pressure
-// signal into a permanent-looking one and lose the data.
+// Senders drop a batch on a ResourceExhausted without RetryInfo, so the
+// redaction must keep that detail when it rebuilds the status.
 func TestRedactedForwardStatusKeepsRetryInfo(t *testing.T) {
-	// The upstream carries RetryInfo AND the details a backend uses to describe
-	// itself; only the first may reach the sender.
+	// The upstream also carries details that describe the backend; only the
+	// RetryInfo may reach the sender.
 	up, err := status.New(codes.ResourceExhausted, "collector at https://otel-collector.monitoring:4317 is overloaded").
 		WithDetails(
 			&errdetails.DebugInfo{Detail: "dial tcp 10.96.4.7:4317 tenant-b"},
@@ -296,9 +279,8 @@ func TestRedactedForwardStatusKeepsRetryInfo(t *testing.T) {
 	}
 }
 
-// The gRPC arm through a real forward: an upstream Unavailable whose details
-// name the backend — a retryable status, so grpcForwardCode relays its CODE —
-// must reach the sender with none of them.
+// A retryable upstream Unavailable keeps its code (grpcForwardCode) but loses
+// the details that name the backend.
 func TestRedactedForwardStatusDropsTheBackendsOwnDetails(t *testing.T) {
 	up, err := status.New(codes.Unavailable, "backend down").WithDetails(
 		&errdetails.DebugInfo{Detail: "dial tcp 10.96.4.7:4317 tenant-b-endpoint"},
@@ -325,24 +307,13 @@ func TestRedactedForwardStatusDropsTheBackendsOwnDetails(t *testing.T) {
 	}
 }
 
-// --- F09-5: the admission hook decides on what the receiver trusts ---
-
-// The ingest: hook was handed the RAW attribute map, one line before the strip
-// deleted the sender's identity claim. So an operator policy reading
-// k8s.namespace.name gated nothing: any pod in the cluster could declare the
-// namespace it wanted to be admitted as, and the receiver then threw the claim
-// away — the policy decided on a value nothing had checked and nothing kept.
-//
-// The order is pinned on EVERY door the hook is wired to — all three signals,
-// both transports — because each forward step spells it separately
-// (forwardLogs/forwardMetrics/forwardTraces), and the trace tier's application
-// ports are a cluster-wide unauthenticated door of their own: pinning only the
-// logs arm let the metrics and traces arms be swapped back to admit-then-strip
-// with the whole package green.
+// The admission hook must run after the strip: deciding on the raw attributes
+// would let any pod be admitted under a namespace it merely claims. Each
+// signal's forward step spells the order separately, so all three signals and
+// both transports are pinned.
 func TestAdmitHookSeesTheSanitizedResource(t *testing.T) {
-	// forgedResource is the claim a sender makes about itself: a resolvable
-	// container.id (namespace "default"), a forged namespace and route, and
-	// its own service.name.
+	// forgedResource carries a resolvable container.id (namespace "default"), a
+	// forged namespace and route, and its own service.name.
 	forgedResource := func(at pcommon.Map) {
 		at.PutStr("container.id", "cafe01")
 		at.PutStr("k8s.namespace.name", "payments")
@@ -351,9 +322,8 @@ func TestAdmitHookSeesTheSanitizedResource(t *testing.T) {
 	}
 	type push struct {
 		signal string
-		// grpc and http send the signal's payload through that transport's
-		// real entry point; forwarded reads back the resource the exporter
-		// received.
+		// grpc and http push through that transport's real entry point;
+		// forwarded reads back the resource the exporter received.
 		grpc      func(s *Server) error
 		http      func(t *testing.T, s *Server) int
 		forwarded func(exp *captureExporter, texp *captureTraces) (pcommon.Map, bool)
@@ -480,17 +450,15 @@ func TestAdmitHookSeesTheSanitizedResource(t *testing.T) {
 							"receiver deletes one step later, so a policy keyed on it gates nothing", forged, v)
 					}
 				}
-				// It still sees what the sender legitimately owns, which is what a
-				// per-sender policy has to key on: the lookup key and the service
-				// triple.
+				// A per-sender policy keys on what the sender owns: the lookup key
+				// and the service name.
 				for _, want := range []string{"container.id", "service.name"} {
 					if _, ok := seen[0][want]; !ok {
 						t.Errorf("the hook lost %q: the strip must not take the attribution input or the "+
 							"sender's own name with it", want)
 					}
 				}
-				// And the ordering did not cost enrichment: the resolved namespace
-				// still lands on the forwarded resource.
+				// The resolved namespace still lands on the forwarded resource.
 				res, ok := p.forwarded(exp, texp)
 				if !ok {
 					t.Fatal("the push was not forwarded exactly once")
@@ -503,12 +471,9 @@ func TestAdmitHookSeesTheSanitizedResource(t *testing.T) {
 	}
 }
 
-// The other half of the redaction, and the line it is drawn on: this receiver's
-// OWN receive-path refusal keeps its words. The tier's loop guard names the
-// re-shard marker and nothing else, the sender that trips it is a misconfigured
-// kubescrape hop pointed at an application port, and that name is the only thing
-// telling an operator which hop to fix — so redacting it would trade a real
-// disclosure fix for a real diagnostic loss.
+// This receiver's own refusal is not redacted. The loop guard names only the
+// re-shard marker, and that name tells an operator which misconfigured
+// kubescrape hop to fix.
 func TestReceivePathRefusalKeepsItsOwnWordsWhereAForwardFailureDoesNot(t *testing.T) {
 	const marker = "kubescrape.service_graph.forwarded"
 	const forwardLine = "forwarding a pushed payload failed"
@@ -551,10 +516,8 @@ func TestReceivePathRefusalKeepsItsOwnWordsWhereAForwardFailureDoesNot(t *testin
 		}
 	})
 
-	// The HTTP arm has its own copy of the branch (servePush), and nothing
-	// pinned it: both texts answer 400 there, so a status check alone passes
-	// with the branch deleted — the body then carried the generic redacted
-	// forward text and the log a false forward-failure Warn.
+	// The HTTP arm has its own copy of the branch (servePush). Both texts
+	// answer 400, so check the body and the log, not just the status.
 	t.Run("http", func(t *testing.T) {
 		var logged bytes.Buffer
 		s := server(&logged)

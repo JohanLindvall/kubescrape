@@ -2,11 +2,9 @@
 
 package otlpingest
 
-// Benchmarks for the RECEIVE path against the payload shapes real senders
-// produce, not the hostile ones the guards were sized against. The guards are
-// paid on every ordinary push, so their cost on an ordinary push is the number
-// that matters; depth_test.go's BenchmarkNestingWalkFlatBody covers the other
-// end.
+// Receive-path benchmarks on the payload shapes real senders produce, since
+// the guards are paid on every ordinary push. BenchmarkNestingWalkFlatBody
+// (depth_test.go) covers the hostile end.
 
 import (
 	"context"
@@ -23,10 +21,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 )
 
-// sdkResourceAttrs is what an OpenTelemetry-Operator-instrumented pod actually
-// ships on every resource: the SDK's own five, the operator's Kubernetes
-// injection, and a couple the application sets. Fifteen entries, which is the
-// width the strip walks and the enricher merges into.
+// sdkResourceAttrs is a typical set for an OpenTelemetry-Operator-instrumented
+// pod: the SDK's own, the operator's Kubernetes injection, and a couple the
+// application sets.
 func sdkResourceAttrs(a pcommon.Map, i int) {
 	a.PutStr("service.name", fmt.Sprintf("checkout-%d", i%7))
 	a.PutStr("service.version", "1.14.2")
@@ -47,9 +44,8 @@ func sdkResourceAttrs(a pcommon.Map, i int) {
 
 const sdkLogBody = `level=info ts=2026-08-18T09:31:07.442Z caller=handler.go:214 msg="request completed" method=GET path=/api/v2/cart status=200 duration_ms=17.4 user_agent="Mozilla/5.0"`
 
-// sdkLogs is a batch as an SDK's BatchLogRecordProcessor emits it: one
-// resource, a scope per instrumentation library, and up to the default 512
-// records, each with a handful of attributes and a ~180-byte line.
+// sdkLogs is a batch as an SDK's BatchLogRecordProcessor emits it: a scope per
+// instrumentation library, and up to 512 records.
 func sdkLogs(resources, scopes, records int) plog.Logs {
 	ld := plog.NewLogs()
 	for r := range resources {
@@ -77,8 +73,7 @@ func sdkLogs(resources, scopes, records int) plog.Logs {
 	return ld
 }
 
-// sdkMetrics is a periodic-reader export: one resource, one scope, metrics with
-// a modest label set. 50 metrics x 20 points is a typical service's minute.
+// sdkMetrics is a periodic-reader export; 50 metrics x 20 points is typical.
 func sdkMetrics(resources, metricsN, points int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	for r := range resources {
@@ -127,9 +122,8 @@ func sdkTraces(resources, spans int) ptrace.Traces {
 	return td
 }
 
-// benchServer is the DaemonSet receiver's shape: the reserved lists main.go
-// builds (one plumbing key on resources, one on elements, the enricher's
-// identity strip), no rules and no log-metrics — the default config.
+// benchServer is the DaemonSet receiver's default config: the reserved lists
+// main.go builds, no rules and no log-metrics.
 func benchServer(tb testing.TB) *Server {
 	tb.Helper()
 	enr := NewEnricher(Config{Meta: newMeta(), MetricsMode: MetricsAuto})
@@ -142,8 +136,6 @@ func benchServer(tb testing.TB) *Server {
 		},
 	})
 }
-
-// --- the wire-shape guard, on shapes a real sender produces ---
 
 func BenchmarkNestingWalkRealBody(b *testing.B) {
 	for _, c := range []struct {
@@ -165,10 +157,8 @@ func BenchmarkNestingWalkRealBody(b *testing.B) {
 	}
 }
 
-// A body carrying long strings is the shape the walk's prune cannot skip: a
-// string over 2*(max-depth) bytes is descended into as if it were a message.
-// Log lines routinely run past 200 bytes, so this is the ordinary case, not a
-// hostile one.
+// The walk's prune cannot skip a string over 2*(max-depth) bytes: it is
+// descended into as if it were a message. Ordinary log lines are that long.
 func BenchmarkNestingWalkLongLines(b *testing.B) {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
@@ -204,8 +194,6 @@ func marshalMetrics(md pmetric.Metrics) []byte {
 	return buf
 }
 
-// --- the per-resource / per-element sweeps ---
-
 func BenchmarkSanitizeLogs(b *testing.B) {
 	s := benchServer(b)
 	for b.Loop() {
@@ -216,9 +204,8 @@ func BenchmarkSanitizeLogs(b *testing.B) {
 	}
 }
 
-// sanitize over an already-stripped payload is the steady state for the
-// per-ELEMENT half: a resource is stripped once, but every record and every
-// data point is probed on every push whether or not it carries anything.
+// The steady state for the per-element half: every record is probed on every
+// push, whether or not it carries anything.
 func BenchmarkSanitizeLogsClean(b *testing.B) {
 	s := benchServer(b)
 	ld := sdkLogs(1, 4, 256)
@@ -249,8 +236,6 @@ func BenchmarkSanitizeTracesClean(b *testing.B) {
 	}
 }
 
-// --- the decoded-size estimator ---
-
 func BenchmarkDecodedSize(b *testing.B) {
 	lb, _ := plogotlp.NewExportRequestFromLogs(sdkLogs(4, 8, 256)).MarshalProto()
 	mb, _ := pmetricotlp.NewExportRequestFromMetrics(sdkMetrics(4, 50, 20)).MarshalProto()
@@ -278,8 +263,6 @@ func BenchmarkDecodedSize(b *testing.B) {
 	})
 }
 
-// --- enrichment ---
-
 func BenchmarkEnrichLogs(b *testing.B) {
 	e := NewEnricher(Config{Meta: newMeta(), MetricsMode: MetricsAuto})
 	ctx := context.Background()
@@ -292,9 +275,6 @@ func BenchmarkEnrichLogs(b *testing.B) {
 	}
 }
 
-// --- the log chain, in its DEFAULT (nothing configured) shape and with the
-// operator's cost levers on ---
-
 func BenchmarkApplyLogChainOff(b *testing.B) {
 	s := benchServer(b)
 	ld := sdkLogs(1, 4, 256)
@@ -306,9 +286,8 @@ func BenchmarkApplyLogChainOff(b *testing.B) {
 	}
 }
 
-// BenchmarkDecodeVsNestingWalk is the proportion that decides whether the
-// wire-shape guard is worth optimising at all: what the walk costs against
-// what pdata's own decode of the SAME bytes costs, on an ordinary payload.
+// BenchmarkDecodeVsNestingWalk compares the wire-shape walk with pdata's own
+// decode of the same ordinary payload.
 func BenchmarkDecodeVsNestingWalk(b *testing.B) {
 	body := marshalLogs(sdkLogs(4, 8, 256))
 	b.Run("walk", func(b *testing.B) {
@@ -331,9 +310,8 @@ func BenchmarkDecodeVsNestingWalk(b *testing.B) {
 	})
 }
 
-// The per-RESOURCE half of the strip: fifteen SDK attributes, of which the
-// identity list removes about half. Runs once per resource per push and moves
-// a counter per removed key.
+// The per-resource half of the strip, which removes about half of these
+// attributes.
 func BenchmarkStripIdentityResource(b *testing.B) {
 	s := benchServer(b)
 	keys := s.cfg.ReservedAttrs.Identity
@@ -349,9 +327,8 @@ func BenchmarkStripIdentityResource(b *testing.B) {
 	}
 }
 
-// The DEFAULT ingest log path: -enrich is on, so the chain renders each body
-// once and runs logenrich over it, per record. Nothing else is configured (no
-// rules, no logMetrics, no logAttributes), which is the shipped shape.
+// The default log path: -enrich renders each body once and runs logenrich over
+// it.
 func BenchmarkApplyLogChainEnrich(b *testing.B) {
 	enr := NewEnricher(Config{Meta: newMeta(), MetricsMode: MetricsAuto})
 	s := NewServer(ServerConfig{Enricher: enr, EnrichLines: true})
@@ -366,9 +343,8 @@ func BenchmarkApplyLogChainEnrich(b *testing.B) {
 	}
 }
 
-// chainBody is the size decision every record's body passes through. A STRING
-// body is the common shape (an SDK logging a formatted line) and must be free;
-// a structured one is estimated by a materialisation-free walk.
+// chainBody runs on every record. A string body must be free; a structured one
+// is estimated without rendering it.
 func BenchmarkChainBody(b *testing.B) {
 	str := plog.NewLogRecord()
 	str.Body().SetStr(sdkLogBody)

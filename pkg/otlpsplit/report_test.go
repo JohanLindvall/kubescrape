@@ -2,15 +2,10 @@
 
 package otlpsplit
 
-// Report is what kubescrape_export_oversize_parts_total{reason="item"|"framing"}
-// and its "the collector will reject that part" warning are made of, and it was
-// asserted nowhere but as == 0. It was also WRONG in one direction: the packing
-// estimate charges elemOverhead (8 bytes) per element against a real 2-5, so in
-// a window a few bytes under the cap a part that FITS was counted — and warned
-// about — as one the collector would reject (measured: 15 of 61 sizes around a
-// 4 KiB cap). The report must count exactly the parts whose REAL encoded size
-// is over the cap: no fewer (a loss nobody hears about), no more (a false
-// alarm on a part that was delivered).
+// The Report must count exactly the parts whose real encoded size is over the
+// cap: fewer hides a loss, more is a false alarm. The packing estimate
+// over-charges each element (elemOverhead), so it must not decide the report
+// for a part just under the cap.
 
 import (
 	"strings"
@@ -23,8 +18,8 @@ import (
 
 const reportCap = 4 << 10
 
-// reportShape builds a payload whose leaf (or framing) size is n and reports
-// how many of its parts are really over the cap, and what the split reported.
+// reportShape builds a payload whose leaf or framing size is n, and returns
+// how many parts are really over the cap and what the split reported.
 type reportShape struct {
 	name string
 	run  func(n int) (over int, rep Report)
@@ -76,9 +71,8 @@ func reportShapes() []reportShape {
 			return overLogs(parts), rep
 		}},
 		{"logs: abandoned remainder near the cap", func(n int) (int, Report) {
-			// Framing past splitPaysOff's threshold, so the split is given up
-			// and the remainder ships whole — over the cap or, near it, not.
-			// A small resource ahead of it keeps the whole payload over the
+			// Framing past splitPaysOff's threshold, so the remainder ships
+			// whole. The small resource ahead of it keeps the payload over the
 			// cap, so the split runs even where the big resource alone fits.
 			ld := plog.NewLogs()
 			ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr(pad(1000))
@@ -114,8 +108,8 @@ func reportShapes() []reportShape {
 			return overMetrics(parts), rep
 		}},
 		{"metrics: abandoned data-point split near the cap", func(n int) (int, Report) {
-			// The metric SHELL (a sender's description) past the threshold,
-			// behind a small metric so the payload is over the cap throughout.
+			// The metric shell is past the threshold, behind a small metric so
+			// the payload stays over the cap.
 			md := pmetric.NewMetrics()
 			ms := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics()
 			small := ms.AppendEmpty()
@@ -164,7 +158,6 @@ func TestReportCountsExactlyThePartsOverTheCap(t *testing.T) {
 					sawFit = true
 				}
 			}
-			// The sweep must straddle the cap, or it proves one side only.
 			if !sawOver || !sawFit {
 				t.Fatalf("the sweep never produced both a fitting and an over-cap part (over=%v fit=%v); resize the shape", sawOver, sawFit)
 			}

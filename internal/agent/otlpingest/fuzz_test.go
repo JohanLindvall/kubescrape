@@ -25,19 +25,17 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
-// discardSink accepts every signal and keeps nothing: a fuzz run pushes
-// millions of payloads, and a capturing exporter would grow without bound.
+// discardSink keeps nothing: a capturing exporter would grow without bound
+// over a fuzz run.
 type discardSink struct{}
 
 func (discardSink) ExportLogs(context.Context, plog.Logs) error          { return nil }
 func (discardSink) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 func (discardSink) ExportTraces(context.Context, ptrace.Traces) error    { return nil }
 
-// fuzzServer is a receiver wired the way cmd/kubescrape-agent wires the
-// DaemonSet's (and the trace tier's) unauthenticated listeners — the reserved
-// strips, an admission hook, logs.rules, a log-metrics set, a logAttributes
-// lift, a traces exporter and the peer-IP fallback — so a fuzzed body reaches
-// every stage of every signal's forward, not just the decode.
+// fuzzServer is wired like cmd/kubescrape-agent's unauthenticated listeners,
+// so a fuzzed body reaches every stage of every signal's forward, not just the
+// decode.
 func fuzzServer(f *testing.F, mode MetricsMode) *Server {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", Match: []string{"__severity__=debug"}},
@@ -82,19 +80,13 @@ func fuzzServer(f *testing.F, mode MetricsMode) *Server {
 	})
 }
 
-// FuzzIngestHTTP feeds arbitrary bodies (raw and gzip-wrapped, with fuzzed
-// Content-Type/Encoding) to the ingest HTTP log, metric and trace handlers.
-// Invariant: the handler never panics and answers one of the statuses its
-// contract names.
+// FuzzIngestHTTP feeds arbitrary bodies, raw and gzipped, to the three HTTP
+// handlers. The handler must never panic, and must answer one of the statuses
+// its contract names.
 //
-// The handlers are called IN-PROCESS, never through a listener, and that is
-// load-bearing: net/http's server RECOVERS a handler panic (it logs the stack
-// and closes the connection), so a client-side harness saw only an EOF and read
-// it as "the server did not crash" — the one invariant this fuzz states could
-// not fail. Called directly, a panic unwinds into the fuzz goroutine and fails
-// the input. It matters beyond the test: AGENTS.md records that the same
-// forward code runs on the gRPC arm, where grpc-go recovers nothing and a
-// panic takes the whole agent down.
+// The handlers are called in-process because net/http recovers a handler
+// panic, which a client would see only as an EOF. The same forward code runs
+// on the gRPC arm, where nothing recovers and a panic kills the agent.
 func FuzzIngestHTTP(f *testing.F) {
 	// A valid payload per signal, and adversarial bodies.
 	ld := plog.NewLogs()
@@ -146,8 +138,8 @@ func FuzzIngestHTTP(f *testing.F) {
 	}
 	f.Add([]byte{0x1f, 0x8b, 0x08, 0x00}, byte(0), byte(1), "application/x-protobuf") // truncated gzip header
 
-	// Built ONCE, outside the fuzz body: a Server per metrics mode, picked by
-	// the path byte, so the split path is fuzzed as well as the resource one.
+	// One Server per metrics mode, picked by the path byte, so the split path
+	// is fuzzed too.
 	modes := []MetricsMode{MetricsAuto, MetricsResource, MetricsDatapoint}
 	servers := make([]*Server, len(modes))
 	for i, m := range modes {
@@ -176,7 +168,7 @@ func FuzzIngestHTTP(f *testing.F) {
 			req.Header.Set("Content-Encoding", "br") // unsupported
 		}
 		rec := httptest.NewRecorder()
-		handler(rec, req) // a panic here fails the input: nothing recovers it
+		handler(rec, req) // a panic here fails the input
 		switch rec.Code {
 		case http.StatusOK, http.StatusBadRequest, http.StatusRequestEntityTooLarge,
 			http.StatusUnsupportedMediaType, http.StatusTooManyRequests, http.StatusServiceUnavailable:
@@ -186,10 +178,8 @@ func FuzzIngestHTTP(f *testing.F) {
 	})
 }
 
-// FuzzEnrichDirect drives the in-process enrich paths with fuzz-built payloads
-// (no HTTP), so malformed but structurally valid OTLP resources exercise the
-// enricher's resource/data-point walking in every metrics mode. Invariant: no
-// panic; forwarding never fails on the capture exporter.
+// FuzzEnrichDirect drives the enrich paths without HTTP, in every metrics
+// mode. It must not panic, and forwarding must not fail.
 func FuzzEnrichDirect(f *testing.F) {
 	f.Add("cafe01", "", "", byte(0))
 	f.Add("", "pod-uid-2", "", byte(1))

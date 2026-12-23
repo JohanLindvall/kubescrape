@@ -2,9 +2,8 @@
 
 package otlpingest
 
-// The decoded-pdata budget (admit.go): the bound on what admitted BYTES inflate
-// into, which neither the byte budget (raw bytes) nor the in-flight count (a
-// count) can express.
+// The decoded-pdata budget (admit.go) bounds what admitted bytes inflate into,
+// which neither the byte budget nor the in-flight count can.
 
 import (
 	"bytes"
@@ -33,9 +32,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// manyResources is the amplification shape: minimal ResourceLogs, one one-byte
-// record each — ~30 wire bytes per resource, entirely legal OTLP, and ~490 B of
-// live heap each once decoded.
+// manyResources is the amplification shape: minimal ResourceLogs of ~30 wire
+// bytes that each decode to ~490 B of live heap.
 func manyResources(n int) plog.Logs {
 	ld := plog.NewLogs()
 	for range n {
@@ -45,8 +43,8 @@ func manyResources(n int) plog.Logs {
 	return ld
 }
 
-// The same amplification shape for the other two signals: the budget is charged
-// per signal, so each needs its own end-to-end proof.
+// The same shape for the other two signals, since the budget is charged per
+// signal.
 func manyResourceMetrics(n int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	for range n {
@@ -64,8 +62,7 @@ func manyResourceSpans(n int) ptrace.Traces {
 	return td
 }
 
-// estimateLogs and its siblings are the charge a payload's WIRE form draws —
-// the only estimate there is, taken before the decode.
+// estimateLogs and its siblings are the charge a payload's wire form draws.
 func estimateLogs(ld plog.Logs) int64 {
 	b, err := plogotlp.NewExportRequestFromLogs(ld).MarshalProto()
 	if err != nil {
@@ -90,8 +87,8 @@ func estimateTraces(td ptrace.Traces) int64 {
 	return decodedTracesSize(b)
 }
 
-// budgetHTTPServer returns the Server behind an httptest listener so a test can
-// lower its budgets, which is how every other admission test here works.
+// budgetHTTPServer returns the Server behind its listener so a test can lower
+// its budgets.
 func budgetHTTPServer(t *testing.T, exp Exporter) (*Server, *httptest.Server) {
 	t.Helper()
 	s := NewServer(ServerConfig{Enricher: newEnricher(newMeta(), MetricsAuto), Exporter: exp})
@@ -117,15 +114,13 @@ func postLogs(t *testing.T, url string, ld plog.Logs) *http.Response {
 	return resp
 }
 
-// A payload the RAW budget waves through — a few hundred KiB of wire — but
-// whose decoded structure is what the receiver has to hold. Before this bound
-// existed, four such bodies at the byte budget's own limit were ~1 GiB of live
-// heap on a pod limited to 512Mi.
+// A payload the raw budget admits can decode to structure many times its size,
+// which must be charged too.
 func TestDecodedStructureIsChargedNotOnlyRawBytes(t *testing.T) {
 	exp := &captureExporter{}
 	s, srv := budgetHTTPServer(t, exp)
-	// A budget small enough to bind on a test-sized payload; the production
-	// arithmetic is pinned by TestDecodedBudgetScalesWithTheRawBudget.
+	// Small enough to bind on a test-sized payload;
+	// TestDecodedBudgetScalesWithTheRawBudget pins the production arithmetic.
 	s.decoded.limit = 1 << 20
 
 	ld := manyResources(4000) // ~4 MB of estimated structure, ~120 KB of wire
@@ -152,7 +147,7 @@ func TestDecodedStructureIsChargedNotOnlyRawBytes(t *testing.T) {
 	if got := obs.IngestRejected.WithLabelValues(shedDecoded).Value() - beforeDecoded; got != 1 {
 		t.Errorf("kubescrape_ingest_rejected_total{reason=%q} moved %v, want 1: the label must name the bound", shedDecoded, got)
 	}
-	// And the charge does not leak: the next push, which fits, is admitted.
+	// The charge does not leak: the next push, which fits, is admitted.
 	if used := s.decoded.used.Load(); used != 0 {
 		t.Fatalf("decoded budget still holds %d bytes after the handler returned", used)
 	}
@@ -164,9 +159,8 @@ func TestDecodedStructureIsChargedNotOnlyRawBytes(t *testing.T) {
 	}
 }
 
-// The charge is HELD for the whole handler, not just across the unmarshal: the
-// decoded payload lives until the forward is acked, which on a slow collector
-// is the entire -otlp-timeout.
+// The decoded payload lives until the forward is acked, so the charge is held
+// for the whole handler, not just the unmarshal.
 func TestDecodedChargeIsHeldAcrossTheForward(t *testing.T) {
 	seen := make(chan int64, 1)
 	release := make(chan struct{})
@@ -192,17 +186,10 @@ func TestDecodedChargeIsHeldAcrossTheForward(t *testing.T) {
 	}
 }
 
-// grpcBudgetServer wires a Server's admission exactly as Run wires it
-// (admissionOptions: tap, unary interceptor, codec, claim reaper) onto a real
-// listener serving all three signals.
-//
-// Driving a REAL server is the whole point of this helper, and the reason the
-// tests below were rewritten. Their predecessors called s.limitUnary directly
-// with a hand-built plogotlp.ExportRequest and passed against a budget that
-// charged NOTHING in production: grpc-go hands an interceptor the message its
-// generated handler decoded into, which for pdata is the unexported
-// *pdata/internal.ExportLogsServiceRequest, so the type switch that used to
-// live there matched only in the tests that fabricated its input.
+// grpcBudgetServer wires admission through admissionOptions, as Run does, onto
+// a real listener. Calling limitUnary directly proves nothing about the
+// budget: grpc-go passes an interceptor pdata's unexported request type, which
+// a test cannot construct.
 func grpcBudgetServer(t *testing.T, exp Exporter, traces TracesExporter) (*Server, *grpc.ClientConn) {
 	t.Helper()
 	s := NewServer(ServerConfig{
@@ -229,10 +216,8 @@ func grpcBudgetServer(t *testing.T, exp Exporter, traces TracesExporter) (*Serve
 	return s, conn
 }
 
-// budgetProbe is an exporter for all three signals that can PARK inside the
-// forward, so a test can read the decoded budget while a push is in flight —
-// the observation that distinguishes "charged" from "charged nothing", which no
-// before-and-after assertion can make.
+// budgetProbe is an exporter for all three signals that can park inside the
+// forward, so a test can read the decoded budget while a push is in flight.
 type budgetProbe struct {
 	s        *Server
 	forwards atomic.Int64
@@ -253,8 +238,8 @@ func (p *budgetProbe) ExportLogs(context.Context, plog.Logs) error          { re
 func (p *budgetProbe) ExportMetrics(context.Context, pmetric.Metrics) error { return p.observe() }
 func (p *budgetProbe) ExportTraces(context.Context, ptrace.Traces) error    { return p.observe() }
 
-// grpcSignal is one signal's end of the gRPC arm: how to push a payload of n
-// amplification resources, and what that payload is estimated to cost.
+// grpcSignal is how to push n amplification resources of one signal, and their
+// estimated cost.
 type grpcSignal struct {
 	name string
 	push func(ctx context.Context, conn *grpc.ClientConn, n int) error
@@ -278,19 +263,15 @@ func grpcSignals() []grpcSignal {
 	}
 }
 
-// The refusal, through a real client on a real listener, for every signal: over
-// the decoded budget a push is shed with a RETRYABLE ResourceExhausted — bare
-// ResourceExhausted reads as permanent and conformant senders DROP the batch —
-// nothing is forwarded, the operator's counter moves, and the charge does not
-// leak.
+// Over the decoded budget a push is shed with a retryable ResourceExhausted (a
+// bare one makes conformant senders drop the batch), nothing is forwarded, the
+// counter moves and the charge does not leak.
 func TestGRPCDecodedBudgetRefusalIsRetryable(t *testing.T) {
 	for _, sig := range grpcSignals() {
 		t.Run(sig.name, func(t *testing.T) {
 			p := &budgetProbe{}
 			s, conn := grpcBudgetServer(t, p, p)
 			p.s = s
-			// Small enough to bind on a test-sized payload; the production
-			// arithmetic is TestDecodedBudgetScalesWithTheRawBudget's.
 			s.decoded.limit = 1 << 20
 
 			const n = 4000 // ~150 KB of wire, megabytes of structure
@@ -331,10 +312,9 @@ func TestGRPCDecodedBudgetRefusalIsRetryable(t *testing.T) {
 				t.Errorf("a refused push left %d bytes charged", used)
 			}
 
-			// Nothing else leaked either: the refusal happens inside the
-			// handler, i.e. with the in-flight slot held and the pre-decode
-			// reservation already handed over, so a leak of either would shed
-			// this listener for the process' life rather than for one push.
+			// The refusal happens with the in-flight slot held and the
+			// reservation handed over, so a leak of either would shed the
+			// listener for good.
 			s.decoded.limit = 1 << 20
 			if err := sig.push(ctx, conn, 1); err != nil {
 				t.Fatalf("an in-budget push after a refused one: %v", err)
@@ -349,13 +329,10 @@ func TestGRPCDecodedBudgetRefusalIsRetryable(t *testing.T) {
 	}
 }
 
-// THE assertion that would have caught the defect this file's gRPC tests missed
-// for three review rounds: an ADMITTED push must actually MOVE the budget while
-// it is in flight. Everything else here — the refusal, the release, the counter
-// — is satisfied by a bound that charges zero, because zero always fits.
-//
-// The budget is read from inside the forward, which is where the payload is at
-// its most expensive: decoded, enriched, and waiting on the collector's ack.
+// An admitted push must move the budget while it is in flight: a bound that
+// charges zero satisfies every other assertion here. The budget is read from
+// inside the forward, where the payload is decoded, enriched and waiting on
+// the ack.
 func TestGRPCAdmittedPushHoldsTheDecodedBudgetWhileInFlight(t *testing.T) {
 	for _, sig := range grpcSignals() {
 		t.Run(sig.name, func(t *testing.T) {
@@ -393,17 +370,10 @@ func TestGRPCAdmittedPushHoldsTheDecodedBudgetWhileInFlight(t *testing.T) {
 	}
 }
 
-// The ordering fix, which lives in limitUnary and has no end-to-end proxy: the
-// pre-decode reservation and the in-flight slot are two accountings of one
-// message, and the handover between them must never leave a gap. This one stays
-// a direct call BECAUSE the interceptor is the unit under test — what a direct
-// call may NOT stand in for is a bound whose production input is a type the test
-// cannot construct, which is exactly what went wrong above.
-//
-// The message is ALREADY decoded when the interceptor runs, so the pre-decode
-// reservation is the only thing accounting for it: handing that back before a
-// slot is taken leaves a window where the payload is charged to nothing at all,
-// and lets a refused push give up an accounting it should still be holding.
+// The message is already decoded when the interceptor runs, and only the
+// pre-decode reservation accounts for it. Handing that back before a slot is
+// taken leaves the payload charged to nothing. The interceptor itself is under
+// test, so it is called directly.
 func TestGRPCSlotIsTakenBeforeTheReservationIsHandedOver(t *testing.T) {
 	s := NewServer(ServerConfig{
 		Enricher:    newEnricher(newMeta(), MetricsAuto),
@@ -431,8 +401,8 @@ func TestGRPCSlotIsTakenBeforeTheReservationIsHandedOver(t *testing.T) {
 	}
 	r.release()
 
-	// And on the ACCEPTED path the handover still happens, or the reservation
-	// would pin the byte budget for as long as the collector takes to ack.
+	// On the accepted path the handover must happen, or the reservation pins
+	// the byte budget until the collector acks.
 	if !s.buffer.reserve(held) {
 		t.Fatal("reserve")
 	}
@@ -456,8 +426,8 @@ func TestGRPCSlotIsTakenBeforeTheReservationIsHandedOver(t *testing.T) {
 	}
 }
 
-// The budget is derived from the raw one, so a receiver told to accept bigger
-// messages holds proportionally more of everything.
+// A receiver told to accept bigger messages holds proportionally more of
+// everything.
 func TestDecodedBudgetScalesWithTheRawBudget(t *testing.T) {
 	s := NewServer(ServerConfig{})
 	if want := int64(decodedBudgetFactor) * s.buffer.limit; s.decoded.limit != want {
@@ -469,8 +439,8 @@ func TestDecodedBudgetScalesWithTheRawBudget(t *testing.T) {
 	}
 }
 
-// An empty scope costs heap and carries no item, so counting items alone would
-// charge a payload of half a million of them exactly nothing.
+// An empty scope costs heap but carries no item, so counting items alone would
+// charge it nothing.
 func TestEmptyScopesAreCharged(t *testing.T) {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()

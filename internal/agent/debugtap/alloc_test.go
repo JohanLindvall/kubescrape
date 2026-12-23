@@ -2,10 +2,8 @@
 
 package debugtap
 
-// The tap sits in EVERY export chain, so what it costs with nobody attached is
-// paid by every export on every node forever. The package doc promises one
-// atomic load; this is what makes that promise fail the build if it stops
-// being true.
+// The tap sits in every export chain, so its no-subscriber cost is paid by
+// every export on every node.
 
 import (
 	"context"
@@ -22,10 +20,7 @@ func TestZeroSubscriberExportIsAllocationFree(t *testing.T) {
 	ctx := context.Background()
 	tp := New(&fakeInner{})
 
-	// 512 resources, so a cost that walks the payload would show up as a large
-	// number rather than a marginal one. Nothing here may look at the payload
-	// at all: the render closure is built inside the subscriber check, so an
-	// export with no subscriber must not even allocate that.
+	// 512 resources, so a cost that walks the payload shows as a large number.
 	ld := benchLogs(512, 16)
 	if got := testing.AllocsPerRun(20, func() {
 		if err := tp.ExportLogs(ctx, ld); err != nil {

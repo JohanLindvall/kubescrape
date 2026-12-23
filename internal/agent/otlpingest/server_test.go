@@ -57,7 +57,6 @@ func (c *captureExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) e
 	return nil
 }
 
-// httpTestServer wires the ingest HTTP handlers to a captured exporter.
 func httpTestServer(t *testing.T, exp Exporter) *httptest.Server {
 	t.Helper()
 	srv, _ := probedHTTPTestServer(t, exp)
@@ -169,14 +168,13 @@ func TestHTTPExportFailure(t *testing.T) {
 	}
 }
 
-// errExporter fails every export with a fixed error.
 type errExporter struct{ err error }
 
 func (e *errExporter) ExportLogs(context.Context, plog.Logs) error          { return e.err }
 func (e *errExporter) ExportMetrics(context.Context, pmetric.Metrics) error { return e.err }
 
 // A permanent upstream rejection must reach the HTTP sender as 400 (do not
-// retry), mirroring the gRPC path — not as a blanket retryable 503.
+// retry), as on the gRPC path, not as a retryable 503.
 func TestHTTPExportPermanentRejection(t *testing.T) {
 	srv := httpTestServer(t, &errExporter{err: &otlpexport.HTTPStatusError{Code: 400, Body: "bad"}})
 	ld := plog.NewLogs()
@@ -237,7 +235,7 @@ func TestHTTPMetricsRoundTrip(t *testing.T) {
 	}
 }
 
-// OTel SDKs commonly gzip OTLP/HTTP bodies; the receiver must decompress.
+// OTel SDKs commonly gzip OTLP/HTTP bodies.
 func TestHTTPGzipBody(t *testing.T) {
 	exp := &captureExporter{}
 	srv := httpTestServer(t, exp)
@@ -274,7 +272,6 @@ func TestHTTPGzipBody(t *testing.T) {
 		t.Errorf("enrichment missing after gzip decode: %q", v.Str())
 	}
 
-	// Garbage behind a gzip header and unsupported encodings are 400s.
 	for _, tc := range []struct{ enc, body string }{
 		{"gzip", "not gzip"},
 		{"zstd", "whatever"},
@@ -293,7 +290,6 @@ func TestHTTPGzipBody(t *testing.T) {
 	}
 }
 
-// TestServerGRPC runs the real gRPC listener and pushes both signals.
 func TestServerGRPC(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -319,7 +315,6 @@ func TestServerGRPC(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Retry until the listener is up.
 	logs := plogotlp.NewGRPCClient(conn)
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
@@ -355,17 +350,14 @@ func TestServerGRPC(t *testing.T) {
 		t.Errorf("gRPC metrics not enriched: %q", v.Str())
 	}
 
-	// A failing exporter surfaces as a gRPC error to the sender.
 	exp.fail = true
 	if _, err := logs.Export(context.Background(), plogotlp.NewExportRequestFromLogs(ld)); err == nil {
 		t.Error("export failure must propagate to the gRPC sender")
 	}
 }
 
-// A gaugeMetrics helper lives in enrich_test.go; these tests reuse it.
-
-// retryInfoStatus builds the one shape of ResourceExhausted that a conformant
-// OTLP sender retries: the code plus a RetryInfo detail.
+// retryInfoStatus attaches the RetryInfo detail without which senders do not
+// retry a ResourceExhausted.
 func retryInfoStatus(c codes.Code, msg string) error {
 	st, err := status.New(c, msg).WithDetails(&errdetails.RetryInfo{
 		RetryDelay: durationpb.New(time.Second),
@@ -387,28 +379,20 @@ func TestGRPCForwardStatus(t *testing.T) {
 		{&otlpexport.HTTPStatusError{Code: 503, Body: "overloaded"}, codes.Unavailable},
 		{&otlpexport.HTTPStatusError{Code: 429, Body: "slow down"}, codes.Unavailable},
 		{&otlpexport.HTTPStatusError{Code: 400, Body: "bad"}, codes.InvalidArgument},
-		// 401 is transient per otlpexport.IsPermanent (a rotating bearer token
-		// produces it for windows retrying survives) — the sender must retry.
+		// Transient per otlpexport.IsPermanent: a rotating bearer token produces
+		// it.
 		{&otlpexport.HTTPStatusError{Code: 401, Body: "unauthorized"}, codes.Unavailable},
 		{&otlpexport.HTTPStatusError{Code: 404, Body: "not here"}, codes.Unavailable},
 		{context.DeadlineExceeded, codes.Unavailable},
-		// An upstream status is preserved only when the SENDER will also read
-		// it as retryable. A bare ResourceExhausted is not: OTLP makes it
-		// retryable only with RetryInfo, and without that both the OTel SDK and
-		// the Collector DROP the batch — so relaying it verbatim (which this
-		// used to do, because the pass-through ran before IsPermanent) turned
-		// upstream back-pressure into silent data loss at the application.
+		// A bare ResourceExhausted becomes Unavailable: without RetryInfo the
+		// OTel SDK and the Collector drop the batch.
 		{status.Error(codes.ResourceExhausted, "too large"), codes.Unavailable},
-		// With RetryInfo attached it is genuinely retryable, and the more
-		// specific upstream code is worth keeping.
+		// With RetryInfo it is retryable, and the specific code is kept.
 		{retryInfoStatus(codes.ResourceExhausted, "too large"), codes.ResourceExhausted},
-		// Codes the OTLP spec lists as retryable pass through unchanged.
 		{status.Error(codes.Unavailable, "collector restarting"), codes.Unavailable},
 		{status.Error(codes.Aborted, "conflict"), codes.Aborted},
-		// Codes a sender treats as PERMANENT must not reach it when our own
-		// classifier calls the condition transient: an upstream auth window is
-		// exactly the case IsPermanent deliberately calls retryable, and the
-		// HTTP arm of this receiver answers 503 for it.
+		// Senders treat these codes as permanent, but IsPermanent calls the
+		// condition transient, so they must not be relayed.
 		{status.Error(codes.Unauthenticated, "token rotating"), codes.Unavailable},
 		{status.Error(codes.PermissionDenied, "denied"), codes.Unavailable},
 		{status.Error(codes.Internal, "upstream bug"), codes.Unavailable},
@@ -421,10 +405,8 @@ func TestGRPCForwardStatus(t *testing.T) {
 	}
 }
 
-// A runtime listener failure (the HTTP port already bound) must surface as a
-// non-nil error from Run so main can crash the agent instead of leaving it
-// looking healthy while apps push into a void; a ctx-cancelled shutdown still
-// returns nil.
+// A listener that cannot bind must make Run return an error, so main exits
+// instead of looking healthy while apps push into a void.
 func TestRunReturnsListenerError(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -443,7 +425,6 @@ func TestRunReturnsListenerError(t *testing.T) {
 		t.Fatal("Run = nil with the HTTP port already bound, want error")
 	}
 
-	// A clean ctx-cancelled shutdown returns nil.
 	free, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -465,8 +446,8 @@ func TestRunReturnsListenerError(t *testing.T) {
 	}
 }
 
-// An oversized body must be rejected with 413, not silently truncated (a
-// truncated protobuf could unmarshal and be ACKed with its tail dropped).
+// An oversized body must be 413, not truncated: a truncated protobuf could
+// decode and be acked without its tail.
 func TestHTTPBodyTooLarge(t *testing.T) {
 	srv := httpTestServer(t, &captureExporter{})
 	big := bytes.Repeat([]byte{0x0a}, maxIngestBody+2)
@@ -480,9 +461,9 @@ func TestHTTPBodyTooLarge(t *testing.T) {
 	}
 }
 
-// An oversized COMPRESSED body must also surface as 413 — its truncation at
-// the cap would otherwise read as a gzip parse error and blame the sender
-// with a 400. The decompressed cap (zip bomb) is a 413 too.
+// Truncating an oversized compressed body reads as a gzip error, which must
+// still answer 413 and not blame the sender with a 400. The decompressed cap
+// is also 413.
 func TestHTTPGzipBodyTooLarge(t *testing.T) {
 	srv := httpTestServer(t, &captureExporter{})
 
@@ -499,7 +480,7 @@ func TestHTTPGzipBodyTooLarge(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	// Incompressible data: the compressed body itself exceeds the cap.
+	// Incompressible, so the compressed body itself exceeds the cap.
 	raw := make([]byte, maxIngestBody+(1<<20))
 	rnd := mathrand.New(mathrand.NewSource(1))
 	_, _ = rnd.Read(raw)
@@ -514,7 +495,7 @@ func TestHTTPGzipBodyTooLarge(t *testing.T) {
 		t.Errorf("oversized compressed body status = %d, want 413", code)
 	}
 
-	// Zip bomb: tiny compressed, decompresses beyond the cap.
+	// Zip bomb: small compressed, over the cap decompressed.
 	var bomb bytes.Buffer
 	zw = gzip.NewWriter(&bomb)
 	_, _ = zw.Write(make([]byte, maxIngestBody+2))
@@ -524,11 +505,10 @@ func TestHTTPGzipBodyTooLarge(t *testing.T) {
 	}
 }
 
-// Auto mode with a mixed batch: the resource that carried its ID at the
-// resource level keeps its enrichment when the batch falls back to splitting.
+// In a mixed batch, the resource with its own ID keeps its enrichment when the
+// batch is split.
 func TestAutoSplitKeepsResourceLevelID(t *testing.T) {
 	md := pmetric.NewMetrics()
-	// RM-A: id on the resource, none on the points.
 	rmA := md.ResourceMetrics().AppendEmpty()
 	rmA.SetSchemaUrl("https://example.com/schema/1")
 	rmA.Resource().Attributes().PutStr("container.id", "cafe01")
@@ -536,7 +516,6 @@ func TestAutoSplitKeepsResourceLevelID(t *testing.T) {
 	mA.SetName("a_metric")
 	mA.Metadata().PutStr("prometheus.type", "gauge")
 	mA.SetEmptyGauge().DataPoints().AppendEmpty().SetDoubleValue(1)
-	// RM-B: ids on the points.
 	rmB := md.ResourceMetrics().AppendEmpty()
 	mB := rmB.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	mB.SetName("b_metric")
@@ -549,7 +528,6 @@ func TestAutoSplitKeepsResourceLevelID(t *testing.T) {
 	if got["web-1"] != 1 || got["web-2"] != 1 {
 		t.Fatalf("mixed auto-split points = %+v (resource-level ID lost)", got)
 	}
-	// SchemaUrl and metric metadata survive the rebuild.
 	rms := out.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {
 		rm := rms.At(i)
@@ -583,7 +561,6 @@ func (c *captureTraces) ExportTraces(_ context.Context, td ptrace.Traces) error 
 	return nil
 }
 
-// Traces round-trip over HTTP: enriched by container ID and forwarded.
 func TestHTTPTracesRoundTrip(t *testing.T) {
 	texp := &captureTraces{}
 	s := NewServer(ServerConfig{Enricher: newEnricher(newMeta(), MetricsAuto), Exporter: &captureExporter{}, Traces: texp})
@@ -613,8 +590,8 @@ func TestHTTPTracesRoundTrip(t *testing.T) {
 	}
 }
 
-// Peer-IP fallback: a resource with no ID resolves via the connection's peer
-// IP when enabled, and stays untouched when disabled.
+// With the fallback on, a resource with no ID resolves via the connection's
+// peer IP; off, it stays untouched.
 func TestPeerIPFallback(t *testing.T) {
 	enr := NewEnricher(Config{Meta: newMeta(), PeerIPFallback: true})
 	ld := plog.NewLogs()
@@ -628,7 +605,6 @@ func TestPeerIPFallback(t *testing.T) {
 		t.Fatalf("peer-IP fallback did not enrich: %v", a.AsRaw())
 	}
 
-	// Disabled: untouched.
 	enr2 := NewEnricher(Config{Meta: newMeta(), PeerIPFallback: false})
 	ld2 := plog.NewLogs()
 	ld2.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("hi")
@@ -637,7 +613,6 @@ func TestPeerIPFallback(t *testing.T) {
 		t.Fatalf("fallback disabled but resource enriched: %d attrs", n)
 	}
 
-	// Unknown peer IP: untouched (and no error).
 	ld3 := plog.NewLogs()
 	ld3.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("hi")
 	enr.EnrichLogs(withPeerIP(context.Background(), "172.99.0.1:1"), ld3)
@@ -646,7 +621,6 @@ func TestPeerIPFallback(t *testing.T) {
 	}
 }
 
-// The datapoint splitter's ID-less group also uses the peer-IP fallback.
 func TestPeerIPFallbackSplitMode(t *testing.T) {
 	enr := NewEnricher(Config{Meta: newMeta(), MetricsMode: MetricsDatapoint, PeerIPFallback: true})
 	md := gaugeMetrics(nil, map[string]any{"path": "/x"}) // no IDs anywhere
@@ -657,12 +631,9 @@ func TestPeerIPFallbackSplitMode(t *testing.T) {
 	}
 }
 
-// The peer address reaches the enricher through BOTH transports when the
-// fallback is on — and is not stamped at all when it is off, which is the
-// default. The stamp was unconditional: five allocations per gRPC push (the
-// address rendered, parsed and boxed into a context value) and two per HTTP
-// push, for a value whose one reader (peerAttrs) looks at it only under
-// Config.PeerIPFallback.
+// The peer address reaches the enricher on both transports when the fallback
+// is on. It is not stamped when off, the default: stamping allocates on every
+// push for a value nothing reads.
 func TestPeerAddressIsStampedOnlyWhenTheFallbackReadsIt(t *testing.T) {
 	peerCtx := grpcpeer.NewContext(context.Background(),
 		&grpcpeer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP("10.1.2.3"), Port: 41234}})
@@ -693,7 +664,6 @@ func TestPeerAddressIsStampedOnlyWhenTheFallbackReadsIt(t *testing.T) {
 			want, wantPod = "10.1.2.3", "web-3"
 		}
 		t.Run(fmt.Sprintf("fallback=%v", fallback), func(t *testing.T) {
-			// What the forward step is handed, on each transport.
 			s, _ := server(fallback)
 			var got string
 			if err := s.grpcExport(peerCtx, "logs", func(ctx context.Context) error {
@@ -706,8 +676,8 @@ func TestPeerAddressIsStampedOnlyWhenTheFallbackReadsIt(t *testing.T) {
 				t.Errorf("gRPC: the forward saw peer %q, want %q", got, want)
 			}
 
-			// End to end: an id-less resource is attributed by its peer on both
-			// arms when the fallback is on, and on neither when it is off.
+			// An id-less resource is attributed by its peer on both arms when the
+			// fallback is on, and on neither when it is off.
 			s, exp := server(fallback)
 			if _, err := (&logsGRPC{s: s}).Export(peerCtx, plogotlp.NewExportRequestFromLogs(idLess())); err != nil {
 				t.Fatal(err)
@@ -752,7 +722,6 @@ func TestPeerAddressIsStampedOnlyWhenTheFallbackReadsIt(t *testing.T) {
 	})
 }
 
-// The gRPC traces service enriches and forwards, wired through Server.Run.
 func TestServerGRPCTraces(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -800,10 +769,8 @@ func TestServerGRPCTraces(t *testing.T) {
 	}
 }
 
-// The listeners are unauthenticated and node-local, and every in-flight push
-// holds its body plus the inflated pdata. Over the bound a sender is REFUSED
-// retryably (429) rather than accepted into memory the node does not have —
-// the payload is intact and the sender owns the retry.
+// Every in-flight push holds its body plus the decoded pdata, so over the
+// bound a sender is refused retryably (429) with its payload intact.
 func TestHTTPShedsOverInFlightBound(t *testing.T) {
 	release := make(chan struct{})
 	inFlight := make(chan struct{}, 1)
@@ -851,19 +818,15 @@ func TestHTTPShedsOverInFlightBound(t *testing.T) {
 	close(release)
 }
 
-// blockingExporter holds every export until released, so a test can occupy an
-// in-flight slot.
+// blockingExporter lets a test hold an in-flight slot.
 type blockingExporter func() error
 
 func (f blockingExporter) ExportLogs(context.Context, plog.Logs) error          { return f() }
 func (f blockingExporter) ExportMetrics(context.Context, pmetric.Metrics) error { return f() }
 
-// A TRACES-ONLY server (Exporter nil) is a real deployment, not a degenerate
-// one: the service-graph tier takes traces and nothing else, and logs and
-// metrics belong on the node-local DaemonSet where the sender is a pod on the
-// same node. The listener must answer Unimplemented / 404 for the signals it
-// does not serve — a NAMED error a sender can act on — rather than panicking on
-// a nil Exporter or, worse, acking telemetry it drops.
+// The service-graph tier serves traces only (Exporter nil). It must answer
+// Unimplemented or 404 for the other signals, not panic on the nil Exporter or
+// ack telemetry it drops.
 func TestTracesOnlyServerDoesNotServeLogsOrMetrics(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -886,8 +849,8 @@ func TestTracesOnlyServerDoesNotServeLogsOrMetrics(t *testing.T) {
 	go func() { _ = srv.Run(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
 
-	// Ready fires only once every listener is BOUND: a probe that went green on
-	// a port nobody bound would march a broken rollout across the tier.
+	// Ready fires only once every listener is bound: a green probe on an
+	// unbound port would let a broken rollout proceed.
 	select {
 	case <-ready:
 	case <-time.After(5 * time.Second):
@@ -919,7 +882,6 @@ func TestTracesOnlyServerDoesNotServeLogsOrMetrics(t *testing.T) {
 		t.Fatalf("exported %d trace batches, want 1", len(traces.traces))
 	}
 
-	// Logs and metrics: the services are not registered at all.
 	ld := plog.NewLogs()
 	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("hi")
 	if _, err := plogotlp.NewGRPCClient(conn).Export(context.Background(), plogotlp.NewExportRequestFromLogs(ld)); err == nil {
@@ -935,7 +897,7 @@ func TestTracesOnlyServerDoesNotServeLogsOrMetrics(t *testing.T) {
 	}
 }
 
-// The HTTP arm of the same: /v1/logs and /v1/metrics are not routed.
+// On HTTP, /v1/logs and /v1/metrics are not routed.
 func TestTracesOnlyServerHTTPRoutes(t *testing.T) {
 	mux := http.NewServeMux()
 	s := NewServer(ServerConfig{

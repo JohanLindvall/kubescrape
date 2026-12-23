@@ -7,7 +7,7 @@
 
 ## Helm values
 
-The commonly-tuned flags above map to values (the rest are reachable via `agent.extraArgs`/`service.extraArgs`); `agent.config` is rendered verbatim into the
+The commonly-tuned flags map to values (the rest are reachable via `agent.extraArgs`/`service.extraArgs`); `agent.config` is rendered verbatim into the
 single mounted `-config` file (with a checksum annotation, so config changes
 roll the DaemonSet). `agent.extraVolumes`/`agent.extraVolumeMounts` cover
 the mount `-transforms-file` needs: its dedicated ConfigMap, mounted as a

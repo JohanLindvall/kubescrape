@@ -373,8 +373,9 @@ Requirements and refusals:
   byte-identical attribute set — so they are built through the same
   `Resolver.FillContainerResource` the cadvisor batcher uses, and they read
   `resourceAttributes.pipelines.cadvisor` with it. The consequence to know
-  before you edit that section: a template, an `enable`/`disable` entry or an
-  `instancePrefix` set there moves BOTH, and setting one for the cgroup gauges
+  before you edit that section: a template or an `instancePrefix` set there
+  moves BOTH (as the global `enable`/`disable` lists do; a pipeline section
+  [cannot set those](CONFIGURATION.md#resource-attributes)), and setting one for the cgroup gauges
   alone is not expressible — it would break the join it exists to serve.
 * A container that VANISHES flushes its final window and is then retired, so
   an OOM-killed container's burst is exported rather than discarded — that

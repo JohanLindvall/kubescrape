@@ -324,7 +324,7 @@ HPACK-decoded before anything kubescrape wrote runs: before the byte-budget tap,
 before the auth tap on the internal hop (the credential arrives *in* the block),
 before the codec's nesting guard. It was therefore both unbounded buffering per
 stream and, since grpc renders a header it cannot decode into its own log line,
-the amplifier the `debug` mapping above discusses. 64 KiB is many times the
+the amplifier [accepted security residual 2](CONFIGURATION.md#accepted-security-residuals) discusses. 64 KiB is many times the
 largest header set an OTLP sender writes — a bearer token, a tenant id, the h2
 pseudo-headers — so no legitimate push is refused; a sender past it gets a clean
 protocol-level refusal rather than a stream reset, because grpc-go advertises

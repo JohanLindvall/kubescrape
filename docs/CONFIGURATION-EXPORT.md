@@ -20,7 +20,7 @@
 | `-otlp-tls-ca-file` | — | PEM CA bundle for verifying the collector. TLS material on a plaintext destination (gRPC with `-otlp-insecure`, or an `http://` endpoint) is refused at startup rather than silently ignored — the failure it otherwise produces is telemetry shipped in cleartext, which nothing surfaces |
 | `-otlp-tls-insecure-skip-verify` | `false` | skip certificate verification |
 | `-otlp-timeout` | `15s` | per export attempt |
-| `-otlp-retry-attempts` | `3` | tries per **metrics** export (logs retry via the tailer's rewind, see below) |
+| `-otlp-retry-attempts` | `3` | tries per **metrics** export ([logs](CONFIGURATION-LOGS.md#agent-log-collection) retry via the tailer's rewind) |
 | `-otlp-retry-backoff` | `1s` | initial backoff, doubled per attempt up to 30s |
 | `-otlp-max-send-bytes` | `0` (≈3.75 MiB) | cap on one payload's encoded protobuf size; a larger payload is split into parts each within the cap before sending, so a non-chunking producer (journald, tailer) never gets a batch rejected wholesale for exceeding the collector's gRPC receive limit. Lower it if the collector's `max_recv_msg_size` is below 4 MiB; negative disables splitting |
 
@@ -185,7 +185,7 @@ held by the application that pushed it, and its SDK's retry is a better
 durability story than a queue that would ack that sender and remove the only
 other copy; so `ExportTraces` passes straight through. The exception is a
 **tail-sampling decision** on the trace tier
-([below](CONFIGURATION-TRACES.md#agent-tail-sampling)): those spans were acked when they were buffered
+([details](CONFIGURATION-TRACES.md#agent-tail-sampling)): those spans were acked when they were buffered
 for the decision window, so nothing else holds them by the time a verdict ships.
 Such a payload marks itself as owned and is spooled like any log batch, into a
 third queue (`traces/`) that is opened only where tail sampling runs. Its
@@ -489,8 +489,8 @@ to latch a cardinality cap, which built-in bounds can only slow. **What the
 resource holds when the hook runs** is worth stating, because it is neither
 the whole of what the sender wrote nor the whole of what the collector will
 see. The receipt-time strip has already run, so the sender's own Kubernetes
-identity claim — `k8s.namespace.name` and the `k8s.pod.*`/`k8s.node.name`/
-`container.*` siblings — is **gone**: a policy cannot be steered by a value
+[identity claim](CONFIGURATION-INGEST.md#agent-otlp-ingest) —
+`k8s.namespace.name` and its siblings — is **gone**: a policy cannot be steered by a value
 any pod may write, which is the point, since routing keys tenancy on the
 first of those. Enrichment has **not** run, so the resolved identity is not
 there either. A hook keyed on a namespace therefore matches nothing at all,

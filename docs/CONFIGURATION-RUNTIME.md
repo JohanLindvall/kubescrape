@@ -166,8 +166,8 @@ an absent pipeline fails.
 **Both binaries set a Go soft memory limit from their own container's cgroup
 limit at startup. There is no flag; it is on, and the way to change it is the
 container's `resources.limits.memory` or the `GOMEMLIMIT` environment
-variable.** It has no flag and no chart value, so it appears in no table on
-this page — which is exactly why it gets a section.
+variable.** It has no flag and no chart value, so it appears in no table in
+this guide — which is exactly why it gets a section.
 
 Go's garbage collector sizes the next collection at `GOGC` percent above the
 *live* heap and knows nothing about the cgroup it runs in. The agent's scrape

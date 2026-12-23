@@ -49,8 +49,9 @@ func TestFlagsDocIsCurrent(t *testing.T) {
 }
 
 // Every registered flag must be at least MENTIONED in the configuration guide
-// (docs/CONFIGURATION*.md) — the narrative doc is where an operator learns what a flag is for, and a flag
-// that exists only in the generated inventory is a feature nobody can find.
+// (docs/CONFIGURATION*.md) — the narrative doc is where an operator learns what
+// a flag is for, and a flag that exists only in the generated inventory is a
+// feature nobody can find.
 func TestFlagsAreMentionedInConfigurationDoc(t *testing.T) {
 	doc, err := docscheck.ConfigurationGuide("../../docs")
 	if err != nil {

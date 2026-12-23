@@ -9,15 +9,12 @@ kubescrape consists of two binaries built from one image:
   logs and scrapes Prometheus targets, exporting OTLP.
 
 Everything is configured through flags plus one optional unified YAML file on
-the agent (`-config`, with `resourceAttributes`, `logs`, `logAttributes`,
-`logMetrics`, `logScrubbing`, `metrics`, `traceMetrics`, `traceSampling`,
-`tailSampling`, `serviceGraph`, `serviceGraphShards`, `routing` and `export`
-sections) — plus, optionally, a separate hot-reloaded
+the agent ([`-config`](#unified-config-file)) — plus, optionally, a separate hot-reloaded
 Starlark transforms file (`-transforms-file`). The
 [Helm chart](../charts/kubescrape) exposes all of it as values; the raw
 manifests live in [deploy/](../deploy).
 
-This document is the narrative reference; the exhaustive per-binary flag
+This guide is the narrative reference; the exhaustive per-binary flag
 inventory is [FLAGS.md](FLAGS.md), **generated** from the registered flag sets
 — its defaults are authoritative because they cannot drift. Installing for the
 first time? [FIRST-RUN.md](FIRST-RUN.md) is the runbook: what must exist
@@ -82,7 +79,7 @@ The two `serviceGraph*` sections are read only by the trace tier
 (`-service-graph`); every other section is ignored by a role that does not run
 the pipeline it configures.
 
-The sections below document each in turn. (Starlark transforms deliberately
+The [pages above](#pages) document each. (Starlark transforms deliberately
 do **not** live here: they have their own file, `-transforms-file`, so they
 can hot-reload without touching the rest of the config — see
 [Agent: transforms](CONFIGURATION-EXPORT.md#agent-transforms-starlark).)
@@ -113,13 +110,13 @@ Pipeline toggles (`-logs`, `-metrics`, `-cadvisor` and `-node-metrics` default
 | `-metrics` | annotation-discovered pod/service targets |
 | `-cadvisor` | `<kubelet-endpoint>/metrics/cadvisor` (needs `-kubelet-endpoint`) |
 | `-node-metrics` | `<kubelet-endpoint>/metrics` (needs `-kubelet-endpoint`) |
-| `-kubelet-summary` | `<kubelet-endpoint>/stats/summary` — ephemeral storage, volumes, inodes (default `false`; needs `-kubelet-endpoint` and `get` on `nodes/stats`, [below](CONFIGURATION-METRICS.md#agent-kubelet-scrapes)) |
-| `-cgroup-stats` | per-container CPU and memory distributions sampled straight from the cgroups (default `false`; needs the host's `/sys/fs/cgroup` mounted and cgroup v2, [below](CONFIGURATION-METRICS.md#agent-high-frequency-cgroup-sampling)) |
-| `-journald` | systemd journal tailing (default `false`, [below](CONFIGURATION-OPTIONAL.md#agent-journald); needs the `journald` [build tag](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines), which the default build sets) |
-| `-ingest` | OTLP logs and metrics pushed by applications, enriched and forwarded (default `false`, [below](CONFIGURATION-INGEST.md#agent-otlp-ingest)) |
-| `-events` | Kubernetes events as OTLP logs (default `false`; **cluster-singleton** — its own Deployment, not the DaemonSet, [below](CONFIGURATION-OPTIONAL.md#agent-kubernetes-events); needs the `events` [build tag](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines), which the default build sets) |
-| `-azure-diagnostics` | Azure diagnostic-settings logs + metrics from Event Hubs (default `false`; **cluster-scoped** — same singleton Deployment as `-events`, [below](CONFIGURATION-OPTIONAL.md#agent-azure-diagnostics); needs the `azure` [build tag](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines), which the default build sets) |
-| `-service-graph` | the trace tier: receives application traces and derives service-graph edges from them (default `false`; its own StatefulSet, not the DaemonSet, and requires `-service-graph-token-file`, [below](CONFIGURATION-TRACES.md#agent-service-graph)) |
+| `-kubelet-summary` | `<kubelet-endpoint>/stats/summary` — ephemeral storage, volumes, inodes (default `false`; needs `-kubelet-endpoint` and `get` on `nodes/stats`, [details](CONFIGURATION-METRICS.md#agent-kubelet-scrapes)) |
+| `-cgroup-stats` | per-container CPU and memory distributions sampled straight from the cgroups (default `false`; needs the host's `/sys/fs/cgroup` mounted and cgroup v2, [details](CONFIGURATION-METRICS.md#agent-high-frequency-cgroup-sampling)) |
+| `-journald` | systemd journal tailing (default `false`, [details](CONFIGURATION-OPTIONAL.md#agent-journald); needs the `journald` [build tag](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines), which the default build sets) |
+| `-ingest` | OTLP logs and metrics pushed by applications, enriched and forwarded (default `false`, [details](CONFIGURATION-INGEST.md#agent-otlp-ingest)) |
+| `-events` | Kubernetes events as OTLP logs (default `false`; **cluster-singleton** — its own Deployment, not the DaemonSet, [details](CONFIGURATION-OPTIONAL.md#agent-kubernetes-events); needs the `events` [build tag](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines), which the default build sets) |
+| `-azure-diagnostics` | Azure diagnostic-settings logs + metrics from Event Hubs (default `false`; **cluster-scoped** — same singleton Deployment as `-events`, [details](CONFIGURATION-OPTIONAL.md#agent-azure-diagnostics); needs the `azure` [build tag](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines), which the default build sets) |
+| `-service-graph` | the trace tier: receives application traces and derives service-graph edges from them (default `false`; its own StatefulSet, not the DaemonSet, and requires `-service-graph-token-file`, [details](CONFIGURATION-TRACES.md#agent-service-graph)) |
 
 ## Resource attributes
 
@@ -440,12 +437,8 @@ for the text and body shapes your applications write, and drop or rewrite
 sensitive attributes with a [transform](CONFIGURATION-EXPORT.md#agent-transforms-starlark) or in the
 sender.
 
-**A smaller one is documented at its flag rather than here**: with
-`-debug-token-file` set, the `/debug/otlp/ui` page cannot present the token from
-its own `fetch`, so the UI is reachable through a port-forward or a
-header-adding proxy but not by pasting a token into the page. A token is
-deliberately **not** accepted as a query parameter — that writes a credential
-into every access log between the browser and the pod.
+**A smaller one is documented at its flag rather than here**: what
+[`-debug-token-file`](#agent-general) means for the `/debug/otlp/ui` page.
 
 ## Moved sections
 

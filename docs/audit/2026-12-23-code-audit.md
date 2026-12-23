@@ -4,6 +4,10 @@ A point-in-time review of every production package at commit `f5f4264`, for
 correctness and for opportunities to simplify. It is a snapshot, not a guide:
 line numbers refer to that commit.
 
+A row that starts with **Fixed** has been fixed since, and **Partly fixed** rows
+say what remains. The original text of both is kept, and line numbers still
+refer to `f5f4264`.
+
 ## Method
 
 Sixteen reviewers (Claude Opus 5.6 subagents) each read one slice of the tree
@@ -32,10 +36,10 @@ reviewer's. Line counts in section 5 are the reviewers' estimates.
 
 | # | Where | Defect | Evidence |
 |---|---|---|---|
-| S1 | `internal/agent/otlpingest/decodedsize.go:211` `wireFields.next`, `:252` `wireField.is` | The decoded-memory estimator keeps the field number as `key >> 3` (64 bits). pdata's `ConsumeTag` truncates it to `int32`. A tag numbered 2^32+1 is field 1 to the decoder and an unknown field to the estimator, so the memory budget on the unauthenticated listener is bypassed. Fix: compare `int32(key >> 3)`. | test: honest payload estimated 272,768 bytes; the same payload with the rewritten tag estimated 0, decoded without error into 1,000 records |
-| S2 | `internal/agent/logscrub/logscrub.go:163` `defaultSet` order | `secret-kv` runs before `private-key`. In `SECRET_KEY=-----BEGIN RSA PRIVATE KEY-----…` it redacts only `-----BEGIN`, after which `private-key` no longer matches and the key body ships. Fix: run `private-key` first. | test: output was `SECRET_KEY=[REDACTED] RSA PRIVATE KEY-----\nMIIE…` with the whole body intact. The bare PEM, and `private_key: <PEM>`, are redacted whole |
-| S3 | `internal/agent/promscrape/targetauth.go:345-356` `clientFor` | The TLS client cache is keyed on the resolved bytes and consulted before `tlsConfigFromPEM`, which holds the "ref set but resolved empty" refusal. A target whose cert/key refs resolve empty reuses the client another target cached for the same CA and server name, and is scraped without the client certificate its monitor declares. | test: cold cache refused with `scrape tls cert ns/tls/tls.crt: empty`; after a plain target warmed the cache the same target scraped successfully, presenting no certificate |
-| S4 | `internal/agent/otlpingest/automode.go:114-121` `metricPointsHaveForeignID` | The auto-mode walk uses `idValue` (container id first, no lookup) where the split path uses `resolvableToken`. A point with a stale container id and a resolvable `k8s.pod.uid` of another pod is judged "not foreign", so auto mode keeps the resource path and exports that pod's point under the sender's identity. | test: datapoint mode attributed the point to `web-2`; auto mode attributed it to `web-1` |
+| **Fixed** S1 | `internal/agent/otlpingest/decodedsize.go:211` `wireFields.next`, `:252` `wireField.is` | The decoded-memory estimator keeps the field number as `key >> 3` (64 bits). pdata's `ConsumeTag` truncates it to `int32`. A tag numbered 2^32+1 is field 1 to the decoder and an unknown field to the estimator, so the memory budget on the unauthenticated listener is bypassed. Fix: compare `int32(key >> 3)`. | test: honest payload estimated 272,768 bytes; the same payload with the rewritten tag estimated 0, decoded without error into 1,000 records |
+| **Fixed** S2 | `internal/agent/logscrub/logscrub.go:163` `defaultSet` order | `secret-kv` runs before `private-key`. In `SECRET_KEY=-----BEGIN RSA PRIVATE KEY-----…` it redacts only `-----BEGIN`, after which `private-key` no longer matches and the key body ships. Fix: run `private-key` first. | test: output was `SECRET_KEY=[REDACTED] RSA PRIVATE KEY-----\nMIIE…` with the whole body intact. The bare PEM, and `private_key: <PEM>`, are redacted whole |
+| **Fixed** S3 | `internal/agent/promscrape/targetauth.go:345-356` `clientFor` | The TLS client cache is keyed on the resolved bytes and consulted before `tlsConfigFromPEM`, which holds the "ref set but resolved empty" refusal. A target whose cert/key refs resolve empty reuses the client another target cached for the same CA and server name, and is scraped without the client certificate its monitor declares. | test: cold cache refused with `scrape tls cert ns/tls/tls.crt: empty`; after a plain target warmed the cache the same target scraped successfully, presenting no certificate |
+| **Fixed** S4 | `internal/agent/otlpingest/automode.go:114-121` `metricPointsHaveForeignID` | The auto-mode walk uses `idValue` (container id first, no lookup) where the split path uses `resolvableToken`. A point with a stale container id and a resolvable `k8s.pod.uid` of another pod is judged "not foreign", so auto mode keeps the resource path and exports that pod's point under the sender's identity. | test: datapoint mode attributed the point to `web-2`; auto mode attributed it to `web-1` |
 | S5 | `internal/agent/otlpingest/scrub.go:51-85` `scrubValue` | A structured body's string value is probed as unquoted `key=value`, so `secret-kv` stops at the first whitespace or delimiter and the rest is written back in clear. The documented remedy (quote the value) is not available to a sender of structured bodies. A value that matches a pattern on its own returns before the keyed probe. | test: `password` = `correct horse battery staple` became `[REDACTED] horse battery staple`; `token` = `abc,def` became `[REDACTED],def` |
 | S6 | `internal/agent/logscrub/secretkv.go:186-189` `secretKVRegexp` | The unquoted branch accepts `[`, `{`, `=`, `>` and a `b` prefix, then stops at the next quote. The line claims a redaction and still carries the secret. `docs/CONFIGURATION.md` documents "an unquoted value containing … a quote", but its remedy (quote the value) does not apply: these values are quoted. | test: `{"X-Auth-Token":["hunter2"]}` → `[REDACTED]"hunter2"]`; same for `{"secret":{"value":"hunter2"}}`, `{"password"=>"hunter2"}`, `password := "hunter2"`, `password=b'hunter2'` |
 
@@ -43,8 +47,8 @@ reviewer's. Line counts in section 5 are the reviewers' estimates.
 
 | # | Where | Defect | Evidence |
 |---|---|---|---|
-| D1 | `internal/agent/servicegraph/reshard.go:746` `sendShares` | Returns `errors.Join` of the per-shard errors. `otlpexport.IsPermanent` reads the first matching leaf, so a push that failed permanently on one shard and transiently on another can be refused as permanent, and the sender drops spans a retry would deliver. `route.joinExportErrs` already solves this for the router. | test: `IsPermanent(Join(400, connection refused))` is true in either order; `Join(InvalidArgument, Unavailable)` is true, the reverse false |
-| D2 | `internal/agent/otlpexport/classify.go:99-101` `grpcHTTP404` | Matches grpc-go's synthesized 404 with `HasPrefix` on the status message. For a wrapped error `status.FromError` puts the whole wrapped text in the message, so the prefix never matches and the 404 is permanent. `reshard.go:758` wraps with `%w` before `forwardstatus.go` classifies. | test: bare error transient, the same error wrapped as `service-graph shard sg-1: %w` permanent |
+| **Fixed** D1 | `internal/agent/servicegraph/reshard.go:746` `sendShares` | Returns `errors.Join` of the per-shard errors. `otlpexport.IsPermanent` reads the first matching leaf, so a push that failed permanently on one shard and transiently on another can be refused as permanent, and the sender drops spans a retry would deliver. `route.joinExportErrs` already solves this for the router. | test: `IsPermanent(Join(400, connection refused))` is true in either order; `Join(InvalidArgument, Unavailable)` is true, the reverse false |
+| **Fixed** D2 | `internal/agent/otlpexport/classify.go:99-101` `grpcHTTP404` | Matches grpc-go's synthesized 404 with `HasPrefix` on the status message. For a wrapped error `status.FromError` puts the whole wrapped text in the message, so the prefix never matches and the 404 is permanent. `reshard.go:758` wraps with `%w` before `forwardstatus.go` classifies. | test: bare error transient, the same error wrapped as `service-graph shard sg-1: %w` permanent |
 | D3 | `internal/agent/tailer/discover.go:535-650` `initFile`, `read.go:419` | A file with no checkpoint has `inode == 0` until its first open, and `identityChanged` requires a non-zero inode. A rotation between discovery and first open (the wait for metadata) is not recognised: the first incarnation is never read, with no segment, counter or log line. | test: `first-incarnation` never exported, `after-rotation` exported, `LogPrefixLost` and `LogRotations` unchanged |
 | D4 | `internal/agent/tailer/archive.go:96-110` `readArchive` | A `.gz` read while still being written ends in a decode error mid-line. `archiveEOF` is set with `pending` non-empty, so the fd is never released and every later sweep returns before the "changed on disk" check. The rest is never read. | test: 1,501 of 3,000 records after the archive was completed and swept 30 more times |
 | D5 | `internal/agent/tailer/pipeline.go:101, 162` CRI stage | The CRI stage is capped with `WithMaxBytes(MaxEntryBytes)` and the library truncates an over-limit partial run without telling the callback. The record is cut with no `log.truncated`, no counter and no log line. | test: an 8,003-byte line split into P/F fragments exported as 4,004 bytes; attributes were `log.iostream` only; `LogOversizedDropped` unchanged |
@@ -88,7 +92,7 @@ reviewer's. Line counts in section 5 are the reviewers' estimates.
 | C6 | `internal/scrape/targets.go:512` `containerPortByName` | Matches a named port without its protocol. The doc claims `FindPort`'s answer, and `FindPort` requires the protocol to match. | read; `FindPort` from memory |
 | C7 | `internal/metrics/export.go:198-226` | The permanent-rejection branch never calls `series.rearm`, which only `retain` does. A counter first exported in a permanently rejected chunk loses its baseline zeros. `Registry.Export` re-arms on every error. | read |
 | C8 | `internal/agent/promscrape/scraper.go:544`, `schedule.go:149-181` | A new target's `due` is set from a clock read after the first fetch, and the slack is a tenth of the interval. A slow first fetch makes the next tick "not due": one doubled gap. | read |
-| C9 | `internal/agent/servicegraph/reshard.go:717-719, 753` | `failing[name]` is set on any error, permanent ones included. The next push probes that shard first and returns before the healthy shares are sent. | read |
+| **Fixed** C9 | `internal/agent/servicegraph/reshard.go:717-719, 753` | `failing[name]` is set on any error, permanent ones included. The next push probes that shard first and returns before the healthy shares are sent. | read |
 | C10 | `pkg/otlpsplit/otlpsplit.go:124-140` `abandonUnless` | The give-up latch never clears within a resource, so one scope with over-cap framing makes the remaining scopes of that resource accumulate into one over-cap part. | read |
 | C11 | `internal/cli/listen.go:41-47` `CheckListeners` | Trims the address before checking it; the bind uses the raw flag value. `-metrics-listen=" :9090"` passes `-check-config` and fails at bind. | read |
 
@@ -152,7 +156,7 @@ Each has callers in tests only, or none.
 | `pkg/cgroupid/cgroupid.go:23` | `Identity` (public package, so removal is an API change) |
 | `internal/scrape/targets.go:137` | `ServiceTargets` |
 | `internal/servicemonitors` | `Index.Upsert`, `Index.UpsertPodMonitor`, `Index.Endpoints`, `AuthRefs.Len` |
-| `internal/agent/otlpexport/buffer.go:107`, `route/route.go:145` | `Buffer.Bytes`, `partialFailure.Errors` (the latter is named in `docs/AGENTS-TRANSPORT.md`) |
+| **Partly fixed** `internal/agent/otlpexport/buffer.go:107`, `route/route.go:145` | `Buffer.Bytes`, `partialFailure.Errors` (the latter is named in `docs/AGENTS-TRANSPORT.md`). `partialFailure.Errors` is removed; `Buffer.Bytes` remains |
 | `internal/leader/leader.go:79` | `Namespace` is a one-line pass-through to `selfmeta.Namespace` with one caller |
 | `internal/agent/otlpingest/forwardstatus.go:23` | `GRPCForwardStatus` wraps its unexported twin |
 
@@ -160,9 +164,9 @@ Each has callers in tests only, or none.
 
 | Where | Change | Fixes |
 |---|---|---|
-| `internal/agent/promscrape/targetauth.go` | One `resolveTLSRef` helper that resolves and refuses an empty value, run before the cache lookup | S3 |
-| `internal/agent/otlpingest/automode.go:144-172` | Drop `foreignPointID`/`tokenIs` and call `resolvableToken` + `foreignID`, the path the split already takes | S4 |
-| `internal/agent/servicegraph/reshard.go:746` | Use the router's `joinExportErrs` | D1 |
+| **Fixed** `internal/agent/promscrape/targetauth.go` | One `resolveTLSRef` helper that resolves and refuses an empty value, run before the cache lookup | S3 |
+| **Fixed** `internal/agent/otlpingest/automode.go:144-172` | Drop `foreignPointID`/`tokenIs` and call `resolvableToken` + `foreignID`, the path the split already takes | S4 |
+| **Fixed** `internal/agent/servicegraph/reshard.go:746` | Use the router's `joinExportErrs` | D1 |
 | `internal/agent/tailer/replay.go:144-180, 429-462` | `findRotated` returns the open, verified file and an error that separates "absent" from "could not look"; the file is no longer opened twice | D8 |
 | `internal/agent/tailer/archive.go:40-62, 245-290` | One `restartArchive` helper for the two hand-written "archive replaced" resets | D7 |
 | `cmd/kubescrape-agent/servicegraph.go:619-624` | Delete the flag-level refusal that `ReshardConfig.Validate` repeats. Loses the message that names the flag | C2 |

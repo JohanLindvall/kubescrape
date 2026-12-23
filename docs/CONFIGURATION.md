@@ -1563,6 +1563,8 @@ that retention overtakes while it consumes is only logged. If a starting positio
 cannot be looked up or committed, a warning says so,
 `kubescrape_azure_commit_errors_total` counts each attempt, and it is retried, at
 most 30 seconds apart, until it is committed or a record arrives.
+These retries run between exports, so while they fail they can delay exporting by
+about a second each, longer if a broker does not answer.
 
 **Readiness.** The `azure-eventhub` gate opens once a client has proved that it
 can work:

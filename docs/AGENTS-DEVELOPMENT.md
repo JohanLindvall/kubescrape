@@ -10,6 +10,7 @@ Run commands from the repository root.
 |---|---|
 | `make build` | Build both unstripped binaries in `bin/` for debugging |
 | `make test` | Run the full test suite with the selected build tags |
+| `make quick PKG=./internal/server` | Vet, then test, only the named packages; log noise is hidden and a failure prints the full log's path. The inner loop, before `make check` |
 | `make vet fmt tidy` | Vet, format Go source and tidy modules |
 | `make lint` | Use the golangci-lint version pinned in the Makefile |
 | `make race` | Run the whole tree under the race detector with default tags |

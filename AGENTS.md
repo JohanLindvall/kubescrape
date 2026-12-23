@@ -52,6 +52,7 @@ configuration guide aligned with `logscrub.defaultSet`.
 
 ```sh
 make build             # both binaries; default tags: journald,azure,events
+make quick PKG=./internal/server   # vet and test only these packages, quietly; get it green first
 make check             # formatting, vet, lint, chart lint, tests, tag checks
 make race              # whole tree with the shipped tags
 make e2e               # local kind smoke test; leaves the cluster running

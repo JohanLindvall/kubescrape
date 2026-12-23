@@ -914,6 +914,36 @@ func TestReadErrorDoesNotHideARotation(t *testing.T) {
 	}
 }
 
+// The path can be absent for a while during a rotation. That is not an in-place
+// rewrite, which would drop the unreadable rest without a count.
+func TestReadErrorWhileThePathIsAbsentIsNotARewrite(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(tl.loadCheckpoints(), true)
+	writeLog(t, dir, timeNowCRI()+" stdout F one")
+	pass(ctx, tl, 2)
+	breakReads(t, tl.files[filepath.Join(dir, logName)])
+	time.Sleep(10 * time.Millisecond) // the append must move the mtime
+	writeLog(t, dir, timeNowCRI()+" stdout F unreadable")
+	rotateAway(t, dir, 1)
+
+	drainErrors := obs.LogDrainErrors.WithLabelValues("file")
+	before := drainErrors.Value()
+	delta := lossDelta()
+	tl.sweep(ctx, true)
+	writeLog(t, dir, timeNowCRI()+" stdout F healthy")
+	pass(ctx, tl, 5)
+	if got, want := exp.get(), []string{"one", "healthy"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %v, want %v", got, want)
+	}
+	if got := drainErrors.Value() - before; got != 1 {
+		t.Fatalf("drain errors %v, want 1 for the unreadable rest", got)
+	}
+	wantLoss(t, delta, 0, 0, 1)
+}
+
 func TestReadErrorWithoutARotationIsRetried(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

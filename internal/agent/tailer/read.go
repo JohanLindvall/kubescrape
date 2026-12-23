@@ -230,15 +230,15 @@ func (f *file) replacedAtPath() (os.FileInfo, bool) {
 
 // rewrittenInPlace reports whether the open file's head no longer matches its
 // fingerprint. An unreadable head counts as a mismatch only while the path still
-// names this file: otherwise it was renamed away, and taking it for a rewrite
-// would drop its unread remainder uncounted.
+// names this file: otherwise it was renamed away or deleted, and taking it for a
+// rewrite would drop its unread remainder uncounted.
 func (f *file) rewrittenInPlace() bool {
-	head, err := computeFingerprint(f.f, f.fp.Len)
+	same, err := f.fp.check(f.f)
 	if err != nil {
-		_, moved := f.replacedAtPath()
-		return !moved
+		st, statErr := os.Stat(f.path)
+		return statErr == nil && inodeOf(st) == f.inode
 	}
-	return head != f.fp
+	return !same
 }
 
 // handleRotation classifies what happened to the file on disk since the last

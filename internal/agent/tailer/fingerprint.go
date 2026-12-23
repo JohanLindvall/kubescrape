@@ -71,14 +71,20 @@ func (f *file) identityChanged(inode uint64, fh *os.File) bool {
 	return f.inode != 0 && (f.inode != inode || !f.fp.matches(fh))
 }
 
-// matches reports whether the file still begins with the fingerprinted
-// content.
-func (fp fingerprint) matches(f *os.File) bool {
+// check reports whether the file still begins with the fingerprinted content.
+// An error means its head could not be read.
+func (fp fingerprint) check(f *os.File) (bool, error) {
 	if fp.Len == 0 {
-		return true
+		return true, nil
 	}
 	cur, err := computeFingerprint(f, fp.Len)
-	return err == nil && cur == fp
+	return err == nil && cur == fp, err
+}
+
+// matches is check with an unreadable head taken for a mismatch.
+func (fp fingerprint) matches(f *os.File) bool {
+	same, _ := fp.check(f)
+	return same
 }
 
 // extendFingerprint grows a short fingerprint once the file has grown past

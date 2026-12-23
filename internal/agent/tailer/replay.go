@@ -478,8 +478,8 @@ func (p *segment) openIfMatch(path string) (*os.File, error) {
 	}
 	// The name may have been taken by another file since the stat.
 	if inodeOf(st) == p.inode {
-		var head fingerprint
-		if head, err = computeFingerprint(fh, p.fp.Len); err == nil && head == p.fp {
+		var same bool
+		if same, err = p.fp.check(fh); same {
 			return fh, nil
 		}
 	}

@@ -2,65 +2,31 @@
 
 package transform
 
-// What bounds one Starlark invocation, and why the step limit alone does not.
+// What bounds one Starlark invocation. The step limit does not: starlark-go
+// counts bytecode instructions, so `list(range(1<<26))` is eleven steps and
+// about 1 GB. The transforms file hot-reloads and its module body runs at
+// startup, so one such line can crash-loop every agent in a cluster.
 //
-// starlark-go charges thread.Steps++ once per BYTECODE INSTRUCTION in the
-// interpreter loop (starlark/interp.go) and nowhere else, so every byte a
-// Go-implemented builtin or operator allocates is free. Measured against the
-// 10,000,000-step budget: `list(range(1<<26))` is ELEVEN steps and ~1 GB,
-// `[0] * ((1<<30)-1)` is ~15 steps and ~17 GB (starlark-go's own maxAlloc
-// guard applies to the repeat operator only and counts ELEMENTS, and a Value
-// is 16 bytes), `s = s + s` reaches 2 GiB in 74 steps, and the same gap bounds
-// no wall time either — `s = s + "0123456789abcdef"` is O(n) per step, so
-// 200,000 iterations took 1m51.8s while spending 20% of the budget.
+// Each limit refuses with an ordinary script error, which the hooks (fail open)
+// and the reloader (keep the last good program) already handle:
 //
-// That is not academic. The transforms file is an operator-edited ConfigMap
-// that HOT-RELOADS: one module-level `_hog = list(range(1<<26))` OOM-killed
-// every agent in a cluster within ~75s of one kubectl apply and then
-// CrashLooped them permanently, because CompileFile re-evaluates the module at
-// startup and the process died before there was a last-good program to keep.
-// Compile-then-commit protects against SYNTAX errors only.
+//   - PER VALUE: maxStringBytes, maxSeqElems and maxIntBits. Checked before the
+//     value is built, since one instruction can allocate it whole; `*` and `+`
+//     are rewritten into guarded calls for that (rewrite.go). Exceptions: a
+//     slice, set(), dict() and bytes() are charged once built, as they hold no
+//     more elements than their operand, and an iterable without a length is read
+//     until it passes the limit (boundRows).
+//   - PER INVOCATION: budget.alloc, which every guarded allocation is charged to.
+//   - WALL CLOCK: budget.start, checked between steps and on entry to every
+//     builtin here except the slice guard, whose work the allocation budget
+//     bounds. The script runs on the exporting goroutine; on the tailer that is
+//     the one goroutine serving every log file on the node.
 //
-// So every construct that can turn a small input into a large value is bounded
-// at its entry point, and a refusal is an ordinary script error — which the
-// hooks' fail-open and the reloader's keep-the-last-good-program already
-// handle. Three layers:
-//
-//   - PER VALUE (the guards below): no single string, sequence or bignum a
-//     script BUILDS may exceed maxStringBytes / maxSeqElems / maxIntBits. This
-//     is the only layer that can bound a ONE-INSTRUCTION allocation, which is
-//     why the `*` and `+` operators are rewritten into calls to it (rewrite.go)
-//     — an operator has no hook, and a watchdog that can only interrupt
-//     BETWEEN steps never sees the 17 GB happen. The guards are PREDICTIVE
-//     for the same reason: a charge taken after the value exists can report
-//     the pathology but cannot prevent it, which is why every render —
-//     str()/repr(), log(), print(), fail() and an emit_metric label — is
-//     projected first (renderSize, checkRender) and re.replace/re.findall
-//     project their result (builtins.go) instead of charging what they just
-//     built. Two exceptions: a slice, set(), dict() and bytes() are charged
-//     once built, since their result never has more elements than their
-//     operand; and a list, tuple or zip of an iterable without a length has
-//     nothing to project, so the walk stops one element past the limit
-//     (boundRows).
-//   - PER INVOCATION (budget.alloc): every guarded allocation is charged, so
-//     accumulating bounded values in a loop is bounded too.
-//   - WALL CLOCK (budget.start): checked between interpreter steps via
-//     OnMaxSteps and on entry to every builtin this package defines (but not a
-//     slice's guard, whose work the allocation budget bounds), because a
-//     script can spend minutes inside a handful of O(n) steps. The invocation
-//     runs on the exporting goroutine — on the tailer, the single sweep
-//     goroutine serving every log file on the node.
-//
-// Residual, deliberately: the String METHODS (.replace/.format/.join) and the
-// `%` operator can still amplify an operand the script already holds, in one
-// instruction, and the dict/list methods allocate uncharged. So does unpacking
-// a call's arguments: `f(*s.codepoints())` builds the whole tuple before any
-// builtin runs, so an iterable without a length escapes the element limit
-// there, as it does in `l.extend(...)`. Bounding those would mean rewriting
-// every attribute access and call, which costs more than it buys here — the
-// transforms file is a privileged config surface, and these limits exist to
-// make an operator's ACCIDENT survivable, not to sandbox someone who can
-// already point the agent's exporter anywhere.
+// Not bounded: the string methods and `%`, the dict and list methods, and
+// unpacking a call's arguments (`f(*s.codepoints())`, like `l.extend(...)`,
+// reads an iterable without a length to its end). That would take rewriting
+// every attribute access and call, and these limits exist to survive an
+// operator's accident, not to sandbox a script.
 
 import (
 	"bytes"

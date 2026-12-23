@@ -96,7 +96,7 @@ func TestContributorCeilingRefusesAttributionNotConfiguration(t *testing.T) {
 	rep := MergeMonitorEndpoint(&held, "ns/late", &servicemonitors.Endpoint{
 		Interval: "1s", ScrapeTimeout: "1s",
 		ScrapeAuth:        kubemeta.ScrapeAuth{AuthSecret: "ns/tok/token"},
-		MetricRelabelings: []kubemeta.RelabelRule{keepRule},
+		MetricRelabelings: costed(keepRule),
 	}, 0)
 	if !rep.ContributorsCapped {
 		t.Error("a contribution past the ceiling was not reported")

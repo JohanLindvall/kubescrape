@@ -9,13 +9,16 @@ package regexcost
 import (
 	"regexp"
 	"regexp/syntax"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	// MaxParseCost is the most ParseCost that Parse accepts: about 10 ms of
-	// parsing.
+	// MaxParseCost is the most ParseCost that Parse accepts. Folded ranges that
+	// reach it parse in about 10 ms. Text alone can take longer: 256 KB of
+	// groups or operators about 50 ms, and of \w in one case-folded class about
+	// 150 ms.
 	MaxParseCost = 1 << 18
 
 	// unicodeClassCharge is at least the ranges the parser appends for any \p
@@ -26,6 +29,10 @@ const (
 	maxFold = 0x1e943
 	// rangesPerInst is how many rune ranges weigh as much as one instruction.
 	rangesPerInst = 4
+	// maxOnePassRanges is the most rune ranges Compile lets a one-pass program
+	// hold. The worst pattern measured just under it retains 210 KiB in all
+	// (TestLargestKeptOnePassProgramRetainsLittle).
+	maxOnePassRanges = 8 << 10
 )
 
 // Parse parses pattern with the flags regexp.Compile uses. A pattern over
@@ -37,16 +44,24 @@ func Parse(pattern string) (*syntax.Regexp, error) {
 	return syntax.Parse(pattern, syntax.Perl)
 }
 
-// Compile compiles pattern, whose Parse result is tree, so that Go builds no
-// one-pass program: that copies a repeated class's whole range table into every
-// instruction. Go builds one only when the first instruction is ^, so an empty
-// group goes before it. The result's String includes that group.
-func Compile(pattern string, tree *syntax.Regexp) (*regexp.Regexp, error) {
-	if startsAnchored(tree) {
+// Compile compiles pattern, whose Parse result is tree. For an anchored pattern
+// Go may also build a one-pass program, which matches faster but copies rune
+// ranges into its instructions. Over maxOnePassRanges of them an empty group
+// goes before the pattern, since Go builds that program only when the first
+// instruction is ^.
+//
+// source is pattern as re retains it, so that a cache keyed by it holds the text
+// once.
+func Compile(pattern string, tree *syntax.Regexp) (re *regexp.Regexp, source string, err error) {
+	text := pattern
+	if startsAnchored(tree) && onePassRanges(tree) > maxOnePassRanges {
 		// Not (?:)(?:pattern): an unterminated \Q would swallow the parenthesis.
-		pattern = "(?:)" + pattern
+		text = "(?:)" + pattern
 	}
-	return regexp.Compile(pattern)
+	if re, err = regexp.Compile(text); err != nil {
+		return nil, "", err
+	}
+	return re, text[len(text)-len(pattern):], nil
 }
 
 func startsAnchored(re *syntax.Regexp) bool {
@@ -54,6 +69,111 @@ func startsAnchored(re *syntax.Regexp) bool {
 		re = re.Sub[0]
 	}
 	return re.Op == syntax.OpBeginText
+}
+
+// onePassRanges estimates how many rune ranges Go's one-pass program for re
+// holds (regexp/onepass.go, makeOnePass).
+func onePassRanges(re *syntax.Regexp) int {
+	return onePass(re).total
+}
+
+// onePassSize describes the one-pass instructions of one subexpression. A rune
+// instruction holds its own ranges. Every other instruction holds the ranges
+// that may come next, which for the last ones are those of whatever follows.
+type onePassSize struct {
+	first    int  // ranges that may come first
+	total    int  // ranges held, without those of whatever follows
+	copies   int  // instructions that also hold the ranges of whatever follows
+	nullable bool // matches the empty string
+}
+
+func onePass(re *syntax.Regexp) onePassSize {
+	switch re.Op {
+	case syntax.OpLiteral:
+		perRune := 1
+		if re.Flags&syntax.FoldCase != 0 {
+			perRune = 4 // no rune has more case variants
+		}
+		return onePassSize{first: perRune, total: perRune * len(re.Rune)}
+	case syntax.OpCharClass:
+		return onePassSize{first: len(re.Rune) / 2, total: len(re.Rune) / 2}
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return onePassSize{first: 2, total: 2}
+	case syntax.OpCapture:
+		s := onePass(re.Sub[0])
+		s.total += s.first
+		s.copies += 1 + oneIf(s.nullable)
+		return s
+	case syntax.OpConcat:
+		s := onePassSize{nullable: true}
+		for _, sub := range re.Sub {
+			s = s.then(onePass(sub))
+		}
+		return s
+	case syntax.OpAlternate:
+		s := onePass(re.Sub[0])
+		for _, sub := range re.Sub[1:] {
+			next := onePass(sub)
+			s.first += next.first
+			s.total += next.total + s.first
+			s.nullable = s.nullable || next.nullable
+			s.copies += next.copies + oneIf(s.nullable)
+		}
+		return s
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest:
+		s := onePass(re.Sub[0]).choice()
+		s.nullable = s.nullable || re.Op != syntax.OpPlus
+		return s
+	case syntax.OpRepeat:
+		if re.Max == 0 {
+			return onePassSize{copies: 1, nullable: true}
+		}
+		s := onePass(re.Sub[0])
+		n := max(re.Min, re.Max, 1)
+		if re.Min != re.Max {
+			s = s.choice() // each optional copy, or the final loop
+			s.nullable = s.nullable || re.Min == 0
+			s.total *= n
+			s.copies *= n
+			return s
+		}
+		s.total = n*s.total + (n-1)*s.copies*s.first
+		if s.nullable {
+			s.copies *= n
+		}
+		return s
+	default: // empty-width
+		return onePassSize{copies: 1, nullable: true}
+	}
+}
+
+// then is s followed by next.
+func (s onePassSize) then(next onePassSize) onePassSize {
+	s.total += next.total + s.copies*next.first
+	if s.nullable {
+		s.first += next.first
+	}
+	if next.nullable {
+		s.copies += next.copies
+	} else {
+		s.copies = next.copies
+	}
+	s.nullable = s.nullable && next.nullable
+	return s
+}
+
+// choice is s behind one instruction that enters, repeats or skips it.
+func (s onePassSize) choice() onePassSize {
+	s.total += s.first + s.copies*s.first
+	s.copies++
+	return s
+}
+
+func oneIf(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // ParseCost estimates from pattern's text what parsing it costs, in steps of
@@ -109,10 +229,14 @@ func nextRune(s string) (rune, int) {
 	if s[0] != '\\' || len(s) == 1 {
 		return utf8.DecodeRuneInString(s)
 	}
+	// The parser rejects \b in a class, the only place a bound matters.
+	const fromBell = "abtnvfr"
 	switch c := s[1]; {
 	case c >= '0' && c <= '7':
 		r, n := number(s[1:], 8, 3)
 		return r, 1 + n
+	case strings.IndexByte(fromBell, c) >= 0:
+		return '\a' + rune(strings.IndexByte(fromBell, c)), 2
 	case c == 'x' && len(s) > 2 && s[2] == '{':
 		if r, n := number(s[3:], 16, len(s)); n > 0 && 3+n < len(s) && s[3+n] == '}' {
 			return r, 3 + n + 1

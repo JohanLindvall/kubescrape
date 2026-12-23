@@ -17,7 +17,7 @@ decision. Keep caller-specific limits and refusal policies at the caller.
 | Listener collisions | `cli.CheckListeners` compares normalized ports and equal/wildcard hosts |
 | Repeated complaints | `internal/logdedupe`: `Throttle`, bounded per-key `Table`, failure-run `Outage` |
 | Rune-safe clipping | `internal/clip`: `Runes`, `Marked`, `Ellipsis` |
-| Regex compilation cost | `pkg/regexcost`: `Parse` refuses a pattern that is slow to parse, `Insts` estimates the program from the tree, `Compile` avoids the one-pass program. Relabelling charges class ranges in full, through `ParseCostFrom`, `ProgramSize` and `ClassRanges` |
+| Regex compilation cost | `pkg/regexcost`: `Parse` refuses a pattern that is slow to parse, `Insts` estimates the program from the tree, `Compile` avoids a large one-pass program. Relabelling charges class ranges in full, through `ParseCostFrom`, `ProgramSize` and `ClassRanges` |
 | Peer addresses and forwarding headers | `internal/peerip`: `From`, `Canonical`, `ForwardingHeader` |
 | Shared log processing | `internal/agent/logchain`; see [Logs](AGENTS-LOGS.md) |
 | HTTP receive and relay errors | `otlpingest.BodyReader`, `WriteBodyError`, `WriteProto`, `GRPCForwardStatus`, `HTTPForwardStatus` |

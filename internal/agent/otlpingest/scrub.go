@@ -6,6 +6,9 @@ package otlpingest
 // a scalar under a secret key is replaced whole, and every other string leaf is
 // scrubbed, keyed entries probed as "key=value" the way the patterns are written
 // for lines.
+//
+// Pushed attributes (resource, scope and log record) are not scrubbed: an
+// accepted residual, listed in docs/CONFIGURATION.md.
 
 import (
 	"strings"

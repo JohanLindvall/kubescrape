@@ -31,7 +31,7 @@ func monitorWithRelabelings(t *testing.T, rules []any) *Monitor {
 	return m
 }
 
-func chainBytes(rules []RelabelRule) int {
+func chainBytes(rules []CostedRule) int {
 	n := 0
 	for _, r := range rules {
 		n += len(r.Regex)

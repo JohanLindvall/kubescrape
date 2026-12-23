@@ -236,6 +236,50 @@ func TestSecretKVCollapsesQuotedLists(t *testing.T) {
 	}
 }
 
+// Inside a JSON string a pretty-printer's newline is the two characters \n.
+func TestSecretKVReadsEscapedLineBreaks(t *testing.T) {
+	s := mustNew(t, Config{Builtin: []string{"defaults"}})
+	for _, c := range []struct{ in, want string }{
+		{`{"msg":"{\n  \"token\": [\n    \"hunter2\"\n  ],\n  \"user\": \"bob\"\n}"}`,
+			`{"msg":"{\n  \"token\": [\n    \"[REDACTED]\"\n  ],\n  \"user\": \"bob\"\n}"}`},
+		{`{"msg":"{\"token\": [\"a\",\n    \"hunter2\"], \"user\": \"bob\"}"}`,
+			`{"msg":"{\"token\": [\"[REDACTED]\"], \"user\": \"bob\"}"}`},
+		{`{"msg":"{\r\n\t\"token\": [\r\n\t\t\"a\",\r\n\t\t\"hunter2\"\r\n\t]"}`,
+			`{"msg":"{\r\n\t\"token\": [\r\n\t\t\"[REDACTED]\"\r\n\t]"}`},
+		{`{"msg":"password: Some(\n    \"hunter2\",\n)"}`, `{"msg":"password: Some(\n    \"[REDACTED]\",\n)"}`},
+		{`{"msg":"password: Some(\n    [\n \"a\",\n \"hunter2\"])"}`, `{"msg":"password: Some(\n    [\n \"[REDACTED]\"])"}`},
+		{`{"msg":"{\n  token: [\n    'a',\n    'hunter2'\n  ],\n  user: 'bob'"}`,
+			`{"msg":"{\n  token: [\n    '[REDACTED]'\n  ],\n  user: 'bob'"}`},
+		{`{"msg":"{\"token\":[\n  1234,\n  5678\n],\n\"user\":\"bob\"}"}`,
+			`{"msg":"{\"token\":[REDACTED],\n\"user\":\"bob\"}"}`},
+		// The quote that closes the message is no list element.
+		{`{"msg":"parse token: [\n","user":"bob"}`, `{"msg":"parse token: [REDACTED]","user":"bob"}`},
+	} {
+		if got := s.Scrub(c.in); got != c.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}
+
+// A list of bare words or numbers goes whole, brackets included, as a bare
+// scalar does.
+func TestSecretKVRedactsUnquotedLists(t *testing.T) {
+	s := mustNew(t, Config{Builtin: []string{"defaults"}})
+	for _, c := range []struct{ in, want string }{
+		{`{"token":[1234,5678]}`, `{"token":[REDACTED]}`},
+		{`{"token": [ -1.5e+3, null, true ], "ids": [1, 2]}`, `{"token": [REDACTED], "ids": [1, 2]}`},
+		{`{"token":[],"user":"bob"}`, `{"token":[REDACTED],"user":"bob"}`},
+		{`password=[104 117 110] user=bob`, `password=[REDACTED] user=bob`},
+		// Another key inside the brackets is not part of the list.
+		{`token=[abc user=bob]`, `token=[REDACTED] user=bob]`},
+		{`{"msg":"parse token: [1, 2","ids":[3]}`, `{"msg":"parse token: [REDACTED], 2","ids":[3]}`},
+	} {
+		if got := s.Scrub(c.in); got != c.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}
+
 func TestSecretKVUnquotedValueAfterWideSeparators(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, c := range []struct{ in, want string }{
@@ -370,6 +414,7 @@ func TestKnownPartialRedactions(t *testing.T) {
 		{`{"secret":{"data":"hunter2"}}`, `{"secret":[REDACTED]"data":"hunter2"}}`},
 		{`{"token":[{"v":"hunter2"}]}`, `{"token":[REDACTED]"v":"hunter2"}]}`},
 		{`{"token":[["a"],["hunter2"]]}`, `{"token":[["[REDACTED]"],["hunter2"]]}`},
+		{`{"token":[[1,2],[3]]}`, `{"token":[REDACTED],2],[3]]}`},
 		{`token=["a", hunter2]`, `token=["[REDACTED]", hunter2]`},
 		{`{"token":["a",1,"hunter2"]}`, `{"token":["[REDACTED]",1,"hunter2"]}`},
 		{`token=['a', "hunter2"]`, `token=['[REDACTED]', "hunter2"]`},

@@ -328,32 +328,36 @@ func cachedRegexp(pattern string) (*regexp.Regexp, error) {
 	if e, ok := regexCache.load(pattern); ok {
 		return e.re, e.err
 	}
-	e := compileBounded(pattern)
-	regexCache.store(pattern, e)
+	key, e := compileBounded(pattern)
+	regexCache.store(key, e)
 	return e.re, e.err
 }
 
 // compileBounded compiles pattern unless parsing it would take too long or its
 // program would exceed maxRegexInsts. Both are refused as syntax.ErrLarge. The
 // weight charges the program's instructions plus the pattern string the entry
-// keeps as its key (a refusal or a syntax error holds only the latter).
-func compileBounded(pattern string) regexEntry {
+// keeps as its key (a refusal or a syntax error holds only the latter). The key
+// returned is the copy of the pattern that the program retains.
+func compileBounded(pattern string) (string, regexEntry) {
 	e := regexEntry{weight: 1 + len(pattern)/regexInstBytes}
 	parsed, err := regexcost.Parse(pattern)
 	if err != nil {
 		e.err = err
-		return e
+		return pattern, e
 	}
 	insts := regexcost.Insts(parsed, maxRegexInsts)
 	if insts > maxRegexInsts {
 		e.err = &syntax.Error{Code: syntax.ErrLarge, Expr: pattern}
-		return e
+		return pattern, e
 	}
-	e.re, e.err = regexcost.Compile(pattern, parsed)
-	if e.err == nil {
-		e.weight += insts + len(pattern)/regexInstBytes // Compile may copy the pattern
+	re, key, err := regexcost.Compile(pattern, parsed)
+	if err != nil {
+		e.err = err
+		return pattern, e
 	}
-	return e
+	e.re = re
+	e.weight += insts
+	return key, e
 }
 
 // templateFuncs are available in attribute templates.

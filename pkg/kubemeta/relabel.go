@@ -35,7 +35,8 @@ func CompileRelabelRegex(regex string) (*regexp.Regexp, error) {
 	if err != nil {
 		return nil, err
 	}
-	return regexcost.Compile(src, tree)
+	re, _, err := regexcost.Compile(src, tree)
+	return re, err
 }
 
 func anchoredRelabelRegex(regex string) string {
@@ -90,7 +91,7 @@ var errOverRelabelCost = fmt.Errorf("%w (limit %d)", ErrRelabelRegexTooLarge, Ma
 // is refused without being parsed.
 //
 // Go's one-pass program, which copies a class's ranges into every instruction,
-// is not charged: CompileRelabelRegex avoids it.
+// is not charged: regexcost.Compile avoids it when it would be large.
 func RelabelRegexCost(regex string) (int, error) {
 	_, cost, err := parseRelabelRegex(anchoredRelabelRegex(regex))
 	return cost, err

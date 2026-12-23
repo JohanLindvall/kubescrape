@@ -386,11 +386,7 @@ func (d *targetDedup) offerNew(url string, ep *servicemonitors.Endpoint, targets
 			o.refused = v
 			continue
 		}
-		cost := 0
-		for _, c := range ep.RelabelCosts {
-			cost += c
-		}
-		d.chargeRelabelCost(url, cost)
+		d.chargeRelabelCost(url, ep.RelabelCost())
 	}
 	return o
 }

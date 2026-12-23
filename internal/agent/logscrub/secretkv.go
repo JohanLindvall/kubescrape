@@ -186,6 +186,9 @@ var keySuffix = `(?:[_-]?(?:` + kvSuffixAlt() + `))?`
 // after other unquoted text usually closes the string around the assignment
 // (`{"msg":"password=hunter2"}`).
 //
+// A bracketed list of bare words or numbers goes whole. It holds no `=` or `:`,
+// so it cannot take a neighbouring key with it.
+//
 // The keyword alternation and keySuffix render from the
 // kvKeywords/kvSuffixes tables — the same tables the prefilter's
 // dispatch is built from, which is what keeps regex and prefilter in
@@ -194,12 +197,18 @@ var secretKVRegexp = regexp.MustCompile(`((?:^|[^0-9A-Za-z_.-])[0-9A-Za-z_.-]*?(
 	kvKeywordAlt() +
 	`)` + keySuffix + `(?:\\?["\'])?\s*(?::=|=>|==|[:=])\s*)` +
 	`(?:` + kvListOpener + `(?:` +
-	`(\\")(?:[^"\\]|\\[^"]|\\"[\s,]*\\")*|(\\')(?:[^'\\]|\\[^']|\\'[\s,]*\\')*|` +
-	`(")(?:[^"\\]|\\[\s\S]|"[\s,]*")*|(')(?:[^'\\]|\\[\s\S]|'[\s,]*')*)|` +
+	`(` + kvEscapedOpener + `\\")(?:[^"\\]|\\[^"]|\\"(?:[\s,]|\\[fnrt])*\\")*|(\\')(?:[^'\\]|\\[^']|\\'[\s,]*\\')*|` +
+	`(")(?:[^"\\]|\\[\s\S]|"[\s,]*")*|(` + kvEscapedOpener + `')(?:[^'\\]|\\[\s\S]|'(?:[\s,]|\\[fnrt])*')*)|` +
+	`\[(?:[\w\s,.+-]|\\[fnrt])*\]|` +
 	`(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`)
 
-// kvListOpener is the closed list of openers before a quoted value or list.
-const kvListOpener = `((?:Some)?[\[(][\[(\s]*)`
+const (
+	// kvListOpener is the closed list of openers before a quoted value or list.
+	kvListOpener = `((?:Some)?[\[(][\[(\s]*)`
+	// kvEscapedOpener continues it after a line break inside a JSON string. Only
+	// the quotes that can stand there take it: a bare " closes that string.
+	kvEscapedOpener = `(?:\\[fnrt][\[(\s]*)*`
+)
 
 // secret-kv's prefilter.
 //

@@ -163,6 +163,11 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		return
 	}
 	if len(f.pending) > 0 {
+		// An archive paused by the rate limit at its EOF still holds whole
+		// lines here: drainArchive had nothing left to read.
+		t.consume(ctx, f, true)
+	}
+	if len(f.pending) > 0 {
 		// An unterminated final line (a process killed mid-write) can never be
 		// completed — the file is gone — and settledGone's pending check would
 		// otherwise hold the fd and the files-map entry forever. Feed it
@@ -171,7 +176,7 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		// a byte the file never had — a resurrected (listing-race) file of
 		// unchanged size read as truncated and re-ingested whole, and a
 		// checkpointed offset one past EOF did the same across a restart.
-		// (consume already ran, so pending holds no newline: it IS one
+		// (consume ran above, so pending holds no newline: it IS one
 		// unterminated line.)
 		if f.discarding {
 			// The tail of an oversized discarded line: not a record, so no

@@ -1063,3 +1063,39 @@ func TestArchiveReplacedByOneWithoutLinesSettlesWhenDeleted(t *testing.T) {
 		})
 	}
 }
+
+// A rate-limited archive read to its end and then deleted still holds whole
+// lines. Each ships as its own record, the unterminated last one included.
+func TestDeletedPausedArchiveShipsItsLinesSeparately(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := newArchiveTailer(dir, exp)
+	tl.cfg.RateLimit = 1e-6
+	tl.cfg.RateBurst = 1
+	path := filepath.Join(dir, "app.log.gz")
+	writeGzipRaw(t, path, "line-1\nline-2\nline-3\nline-4\ntorn")
+	tl.scanDir(tl.loadCheckpoints(), true)
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
+	if got := exp.get(); !slices.Equal(got, []string{"line-1"}) {
+		t.Fatalf("setup: exported %q before the deletion, want only the burst", got)
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	tl.scanDir(nil, false)
+	for range 3 {
+		tl.sweep(ctx, true)
+		tl.flush(ctx)
+	}
+
+	want := []string{"line-1", "line-2", "line-3", "line-4", "torn"}
+	if got := exp.get(); !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+	if _, tracked := tl.files[path]; tracked {
+		t.Error("the deleted archive is still tracked")
+	}
+}

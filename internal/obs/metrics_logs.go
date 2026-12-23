@@ -89,7 +89,8 @@ var (
 		"Log content given up on as unrecoverable: a rotated-away segment that could not be re-read "+
 			"(the file was deleted or compressed before its lines were exported, and no open fd survived "+
 			"a restart) or that turned out SHORTER than its checkpointed range (its missing tail), a "+
-			"segment or vanished file whose reads kept erring without progress past the stall budget, the "+
+			"segment whose file could not be looked up or read, or a vanished file whose reads kept erring, "+
+			"without progress past the stall budget, the "+
 			"checkpointed segments of a file deleted before its metadata resolved (their lines can no "+
 			"longer be attributed), a compressed archive rewritten or replaced — in-process or across a "+
 			"restart — before its old stream fully shipped, or a log file found rewritten in place (same "+

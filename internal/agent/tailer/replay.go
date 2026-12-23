@@ -76,8 +76,8 @@ func (t *Tailer) feedSegments(ctx context.Context, f *file) {
 // that is making no progress.
 //
 // readFile refuses to read the tail while a replay is unfinished, and
-// openSegmentSource deliberately does not retire a segment whose file is still
-// there but will not open — EACCES on a rotated file, EMFILE at RLIMIT_NOFILE,
+// openSegmentSource deliberately does not retire a segment whose file may still
+// be there but could not be looked up or opened — EACCES on a rotated file, EMFILE at RLIMIT_NOFILE,
 // EIO on a failing disk. Those are transient by CLASS and frequently permanent
 // in fact, and while one persists this file collects nothing at all: it is the
 // tailer's only silent stop, since obs.LogPrefixLost covers the permanent
@@ -145,8 +145,8 @@ func (t *Tailer) openSegmentSource(f *file, p *segment) (fh *os.File, path strin
 	if p.fd != nil {
 		return p.fd, f.path, func() {}, true, false
 	}
-	path, found := t.findRotated(f, p)
-	if !found {
+	opened, err := t.findRotated(f, p)
+	if errors.Is(err, os.ErrNotExist) {
 		obs.LogPrefixLost.Inc()
 		// The owed range is the MAGNITUDE of the loss, which
 		// kubescrape_log_prefix_lost_total (one count per given-up segment)
@@ -159,23 +159,16 @@ func (t *Tailer) openSegmentSource(f *file, p *segment) (fh *os.File, path strin
 		f.retire(p)
 		return nil, "", nil, false, true // retired: nothing to open, nothing owed
 	}
-	opened, err := os.Open(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) { // pruned between findRotated and open
-			obs.LogPrefixLost.Inc()
-			f.retire(p)
-			t.log.Warn("opening rotated segment", "path", path, "error", err)
-			return nil, "", nil, false, true
-		}
-		// EACCES, EMFILE, EIO: the file is still there and may open next
+		// EACCES, EMFILE, EIO: the file may still be there and open next
 		// sweep. The segment stays on the list — and the caller must report
 		// the pass UNFINISHED, or segmentsFed strands it until an unrelated
 		// rewind or a restart re-arms the replay, pinning an fd and a
 		// checkpoint Pending entry that never clears.
-		t.log.Warn("opening rotated segment", "path", path, "error", err)
+		t.log.Warn("looking for a rotated segment's source failed; retrying", "path", f.path, "inode", p.inode, "error", err)
 		return nil, "", nil, false, false
 	}
-	return opened, path, func() { _ = opened.Close() }, true, false
+	return opened, opened.Name(), func() { _ = opened.Close() }, true, false
 }
 
 // replaySegment re-reads one segment's owed [committed,to) range and feeds
@@ -424,39 +417,60 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 	return true
 }
 
-// findRotated locates the rotated-away file matching p's identity in the log's
-// resolved target directory (where the runtime keeps rotated files).
-func (t *Tailer) findRotated(f *file, p *segment) (string, bool) {
+// findRotated opens the rotated-away file matching p's identity in the log's
+// resolved target directory (where the runtime keeps rotated files). An error
+// matching os.ErrNotExist means the file is absent; any other means the lookup
+// itself failed, which says nothing about the file.
+func (t *Tailer) findRotated(f *file, p *segment) (*os.File, error) {
 	dir := f.targetDir
 	if dir == "" {
-		if target, err := filepath.EvalSymlinks(f.path); err == nil {
-			dir = filepath.Dir(target)
+		target, err := filepath.EvalSymlinks(f.path)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if dir == "" {
-		return "", false
+		dir = filepath.Dir(target)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
+	var failed error
 	for _, de := range entries {
-		full := filepath.Join(dir, de.Name())
-		st, err := os.Stat(full)
-		// The regularity check covers inode reuse by a non-file: opening a
-		// FIFO to fingerprint it would block the sweep goroutine forever.
-		if err != nil || !st.Mode().IsRegular() || inodeOf(st) != p.inode {
-			continue
+		fh, err := p.openIfMatch(filepath.Join(dir, de.Name()))
+		if fh != nil {
+			return fh, nil
 		}
-		fh, err := os.Open(full)
-		if err != nil {
-			continue
-		}
-		match := p.fp.matches(fh)
-		_ = fh.Close()
-		if match {
-			return full, true
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			failed = err
 		}
 	}
-	return "", false
+	if failed != nil {
+		return nil, failed
+	}
+	return nil, os.ErrNotExist
+}
+
+// openIfMatch opens path if it holds the segment's incarnation; nil without an
+// error means it holds another one.
+func (p *segment) openIfMatch(path string) (*os.File, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || inodeOf(st) != p.inode {
+		return nil, nil
+	}
+	fh, st, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	// The name may have been taken by another file since the stat.
+	if inodeOf(st) == p.inode {
+		var head fingerprint
+		if head, err = computeFingerprint(fh, p.fp.Len); err == nil && head == p.fp {
+			return fh, nil
+		}
+	}
+	_ = fh.Close()
+	return nil, err
 }

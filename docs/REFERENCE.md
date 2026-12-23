@@ -1324,7 +1324,10 @@ Metrics resolve per `-ingest-metrics-mode`: `resource` (the ID is a resource
 attribute), `datapoint` (the ID is a per-point label; points are split into
 one resource per object, as a kube-state-metrics-style stream needs), or
 `auto` (resource unless a data point names an object other than its
-resource's — or an ID-less resource has points that name any — else split). A split
+resource's — or an ID-less resource has points that name any — else split; a
+point repeating its resource's own container ID never names another object here,
+even when that ID does not resolve, whereas `datapoint` then goes by the point's
+pod UID). A split
 resource describes an object *other* than the sender, so there the resolved
 identity **replaces** the attributes copied from the sender's resource — the
 sender is authoritative about itself, not about the objects it reports on. With
@@ -1514,8 +1517,10 @@ perfectly and be wrong on every span. Senders that set a resource-level
 `container.id` (every SDK's container detector does) are unaffected.
 
 **The internal hop cannot shed.** The shard that received a push holds the only
-copy of those spans, so a failed hop **fails the application's push** and the
-sender's retry is the recovery. A partial fan-out that fails part-way delivers
+copy of those spans, so a transiently failed hop **fails the application's
+push** and the sender's retry is the recovery. A shard that permanently refuses
+its share costs only that share: the rest is delivered and the sender is told
+not to retry. A partial fan-out that fails part-way delivers
 at-least-once: the split is a pure function of the trace ID, so the retry
 re-splits identically and the owners that already accepted see a duplicate — safe
 because both taps count only after a *successful* export.

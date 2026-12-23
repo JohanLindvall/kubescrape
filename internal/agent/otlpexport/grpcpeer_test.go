@@ -10,6 +10,7 @@ package otlpexport
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -76,6 +77,9 @@ func TestGRPC404FromANonGRPCProxyIsTransient(t *testing.T) {
 	}
 	if got := Diagnose(err); got != note404 {
 		t.Errorf("Diagnose = %q, want the 404 hint (no collector was reached, so 'does not serve this signal' is wrong)", got)
+	}
+	if got := Diagnose(fmt.Errorf("service-graph shard sg-1: %w", err)); got != note404 {
+		t.Errorf("Diagnose of the wrapped error = %q, want the 404 hint", got)
 	}
 	if out := dump(); strings.Contains(out, "rejected this telemetry outright") {
 		t.Errorf("the reporter narrated a transient 404 as an outright rejection:\n%s", out)

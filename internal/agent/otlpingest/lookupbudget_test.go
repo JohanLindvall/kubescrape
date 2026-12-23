@@ -87,6 +87,34 @@ func TestAutoModeProbeLookupsAreBoundedAndWaitFree(t *testing.T) {
 	}
 }
 
+// Choosing between a point's two id kinds spends ATTRIBUTION lookups, so invented
+// pairs can exhaust the request's budget during the auto-mode walk. No resource
+// of the push may lose its own attribution to that.
+func TestInventedPointIDPairsDoNotCostTheSendersTheirAttribution(t *testing.T) {
+	meta := &recordingMeta{fakeMeta: newMeta()}
+	e := NewEnricher(Config{Meta: meta, MetricsMode: MetricsAuto})
+
+	md := pmetric.NewMetrics()
+	first := md.ResourceMetrics().AppendEmpty()
+	first.Resource().Attributes().PutStr("container.id", "cafe01")
+	dps := first.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty().SetEmptyGauge().DataPoints()
+	for i := range maxLookupsPerRequest + 100 {
+		a := dps.AppendEmpty().Attributes()
+		a.PutStr("container.id", fmt.Sprintf("c-%d", i))
+		a.PutStr("k8s.pod.uid", fmt.Sprintf("u-%d", i))
+	}
+	second := md.ResourceMetrics().AppendEmpty()
+	second.Resource().Attributes().PutStr("k8s.pod.uid", "pod-uid-2")
+
+	got := podNames(e.EnrichMetrics(context.Background(), md))
+	if len(got) != 2 || got[0] != "web-1" || got[1] != "web-2" {
+		t.Errorf("pod names = %v, want [web-1 web-2]: invented point ids spent the senders' lookups", got)
+	}
+	if meta.calls > maxLookupsPerRequest {
+		t.Errorf("lookups = %d, want <= %d", meta.calls, maxLookupsPerRequest)
+	}
+}
+
 // Split mode with BOTH id kinds on every point resolves the container id per
 // distinct pair (resolvableToken's lookup, the one every mode shares) before the
 // group cap can short-circuit, then builds the admitted groups' attributions;

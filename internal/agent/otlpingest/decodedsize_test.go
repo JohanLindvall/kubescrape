@@ -27,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -251,6 +252,43 @@ func TestWireEstimateCoversTheDecodedHeap(t *testing.T) {
 			if float64(est) < floor*float64(live) {
 				t.Errorf("%d wire bytes decode to %d live bytes but are estimated at %d (%.2fx): "+
 					"the decoded budget under-charges this shape", len(sh.body), live, est, float64(est)/float64(live))
+			}
+		})
+	}
+}
+
+// pdata truncates a field number to 32 bits, so a tag numbered 2^32+1 is field 1
+// to the decoder. The estimate must read it the same way at every level.
+func TestEstimateTruncatesFieldNumbersAsTheDecoderDoes(t *testing.T) {
+	const n = 1000
+	const wide = 1 << 32
+	// request -> resource_logs(1) -> scope_logs(2) -> log_records(2) -> body(5) -> string(1)
+	body := func(request, resource, scope, record, value int) amplifierShape {
+		rec := wf(record+5, wf(value+1, nil))
+		return amplifierShape{"records", "logs", wf(request+1, wf(resource+2, wrep(scope+2, rec, n)))}
+	}
+	want := body(0, 0, 0, 0, 0).size()
+	for _, tc := range []struct {
+		name string
+		amplifierShape
+	}{
+		{"request", body(wide, 0, 0, 0, 0)},
+		{"resource", body(0, wide, 0, 0, 0)},
+		{"scope", body(0, 0, wide, 0, 0)},
+		{"record", body(0, 0, 0, wide, 0)},
+		{"value", body(0, 0, 0, 0, wide)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v, err := tc.decode()
+			if err != nil {
+				t.Fatalf("pdata refuses the widened tag: %v", err)
+			}
+			records := v.(plogotlp.ExportRequest).Logs().ResourceLogs().At(0).ScopeLogs().At(0).LogRecords()
+			if records.Len() != n || records.At(n-1).Body().Type() != pcommon.ValueTypeStr {
+				t.Fatalf("decoded %d records with a %s body, want %d with a string", records.Len(), records.At(n-1).Body().Type(), n)
+			}
+			if got := tc.size(); got != want {
+				t.Errorf("estimated %d bytes, want %d as for the plain field number", got, want)
 			}
 		})
 	}

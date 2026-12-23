@@ -308,7 +308,7 @@ func Diagnose(err error) string {
 	if st, ok := status.FromError(err); ok && st.Code() != codes.Unknown {
 		switch st.Code() {
 		case codes.Unimplemented:
-			if grpcHTTP404(st) {
+			if grpcHTTP404(err) {
 				// Not the collector's verdict: something in front of it answered
 				// a plain HTTP 404 (an ingress or proxy that is not gRPC-aware),
 				// and grpc-go spelled that as Unimplemented. See grpcHTTP404.

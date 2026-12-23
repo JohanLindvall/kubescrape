@@ -52,8 +52,8 @@ Count record-too-large separately from I/O, closed, ENOSPC and other enqueue
 failures. Publish occupancy before data loss occurs.
 
 Authentication failures and HTTP 404 remain transient, including grpc-go's
-synthetic Unimplemented from a proxy's HTTP 404. Permanent rejection is an
-explicit drop. Poison tracking is bounded by payload hash and resets on
+synthetic Unimplemented from a proxy's HTTP 404, wrapped or not. Permanent
+rejection is an explicit drop. Poison tracking is bounded by payload hash and resets on
 restart. A failed cycle is accountable only when another batch succeeded
 since that payload's preceding failed cycle **and** the final error is a
 nonretryable collector response. Re-establish both facts every lap; a total
@@ -87,8 +87,10 @@ A destination failure fails the export so its owner retries deterministically.
 Producers that re-offer records use `route.Reoffer(ctx)`: send route shares
 first and withhold the default buffered share on transient route failure.
 Single-shot producers still try every share. The roster is `route/reoffer.go`.
-Mixed failures return an opaque `partialFailure` with an Errors accessor and
-flattened text; do not implement Unwrap, which would misclassify the aggregate.
+Combine destination results with `otlpexport.JoinErrs`, which the trace tier
+shares: only an all-permanent result is permanent. A mixed one is an opaque
+`partialFailure` with flattened text; do not implement Unwrap, which would
+misclassify the aggregate.
 
 Starlark transforms run once per batch above buffering, so queued bytes are
 final. A runtime error fails export; an empty result ACKs without a send.

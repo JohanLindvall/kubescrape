@@ -596,6 +596,86 @@ func TestEmptyTLSMaterialIsRefused(t *testing.T) {
 	}
 }
 
+// The refusal must not depend on which targets were scraped earlier: a target
+// that never declared the empty refs resolves to the same material, so its
+// cached client must not serve the one that did.
+func TestEmptyTLSMaterialIsRefusedWithAWarmClientCache(t *testing.T) {
+	ca := newTestCA(t, "client-ca")
+	srv, peer := clientAuthServer(t, ca, tls.VerifyClientCertIfGiven)
+	certPEM, keyPEM, _ := ca.issue(t, "scraper", 2)
+
+	for _, tc := range []struct {
+		name  string
+		empty []string                     // the refs that resolve to ""
+		shape func(*kubemeta.ScrapeTarget) // shapes both targets
+		warm  func(*kubemeta.ScrapeTarget) // drops the empty refs from the warming target
+		want  string
+	}{
+		{
+			name:  "ca",
+			empty: []string{"ns/tls/ca.crt"},
+			shape: func(tgt *kubemeta.ScrapeTarget) { tgt.InsecureSkipVerify = true },
+			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCA = "" },
+			want:  "scrape tls ca ns/tls/ca.crt: empty",
+		},
+		{
+			name:  "cert and key",
+			empty: []string{"ns/tls/tls.crt", "ns/tls/tls.key"},
+			shape: func(*kubemeta.ScrapeTarget) {},
+			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert, tgt.TLSKey = "", "" },
+			want:  "scrape tls cert ns/tls/tls.crt: empty",
+		},
+		{
+			name:  "cert without keySecret",
+			empty: []string{"ns/tls/tls.crt"},
+			shape: func(tgt *kubemeta.ScrapeTarget) { tgt.TLSKey = "" },
+			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert = "" },
+			want:  "tlsConfig.cert ns/tls/tls.crt has no tlsConfig.keySecret",
+		},
+		{
+			name:  "keySecret without cert",
+			empty: []string{"ns/tls/tls.key"},
+			shape: func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert = "" },
+			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSKey = "" },
+			want:  "tlsConfig.keySecret ns/tls/tls.key has no tlsConfig.cert",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vals := map[string]string{"ns/tls/ca.crt": pemOf(srv), "ns/tls/tls.crt": certPEM, "ns/tls/tls.key": keyPEM}
+			for _, ref := range tc.empty {
+				vals[ref] = ""
+			}
+			tgt := mtlsTarget(srv)
+			tc.shape(&tgt)
+			warm := tgt
+			tc.warm(&warm)
+			s := New(Config{
+				Node: "n1", Interval: time.Hour, Timeout: 5 * time.Second,
+				Exporter: &captureExporter{}, StartTime: time.Now(),
+				Auth: &mapAuth{vals: vals},
+			})
+			if _, err := s.scrapeTarget(context.Background(), warm, 5*time.Second); err != nil {
+				t.Fatalf("warming the client cache: %v", err)
+			}
+			untouched := []byte("untouched")
+			peer.Store(untouched)
+			_, err := s.scrapeTarget(context.Background(), tgt, 5*time.Second)
+			if err == nil {
+				t.Fatalf("scraped with %v resolving empty: a client cached for another target was reused", tc.empty)
+			}
+			if got := failureReason(err); got != reasonTLS {
+				t.Errorf("reason = %q (%v), want %q", got, err, reasonTLS)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %q, want it to contain %q", err, tc.want)
+			}
+			if got, _ := peer.Load().([]byte); !bytes.Equal(got, untouched) {
+				t.Error("the target was contacted without the material its monitor declares")
+			}
+		})
+	}
+}
+
 // A client certificate is a pair, and a tlsConfig naming only one half is a CR
 // mistake. Handed to X509KeyPair the lone half failed with "failed to find any
 // PEM data in key input", naming neither the missing field nor the monitor's

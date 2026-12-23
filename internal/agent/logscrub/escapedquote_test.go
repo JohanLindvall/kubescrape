@@ -323,6 +323,9 @@ func TestKnownPartialRedactions(t *testing.T) {
 // CLASS 2, from `\\[\s\S]` in the plain-quoted value branches: a literal
 // UNPAIRED backslash immediately before a closing quote (malformed JSON) reads
 // as an escape, so the value runs on to the next quote.
+//
+// CLASS 3, from private-key running first: a PEM header with no END marker is
+// redacted to the end of the record, taking the fields after it.
 func TestKnownOverRedactionsAreAccepted(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, c := range []struct{ in, want string }{
@@ -345,6 +348,8 @@ func TestKnownOverRedactionsAreAccepted(t *testing.T) {
 		// CLASS 2.
 		{`{"password":"a\","user":"bob"}`, `{"password":"[REDACTED]"user":"bob"}`},
 		{`password="C:\" other="b"`, `password="[REDACTED]"b"`},
+		// CLASS 3.
+		{`{"password":"-----BEGIN PRIVATE KEY----- bad header","msg":"kept"}`, `{"password":"[REDACTED]`},
 	} {
 		if got := s.Scrub(c.in); got != c.want {
 			t.Errorf("a pinned over-redaction class changed shape:\n  in:   %s\n  got:  %s\n  want: %s\n"+

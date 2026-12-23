@@ -7,6 +7,7 @@ package otlpexport
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -61,7 +62,7 @@ func IsPermanent(err error) bool {
 		switch st.Code() {
 		case codes.Unimplemented:
 			// Unless the collector never said it: see grpcHTTP404.
-			return !grpcHTTP404(st)
+			return !grpcHTTP404(err)
 		case codes.InvalidArgument, codes.FailedPrecondition:
 			return true
 		}
@@ -77,27 +78,88 @@ func IsPermanent(err error) bool {
 // host or path that does not match yet during a Helm upgrade.
 const grpcHTTP404Prefix = "unexpected HTTP status code received from server: 404"
 
-// grpcHTTP404 reports whether st is grpc-go's translation of an HTTP 404 from
-// something that is not a gRPC server. HTTPStatusConvTab maps 404 to
-// codes.Unimplemented, so without this the default protocol read an ingress's
-// route miss as a collector with no pipeline for the signal — PERMANENT — and
-// broke the rule IsPermanent documents: 404 stays transient because routes
-// reprogram during a rollout. The buffered drain dropped the whole backlog
-// with no backoff, the tailer took its permanent-drop path, and ingest told
-// senders to discard what they pushed. The HTTP arm has always kept 404
-// transient; this is that arm's rule reaching the gRPC spelling of the same
-// response.
+// grpcHTTP404 reports whether err is, or wraps, grpc-go's translation of an HTTP
+// 404 from a peer that is not a gRPC server. grpc-go maps it to
+// codes.Unimplemented; IsPermanent keeps every 404 transient.
 //
-// Only the SYNTHESIZED status is recognised, by its message, and that is the
-// whole of what can be recognised: a collector's own Unimplemented (no
-// pipeline for this signal) stays permanent, which is the 501 parity the HTTP
-// arm keeps. The known residual: an Envoy-based gateway (Istio, Contour, the
-// Gateway API) answers a gRPC route miss with a REAL trailers-only
-// grpc-status 12, which carries no such prefix, cannot be told apart from a
-// collector's own verdict, and therefore stays permanent. If a grpc-go
-// upgrade rewords the message, TestGRPC404FromANonGRPCProxyIsTransient fails.
-func grpcHTTP404(st *status.Status) bool {
-	return strings.HasPrefix(st.Message(), grpcHTTP404Prefix)
+// The synthesized status is recognisable only by its message
+// (TestGRPC404FromANonGRPCProxyIsTransient pins the wording). Known residual: an
+// Envoy-based gateway answers a gRPC route miss with a real grpc-status 12, which
+// looks like a collector's own verdict and stays permanent.
+//
+// The status is read off the wrapped error itself: status.FromError prepends
+// the wrapping text to the message, where the prefix would never match.
+func grpcHTTP404(err error) bool {
+	var st interface{ GRPCStatus() *status.Status }
+	return errors.As(err, &st) && strings.HasPrefix(st.GRPCStatus().Message(), grpcHTTP404Prefix)
+}
+
+// JoinErrs combines the per-destination results of one fanned-out export, for
+// the router and the trace tier alike; nil results are ignored.
+//
+// The result is permanent only when EVERY failure is. A single failure is
+// returned as it is. IsPermanent reads the first matching leaf of a joined
+// error, so with errors.Join one destination's 400 would make its sender drop
+// what a retry delivers to the others.
+func JoinErrs(errs []error) error {
+	var failed []error
+	for _, err := range errs {
+		if err != nil {
+			failed = append(failed, err)
+		}
+	}
+	switch len(failed) {
+	case 0:
+		return nil
+	case 1:
+		return failed[0]
+	}
+	if AnyTransient(failed) {
+		return &partialFailure{errs: failed}
+	}
+	return &allPermanent{errs: failed}
+}
+
+// AnyTransient reports whether any of errs is a failure a retry could clear; nil
+// results are ignored.
+func AnyTransient(errs []error) bool {
+	for _, err := range errs {
+		if err != nil && !IsPermanent(err) {
+			return true
+		}
+	}
+	return false
+}
+
+// allPermanent keeps Unwrap so that IsPermanent reads the verdict its leaves
+// share.
+type allPermanent struct{ errs []error }
+
+func (e *allPermanent) Error() string   { return flattenErrs("all", e.errs) }
+func (e *allPermanent) Unwrap() []error { return e.errs }
+
+// partialFailure has no Unwrap, so that no classifier can read one
+// destination's permanent rejection as a verdict on the payload.
+type partialFailure struct{ errs []error }
+
+func (e *partialFailure) Error() string {
+	return flattenErrs(strconv.Itoa(len(e.errs))+" of the payload's", e.errs)
+}
+
+// flattenErrs renders a multi-destination failure on one line: the text reaches
+// http.Error and status.Error, where a newline is malformed or unreadable.
+func flattenErrs(count string, errs []error) string {
+	var sb strings.Builder
+	sb.WriteString("export failed for ")
+	sb.WriteString(count)
+	sb.WriteString(" destinations: ")
+	for i, err := range errs {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		sb.WriteString(strings.ReplaceAll(err.Error(), "\n", " "))
+	}
+	return sb.String()
 }
 
 // Class is how an export failure is classified for the payload's sake:

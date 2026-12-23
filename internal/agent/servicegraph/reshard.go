@@ -15,9 +15,8 @@ package servicegraph
 // The hop is SYNCHRONOUS and FAILABLE, which is the one thing to understand
 // about this file. The entry shard holds the ONLY copy of a pushed span, so a
 // dropped hop is a lost span, not a lost edge: there is no shedding here, no
-// queue and no best-effort. A failed send fails the application's push and the
-// sender's own retry is the recovery — the same contract every other receive
-// path in this repo honours.
+// queue and no best-effort. The application is told of every failure and owns the
+// retry; Reshard's "# Failure" states what each kind of failure costs.
 //
 // Nothing is trimmed either: the payload that crosses is the payload the
 // collector will get, so it keeps its resource, its scope identity and every
@@ -419,16 +418,21 @@ type Resharder struct {
 	ring    *Ring
 	self    string
 	clients map[string]TracesExporter
-	// failing records, per peer, that its LAST send failed; Reshard sends such
-	// a shard its share FIRST (see Reshard's "# Failure"). One entry per client,
+	// failing records, per peer, that its LAST send failed transiently; Reshard
+	// sends such a shard its share FIRST (see its "# Failure"). One entry per client,
 	// built with the client map and never written as a map afterwards, so the
 	// concurrent Reshard calls read it without a lock.
 	failing map[string]*atomic.Bool
 	closers []func() error
 	log     *slog.Logger
 
-	warnGate logdedupe.Throttle
+	warnings *logdedupe.Table
 	counters reshardCounters
+}
+
+// newWarnings holds a key per shard and failure class, plus the missing client.
+func newWarnings(shards int) *logdedupe.Table {
+	return logdedupe.New(2*shards+1, reshardWarnEvery)
 }
 
 // failingFlags builds Resharder.failing for a client set.
@@ -485,8 +489,8 @@ type ReshardStats struct {
 	// kept locally — they can never pair, and piling every zero id onto the one
 	// shard that owns the zero token would be a hot spot for no gain.
 	SpansUnkeyed uint64
-	// SendsFailed is failed internal sends: one per owning shard that refused
-	// its share, per push. The application's push fails with them.
+	// SendsFailed is failed internal sends, transient or permanent: one per
+	// owning shard that refused its share, per push.
 	SendsFailed uint64
 	// LoopsBlocked is SPANS refused off application pushes carrying
 	// ForwardedMarker (CountLoopBlocked tallies the push's span count) —
@@ -544,6 +548,7 @@ func NewResharder(cfg ReshardConfig, base otlpexport.Config, log *slog.Logger) (
 	}
 	r.ring = NewRing(names, cfg.TokensPerShard)
 	r.failing = failingFlags(r.clients)
+	r.warnings = newWarnings(len(r.clients))
 	if cfg.Self == "" || !seen[cfg.Self] {
 		// Not fatal — every share simply becomes remote and this pod sends its
 		// own traces to itself through the internal receiver, which is correct,
@@ -570,11 +575,12 @@ func NewResharderWithClients(self string, clients map[string]TracesExporter, tok
 		names = append(names, self)
 	}
 	return &Resharder{
-		ring:    NewRing(names, tokensPerShard),
-		self:    self,
-		clients: clients,
-		failing: failingFlags(clients),
-		log:     log,
+		ring:     NewRing(names, tokensPerShard),
+		self:     self,
+		clients:  clients,
+		failing:  failingFlags(clients),
+		log:      log,
+		warnings: newWarnings(len(clients)),
 	}
 }
 
@@ -631,7 +637,9 @@ func (r *Resharder) Close() error {
 
 // Reshard sends every span in td to the shard owning its trace and returns the
 // share THIS shard owns, for local pairing, span metrics and export. The
-// returned Traces holds no spans when this shard owns none.
+// returned Traces can hold spans BESIDE an error (see "# Failure"): the caller
+// exports them regardless, and answers its sender with both results combined by
+// otlpexport.JoinErrs.
 //
 // It TAKES OWNERSHIP of td, and the multi-owner path CONSUMES it: the
 // single-owner fast path returns (or forwards) the caller's own payload rather
@@ -646,16 +654,18 @@ func (r *Resharder) Close() error {
 // The remote shares go to their owners CONCURRENTLY, one goroutine per owner
 // (the last one inline), joined before the local share is returned. A hop is
 // synchronous all the way to the collector — the owner answers only once its
-// own owner chain has exported — so sending them one after another cost a push
-// spanning every shard the SUM of N-1 such round trips while it held an entry
-// in-flight slot; concurrently it costs the slowest one. And every owner that
-// refuses its share is counted and reported, where the serial loop stopped at
-// the first and could never count more than one failed hop per push.
+// own owner chain has exported — so a push holds its entry in-flight slot for
+// the slowest round trip rather than for their sum.
 //
 // # Failure
 //
-// An error means at least one owner did not accept its share, and the caller
-// must fail the application's push so the sender re-pushes. The retry re-splits
+// A PERMANENT error (otlpexport.IsPermanent) means every failure was a shard
+// rejecting its payload. Only those shares are lost: every other share is still
+// sent, the local one is returned, and the sender must not retry, which would
+// re-deliver what the others accepted.
+//
+// Any TRANSIENT failure makes the whole push retryable, and no local spans are
+// returned: the sender re-pushes them with the rest. The retry re-splits
 // deterministically (the ring is a pure function of the trace id), so every
 // owner that DID accept receives its share again — and it has already exported
 // AND COUNTED it: the owner chain's pairing and span-metrics taps count after a
@@ -664,12 +674,13 @@ func (r *Resharder) Close() error {
 // and RE-COUNTS the healthy owners' shares. That is at-least-once — the same
 // trade agent/route makes for tenancy fan-out — but it is not free, and the
 // ORDER is what keeps the common case from paying it: a shard whose last send
-// failed is sent its share FIRST, before any other, and a failure there refuses
-// the push before a healthy owner has been handed anything. So while one shard
-// is down, every push touching it fails and nothing is re-delivered anywhere;
-// the re-count is confined to the push that first DISCOVERS a failure (its
-// healthy shares were already in flight beside it) and to several shards being
-// down at once (a recovered one among them may land a share twice). A
+// failed transiently is sent its share FIRST, before any other, and another
+// transient failure there refuses the push before a healthy owner has been
+// handed anything. So while one shard is down, every push touching it fails and
+// nothing is re-delivered anywhere; the re-count is confined to the push that
+// first DISCOVERS a failure (its healthy shares were already in flight beside
+// it) and to several shards being down at once (a recovered one among them may
+// land a share twice). A
 // suspected shard that answers is cleared and the rest follow as usual, which
 // costs that one push a second round trip. What the ordering deliberately does
 // NOT do is keep a dead shard's traces anywhere else: handing its arc to the
@@ -678,8 +689,8 @@ func (r *Resharder) Close() error {
 //
 // Remote shares go before the local one, deliberately: the most common
 // correlated failure is the collector being unreachable, which fails every
-// owner including this one, and returning on a remote error costs less than
-// discovering it after the local chain has run.
+// owner including this one, and returning on a transient remote error costs
+// less than discovering it after the local chain has run.
 func (r *Resharder) Reshard(ctx context.Context, td ptrace.Traces) (ptrace.Traces, error) {
 	// Counted here, once per push and on every path, and BEFORE split: split
 	// moves each span out of td and leaves a zeroed one behind, which would
@@ -704,7 +715,7 @@ func (r *Resharder) Reshard(ctx context.Context, td ptrace.Traces) (ptrace.Trace
 			// caller only sees a failed export — indistinguishable from a shard
 			// that is down, which is the wrong thing to go and look at. Checked
 			// before ANY share is sent, so this refusal delivers nothing.
-			r.warn("a service-graph ring owner has no client, so its share cannot be forwarded and the push is refused; this is a bug in the ring construction, not an unreachable shard",
+			r.warn("no client", "a service-graph ring owner has no client, so its share cannot be forwarded and the push is refused; this is a bug in the ring construction, not an unreachable shard",
 				"shard", name, "ring", strings.Join(r.ring.Shards(), ","))
 			return ptrace.NewTraces(), fmt.Errorf("service-graph shard %q has no client", name)
 		}
@@ -714,24 +725,22 @@ func (r *Resharder) Reshard(ctx context.Context, td ptrace.Traces) (ptrace.Trace
 			healthy = append(healthy, name)
 		}
 	}
-	if err := r.sendShares(ctx, remote, suspects); err != nil {
-		return ptrace.NewTraces(), err
+	errs := r.sendShares(ctx, remote, suspects)
+	if !otlpexport.AnyTransient(errs) {
+		errs = append(errs, r.sendShares(ctx, remote, healthy)...)
 	}
-	if err := r.sendShares(ctx, remote, healthy); err != nil {
-		return ptrace.NewTraces(), err
+	if otlpexport.AnyTransient(errs) {
+		return ptrace.NewTraces(), otlpexport.JoinErrs(errs)
 	}
 	r.countLocal(local.SpanCount())
-	return local, nil
+	return local, otlpexport.JoinErrs(errs)
 }
 
 // sendShares sends each named owner its share, concurrently when there is more
-// than one, and returns every failure joined (nil when all landed).
-func (r *Resharder) sendShares(ctx context.Context, remote map[string]ptrace.Traces, names []string) error {
-	switch len(names) {
-	case 0:
+// than one, and returns each owner's result.
+func (r *Resharder) sendShares(ctx context.Context, remote map[string]ptrace.Traces, names []string) []error {
+	if len(names) == 0 {
 		return nil
-	case 1:
-		return r.sendShare(ctx, names[0], remote[names[0]])
 	}
 	errs := make([]error, len(names))
 	var wg sync.WaitGroup
@@ -743,7 +752,7 @@ func (r *Resharder) sendShares(ctx context.Context, remote map[string]ptrace.Tra
 	// The last one on this goroutine: it would otherwise only wait.
 	errs[last] = r.sendShare(ctx, names[last], remote[names[last]])
 	wg.Wait()
-	return errors.Join(errs...)
+	return errs
 }
 
 // sendShare sends one owner its share, counting and flagging the outcome.
@@ -752,9 +761,14 @@ func (r *Resharder) sendShare(ctx context.Context, name string, g ptrace.Traces)
 	markForwarded(g)
 	if err := r.clients[name].ExportTraces(ctx, g); err != nil {
 		r.counters.sendsFailed.Add(1)
-		r.failing[name].Store(true)
-		r.warn("re-sharding spans to a service-graph shard failed; the push is refused so the sender retries",
-			"shard", name, "spans", n, "error", err)
+		permanent := otlpexport.IsPermanent(err)
+		// A shard that rejected the payload answered, so it is not down.
+		r.failing[name].Store(!permanent)
+		msg := "re-sharding spans to a service-graph shard failed; the push is refused so the sender retries"
+		if permanent {
+			msg = "a service-graph shard permanently refused its share of a push; those spans are lost unless another failure makes the sender retry"
+		}
+		r.warn(otlpexport.Class(err)+" "+name, msg, "shard", name, "spans", n, "error", err)
 		return fmt.Errorf("service-graph shard %s: %w", name, err)
 	}
 	r.failing[name].Store(false)
@@ -933,9 +947,10 @@ func (r *Resharder) ownerOf(span ptrace.Span) string {
 	return r.self // empty ring
 }
 
-// warn logs at most once per reshardWarnEvery across all shards.
-func (r *Resharder) warn(msg string, args ...any) {
-	if !r.warnGate.Allow(reshardWarnEvery) {
+// warn logs at most once per reshardWarnEvery for each key, so that one shard's
+// rejected payload does not hide another's outage.
+func (r *Resharder) warn(key, msg string, args ...any) {
+	if allow, _ := r.warnings.Allow(key); !allow {
 		return
 	}
 	r.log.Warn(msg, args...)

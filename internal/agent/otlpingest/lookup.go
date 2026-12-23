@@ -61,8 +61,9 @@ type reqCache struct {
 	counted map[string]struct{}
 	// lookups counts the live metadata lookups issued — probes and attribution
 	// builds alike — bounded by maxLookupsPerRequest; probeLookups counts the
-	// probe half alone, bounded by maxProbeLookupsPerRequest so a walk of
-	// unresolvable point ids can never spend the attribution's share.
+	// probe half alone, bounded by maxProbeLookupsPerRequest so that probes
+	// cannot spend the attribution's share. Points carrying both id kinds do
+	// spend that share; resolveSenders attributes the resources first.
 	lookups      int
 	probeLookups int
 	// waitSpent is the server-side wait time this request's attribution
@@ -72,19 +73,20 @@ type reqCache struct {
 	// time, not requested waits — a lookup that resolves fast spends only
 	// what it waited.
 	waitSpent time.Duration
+	// sendersResolved marks that every resource's own id has been attributed
+	// (resolveSenders).
+	sendersResolved bool
 
-	// tokBuf renders a kind-tagged token for a MAP LOOKUP without allocating
-	// (map[string(buf)] reads do not copy). The auto-mode point walk
-	// (foreignPointID) and the token interner (token) use it, each only within
-	// one call — a token that has to be STORED is materialised as a string
-	// first.
+	// tokBuf is the token interner's scratch (token): it renders a kind-tagged
+	// token for a MAP LOOKUP without allocating (map[string(buf)] reads do not
+	// copy).
 	tokBuf []byte
-	// tokens interns the kind-tagged tokens the split path resolves per DATA
-	// POINT (token), so each distinct id is materialised once per push rather
-	// than once per point. Bounded by maxInternedTokens: past it a token is
+	// tokens interns the kind-tagged tokens resolved per DATA POINT (token), so
+	// each distinct id is materialised once per push rather than once per point.
+	// Bounded by maxInternedTokens: past it a token is
 	// allocated plainly, so a push naming a quarter-million distinct fabricated
 	// ids cannot grow a second unbounded map beside the memos the lookup
-	// budgets already bound. Lazily allocated — only the split path writes it.
+	// budgets already bound. Lazily allocated: an id-less push writes none.
 	tokens map[string]string
 
 	// peer memoises the peer-IP attribution: the peer is a property of the
@@ -163,14 +165,11 @@ const maxLookupsPerRequest = 2 * maxSplitGroups
 // maxProbeLookupsPerRequest is the share of maxLookupsPerRequest the
 // resolvability PROBES may spend; the remainder is reserved for ATTRIBUTION.
 //
-// The two halves are not interchangeable. A probe answers "is this id worth
-// splitting on", and an unresolvable one is deliberately not evidence of
-// anything — so the auto-mode decision walks EVERY distinct data-point id
-// before the resource's own attribution is even attempted. Sharing one
-// allowance let a push of invented point ids exhaust it during that walk and
-// leave the sender itself unattributed: a resolvable resource-level
-// container.id resolving to nothing, exported wholly unenriched and counted
-// unresolved, indistinguishable from an id the cluster never had.
+// Without the reserve, a push of invented point ids could exhaust the allowance
+// during the auto-mode walk and leave its senders unattributed. The reserve only
+// covers points carrying one id kind: choosing between two kinds is an
+// attribution lookup (resolvableToken), so before the first such point
+// resolveSenders attributes every resource of the push.
 const maxProbeLookupsPerRequest = maxLookupsPerRequest - maxSplitGroups
 
 // lookupWaitBudgetFactor sizes the per-request WAIT-TIME budget for

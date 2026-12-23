@@ -142,7 +142,7 @@ func (r receiveRefusal) Unwrap() error { return r.err }
 // tcp 10.96.4.7:4318: connect: connection refused`, i.e. host, port, path and
 // resolved address — quoted the collector's own response BODY verbatim
 // (otlpexport.HTTPStatusError), and, with routing configured, flattened EVERY
-// tenant destination's error onto one line (route's partialFailure), so a
+// tenant destination's error onto one line (otlpexport.JoinErrs), so a
 // single push from any pod that could reach the port enumerated the fleet's
 // downstream topology. None of it is actionable by a sender: the only thing it
 // can do with a forward failure is honour the status, which the status already

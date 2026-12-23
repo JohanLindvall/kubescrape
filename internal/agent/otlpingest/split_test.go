@@ -160,6 +160,21 @@ func TestSplitFallsBackFromStaleContainerIDToPodUID(t *testing.T) {
 	}
 }
 
+// The same fallback decides whether auto mode splits at all: a point whose
+// container id is stale but whose pod uid names another pod describes that pod.
+func TestStalePointContainerIDIsModeIndependent(t *testing.T) {
+	for _, mode := range []MetricsMode{MetricsAuto, MetricsDatapoint} {
+		t.Run(string(mode), func(t *testing.T) {
+			md := gaugeWith(map[string]string{"container.id": "cafe01", "service.name": "exporter"},
+				map[string]string{"container.id": "gone-restarted", "k8s.pod.uid": "pod-uid-2"})
+			got := podNames(newEnricher(newMeta(), mode).EnrichMetrics(context.Background(), md))
+			if len(got) != 1 || got[0] != "web-2" {
+				t.Errorf("pod names = %v, want [web-2]: the point describes that pod, not the sender", got)
+			}
+		})
+	}
+}
+
 // A resource carrying an unresolvable container id AND an unresolvable pod uid
 // is ONE unattributed resource. kubescrape_ingest_resources_total counts
 // resources, so probing two ids must not tally two.

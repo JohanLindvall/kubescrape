@@ -24,10 +24,15 @@ oversized gzip returns 413, not a permanent 400.
 
 `Resharder` uses Tempo's FNV-1 ring keyed by shard name. A single-owner payload
 passes without copying; spans without trace IDs stay local. Forward shares
-concurrently, synchronously and with one attempt: a failed hop fails the
-application push so its sender can retry. Do not queue or spool this hop.
+concurrently, synchronously and with one attempt. Do not queue or spool this
+hop. Any transient failure fails the whole application push so its sender can
+retry, and the local share is not exported. A permanent refusal costs only the
+refused share: send the rest, export the local share, then answer the sender
+with the permanent error. `Reshard` can therefore return local spans beside an
+error; combine it with the owner chain's result through `otlpexport.JoinErrs`.
 Try a known failing shard first to limit duplicate accepted shares on retry;
-never reassign a dead shard's arc.
+only a transient failure marks a shard as failing. Never reassign a dead
+shard's arc.
 
 The owner chain is:
 

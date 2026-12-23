@@ -921,6 +921,159 @@ func (s *siblingShard) ExportTraces(ctx context.Context, td ptrace.Traces) error
 	return ownerReceive(s.owner)(ctx, td)
 }
 
+// tierFixture is a three-shard tier seen from shard-0's application port.
+type tierFixture struct {
+	entry     *sgEntry
+	resharder *servicegraph.Resharder
+	local     *captureTraces
+	sg1, sg2  *siblingShard
+	logs      bytes.Buffer
+}
+
+func newTierFixture() *tierFixture {
+	f := &tierFixture{
+		local: &captureTraces{},
+		sg1:   &siblingShard{owner: &captureTraces{}},
+		sg2:   &siblingShard{owner: &captureTraces{}},
+	}
+	f.resharder = servicegraph.NewResharderWithClients("shard-0",
+		map[string]servicegraph.TracesExporter{"shard-1": f.sg1, "shard-2": f.sg2}, 0,
+		slog.New(slog.NewTextHandler(&f.logs, nil)))
+	f.entry = &sgEntry{resharder: f.resharder, owner: f.local}
+	return f
+}
+
+// push sends a payload whose traces reach every shard.
+func (f *tierFixture) push() error {
+	td := ptrace.NewTraces()
+	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
+	for i := range 200 {
+		sp := ss.Spans().AppendEmpty()
+		sp.SetTraceID(pcommon.TraceID{byte(i), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1})
+		sp.SetSpanID(pcommon.SpanID{byte(i), 2, 3, 4, 5, 6, 7, 8})
+	}
+	return f.entry.ExportTraces(context.Background(), td)
+}
+
+var (
+	errShardRefuses = &otlpexport.HTTPStatusError{Code: http.StatusBadRequest}
+	errShardDown    = errors.New("connection refused")
+)
+
+func TestMixedShardFailureIsRetryable(t *testing.T) {
+	f := newTierFixture()
+	f.sg1.err, f.sg2.err = errShardRefuses, errShardDown
+
+	err := f.push()
+	if err == nil {
+		t.Fatal("the push was acked although two shards refused their shares")
+	}
+	if otlpexport.IsPermanent(err) {
+		t.Errorf("the push is refused as permanent (%v); the sender drops spans shard-2 would take on a retry", err)
+	}
+	if f.local.spans() != 0 {
+		t.Error("the local spans were exported on a push the sender will repeat")
+	}
+}
+
+func TestPermanentRefusalCostsOnlyItsOwnShare(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prior error
+	}{
+		{"shard was healthy", nil},
+		{"shard was already failing", errShardDown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTierFixture()
+			if tc.prior != nil {
+				f.sg1.err = tc.prior
+				if err := f.push(); err == nil {
+					t.Fatal("the push was acked although shard-1 was down")
+				}
+			}
+			f.sg1.err = errShardRefuses
+			localBefore, healthyBefore := f.local.spans(), f.sg2.owner.spans()
+
+			err := f.push()
+			if !otlpexport.IsPermanent(err) {
+				t.Errorf("err = %v, want a permanent refusal: a retry would re-count the accepted shares", err)
+			}
+			if f.sg2.owner.spans() == healthyBefore {
+				t.Error("the healthy shard was not sent its share")
+			}
+			if f.local.spans() == localBefore {
+				t.Error("the entry shard's own spans were not exported")
+			}
+		})
+	}
+}
+
+func TestOwnFailureBesideAPermanentRefusalIsRetryable(t *testing.T) {
+	f := newTierFixture()
+	f.sg1.err, f.local.err = errShardRefuses, errShardDown
+
+	if err := f.push(); err == nil || otlpexport.IsPermanent(err) {
+		t.Errorf("err = %v, want a retryable failure: the entry shard's own spans were not exported", err)
+	}
+}
+
+// A shard known to be down is tried alone, before the healthy shards. One that
+// answered with a refusal is not down, so the next push goes to every shard.
+func TestPermanentRefusalDoesNotMarkTheShardDown(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prior []error
+	}{
+		{"refusal", []error{errShardRefuses}},
+		{"outage then refusal", []error{errShardDown, errShardRefuses}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTierFixture()
+			for _, f.sg1.err = range tc.prior {
+				if err := f.push(); err == nil {
+					t.Fatalf("the push was acked although shard-1 answered %v", f.sg1.err)
+				}
+			}
+			before := f.sg2.owner.spans()
+
+			f.sg1.err = errShardDown
+			if err := f.push(); err == nil {
+				t.Fatal("the push was acked although shard-1 was down")
+			}
+			if f.sg2.owner.spans() == before {
+				t.Error("the push after a permanent refusal was held back from the healthy shard")
+			}
+		})
+	}
+}
+
+func TestRefusedSharesAreCountedAndLoggedByShard(t *testing.T) {
+	f := newTierFixture()
+	f.sg1.err, f.sg2.err = errShardRefuses, errShardDown
+	if err := f.push(); err == nil {
+		t.Fatal("the push was acked although two shards refused their shares")
+	}
+	if got := f.resharder.Stats().SendsFailed; got != 2 {
+		t.Errorf("SendsFailed = %d, want 2", got)
+	}
+	var refused, down string
+	for line := range strings.Lines(f.logs.String()) {
+		switch {
+		case strings.Contains(line, "shard=shard-1"):
+			refused = line
+		case strings.Contains(line, "shard=shard-2"):
+			down = line
+		}
+	}
+	if !strings.Contains(refused, "permanent") || strings.Contains(refused, "so the sender retries") {
+		t.Errorf("shard-1's line = %q, want a permanent refusal that promises no retry", refused)
+	}
+	if !strings.Contains(down, "so the sender retries") {
+		t.Errorf("shard-2's line = %q, want it to say the sender retries", down)
+	}
+}
+
 // THE DRIFT the shared body reader resolves: this receiver had its own copy of
 // the OTLP/HTTP body reader, and the fix that makes an over-cap GZIP report 413
 // landed only in otlpingest's. The copy wrapped the compressed body in an

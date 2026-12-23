@@ -72,7 +72,7 @@ func (e *Enricher) resourceModeSuffices(ctx context.Context, cache *reqCache, md
 		// points and OVERWROTE its service.name/k8s.* with the derived ones
 		// (overwriteAttrs, correct only for a describing exporter), so an
 		// ordinary sender silently changed job identity by adding a label.
-		if e.anyForeignDataPointID(ctx, cache, rm, resID) {
+		if e.anyForeignDataPointID(ctx, cache, rms, rm, resID) {
 			return false
 		}
 	}
@@ -80,7 +80,7 @@ func (e *Enricher) resourceModeSuffices(ctx context.Context, cache *reqCache, md
 }
 
 // anyPointHasID reports whether any data point in rm carries an id attribute
-// at all. Allocation-free and lookup-free: idValue builds no token.
+// at all. Allocation-free and lookup-free: hasID builds no token.
 func (e *Enricher) anyPointHasID(rm pmetric.ResourceMetrics) bool {
 	sms := rm.ScopeMetrics()
 	for i := 0; i < sms.Len(); i++ {
@@ -96,28 +96,46 @@ func (e *Enricher) anyPointHasID(rm pmetric.ResourceMetrics) bool {
 	return false
 }
 
-// anyForeignDataPointID reports whether any data point in rm carries an ID
-// attribute naming a DIFFERENT object than resID (one pass, first hit wins).
-func (e *Enricher) anyForeignDataPointID(ctx context.Context, cache *reqCache, rm pmetric.ResourceMetrics, resID string) bool {
+// anyForeignDataPointID reports whether any data point in rm, one of the push's
+// rms, carries an ID attribute naming a DIFFERENT object than resID (one pass,
+// first hit wins).
+//
+// A point repeating rm's own container id is the sender's, whether or not that
+// id resolves and whatever pod uid sits beside it: splitting it would replace the
+// sender's service.name. Datapoint mode differs deliberately and attributes such
+// a point to whatever its ids resolve to.
+func (e *Enricher) anyForeignDataPointID(ctx context.Context, cache *reqCache, rms pmetric.ResourceMetricsSlice, rm pmetric.ResourceMetrics, resID string) bool {
+	ownContainer := e.containerID(rm.Resource().Attributes())
 	sms := rm.ScopeMetrics()
 	for i := 0; i < sms.Len(); i++ {
 		ms := sms.At(i).Metrics()
 		for j := 0; j < ms.Len(); j++ {
-			if e.metricPointsHaveForeignID(ctx, cache, ms.At(j), resID) {
-				return true
+			for a := range dataPointAttrs(ms.At(j)) {
+				if ownContainer != "" && e.containerID(a) == ownContainer {
+					continue
+				}
+				if !cache.sendersResolved && e.hasBothIDs(a) {
+					e.resolveSenders(ctx, cache, rms)
+				}
+				if tok := e.resolvableToken(ctx, cache, a); tok != "" && e.foreignID(ctx, cache, tok, resID) {
+					return true
+				}
 			}
 		}
 	}
 	return false
 }
 
-func (e *Enricher) metricPointsHaveForeignID(ctx context.Context, cache *reqCache, m pmetric.Metric, resID string) bool {
-	for a := range dataPointAttrs(m) {
-		if prefix, val, ok := e.idValue(a); ok && e.foreignPointID(ctx, cache, prefix, val, resID) {
-			return true
+// resolveSenders attributes every resource of the push. Choosing between a
+// point's two id kinds spends attribution lookups, so without this first, points
+// naming invented pairs exhaust the budget and leave the senders unattributed.
+func (e *Enricher) resolveSenders(ctx context.Context, cache *reqCache, rms pmetric.ResourceMetricsSlice) {
+	cache.sendersResolved = true
+	for i := 0; i < rms.Len(); i++ {
+		if tok := e.resolvableToken(ctx, cache, rms.At(i).Resource().Attributes()); tok != "" {
+			e.attrsFor(ctx, cache, tok)
 		}
 	}
-	return false
 }
 
 // foreignID reports whether a data-point token names a DIFFERENT OBJECT than
@@ -139,34 +157,4 @@ func (e *Enricher) foreignID(ctx context.Context, cache *reqCache, tok, resID st
 		return false // unresolvable: not evidence of anything
 	}
 	return !e.sameObject(ctx, cache, tok, resID)
-}
-
-// foreignPointID is foreignID for a data point's id, taking the id in PARTS.
-// Same answer, same order of decisions — but the kind-tagged token is only
-// materialised on a MEMO MISS, i.e. at most once per distinct id per push,
-// instead of once per data point. Every earlier exit reads the memo through
-// map[string(buf)], which does not copy the key.
-func (e *Enricher) foreignPointID(ctx context.Context, cache *reqCache, prefix, val, resID string) bool {
-	if tokenIs(resID, prefix, val) {
-		return false // the sender's own id: the resource branch attributes it
-	}
-	buf := append(cache.tokBuf[:0], prefix...)
-	buf = append(buf, val...)
-	cache.tokBuf = buf
-	if r, ok := cache.ids[string(buf)]; ok {
-		if !r.resolved {
-			return false // unresolvable: not evidence of anything
-		}
-		return !sameResolved(r, e.attrsFor(ctx, cache, resID))
-	}
-	if resolved, ok := cache.probes[string(buf)]; ok && !resolved {
-		return false
-	}
-	return e.foreignID(ctx, cache, string(buf), resID)
-}
-
-// tokenIs reports whether the kind-tagged token tok is prefix+val, comparing in
-// place rather than building the concatenation to compare it against.
-func tokenIs(tok, prefix, val string) bool {
-	return len(tok) == len(prefix)+len(val) && tok[:len(prefix)] == prefix && tok[len(prefix):] == val
 }

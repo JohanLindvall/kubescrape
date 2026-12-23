@@ -45,9 +45,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"slices"
-	"strconv"
-	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -60,89 +57,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
-
-// joinExportErrs combines the per-destination results of one split export.
-//
-// Permanence is carried through only when EVERY failed destination rejected
-// permanently. otlpexport.IsPermanent classifies through errors.As/
-// status.FromError, and both traverse a joined error's LEAVES — so a single
-// route answering 400 made the whole payload look permanently rejected, and
-// the tailer (which drops such a batch and advances, by design) discarded the
-// default-destined records a retry would have delivered. A mixed failure is
-// returned opaquely instead: same message, no Unwrap, hence transient.
-func joinExportErrs(errs []error) error {
-	var failed []error
-	for _, err := range errs {
-		if err != nil {
-			failed = append(failed, err)
-		}
-	}
-	switch len(failed) {
-	case 0:
-		return nil
-	case 1:
-		return failed[0] // single destination: classify it exactly as it is
-	}
-	for _, err := range failed {
-		if !otlpexport.IsPermanent(err) {
-			return &partialFailure{errs: failed}
-		}
-	}
-	return &allPermanent{errs: failed}
-}
-
-// allPermanent is the every-destination-rejected error. It FLATTENS its message
-// like partialFailure — this string is handed to http.Error and status.Error,
-// where a newline is a malformed body/status — but, unlike partialFailure, it
-// KEEPS Unwrap: every leaf is permanent, so IsPermanent must still read that
-// verdict through them (errors.Join gave the traversal but a multi-line Error).
-type allPermanent struct{ errs []error }
-
-func (e *allPermanent) Error() string   { return flattenErrs("all", e.errs) }
-func (e *allPermanent) Unwrap() []error { return e.errs }
-
-// partialFailure reports a mixed multi-destination failure without exposing its
-// leaves to a CLASSIFIER, so no one destination's permanent rejection is read as
-// a verdict on the payload.
-//
-// Opacity here is the ABSENCE of Unwrap, not the absence of the errors:
-// errors.Is/As traverse only what Unwrap gives them, so keeping the leaves in an
-// unexported field costs nothing and leaves them available for logging and for
-// Errors(). Destroying them to a string (which this used to do) bought
-// exactly the same opacity and threw the structure away with it.
-//
-// Error() FLATTENS: errors.Join separates with newlines, and this string is
-// handed to http.Error and status.Error, where a multi-line body is a
-// malformed header value or an unreadable gRPC status message.
-type partialFailure struct{ errs []error }
-
-func (e *partialFailure) Error() string {
-	return flattenErrs(strconv.Itoa(len(e.errs))+" of the payload's", e.errs)
-}
-
-// flattenErrs renders a multi-destination failure on ONE line: the string is
-// written into http.Error / status.Error, where a newline is a malformed body
-// or an unreadable gRPC status. count names the scope ("all", "N of the
-// payload's"). Shared by partialFailure and allPermanent.
-func flattenErrs(count string, errs []error) string {
-	var sb strings.Builder
-	sb.WriteString("export failed for ")
-	sb.WriteString(count)
-	sb.WriteString(" destinations: ")
-	for i, err := range errs {
-		if i > 0 {
-			sb.WriteString("; ")
-		}
-		sb.WriteString(strings.ReplaceAll(err.Error(), "\n", " "))
-	}
-	return sb.String()
-}
-
-// Errors returns the per-destination failures. It is deliberately NOT Unwrap:
-// callers that want to log or inspect the leaves may, while errors.Is/As still
-// cannot reach past this error and mistake one destination's permanent
-// rejection for the payload's verdict.
-func (e *partialFailure) Errors() []error { return slices.Clone(e.errs) }
 
 // Config is the agent config's routing section.
 type Config struct {
@@ -592,26 +506,16 @@ func (r *Router) sendSplit(ctx context.Context, signal string, def func() error,
 		}
 	}
 	if reoffer {
-		if anyTransient(errs) {
+		if otlpexport.AnyTransient(errs) {
 			if r.debugEnabled() {
 				r.logger().Debug("a route share failed transiently; holding this payload's default share for the producer's retry",
 					"signal", signal)
 			}
-			return joinExportErrs(errs)
+			return otlpexport.JoinErrs(errs)
 		}
 		errs = append(errs, def())
 	}
-	return joinExportErrs(errs)
-}
-
-// anyTransient reports whether any of errs is a failure a retry could clear.
-func anyTransient(errs []error) bool {
-	for _, err := range errs {
-		if err != nil && !otlpexport.IsPermanent(err) {
-			return true
-		}
-	}
-	return false
+	return otlpexport.JoinErrs(errs)
 }
 
 // exportRouteTraces sends td to route i. A destination without the trace

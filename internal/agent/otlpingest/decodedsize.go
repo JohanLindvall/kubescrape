@@ -184,7 +184,7 @@ const (
 // wireField is one parsed field: its number, its wire type, and — for a
 // length-delimited field — its payload.
 type wireField struct {
-	num  uint64
+	num  int32 // truncated exactly as pdata's ConsumeTag truncates it
 	typ  uint64
 	data []byte
 }
@@ -208,7 +208,7 @@ func (w *wireFields) next() (wireField, bool) {
 		return wireField{}, false
 	}
 	b = b[n:]
-	f := wireField{num: key >> 3, typ: key & 7}
+	f := wireField{num: int32(key >> 3), typ: key & 7}
 	switch f.typ {
 	case wireVarint:
 		_, n := consumeVarint(b)
@@ -249,7 +249,7 @@ func (w *wireFields) next() (wireField, bool) {
 // is reports whether f is field num carried as a length-delimited payload —
 // the only encoding pdata accepts for every message field walked here, so any
 // other encoding of the same number is a decode error and builds nothing.
-func (f wireField) is(num uint64) bool { return f.num == num && f.typ == wireLen }
+func (f wireField) is(num int32) bool { return f.num == num && f.typ == wireLen }
 
 // decodedLogsSize estimates the structural heap an ExportLogsServiceRequest
 // body decodes into. It and its two siblings are the ONLY estimate: the charge
@@ -541,7 +541,7 @@ func spanSize(b []byte) int64 {
 
 // eventOrLinkSize is a span event (attributes are field 3) or a span link
 // (field 4), at wire depth 4.
-func eventOrLinkSize(b []byte, base int64, attrs uint64) int64 {
+func eventOrLinkSize(b []byte, base int64, attrs int32) int64 {
 	n := base
 	it := wireFields{b}
 	for f, ok := it.next(); ok; f, ok = it.next() {

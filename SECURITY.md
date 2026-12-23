@@ -36,7 +36,7 @@ backports to older ones.
 ## Dependencies
 
 CI runs [`govulncheck`](https://go.dev/doc/security/vuln/) over the shipped
-build tags on every push to `main` and every pull request (`make vulncheck`),
+build tags (`make vulncheck`) daily and on every change to `go.mod` or `go.sum`,
 and the Go toolchain floor in `go.mod` is set by the standard-library
 advisories that check found
 ([Toolchain and build floor](docs/CONFIGURATION.md#toolchain-and-build-floor)).

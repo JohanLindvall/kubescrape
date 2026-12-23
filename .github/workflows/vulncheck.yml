@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+
+name: vulncheck
+
+# Advisories appear without a commit, so the schedule finds most of them; a
+# change to the dependencies or the toolchain is checked at once.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  push:
+    branches: [main]
+    paths:
+      - go.mod
+      - go.sum
+      - .github/workflows/vulncheck.yml
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - .github/workflows/vulncheck.yml
+
+permissions:
+  contents: read
+
+jobs:
+  vulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
+      # Through `make`, for the shipped TAGS: their dependencies are scanned, not
+      # the stubs.
+      - run: make vulncheck

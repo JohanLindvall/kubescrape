@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 
-# `make check-all`: `make check` plus the race, tag-less and vulnerability runs
-# CI adds, side by side and in two stages. The second stage repeats the first
+# `make check-all`: `make check` plus the race, tag-less and vulnerability runs,
+# side by side and in two stages. The second stage repeats the first
 # one's tests in slower forms, so it starts only once the first has passed.
 # Prints one line per check, and the relevant part of the log for a failure.
 set -uo pipefail

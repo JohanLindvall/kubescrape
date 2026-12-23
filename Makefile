@@ -58,11 +58,11 @@ all: build
 # the helm the chart golden tests need, so it comes before test.
 #
 # It tests the DEFAULT tag set and compiles every variant's stubs. CI adds the
-# tag-less test run, `make race`, `make vulncheck` and both images; `make e2e`
-# needs docker/kind and is separate from both.
+# tag-less test run, `make race` and both images; `make e2e` needs docker/kind
+# and is separate from both.
 check: fmt-check vet lint helm-lint test verify-tags
 
-# `check` plus CI's race, tag-less and vulnerability runs, in parallel; the slow
+# `check` plus the race, tag-less and vulnerability runs, in parallel; the slow
 # half starts only once the fast half passes. It needs the network (vulncheck).
 check-all:
 	@./hack/check-all.sh
@@ -106,7 +106,7 @@ vet:
 # The reachable-advisory scan behind go.mod's toolchain floor (AGENTS.md), over
 # the TAGS set — the shipped pipelines' dependencies, not the stubs'. It needs
 # the network (it fetches govulncheck and the vulnerability database), so it is
-# a CI job and a pre-bump check rather than part of `make check`.
+# a daily workflow and a pre-bump check rather than part of `make check`.
 vulncheck:
 	./hack/vulncheck.sh $(TAGFLAGS)
 

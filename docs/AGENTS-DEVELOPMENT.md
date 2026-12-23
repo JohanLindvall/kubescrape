@@ -20,7 +20,7 @@ Run commands from the repository root.
 | `make verify-tags` | Verify excluded dependencies and compile every stub |
 | `make dist VERSION=vX.Y.Z` | Package chart, manifests, binaries and checksums |
 | `make check` | Formatting → vet → lint → Helm lint → tests → tag verification |
-| `make check-all` | `make check` plus CI's race, tag-less and vulnerability runs, in parallel, printing only failures. Use it for the final pass over a change |
+| `make check-all` | `make check` plus the race, tag-less and vulnerability runs, in parallel, printing only failures. Use it for the final pass over a change |
 | `make e2e` | Build, deploy and exercise the kind test pipeline |
 | `make chaos` | Run the scenarios against the deployment left by e2e |
 
@@ -31,8 +31,9 @@ go test ./internal/store/ -run TestWaitIsPerContainer -v
 ```
 
 `make check` tests the default tag set and compiles the other variants' stubs.
-CI also runs `make build test TAGS=`, `make race`, `make vulncheck`, and image
-checks that start both binaries with `-check-config`. `make e2e` and the
+CI also runs `make build test TAGS=`, `make race`, and image checks that start
+both binaries with `-check-config`. `make vulncheck`
+runs in its own workflow, daily and when `go.mod` or `go.sum` changes. `make e2e` and the
 minutes-long chaos scenarios are separate from these checks.
 
 The linter runs `modernize` on production and test code; `go fix` applies its

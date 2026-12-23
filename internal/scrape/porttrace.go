@@ -4,8 +4,7 @@ package scrape
 
 import "github.com/JohanLindvall/kubescrape/internal/services"
 
-// portOutcome is what the port walk of an annotation door (podPorts,
-// selectServicePorts + ServiceDoor.podPorts) decided about one entry of a
+// portOutcome is what an annotation door's port walk decided about one entry of a
 // prometheus.io/port list, or about one declared port standing in for it.
 type portOutcome uint8
 
@@ -33,17 +32,13 @@ type portStep struct {
 	repeats  int // how many later, identical entries were folded into this one
 }
 
-// portTrace records the port walk's decisions for /v1/explain. It is the ONLY
-// way explain learns what a door does with a port: the walk that serves targets
-// and the walk explain describes are one function, so a rule added to it is
-// explained by construction instead of by a second copy of it.
+// portTrace records the port walk's decisions for /v1/explain, so that serving
+// and explaining share one walk.
 //
-// A nil trace is the served path, and every method is a no-op on it. The walk
-// differs under a trace in two ways, neither of which can change which ports are
-// served: it carries on past the points where the rest of the list can add
-// nothing (the ceiling, every Service port selected), so that the rest can be
-// explained, and it folds a repeated entry into its first occurrence, which the
-// served walk reaches as a duplicate.
+// A nil trace is the served path, and every method is a no-op on it. Under a
+// trace the walk continues past the points where the served one stops, and folds
+// repeated entries into their first occurrence; neither may change which ports
+// are served.
 type portTrace struct {
 	steps []portStep
 	first map[string]int // entry -> index of its first step
@@ -57,8 +52,8 @@ func (t *portTrace) record(st portStep) {
 }
 
 // repeated reports whether entry was walked before, counting it against its
-// first step; otherwise the next step recorded is that entry's first. The port
-// lists are tenant-authored and up to ~4,000 entries long, so a repeat must not
+// first step; otherwise the next step recorded is that entry's first. The lists
+// are tenant-authored and can hold thousands of entries, so a repeat must not
 // cost a step.
 func (t *portTrace) repeated(entry string) bool {
 	if t == nil {
@@ -76,8 +71,7 @@ func (t *portTrace) repeated(entry string) bool {
 }
 
 // settle says what the next selected Service port became on the pod. The door
-// resolves its ports in the order they were selected, so the two halves pair up
-// by position.
+// resolves its ports in selection order, so the two pair up by position.
 func (t *portTrace) settle(outcome portOutcome, port int32) {
 	if t == nil {
 		return
@@ -89,8 +83,7 @@ func (t *portTrace) settle(outcome portOutcome, port int32) {
 	t.next++
 }
 
-// servedBy returns the step that serves a pod port, for the note on a later one
-// that duplicates it.
+// servedBy returns the step that serves a pod port.
 func (t *portTrace) servedBy(port int32) portStep {
 	for _, st := range t.steps {
 		if st.outcome == portServed && st.port == port {

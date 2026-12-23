@@ -2,10 +2,7 @@
 
 package metaclient
 
-// The response cache: the entry (cacheEntry), the hit path (lookupEntry), the
-// idle sweep and hard-cap trim (evictLocked) with their report, the periodic
-// Debug summary, and the Cache-Control reading (maxAge) that decides whether a
-// 200 is cached at all. The request path that fills it is fetch, in client.go.
+// The response cache. The request path that fills it is fetch, in client.go.
 
 import (
 	"context"
@@ -17,31 +14,13 @@ import (
 	"time"
 )
 
-// cacheReportInterval paces the Debug cache summary. The question it answers —
-// "is the ETag path working, or is every lookup a full body?" — is a RATIO, so
-// one line a minute carrying the cumulative tallies is strictly more useful
-// than a line per request.
+// cacheReportInterval paces the Debug cache summary.
 const cacheReportInterval = time.Minute
 
-// reportCache writes the periodic Debug summary of the response cache.
-//
-// Logger.Enabled is checked BEFORE the throttle, and the order is load-bearing
-// because this runs once per lookup on the concurrent ingest and cadvisor
-// paths. It used to be the other way round, on the stated grounds that "Allow
-// is a single atomic load while Enabled is an interface call" — which is not
-// what allow does: its FIRST statement is a clock read
-// (time.Since(throttleEpoch), the runtime's monotonic nanotime), and a clock
-// read is the expensive half. The figures behind the swap were taken when that
-// read was still time.Now().UnixNano(), which the monotonic read replaced:
-// time.Now().UnixNano() 57.9 ns, the whole throttle 63.3 ns, Logger.Enabled
-// 8.3 ns, serially on this repo's reference machine (and 27.5 vs 10.6 ns/op at
-// 4 procs). They are not a measurement of today's allow; the ordering does not
-// rest on them, only on a clock read costing more than Enabled, and on the
-// behaviour below.
-//
-// It is also better on the behaviour the old order apologised for: no throttle
-// slot is spent while Debug is off, so raising the level mid-incident produces
-// a summary on the next lookup instead of up to a minute later.
+// reportCache writes the periodic Debug summary of the response cache. It runs
+// once per lookup, so the level is checked BEFORE the throttle: the throttle
+// reads the clock, and a slot spent while Debug is off would delay the first
+// summary after the level is raised.
 func (c *Client) reportCache() {
 	log := c.logger()
 	if !log.Enabled(context.Background(), slog.LevelDebug) {
@@ -53,43 +32,29 @@ func (c *Client) reportCache() {
 	c.mu.RLock()
 	entries := len(c.cache)
 	c.mu.RUnlock()
-	// Cumulative, not per-window: two consecutive lines differ by the window,
-	// and a cumulative number cannot be misread as a rate.
+	// Cumulative, so that it cannot be misread as a rate.
 	log.Debug("metadata cache", "entries", entries, "maxEntries", maxCacheEntries,
 		"hits", c.hits.Load(), "notModified", c.revalidated.Load(), "fetched", c.fetched.Load(),
 		"notFound", c.missing.Load(), "errors", c.failed.Load())
 }
 
 type cacheEntry struct {
-	// decoded is the response body unmarshaled once into the caller's result
-	// type (a pointer), stored so cache hits and 304s skip the JSON decode. It
-	// is never mutated after storing; hits receive a SHALLOW copy — maps/slices
-	// are shared under the same treat-as-immutable contract the store uses.
-	// The raw body is NOT retained: every caller of a given URL asks for the
-	// same result type, so the decoded value serves every hit and a body kept
-	// beside it was ~18% of the cache's footprint for nothing (an entry that
-	// cannot be copied out is dropped and re-fetched — see lookupEntry).
+	// decoded is the response body unmarshaled into the caller's result type (a
+	// pointer), so that hits skip the JSON decode. It is never mutated after
+	// storing; hits get a SHALLOW copy whose maps and slices are shared.
 	decoded any
 	etag    string
 	expires time.Time
-	// used is when this entry was last READ or written. Eviction sweeps on
-	// it, not on expires: an EXPIRED entry is exactly the state If-None-Match
-	// is built on — it still carries the ETag that turns the next read into a
-	// 304 — so sweeping by expiry threw away the revalidation state for every
-	// URL polled slower than the sweep (the 1m self and node-metadata reads
-	// against a 10s TTL), and each of those re-fetched a full body forever.
-	// What the sweep is actually for is the dead container nobody asks about
-	// again, and that is idleness.
+	// used is when this entry was last read or written. Eviction sweeps on it,
+	// not on expires: an expired entry still carries the ETag that turns the
+	// next read into a 304.
 	used time.Time
 }
 
-// lookupEntry reads the cache under the lock, classifying the entry as fresh
-// (serve locally), stale-but-present (revalidate with If-None-Match), or
-// absent. An entry whose decoded value is not v's type is dropped and reported
-// absent, so this call re-fetches it from scratch: the cache holds one decoded
-// value per URL and every caller of an endpoint asks for the same type, making
-// that unreachable in practice — but a value that cannot be copied out must
-// never be served, and dropping it also re-populates the entry usefully.
+// lookupEntry reads the cache, classifying the entry as fresh (serve locally),
+// stale but present (revalidate with If-None-Match), or absent. An entry of
+// another type than v cannot be copied out, so it is dropped and reported
+// absent.
 func (c *Client) lookupEntry(key string, v any) (entry cacheEntry, cached, fresh bool) {
 	now := c.now()
 	c.mu.RLock()
@@ -100,21 +65,17 @@ func (c *Client) lookupEntry(key string, v any) (entry cacheEntry, cached, fresh
 	}
 	if !sameType(v, entry.decoded) {
 		c.mu.Lock()
-		// Re-check under the write lock: another goroutine may have replaced the
-		// entry with one this caller CAN use while the lock was released, and
-		// dropping that would throw away a good 200.
+		// Re-check under the write lock: another goroutine may have stored an
+		// entry this caller can use.
 		if cur, ok := c.cache[key]; ok && !sameType(v, cur.decoded) {
 			delete(c.cache, key)
 		}
 		c.mu.Unlock()
 		return cacheEntry{}, false, false
 	}
-	// The stamp feeds eviction and nothing else, against a 5-minute idle window,
-	// so it is refreshed COARSELY: writing it on every hit is what forced the
-	// exclusive lock onto the read path, and an entry read at all is re-stamped
-	// within a fraction of the window either way. (It also keeps a
-	// revalidated-but-stale entry alive, which is why it is not gated on
-	// freshness.)
+	// Refreshed coarsely: writing it on every hit would put the exclusive lock
+	// on the read path. Not gated on freshness, so that a stale entry still
+	// being read keeps its ETag.
 	if now.Sub(entry.used) >= usedStampGranularity {
 		c.mu.Lock()
 		if cur, ok := c.cache[key]; ok && cur.used.Equal(entry.used) {
@@ -128,51 +89,34 @@ func (c *Client) lookupEntry(key string, v any) (entry cacheEntry, cached, fresh
 }
 
 // usedStampGranularity is how stale an entry's idle stamp may get before a hit
-// refreshes it. Small against cacheMaxIdle (so a live entry is never swept) and
-// large against a lookup (so the refresh is rare enough that the hit path is a
-// read-lock acquisition and nothing more).
+// refreshes it: small against cacheMaxIdle, so that a live entry is never
+// swept.
 const usedStampGranularity = cacheMaxIdle / 10
 
 // cacheSweepEvery is how often IDLE entries are swept below the cap.
 const cacheSweepEvery = time.Minute
 
-// cacheMaxIdle is how long an unread entry is kept. Comfortably above the
-// slowest poll any caller makes (the 1m self-attributes and node-metadata
-// refreshes), so a periodic reader always still finds its ETag and gets a
-// 304 instead of a full body; a container nobody looks up again is gone
-// within two sweeps of it.
+// cacheMaxIdle is how long an unread entry is kept. It must exceed the slowest
+// poll any caller makes (1m), or that caller loses its ETag and re-fetches a
+// full body every time.
 const cacheMaxIdle = 5 * time.Minute
 
-// maxCacheEntries bounds the response cache. Without a cap the map grows by
-// one entry per distinct container/pod URL ever fetched — a steady leak on
-// nodes with pod churn (dead containers are never requested again).
+// maxCacheEntries bounds the response cache, which otherwise grows with every
+// container or pod URL ever fetched.
 const maxCacheEntries = 4096
 
-// evictLowWater is the size eviction trims down to once the cap is exceeded.
-// Trimming below the cap (rather than to it) amortizes the two O(n) map sweeps
-// over ~1000 inserts instead of running them on every insert while full — this
-// matters because the sweeps hold the mutex shared across concurrent ingest and
-// cadvisor lookups.
+// evictLowWater is the size eviction trims down to once the cap is exceeded. It
+// is below the cap so that the O(n) sweeps, which hold the shared lock, do not
+// run on every insert while full.
 const evictLowWater = maxCacheEntries * 3 / 4
 
-// evictLocked trims the cache when it exceeds the cap: IDLE entries first,
-// then arbitrary ones. An arbitrary eviction discards the ETag with the
-// entry, so that URL's next lookup is a full 200 re-fetch, not a cheap
-// revalidation — the price of the hard bound, paid only when 4096+ distinct
-// URLs are genuinely live. Caller holds the mutex.
-//
-// It DECIDES and returns; it does not log. Everything here runs under the
-// exclusive lock shared by every concurrent lookup, so the report is the
-// caller's to emit once the lock is gone (see reportEviction). dropped is how
-// many entries the ARBITRARY trim discarded, held how many remain.
+// evictLocked sweeps idle entries, then, over the cap, drops arbitrary ones,
+// returning how many of those it dropped and how many entries remain. Caller
+// holds the mutex, so it must not log: see reportEviction.
 func (c *Client) evictLocked() (dropped, held int) {
 	now := c.now()
-	// Sweep idle entries periodically even below the cap. The cap alone
-	// only ran at 4096 entries, so on a node with pod churn the cache held
-	// thousands of dead containers' FULL pod documents — tens of MB of heap
-	// that nothing would ever ask for again — until the next insert crossed the
-	// threshold. Over the cap the same sweep runs unconditionally, on the way
-	// to the trim below, and resets the cadence all the same.
+	// Sweep below the cap too, or a node with pod churn holds thousands of dead
+	// containers' pod documents.
 	over := len(c.cache) > maxCacheEntries
 	if !over && now.Sub(c.lastSweep) < cacheSweepEvery {
 		return 0, len(c.cache)
@@ -196,15 +140,9 @@ func (c *Client) evictLocked() (dropped, held int) {
 	return before - len(c.cache), len(c.cache)
 }
 
-// reportEviction warns that the ARBITRARY trim ran, which has a cost nothing
-// else reports: an entry evicted that way takes its ETag with it, so that
-// URL's next lookup is a full 200 instead of a 304. On a node whose live URL
-// count sits above the cap that is a permanent state — every lookup re-fetches
-// a full body from the singleton — and the only symptom is load on the
-// metadata service. Throttled, because it then happens on roughly every
-// insert.
-//
-// Called with c.mu NOT held; see the call site.
+// reportEviction warns that live entries were evicted at the hard cap. Their
+// ETags are lost, so their next lookups fetch full bodies from the service.
+// Call it with c.mu NOT held.
 func (c *Client) reportEviction(dropped, held int) {
 	if dropped <= 0 || !c.evictWarn.allow(warnInterval) {
 		return
@@ -213,8 +151,8 @@ func (c *Client) reportEviction(dropped, held int) {
 		"dropped", dropped, "entries", held, "maxEntries", maxCacheEntries)
 }
 
-// sameType reports whether a cached decoded value can be copied into dst: both
-// must be pointers to the same type.
+// sameType reports whether src can be copied into dst: both must be pointers to
+// the same type.
 func sameType(dst, src any) bool {
 	if src == nil {
 		return false
@@ -223,16 +161,15 @@ func sameType(dst, src any) bool {
 	return dv.Kind() == reflect.Pointer && dv.Type() == sv.Type()
 }
 
-// copyDecoded sets *dst = *src. The copy is shallow: maps and slices stay
-// shared with the cached value, which is never mutated (the store's
-// shallow-copy contract). Types are checked by lookupEntry.
+// copyDecoded sets *dst = *src. The copy is shallow. Types are checked by
+// lookupEntry.
 func copyDecoded(dst, src any) {
 	reflect.ValueOf(dst).Elem().Set(reflect.ValueOf(src).Elem())
 }
 
-// refreshEntry updates only the snapshot this request validated. A concurrent
-// fetch may have replaced it, even with the same ETag but a different policy.
-// A response without a usable TTL also revokes the old stored representation.
+// refreshEntry updates only the snapshot this request validated; a concurrent
+// fetch may have replaced it, even with the same ETag. A zero expires (a
+// response without a usable TTL) drops the entry.
 func (c *Client) refreshEntry(key string, entry cacheEntry, expires time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -247,33 +184,19 @@ func (c *Client) refreshEntry(key string, entry cacheEntry, expires time.Time) {
 	}
 }
 
-// maxCacheTTL caps the freshness lifetime this client will honour. The header
-// is the SERVER's, and time.Duration is int64 NANOseconds: 1.85e10 seconds
-// overflows it, so an unclamped `secs * time.Second` turns a large max-age into
-// either a ~49-year TTL (the entry is served forever, never revalidated, and
-// the idle sweep cannot reclaim it while something keeps reading it) or a
-// NEGATIVE one (caching silently off — the opposite of what the header asked
-// for). Clamping is not only overflow insurance: no metadata document is worth
-// holding for a day, and a header past this is a misdirected or hostile
-// endpoint, which the response-size and ETag paths already guard against.
+// maxCacheTTL caps the freshness lifetime this client honours. Without it a
+// large max-age overflows time.Duration, making the entry permanent or never
+// cached.
 const maxCacheTTL = 24 * time.Hour
 
-// maxAge extracts the Cache-Control max-age; zero when absent or unparseable,
-// and zero whenever no-store or no-cache is also present — either directive
-// forbids serving a stored response without asking again, and this client's
-// only storage is its cache, so both mean "do not cache". kubescrape's own
-// server never combines them with a max-age, but this package is public.
+// maxAge returns the remaining freshness lifetime of a response: its
+// Cache-Control max-age less Age, clamped to maxCacheTTL. It is zero (do not
+// cache) when max-age is absent, malformed or repeated, or when no-store or
+// no-cache is present.
 //
-// That promise holds for every spelling RFC 9111 allows, which is wider than
-// the one kubescrape's server writes: directive names are CASE-INSENSITIVE
-// (§5.2), and a Cache-Control header repeated on several lines is ONE list
-// (RFC 9110 §5.3). Reading only the first line with exact compares cached
-// `No-Store, max-age=60` for a minute — the unsafe direction — and let a proxy
-// that appends `no-store` as its own header line be ignored.
-//
-// Quoted values and commas in extension values are parsed as such. Ambiguous
-// lifetimes are refused, Age is subtracted, and the remaining lifetime is
-// clamped to maxCacheTTL BEFORE the multiply (see the constant).
+// Directive names are case-insensitive and repeated headers form one list (RFC
+// 9111 §5.2, RFC 9110 §5.3); reading them otherwise would cache a no-store
+// response.
 func maxAge(resp *http.Response) time.Duration {
 	var seconds uint64
 	seen := false
@@ -289,7 +212,7 @@ func maxAge(resp *http.Response) time.Duration {
 			if !strings.EqualFold(name, "max-age") {
 				continue
 			}
-			// Conflicting or malformed lifetimes cannot authorize a cache hit.
+			// Conflicting lifetimes cannot authorize a cache hit.
 			if seen {
 				return 0
 			}
@@ -305,8 +228,7 @@ func maxAge(resp *http.Response) time.Duration {
 			}
 		}
 	}
-	// A proxy's Age has already spent part (or all) of max-age. Starting a
-	// fresh full TTL here would keep serving metadata past its promised expiry.
+	// A proxy's Age has already spent part of max-age.
 	if ages := resp.Header.Values("Age"); len(ages) > 0 {
 		if len(ages) != 1 {
 			return 0
@@ -320,8 +242,8 @@ func maxAge(resp *http.Response) time.Duration {
 	return time.Duration(min(seconds, uint64(maxCacheTTL/time.Second))) * time.Second
 }
 
-// nextDirective splits a Cache-Control list without interpreting a comma in
-// a quoted extension value as the start of a new directive.
+// nextDirective splits off the first directive of a Cache-Control list,
+// ignoring commas inside a quoted value.
 func nextDirective(line string) (part, rest string) {
 	quoted := false
 	for i := 0; i < len(line); i++ {

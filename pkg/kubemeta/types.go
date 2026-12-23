@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 // Package kubemeta is the metadata model the kubescrape service serves over
-// HTTP — the wire contract for its API, so clients can decode responses
+// HTTP: the wire contract for its API, so that clients can decode responses
 // without redeclaring the types (pkg/metaclient does exactly that).
 //
-// The conversion from Kubernetes API objects into that model
-// (kubeconvert.FromPod) lives in the kubeconvert subpackage, so a client that
-// only decodes responses does not compile k8s.io/api. This package holds the
-// pieces both sides share: NormalizeContainerID, which reduces the
-// runtime-prefixed container IDs Kubernetes reports ("containerd://<hex>",
-// "docker://<hex>") to the bare ID the API and the container runtimes' log
-// filenames use; the metadata filter every served object passes through
-// (CopyMeta, CopyOwnerMeta and FilterAnnotations, with the omission notes
-// AnnotationsOmitted and LabelsOmitted detect); and CompileRelabelRegex, the
-// one compile of a RelabelRule's regex, with RelabelRegexCost, the bound it
-// and the metadata service's parse door both refuse on.
+// It also holds what the service and its clients share: NormalizeContainerID;
+// the metadata filter every served object passes through (CopyMeta,
+// CopyOwnerMeta and FilterAnnotations, with AnnotationsOmitted and
+// LabelsOmitted to detect omissions); and CompileRelabelRegex with its bound,
+// RelabelRegexCost. The conversion from Kubernetes API objects lives in the
+// kubeconvert subpackage, so that a client does not compile k8s.io/api.
 package kubemeta
 
 import "time"
@@ -92,33 +87,24 @@ type Pod struct {
 	UID       string `json:"uid"`
 	NodeName  string `json:"nodeName,omitempty"`
 	PodIP     string `json:"podIP,omitempty"`
-	// PodIPs are ALL addresses assigned to the pod — the same list Kubernetes
-	// reports in status.podIPs, with PodIP as its first element. On a
-	// dual-stack cluster a connection can arrive from the family that is not
-	// status.podIP, so indexing only that one made /v1/self and /v1/pod-ips
-	// (and with them agent self-attribution and the ingest peer-IP fallback)
-	// silently unresolvable, with no signal distinguishing it from any other
-	// 404.
+	// PodIPs are all addresses assigned to the pod, as in status.podIPs, with
+	// PodIP first. On a dual-stack cluster a connection can arrive from either
+	// family.
 	PodIPs      []string `json:"podIPs,omitempty"`
 	HostIP      string   `json:"hostIP,omitempty"`
 	HostNetwork bool     `json:"hostNetwork,omitempty"`
 	Phase       string   `json:"phase,omitempty"`
-	// Ready mirrors the pod's PodReady status condition: the pod passes its
-	// readiness probes and its Service endpoints are serving traffic. The
-	// phase alone does not say this — a Running pod may be failing every
-	// probe.
+	// Ready mirrors the pod's PodReady status condition. A Running pod may
+	// still be failing its readiness probes.
 	Ready       bool              `json:"ready"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
 	CreatedAt   time.Time         `json:"createdAt"`
 	StartedAt   *time.Time        `json:"startedAt,omitempty"`
-	// DeletionTimestamp is set once the pod has been marked for deletion and
-	// is draining. The phase stays Running for the whole termination grace
-	// period, so this is the ONLY signal that a pod is on its way out —
-	// terminating pods are excluded from scrape targets (as Prometheus'
-	// endpoints discovery excludes terminating endpoints) but stay fully
-	// resolvable by container ID, UID and name so their last logs and
-	// telemetry remain attributable.
+	// DeletionTimestamp is set once the pod has been marked for deletion. The
+	// phase stays Running while it drains, so this is the only sign of it.
+	// Terminating pods are excluded from scrape targets but stay resolvable by
+	// container ID, UID and name.
 	DeletionTimestamp *time.Time `json:"deletionTimestamp,omitempty"`
 	// DeletedAt is set when the pod has been deleted from the cluster and
 	// this metadata is served from the tombstone cache.
@@ -126,29 +112,18 @@ type Pod struct {
 	// NamespaceMetadata is the metadata of the pod's namespace.
 	NamespaceMetadata *ObjectMeta `json:"namespaceMetadata,omitempty"`
 	Owners            []Owner     `json:"owners,omitempty"`
-	// OwnersOmitted is how many of the pod's ownerReferences the resolver
-	// refused to describe because the chain reached its per-pod ceiling
-	// (internal/owners.MaxOwners). Absent — the overwhelming majority — means
-	// Owners is the whole chain.
-	//
-	// It is on the wire because a truncated chain must not read as a complete
-	// one: every consumer of this document derives attribution from the owners
-	// (attrs' service.name, the workload labels), and a pod whose real
-	// controller was refused would otherwise look like a pod with a different
-	// controller and nothing to say so. Kubernetes bounds neither how many
-	// ownerReferences a pod may carry nor what each owner may annotate, and
-	// every ScrapeTarget embeds this document by value — see owners.MaxOwners
-	// for the measurement.
+	// OwnersOmitted is how many of the pod's ownerReferences were left out
+	// because the chain reached the service's per-pod ceiling. When it is
+	// absent, Owners is the whole chain; otherwise the pod's real controller
+	// may be missing from it.
 	OwnersOmitted int         `json:"ownersOmitted,omitempty"`
 	Containers    []Container `json:"containers"`
 }
 
-// FinishedPhase reports whether a pod phase (Pod.Phase) means the pod has
-// stopped running for good: Succeeded or Failed. A finished pod's IP is
-// eligible for reuse by the CNI while its status still reports the old
-// address, so it must neither claim the IP index nor yield scrape targets —
-// the two consumers of this predicate, which must agree or a finished pod
-// would do one but not the other.
+// FinishedPhase reports whether a pod phase means the pod has stopped for good:
+// Succeeded or Failed. Its IP may already be reused while its status still
+// reports it, so a finished pod must neither resolve by IP nor yield scrape
+// targets.
 func FinishedPhase(phase string) bool {
 	return phase == "Succeeded" || phase == "Failed"
 }
@@ -187,29 +162,22 @@ type ScrapeTarget struct {
 	// target ("ns/name").
 	Monitor string `json:"monitor,omitempty"`
 	// Monitors lists every monitor whose endpoint configuration this target
-	// carries ("ns/name", Monitor first), set only when more than one
-	// monitor's endpoints resolved to this URL and a second one CONTRIBUTED
-	// configuration — the server serves one merged target per URL rather than
-	// scraping it once per monitor. Absent whenever Monitor alone describes
-	// the target, so existing consumers decode unchanged.
+	// carries ("ns/name", Monitor first). Set only when several monitors'
+	// endpoints resolved to this URL and were merged into one target.
 	Monitors []string `json:"monitors,omitempty"`
-	// ScrapeAuth is the target's auth/TLS material, from the monitor
-	// endpoint that produced it. Embedded UNTAGGED, so its fields sit on the
-	// target's own JSON object exactly where they always did.
+	// ScrapeAuth is the target's auth/TLS material, from the monitor endpoint
+	// that produced it. Embedded untagged, so its fields sit on the target's
+	// own JSON object.
 	ScrapeAuth
 	// Interval and ScrapeTimeout override the agent's -scrape-interval and
-	// -scrape-timeout for this target; empty = the agent's default. Set from a
-	// ServiceMonitor/PodMonitor endpoint's own cadence, and carried in the
-	// language that endpoint is written in: prometheus-operator's duration
-	// syntax (`y`, `w`, `d`, `h`, `m`, `s`, `ms`, largest unit first — "1d12h"),
-	// which the CRD validates and Go's time.ParseDuration rejects the top three
-	// of. A plain Go duration ("30s", "1m30s") is read by a fallback to that
-	// parser, and an unparseable value makes the agent warn once and use its own
-	// default rather than drop the target.
+	// -scrape-timeout for this target; empty means the agent's default. They
+	// come from a ServiceMonitor or PodMonitor endpoint and use
+	// prometheus-operator's duration syntax ("1d12h"), whose y, w and d units
+	// time.ParseDuration rejects. The agent also accepts a plain Go duration,
+	// and warns once and uses its default for an unparseable value.
 	Interval string `json:"interval,omitempty"`
-	// ScrapeTimeout bounds one scrape of this target; it is clamped to the
-	// effective interval by the agent, since a scrape outliving its own period
-	// would overlap the next one.
+	// ScrapeTimeout bounds one scrape of this target; the agent clamps it to
+	// the effective interval.
 	ScrapeTimeout string `json:"scrapeTimeout,omitempty"`
 	// MetricRelabelings is the keep/drop subset of the endpoint's
 	// metricRelabelings, applied per sample by the agent.
@@ -217,15 +185,9 @@ type ScrapeTarget struct {
 	Pod               Pod           `json:"pod"`
 }
 
-// ScrapeAuth is the auth/TLS group of a scrape endpoint — the fields that
-// select WHAT credential and trust a scrape presents. It is one group because
-// it is compared and adopted WHOLE when two monitors' endpoints meet on one
-// URL: mixing one monitor's client certificate with another's CA (or
-// serverName, or skip-verify) would build a TLS client neither CR describes.
-// internal/servicemonitors' parsed Endpoint carries the same struct, so a
-// target is stamped from its endpoint by one assignment and the two cannot
-// drift apart field by field. Comparable (==) by design: the merge compares
-// the group without allocating.
+// ScrapeAuth is the auth/TLS group of a scrape endpoint. Treat it as one unit:
+// mixing one monitor's client certificate with another's CA would build a TLS
+// client that neither describes. It must stay comparable with ==.
 type ScrapeAuth struct {
 	// InsecureSkipVerify scrapes an https target without verifying its
 	// certificate (from the monitor endpoint's tlsConfig).

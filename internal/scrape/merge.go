@@ -2,16 +2,13 @@
 
 package scrape
 
-// Two monitors resolving to ONE URL on one pod are served as ONE target that
-// honours BOTH endpoint declarations. kubescrape scrapes each URL once by
-// design (one scrape load, one exported series identity with no monitor
-// component), where prometheus-operator generates a job per (monitor,
-// endpoint) and scrapes twice — so the second monitor's configuration must
-// merge into the first's target rather than being dropped with it. The one
-// residual divergence: the merged relabel chain is the UNION of the monitors'
-// keep/drop chains applied to the single scrape (a series any monitor asked to
-// drop is dropped for everyone), where the operator's two jobs each apply only
-// their own.
+// Merging of monitor endpoints that resolve to one URL on one pod. Each URL is
+// scraped once, because the exported series identity has no monitor component, so
+// the target must honour every endpoint's declaration.
+//
+// Difference from prometheus-operator, which scrapes once per monitor: the merged
+// relabel chain applies to the single scrape, so a series any monitor drops is
+// dropped for all of them.
 
 import (
 	"slices"
@@ -22,50 +19,32 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// mergeClass classifies one servicemonitors.Endpoint field for the merge:
-// either MergeMonitorEndpoint must honour it when a second monitor's endpoint
-// collides on a URL, or ignoring it must be safe by construction.
+// mergeClass says how the merge treats one servicemonitors.Endpoint field.
 type mergeClass int
 
 const (
-	// inertClass fields need no merge logic: Port/TargetPort/Path/Scheme only
-	// derive the URL — the collision key, which two endpoints meeting here
-	// already agree on — and Ignored is reporting metadata no target carries.
-	// The bare gate must read an endpoint carrying ONLY inert fields as bare.
+	// inertClass fields need no merge logic: they only derive the URL, which both
+	// endpoints already agree on, or are reporting metadata.
 	inertClass mergeClass = iota
 	// relabelClass: the endpoint's chain concatenates after the holder's.
 	relabelClass
 	// cadenceClass: interval/scrapeTimeout resolve through mergeCadence.
 	cadenceClass
-	// authClass: the auth/TLS group (kubemeta.ScrapeAuth, embedded in both
-	// the Endpoint and the target), compared and adopted whole.
+	// authClass: the auth/TLS group, compared and adopted whole.
 	authClass
 )
 
-// endpointMergeClass is the AUTHORITATIVE classification of every Endpoint
-// field for the merge — the servicemonitors.Endpoint.secretRefs pattern: one
-// declared list where there were several hand-maintained ones. The gate and
-// the adopt logic stay hand-written compares (the bare path is relied on to
-// cost field compares and no allocation — see targetDedup.monitorHolder), so
-// merge_guard_test.go is what holds them to this map: an Endpoint field
-// missing here fails the sweep, and a field classified mergeable that the
-// gate cannot see — or that the adopt does not carry onto the target — fails
-// the behavioural half. The auth/TLS group is ONE entry because it is one
-// comparable struct (kubemeta.ScrapeAuth) compared and assigned whole, so a
-// field added to it is in the gate and the adopt by construction; the guard
-// test walks its fields individually all the same. Without that, a newly interpreted
-// field carried ALONE reads as BARE at the gate and is silently dropped on
-// every URL two monitors share: no adoption, no MonitorTargetShadowed count,
-// up=0 the only symptom.
+// endpointMergeClass classifies every Endpoint field for the merge;
+// merge_guard_test.go holds the bare gate and the adopt logic to it. Without
+// that, an endpoint carrying only a newly added field would read as bare and be
+// dropped silently.
 var endpointMergeClass = map[string]mergeClass{
 	"Port":       inertClass,
 	"TargetPort": inertClass,
 	"Path":       inertClass,
 	"Scheme":     inertClass,
 	"Ignored":    inertClass,
-	// A REFUSED endpoint resolves to no URL at all (monitorEndpoint /
-	// podMonitorEndpoint refuse it), so it can never be one of the two
-	// endpoints a merge holds — inert by unreachability, not by indifference.
+	// A refused endpoint resolves to no URL, so it never reaches a merge.
 	"Refused": inertClass,
 
 	"MetricRelabelings": relabelClass,
@@ -76,126 +55,57 @@ var endpointMergeClass = map[string]mergeClass{
 	"ScrapeAuth": authClass,
 }
 
-// MergeReport is what one fold of an endpoint into a served target could not
-// honour silently: everything a caller must count, log or explain. It is a
-// struct rather than a fourth positional bool because every bound this merge
-// grows adds one — and at a call site that reads `_, _, capped, _ :=` the
-// wrong blank is a refusal reported as nothing at all, which is precisely the
-// class of defect the caps exist to make impossible.
+// MergeReport is what the caller of one fold must count, log or explain.
 type MergeReport struct {
-	// AuthAdopted reports that THIS endpoint's auth/TLS group was adopted
-	// whole (the holder had none): the serving credential now belongs to this
-	// monitor, not the URL-holding one, and the caller records that so a later
-	// conflict warning names the monitor whose material is actually served.
+	// AuthAdopted reports that this endpoint's auth/TLS group was adopted because
+	// the holder had none. The caller records it, so that a later conflict
+	// warning names the monitor whose material is served.
 	AuthAdopted bool
-	// AuthConflict reports the one group a single scrape cannot honour twice:
-	// both sides declare auth/TLS material and it differs, so the holder's is
-	// served and the caller counts the loss.
+	// AuthConflict reports that both sides declare auth/TLS material and it
+	// differs, so the holder's is served.
 	AuthConflict bool
-	// RelabelCapped reports that only a PREFIX of this endpoint's
-	// metricRelabelings was folded in — the merged chain reached
-	// MaxRelabelChainRules, MaxRelabelChainBytes or MaxRelabelChainCost and the
-	// rest filter nothing.
+	// RelabelCapped reports that only a prefix of this endpoint's
+	// metricRelabelings was folded in; the rest filter nothing.
 	RelabelCapped bool
 	// RelabelCost is the summed cost of the rules this fold appended. The
 	// caller adds it to the heldCost it passes for the next fold.
 	RelabelCost int
-	// ContributorsCapped reports that this endpoint's CONFIGURATION merged but
-	// its monitor's NAME was refused from the target's contributor list, which
-	// is at MaxContributorsPerTarget. Attribution is lost, not configuration —
-	// see addContributor for why that is the half worth refusing.
+	// ContributorsCapped reports that the endpoint's configuration merged but its
+	// monitor's name was refused from the contributor list.
 	ContributorsCapped bool
-	// Bytes is how much this fold GREW the served target's own document, in
-	// TargetOwnBytes' accounting — the merged relabel chain, the contributor
-	// name, an adopted auth group, a finer cadence.
-	//
-	// It exists because the merge arm is the one place the per-pod byte budget
-	// (MaxTargetBytesPerPod, charged in server.targetDedup.add) used to charge
-	// NOTHING, on the grounds that a merge copies no pod document. That is true
-	// of the pod document and incomplete about the target: the merged chain is
-	// bounded at MaxRelabelChainBytes and the contributor list at
-	// MaxContributorsPerTarget x ~317 bytes, so a fully-merged target can grow
-	// by ~26 KiB, and MaxPortsPerPod of them by ~400 KiB — bounded and
-	// deterministic, needing >=32 monitors on one URL, but strictly on top of a
-	// budget whose whole claim is that it charges the WHOLE target document.
-	// Reporting it here lets the caller charge it, so the claim is true rather
-	// than nearly true; it refuses no merge (refusing one would drop relabel
-	// rules a monitor asked for, changing what is EXPORTED to bound a
-	// response), it only spends the pod's budget so a later NEW url is refused
-	// sooner.
-	//
-	// Measured only when something can have changed: the bare-endpoint gate
-	// returns before the first measurement, so the common cluster-wide-monitor
-	// shape stays the field compares and no walk that monitorHolder's comment
-	// promises.
+	// Bytes is how much this fold grew the target, in TargetOwnBytes' accounting,
+	// for the caller to charge to the pod's byte budget.
 	Bytes int
 }
 
-// MergeMonitorEndpoint folds a monitor endpoint into the monitor-derived
-// target already holding its URL, reporting whether the endpoint's auth/TLS
-// material CONFLICTS with the holder's (both declare it, differently) — the
-// one group a single scrape cannot honour twice; the holder's is served and
-// the caller counts the loss. Everything else merges deterministically:
+// MergeMonitorEndpoint folds a monitor endpoint into the monitor-derived target
+// already holding its URL:
 //
-//   - metricRelabelings: the endpoint's chain is concatenated AFTER the
-//     holder's, in the caller's (deterministic) encounter order. keep/drop
-//     chains are order-insensitive for the union semantics and idempotent
-//     under duplication, so a longer chain is always safe; a chain identical
-//     to the holder's whole current chain is skipped (the same declaration
-//     made twice — two monitors that agree).
-//   - interval/scrapeTimeout: an explicit interval beats an empty one; two
-//     explicit intervals resolve to the FINER (the coarser monitor is still
-//     scraped at least as often as it asked), and the timeout travels with
-//     whichever interval won — the agent's clamp-to-interval applies after.
-//   - auth/TLS (bearer/basicAuth/authorization refs, the tlsConfig material,
-//     insecureSkipVerify, serverName): adopted whole when exactly one side
-//     carries any; identical declarations keep; differing ones conflict.
+//   - metricRelabelings: the endpoint's chain is appended to the holder's. For
+//     keep/drop rules that is the union, and duplicates are harmless. A chain
+//     identical to the holder's is skipped.
+//   - interval/scrapeTimeout: an explicit interval beats an empty one, the finer
+//     of two wins, and the timeout travels with its interval.
+//   - auth/TLS: adopted whole when only the endpoint carries any. If both do and
+//     they differ, the holder's is served and AuthConflict is set.
 //
-// A BARE endpoint (nothing mergeable) returns immediately: that is the common
-// cluster-wide-monitor shape, and the caller relies on this costing field
-// compares and no allocation (see targetDedup.monitorHolder in
-// internal/server).
+// A bare endpoint, the common case, must stay cheap: it returns before anything
+// is measured or allocated.
 //
-// What could not be honoured silently comes back in the MergeReport above.
+// heldCost is the summed cost of the chain t already carries; the caller keeps it
+// because the target, being the wire type, cannot.
 //
-// heldCost is the summed cost of the chain t already carries. The caller keeps
-// it because the target is the wire type and has nowhere to.
-//
-// # The caller contract: each endpoint is offered to a URL AT MOST ONCE
-//
-// This is a FOLD, not an idempotent operation — the second offer of a chain
-// appends it a second time, the second offer of a conflicting auth group
-// reports a second conflict — and it cannot be made idempotent from in here:
-// the only state it has is the served target, and "was THIS endpoint already
-// folded" is not a question the served target can answer. Nothing on the wire
-// records fold boundaries, so every test derived from the accumulated chain is
-// a guess. The contiguous-run guess was tried and is wrong in both directions:
-// with one Service, monitors declaring [A,B] and [A] served monitors=[] (the
-// contributor list EMPTY, where the model documents it as absent only when
-// Monitor alone describes the target), and a third monitor whose chain happens
-// to be a run of the merged one vanished from the list entirely.
-//
-// So the exactness lives at the caller, which knows the identity the merge
-// cannot see — the endpoint DECLARATION — and offers each (URL, endpoint) once
-// per pod: internal/server's monitorOffers. It has to, because that caller
-// walks the monitor endpoints once per matched SERVICE, so a pod behind two
-// Services reaches this function twice with the same declaration and the union
-// the API promises would otherwise be served doubled at two Services and
-// tripled at three (a single Service is exactly the union, which is why
-// nothing caught it for so long). internal/server's
-// TestMergedChainIsTheUnionAcrossMatchingServices drives the real loop.
+// The caller must offer each endpoint to a URL at most once (internal/server's
+// monitorOffers). This is a fold: a second offer appends the chain and reports
+// the conflict again, and it cannot be detected here, because the target does
+// not record which endpoints were folded in.
 func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicemonitors.Endpoint, heldCost int) MergeReport {
 	var rep MergeReport
-	// The bare gate: one arm per mergeable class of endpointMergeClass —
-	// relabel, cadence, and the whole auth group in a single ScrapeAuth
-	// compare. A mergeable field no arm reads would make an endpoint carrying
-	// only it bare, silently dropping the declaration; merge_guard_test.go
-	// holds every classified field to an arm.
+	// One arm per mergeable class of endpointMergeClass: an endpoint carrying
+	// only a field no arm reads would be dropped silently.
 	if len(ep.MetricRelabelings) == 0 && ep.Interval == "" && ep.ScrapeTimeout == "" && ep.ScrapeAuth == (kubemeta.ScrapeAuth{}) {
 		return rep
 	}
-	// In the byte budget's OWN accounting, so what the merge arm charges and
-	// what the new-URL arm charges cannot drift apart (see MergeReport.Bytes).
 	beforeBytes := TargetOwnBytes(t)
 	contributed := false
 	// stampEndpoint built t.MetricRelabelings as a fresh copy, so appending
@@ -210,8 +120,8 @@ func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicem
 	if mergeCadence(t, ep) {
 		contributed = true
 	}
-	// The auth/TLS group is compared and adopted WHOLE (see kubemeta.ScrapeAuth
-	// for why mixing two monitors' material is never an option).
+	// Compared and adopted whole: see kubemeta.ScrapeAuth for why two monitors'
+	// material must not be mixed.
 	if ep.ScrapeAuth != (kubemeta.ScrapeAuth{}) {
 		switch t.ScrapeAuth {
 		case kubemeta.ScrapeAuth{}:
@@ -232,25 +142,10 @@ func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicem
 }
 
 // MaxRelabelChainRules, MaxRelabelChainBytes and MaxRelabelChainCost bound the
-// metricRelabelings a single SERVED target may carry once every monitor that
-// resolved to its URL has folded in.
-//
-// servicemonitors bounds ONE endpoint's chain at parse time (maxRelabelRules,
-// maxRelabelChainBytes and maxRelabelChainCost there, all under these, so a target stamped
-// from a single endpoint can never arrive here already over). This bounds the
-// SUM, and it is a separate bound because the merge CONCATENATES and nothing
-// bounds how many monitors exist: a tenant with namespace edit rights creates
-// N ServiceMonitors, each individually legal, each `selector: {}` +
-// `namespaceSelector.any: true`, all colliding on one URL per pod — and the
-// per-endpoint cap multiplies by N in the node document every agent fetches
-// each scrape cycle. The same lesson the parse-time cap records: a bound on
-// one contributor is not a bound on the total.
-//
-// Also, and independently: the agent walks the MERGED chain per sample.
-//
-// The excess is refused, the prefix served, and the caller reports it — see
-// the servicemonitors bounds for why refusing the excess beats refusing the
-// monitor.
+// metricRelabelings of one served target after every merge. servicemonitors
+// bounds each endpoint's chain below these, but nothing bounds how many monitors
+// a tenant can point at one URL, and the agent walks the merged chain per sample.
+// The prefix that fits is served and the caller reports the excess.
 const (
 	MaxRelabelChainRules = 128
 	MaxRelabelChainBytes = 16 << 10
@@ -259,51 +154,20 @@ const (
 	MaxRelabelChainCost = 2 * kubemeta.MaxRelabelRegexCost
 )
 
-// MaxContributorsPerTarget bounds the contributor list a single SERVED target
-// carries (kubemeta.ScrapeTarget.Monitors: the URL holder plus every monitor
-// whose declaration merged into it).
+// MaxContributorsPerTarget bounds a served target's contributor list
+// (kubemeta.ScrapeTarget.Monitors). The relabel ceilings do not cover it: a
+// monitor contributes with nothing but a finer interval, and a tenant can create
+// any number of them for one URL.
 //
-// It is the SIBLING of the relabel ceiling above and it is needed for exactly
-// the same reason, against a cheaper attack: a contribution costs a finer
-// `interval` and nothing else, so a tenant with edit rights in one namespace
-// creates N ServiceMonitors — each `selector: {}` + `namespaceSelector.any:
-// true`, each carrying no metricRelabelings at all — that all resolve to one
-// URL on one pod, and NEITHER the per-endpoint parse bound nor the merged-chain
-// bound is reached. The list is appended per contribution and scanned per
-// append, so it was O(n²) in CPU and O(n) on the wire PER POD: measured through
-// the real derivation, 2,000 such monitors put 2,000 names into ONE target and
-// turned a ONE-POD node's targets document into 124,793 bytes with 40-character
-// monitor names (~0.6 MB at the name length Kubernetes permits) in ~0.07 s —
-// bounded, the same document is 2,777 bytes. Multiply by the pods on the node,
-// re-derived and re-marshalled on every agent poll, in the singleton the chart
-// requests 128Mi for with no memory limit. MaxPortsPerPod cannot
-// see it — this adds no target — and it is the same lesson twice over: a bound
-// on ONE contributor is not a bound on the total.
-//
-// What is refused is ATTRIBUTION, never CONFIGURATION: the endpoint's relabel
-// rules, cadence and auth have already merged when this binds, so the scrape is
-// unchanged and only the name of a monitor that is one of many stops being
-// listed. That is the right half to refuse — refusing the merge instead would
-// change what is scraped to bound a diagnostic — but it is still a loss no
-// consumer of the document could otherwise detect, so it is counted, warned and
-// named by /v1/explain like every other refusal here.
-//
-// The value is a ceiling on the pathological, not a budget for the normal: real
-// collisions are two or three monitors, and 32 names of the length Kubernetes
-// permits (a namespace and a name, 317 bytes) is ~10 KiB of worst-case wire per
-// target — the same order as MaxRelabelChainBytes.
+// Only attribution is refused, never configuration: the endpoint has already
+// merged when this binds. The caller still reports it, since the document does
+// not show it.
 const MaxContributorsPerTarget = 32
 
-// appendRelabelChain folds an endpoint's chain into the target under the
-// ceilings above, returning the cost of what it appended and whether anything
-// was refused.
-// A rule is sized by servicemonitors.RelabelRuleBytes, the parse door's own
-// accounting (empty sourceLabels included), so the two ceilings measure one
-// quantity.
-//
-// The held bytes are summed again per merge, since the target is the wire type
-// and has nowhere to keep them. That is a walk over at most MaxRelabelChainRules
-// rules. The held cost is passed in, because summing it would mean parsing.
+// appendRelabelChain folds an endpoint's chain into the target under the ceilings
+// above, returning the cost of what it appended and whether anything was refused.
+// Rules are sized as the parser sizes them (servicemonitors.RelabelRuleBytes).
+// The held cost is passed in because summing it would mean parsing every regex.
 func appendRelabelChain(t *kubemeta.ScrapeTarget, ep *servicemonitors.Endpoint, heldCost int) (added int, capped bool) {
 	held := 0
 	for i := range t.MetricRelabelings {
@@ -329,17 +193,13 @@ func appendRelabelChain(t *kubemeta.ScrapeTarget, ep *servicemonitors.Endpoint, 
 }
 
 // mergeCadence resolves the interval/scrapeTimeout pair, reporting whether the
-// endpoint's cadence was adopted. The timeout has no meaning apart from the
-// interval it was written against (the agent clamps it to that interval), so
-// the two always travel together — including an empty timeout replacing a set
-// one when its interval wins.
+// endpoint's was adopted. The two always travel together, an empty timeout
+// included: a timeout has no meaning apart from its interval.
 func mergeCadence(t *kubemeta.ScrapeTarget, ep *servicemonitors.Endpoint) bool {
 	switch {
 	case ep.Interval == "" && t.Interval == "":
-		// Neither sets an interval. A lone timeout is still cadence: adopt it
-		// when only the endpoint carries one; when both do, the holder's keeps
-		// (there is no interval to decide by, and the choice must be
-		// deterministic).
+		// A lone timeout is still cadence. If both have one the holder's is kept, so
+		// that the choice is deterministic.
 		if t.ScrapeTimeout == "" && ep.ScrapeTimeout != "" {
 			t.ScrapeTimeout = ep.ScrapeTimeout
 			return true
@@ -351,20 +211,12 @@ func mergeCadence(t *kubemeta.ScrapeTarget, ep *servicemonitors.Endpoint) bool {
 		t.Interval, t.ScrapeTimeout = ep.Interval, ep.ScrapeTimeout
 		return true
 	}
-	// Both explicit and spelled the SAME: the holder keeps, which is what the
-	// comparison below decides anyway (equal durations are not finer) — and
-	// that is by far the ordinary collision, two charts' monitors both saying
-	// `interval: 30s` on one endpoint. Short-circuited because promDuration is
-	// a REGEXP: an alloc profile of a colliding-monitor derivation found
-	// regexp.FindStringSubmatch at 48.6% of every object it allocated, two
-	// parses per merge, to re-derive an answer the strings already give. It is
-	// equivalent on the unparseable case too (both sides fail, holder keeps).
+	// The ordinary collision. Equal durations keep the holder's anyway, and this
+	// avoids parsing both with a regexp.
 	if t.Interval == ep.Interval {
 		return false
 	}
-	// Otherwise the finer wins. Incomparable (either side unparseable — the
-	// agent warns once and falls back at scrape time) keeps the holder's,
-	// deterministically.
+	// The finer wins. If either is unparseable the holder's is kept.
 	held, hok := promDuration(t.Interval)
 	asked, aok := promDuration(ep.Interval)
 	if !hok || !aok || asked >= held {
@@ -375,22 +227,11 @@ func mergeCadence(t *kubemeta.ScrapeTarget, ep *servicemonitors.Endpoint) bool {
 }
 
 // addContributor records a monitor whose configuration the target now carries,
-// reporting whether the list was at MaxContributorsPerTarget and the name was
-// therefore refused.
-// Initialised lazily with the holder so the field stays ABSENT — and the wire
-// shape unchanged — for the overwhelmingly common single-monitor target; the
-// caller's encounter order keeps the list (and with it the response body and
-// its ETag) deterministic. A monitor contributing through two endpoints is
-// listed once.
+// reporting whether the full list refused it.
 //
-// The HOLDER contributing through a second of its OWN endpoints is not a
-// second monitor: the caller walks every endpoint of one monitor against one
-// pod, so two endpoints of one CR resolving to one URL (the same port spelled
-// twice, or one carrying an interval the other lacks) reach the merge with
-// monitor == t.Monitor. Seeding the list there shipped `"monitors":["ns/x"]`
-// on a target only ONE monitor describes — which the model documents as absent
-// in that case, and which a consumer reads as "more than one monitor resolved
-// to this URL".
+// Monitors must stay absent while Monitor alone describes the target, including
+// when the holder contributes through a second endpoint of its own. The caller's
+// encounter order keeps the list, and so the response's ETag, deterministic.
 func addContributor(t *kubemeta.ScrapeTarget, monitor string) (capped bool) {
 	if len(t.Monitors) == 0 {
 		if monitor == t.Monitor {
@@ -398,11 +239,8 @@ func addContributor(t *kubemeta.ScrapeTarget, monitor string) (capped bool) {
 		}
 		t.Monitors = append(t.Monitors, t.Monitor)
 	}
-	// The membership test runs BEFORE the ceiling, so a monitor already listed
-	// is never reported as refused however full the list is — it contributed,
-	// and it is on the wire. Over a list this short the scan is cheaper than
-	// the map that would replace it, and the ceiling is what keeps it short:
-	// unbounded, it was the O(n²) half of this function.
+	// Before the ceiling, so that a monitor already listed is never reported as
+	// refused.
 	if slices.Contains(t.Monitors, monitor) {
 		return false
 	}
@@ -413,13 +251,9 @@ func addContributor(t *kubemeta.ScrapeTarget, monitor string) (capped bool) {
 	return false
 }
 
-// relabelChainsEqual is the identical-declaration test: two monitors asking
-// for exactly the same chain get it once, and the second is not a contributor
-// (nothing of its declaration was lost — see the "bare and identical merge
-// silently" rule). It is deliberately NOT a subsequence or substring test: a
-// monitor whose rules merely appear inside the accumulated chain made its own
-// declaration and must be listed as a contributor, whatever the other monitors
-// happen to have asked for.
+// relabelChainsEqual is the identical-declaration test: such an endpoint is not a
+// contributor. It must not be a subsequence test: a monitor whose rules merely
+// appear inside the merged chain made its own declaration and must be listed.
 func relabelChainsEqual(a []kubemeta.RelabelRule, b []servicemonitors.CostedRule) bool {
 	if len(a) != len(b) {
 		return false
@@ -433,15 +267,9 @@ func relabelChainsEqual(a []kubemeta.RelabelRule, b []servicemonitors.CostedRule
 	return true
 }
 
-// promDuration parses a monitor's interval for the ONE comparison the merge
-// makes (which of two explicit intervals is finer), through internal/promdur —
-// the same parser the agent's promscrape schedules by, so the interval this
-// merge picks as "finer" is finer under the reading that will actually scrape.
-// Which values are usable is promdur.Interval's rule, shared with that
-// scheduler: "0" (and anything else non-positive) is not a usable interval, so
-// ok is false for it exactly as for an overflowing or unparseable value. The
-// REACTION is ours: the merge reads an unusable value as incomparable (the
-// holder keeps), while the agent warns on it at scrape time.
+// promDuration parses an interval with the parser the agent schedules by, so the
+// interval chosen as finer is the finer one when scraping. ok is false for a
+// non-positive, overflowing or unparseable value.
 func promDuration(s string) (time.Duration, bool) {
 	return promdur.Interval(s)
 }

@@ -150,13 +150,17 @@ type Option func(*Store)
 
 // ContainerResult is the outcome of a successful container lookup. Pod.Owners
 // is left nil; the caller resolves the chain from OwnerRefs.
+//
+// It is a shallow copy: its maps and slices are shared with the store and with
+// concurrent requests, so a caller must replace them, never modify them.
+// The store itself replaces a record's pod whole and sets only DeletedAt in place.
 type ContainerResult struct {
 	Container kubemeta.Container
 	Pod       kubemeta.Pod
 	OwnerRefs []metav1.OwnerReference
 }
 
-// NodePod is one pod scheduled on a node.
+// NodePod is one pod scheduled on a node, shared like ContainerResult.
 type NodePod struct {
 	Pod       kubemeta.Pod
 	OwnerRefs []metav1.OwnerReference

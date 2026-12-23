@@ -2,7 +2,11 @@
 
 Issues, specs and tickets are GitHub issues in this repo; use `gh` (2.94+ for the flags below).
 
+- **Before the first create** of a session, check the target with
+  `gh repo view --json nameWithOwner`: in a fork `gh` can pick the upstream. Never file into
+  `mattpocock/skills`, where these skills come from.
 - **Read a ticket**: `gh issue view <n> --json number,title,body,labels,comments`.
+  A bare `#42` may be a PR: `gh pr view 42`.
 - **Sub-issue**: `gh issue create --parent <parent> ...`, or
   `gh issue edit <parent> --add-sub-issue <child>`.
 - **Blocking**: native dependencies, with `gh issue create --blocked-by <n>,<n> ...` or

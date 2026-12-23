@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
@@ -207,35 +208,37 @@ func (o *recordingOpener) reopens() []string {
 // A read error flushes the buffered entries and reopens from the committed cursor, so
 // nothing is lost or repeated.
 func TestAuditReaderErrorReopensFromCommittedCursor(t *testing.T) {
-	entries := []rawEntry{
-		mkEntry("c00", "a.service", "one", "6"),
-		mkEntry("c01", "a.service", "two", "6"),
-	}
-	o := &recordingOpener{}
-	exp := &captureExporter{}
-	// Both entries are still buffered when the read error hits.
-	r := New(Config{Exporter: exp, BatchSize: 100, FlushInterval: 2 * time.Second, RestartBackoff: 5 * time.Millisecond})
-	r.open = o.opener(entries)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	defer func() { cancel(); <-done }()
+	synctest.Test(t, func(t *testing.T) {
+		entries := []rawEntry{
+			mkEntry("c00", "a.service", "one", "6"),
+			mkEntry("c01", "a.service", "two", "6"),
+		}
+		o := &recordingOpener{}
+		exp := &captureExporter{}
+		// Both entries are still buffered when the read error hits.
+		r := New(Config{Exporter: exp, BatchSize: 100, FlushInterval: 2 * time.Second, RestartBackoff: 5 * time.Millisecond})
+		r.open = o.opener(entries)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		defer func() { cancel(); <-done }()
 
-	testsupport.WaitFor(t, "both entries flushed on the read error", func() bool { return len(exp.records()) == 2 })
-	// Let a couple of restart cycles run; nothing may be re-emitted.
-	time.Sleep(80 * time.Millisecond)
-	if got := exp.records(); len(got) != 2 || got[0] != "one" || got[1] != "two" {
-		t.Fatalf("records = %v; want exactly one/two", got)
-	}
-	reopens := o.reopens()
-	if len(reopens) < 2 {
-		t.Fatalf("expected at least one reopen after the error, got %v", reopens)
-	}
-	// The first reopen must resume from c01, not from "", which for a real journal is
-	// the tail and loses entries.
-	if reopens[1] != "c01" {
-		t.Fatalf("reopen[1] resumed from %q, want the committed cursor c01", reopens[1])
-	}
+		testsupport.WaitFor(t, "both entries flushed on the read error", func() bool { return len(exp.records()) == 2 })
+		// Let a couple of restart cycles run; nothing may be re-emitted.
+		time.Sleep(80 * time.Millisecond)
+		if got := exp.records(); len(got) != 2 || got[0] != "one" || got[1] != "two" {
+			t.Fatalf("records = %v; want exactly one/two", got)
+		}
+		reopens := o.reopens()
+		if len(reopens) < 2 {
+			t.Fatalf("expected at least one reopen after the error, got %v", reopens)
+		}
+		// The first reopen must resume from c01, not from "", which for a real journal is
+		// the tail and loses entries.
+		if reopens[1] != "c01" {
+			t.Fatalf("reopen[1] resumed from %q, want the committed cursor c01", reopens[1])
+		}
+	})
 }
 
 func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
@@ -272,17 +275,19 @@ func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
 
 // A batch whose export fails must not have its truncations counted again on the retry.
 func TestAuditTruncationCountedOncePerDelivery(t *testing.T) {
-	before := obs.JournalTruncated.Value()
-	entries := []rawEntry{
-		mkEntry("c00", "a.service", strings.Repeat("x", 200), "6"), // > MaxEntryBytes
-	}
-	// The first export fails, then the retry succeeds.
-	exp, _ := startReader(t, Config{MaxEntryBytes: 20}, entries, false, 1)
-	testsupport.WaitFor(t, "record delivered after retry", func() bool { return len(exp.records()) == 1 })
-	// Leave time for an erroneous second count to land.
-	time.Sleep(40 * time.Millisecond)
-	if got := obs.JournalTruncated.Value(); got != before+1 {
-		t.Fatalf("JournalTruncated rose by %v across a failed-then-retried export, want 1 "+
-			"(a per-read counter would double-count the re-read)", got-before)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		before := obs.JournalTruncated.Value()
+		entries := []rawEntry{
+			mkEntry("c00", "a.service", strings.Repeat("x", 200), "6"), // > MaxEntryBytes
+		}
+		// The first export fails, then the retry succeeds.
+		exp, _ := startReader(t, Config{MaxEntryBytes: 20}, entries, false, 1)
+		testsupport.WaitFor(t, "record delivered after retry", func() bool { return len(exp.records()) == 1 })
+		// Two flush intervals, for an erroneous second count to land.
+		time.Sleep(40 * time.Millisecond)
+		if got := obs.JournalTruncated.Value(); got != before+1 {
+			t.Fatalf("JournalTruncated rose by %v across a failed-then-retried export, want 1 "+
+				"(a per-read counter would double-count the re-read)", got-before)
+		}
+	})
 }

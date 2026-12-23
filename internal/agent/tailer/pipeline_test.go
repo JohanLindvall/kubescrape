@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/JohanLindvall/multiline"
@@ -143,65 +144,76 @@ func TestPrefilterEnabled(t *testing.T) {
 
 // Pause mode loses nothing: the backlog drains as tokens refill.
 func TestRateLimitPause(t *testing.T) {
-	dir := t.TempDir()
-	exp := &fakeExporter{}
-	tl := newTestTailer(dir, "", exp)
-	tl.cfg.RateLimit = 40 // lines/s
-	tl.cfg.RateBurst = 10
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		exp := &fakeExporter{}
+		tl := newTestTailer(dir, "", exp)
+		tl.cfg.RateLimit = 40 // lines/s
+		tl.cfg.RateBurst = 10
+		stop := startTailer(t, tl)
+		defer stop()
 
-	rateLines(t, dir, 0, 60)
+		start := time.Now()
+		rateLines(t, dir, 0, 60)
 
-	// The burst of 10 plus the refill so far, with margin.
-	time.Sleep(300 * time.Millisecond)
-	if n := len(exp.get()); n >= 60 {
-		t.Fatalf("rate limit had no effect: %d records immediately", n)
-	}
-
-	// Everything arrives, in order.
-	testsupport.WaitFor(t, "all 60 records", func() bool { return len(exp.get()) == 60 })
-	got := exp.get()
-	for i, body := range got {
-		if want := fmt.Sprintf("line-%03d", i); body != want {
-			t.Fatalf("record %d = %q, want %q (order must be preserved)", i, body, want)
+		time.Sleep(300 * time.Millisecond)
+		// The burst of 10, plus at most the 12 tokens that 300ms refills.
+		if n := len(exp.get()); n < 10 || n > 22 {
+			t.Fatalf("%d records after 300ms, want between 10 and 22", n)
 		}
-	}
+
+		// Everything arrives, in order.
+		testsupport.WaitFor(t, "all 60 records", func() bool { return len(exp.get()) == 60 })
+		// 50 lines beyond the burst, at 40 a second.
+		if took := time.Since(start); took < 1250*time.Millisecond {
+			t.Fatalf("all 60 records took %s, want at least 1.25s", took)
+		}
+		got := exp.get()
+		for i, body := range got {
+			if want := fmt.Sprintf("line-%03d", i); body != want {
+				t.Fatalf("record %d = %q, want %q (order must be preserved)", i, body, want)
+			}
+		}
+	})
 }
 
 // Drop mode: excess lines are discarded, reading never stalls.
 func TestRateLimitDrop(t *testing.T) {
-	dir := t.TempDir()
-	exp := &fakeExporter{}
-	tl := newTestTailer(dir, "", exp)
-	tl.cfg.RateLimit = 20
-	tl.cfg.RateBurst = 10
-	tl.cfg.RateDrop = true
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		exp := &fakeExporter{}
+		tl := newTestTailer(dir, "", exp)
+		tl.cfg.RateLimit = 20
+		tl.cfg.RateBurst = 10
+		tl.cfg.RateDrop = true
+		stop := startTailer(t, tl)
+		defer stop()
 
-	rateLines(t, dir, 0, 200)
+		before := obs.LogRateLimited.WithLabelValues("drop").Value()
+		rateLines(t, dir, 0, 200)
 
-	// Drop mode never pauses, so the file drains promptly and only a fraction survives.
-	testsupport.WaitFor(t, "some records", func() bool { return len(exp.get()) >= 5 })
-	time.Sleep(500 * time.Millisecond)
-	n := len(exp.get())
-	if n >= 200 {
-		t.Fatalf("drop mode exported all %d records", n)
-	}
-	// Survivors keep their order.
-	got := exp.get()
-	last := -1
-	for _, body := range got {
-		var idx int
-		if _, err := fmt.Sscanf(body, "line-%d", &idx); err != nil {
-			t.Fatalf("unexpected body %q", body)
+		time.Sleep(500 * time.Millisecond)
+		// One sweep reads the whole file, so only the burst survives.
+		if n := len(exp.get()); n != 10 {
+			t.Fatalf("drop mode exported %d records, want the burst of 10", n)
 		}
-		if idx <= last {
-			t.Fatalf("out-of-order survivor %q after line-%03d", body, last)
+		if n := obs.LogRateLimited.WithLabelValues("drop").Value() - before; n != 190 {
+			t.Fatalf("%v lines counted as dropped, want 190: reading must not stall", n)
 		}
-		last = idx
-	}
+		// Survivors keep their order.
+		got := exp.get()
+		last := -1
+		for _, body := range got {
+			var idx int
+			if _, err := fmt.Sscanf(body, "line-%d", &idx); err != nil {
+				t.Fatalf("unexpected body %q", body)
+			}
+			if idx <= last {
+				t.Fatalf("out-of-order survivor %q after line-%03d", body, last)
+			}
+			last = idx
+		}
+	})
 }
 
 // A paused file holds complete lines in pending. A truncation in place must not discard

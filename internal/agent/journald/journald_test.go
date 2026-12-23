@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -310,17 +311,19 @@ func TestJournalExportFailureRetriesInPlace(t *testing.T) {
 }
 
 func TestJournalRestartAfterExit(t *testing.T) {
-	// The source ends after one entry; the restart must not duplicate it.
-	entries := []rawEntry{mkEntry("c0", "a.service", "only", "4")}
-	exp, _ := startReader(t, Config{
-		Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
-	}, entries, true, 0)
+	synctest.Test(t, func(t *testing.T) {
+		// The source ends after one entry; the restart must not duplicate it.
+		entries := []rawEntry{mkEntry("c0", "a.service", "only", "4")}
+		exp, _ := startReader(t, Config{
+			Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
+		}, entries, true, 0)
 
-	testsupport.WaitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
-	time.Sleep(200 * time.Millisecond) // several restart cycles
-	if got := exp.records(); len(got) != 1 {
-		t.Fatalf("records after restarts = %v", got)
-	}
+		testsupport.WaitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
+		time.Sleep(200 * time.Millisecond) // several restart cycles
+		if got := exp.records(); len(got) != 1 {
+			t.Fatalf("records after restarts = %v", got)
+		}
+	})
 }
 
 func TestJournalEnrich(t *testing.T) {
@@ -397,28 +400,30 @@ func (p *permanentExporter) ExportLogs(ctx context.Context, ld plog.Logs) error 
 // A permanently rejected batch is dropped and committed past, or it would be reread
 // forever.
 func TestJournalPermanentRejectionSkips(t *testing.T) {
-	entries := []rawEntry{
-		mkEntry("c00", "a.service", "poison", "6"),
-	}
-	posPath := filepath.Join(t.TempDir(), "positions.json")
-	pos, _ := positions.Open(posPath)
+	synctest.Test(t, func(t *testing.T) {
+		entries := []rawEntry{
+			mkEntry("c00", "a.service", "poison", "6"),
+		}
+		posPath := filepath.Join(t.TempDir(), "positions.json")
+		pos, _ := positions.Open(posPath)
 
-	exp := &permanentExporter{rejections: 1}
-	cfg := Config{Positions: pos, Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 10 * time.Millisecond}
-	r := New(cfg)
-	r.open = fakeOpener(entries, false)
-	r.positionPersistEvery = 0 // see startReader
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+		exp := &permanentExporter{rejections: 1}
+		cfg := Config{Positions: pos, Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 10 * time.Millisecond}
+		r := New(cfg)
+		r.open = fakeOpener(entries, false)
+		r.positionPersistEvery = 0 // see startReader
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
 
-	// The cursor advances past the dropped batch and nothing is re-emitted.
-	testsupport.WaitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c00" })
-	time.Sleep(100 * time.Millisecond)
-	if got := exp.records(); len(got) != 0 {
-		t.Fatalf("dropped batch re-emitted: %v", got)
-	}
+		// The cursor advances past the dropped batch and nothing is re-emitted.
+		testsupport.WaitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c00" })
+		time.Sleep(100 * time.Millisecond) // several flush intervals
+		if got := exp.records(); len(got) != 0 {
+			t.Fatalf("dropped batch re-emitted: %v", got)
+		}
+	})
 }
 
 // The dropped batch counter cannot say how much was lost, so records are counted too.

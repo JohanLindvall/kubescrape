@@ -5,6 +5,7 @@ package journald
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -16,73 +17,77 @@ import (
 )
 
 func TestJournaldRulesDropEntries(t *testing.T) {
-	rules, err := logline.NewLineFilter([]logline.LineRule{
-		{Action: "drop", MatchRegexp: []string{"__line__=healthz"}},
+	synctest.Test(t, func(t *testing.T) {
+		rules, err := logline.NewLineFilter([]logline.LineRule{
+			{Action: "drop", MatchRegexp: []string{"__line__=healthz"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := []rawEntry{
+			mkEntry("c1", "kubelet.service", "GET /healthz ok", "6"),
+			mkEntry("c2", "kubelet.service", "pod started", "6"),
+			mkEntry("c3", "kubelet.service", "probe healthz again", "6"),
+		}
+
+		exp := &captureExporter{}
+		r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{Rules: rules}})
+		r.open = fakeOpener(entries, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) > 0 })
+		time.Sleep(60 * time.Millisecond) // several flush intervals
+		got := exp.records()
+		if len(got) != 1 || got[0] != "pod started" {
+			t.Fatalf("exported %v, want only [pod started]: the drop rule did not apply to journal entries", got)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := []rawEntry{
-		mkEntry("c1", "kubelet.service", "GET /healthz ok", "6"),
-		mkEntry("c2", "kubelet.service", "pod started", "6"),
-		mkEntry("c3", "kubelet.service", "probe healthz again", "6"),
-	}
-
-	exp := &captureExporter{}
-	r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{Rules: rules}})
-	r.open = fakeOpener(entries, false)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-
-	testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
-	time.Sleep(60 * time.Millisecond)
-	got := exp.records()
-	if len(got) != 1 || got[0] != "pod started" {
-		t.Fatalf("exported %v, want only [pod started]: the drop rule did not apply to journal entries", got)
-	}
 }
 
 // Metrics must observe every entry, including ones the rules then drop, as in the tailer.
 func TestJournaldLogMetricsSeeDroppedEntries(t *testing.T) {
-	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
-		Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rules, err := logline.NewLineFilter([]logline.LineRule{
-		{Action: "drop", MatchRegexp: []string{"__line__=noise"}},
+	synctest.Test(t, func(t *testing.T) {
+		set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
+			Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules, err := logline.NewLineFilter([]logline.LineRule{
+			{Action: "drop", MatchRegexp: []string{"__line__=noise"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := []rawEntry{
+			mkEntry("c1", "kubelet.service", "noise one", "6"),
+			mkEntry("c2", "kubelet.service", "real event", "6"),
+			mkEntry("c3", "kubelet.service", "noise two", "6"),
+		}
+
+		exp := &captureExporter{}
+		r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{Rules: rules, LogMetrics: set}})
+		r.open = fakeOpener(entries, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) > 0 })
+		time.Sleep(60 * time.Millisecond) // several flush intervals
+
+		mexp := &metricCapture{}
+		if err := set.Export(context.Background(), mexp, 0); err != nil {
+			t.Fatal(err)
+		}
+		total := mexp.sum("journal_lines_total")
+		if total != 3 {
+			t.Fatalf("counted %v entries, want 3: log metrics must see every entry, including rule-dropped ones", total)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := []rawEntry{
-		mkEntry("c1", "kubelet.service", "noise one", "6"),
-		mkEntry("c2", "kubelet.service", "real event", "6"),
-		mkEntry("c3", "kubelet.service", "noise two", "6"),
-	}
-
-	exp := &captureExporter{}
-	r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{Rules: rules, LogMetrics: set}})
-	r.open = fakeOpener(entries, false)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-
-	testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
-	time.Sleep(60 * time.Millisecond)
-
-	mexp := &metricCapture{}
-	if err := set.Export(context.Background(), mexp, 0); err != nil {
-		t.Fatal(err)
-	}
-	total := mexp.sum("journal_lines_total")
-	if total != 3 {
-		t.Fatalf("counted %v entries, want 3: log metrics must see every entry, including rule-dropped ones", total)
-	}
 }
 
 type metricCapture struct{ md []pmetric.Metrics }
@@ -123,31 +128,33 @@ func (c *metricCapture) sum(name string) float64 {
 // Converting a batch observes its log metrics, so a retried export must not convert
 // again: delivery is at-least-once, observation once per record.
 func TestJournaldLogMetricsCountOncePerRecordNotPerAttempt(t *testing.T) {
-	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
-		Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	entries := []rawEntry{mkEntry("c1", "kubelet.service", "one real line", "6")}
+	synctest.Test(t, func(t *testing.T) {
+		set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
+			Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := []rawEntry{mkEntry("c1", "kubelet.service", "one real line", "6")}
 
-	exp := &captureExporter{failures: 2} // two transient failures, then success
-	r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{LogMetrics: set}})
-	r.open = fakeOpener(entries, false)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+		exp := &captureExporter{failures: 2} // two transient failures, then success
+		r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{LogMetrics: set}})
+		r.open = fakeOpener(entries, false)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
 
-	testsupport.WaitFor(t, "the entry exported after the retries", func() bool { return len(exp.records()) == 1 })
-	time.Sleep(60 * time.Millisecond)
+		testsupport.WaitFor(t, "the entry exported after the retries", func() bool { return len(exp.records()) == 1 })
+		time.Sleep(60 * time.Millisecond) // several flush intervals
 
-	mexp := &metricCapture{}
-	if err := set.Export(context.Background(), mexp, 0); err != nil {
-		t.Fatal(err)
-	}
-	if got := mexp.sum("journal_lines_total"); got != 1 {
-		t.Errorf("journal_lines_total = %v after 2 failed attempts and 1 delivery, want 1 — "+
-			"the record is observed once per export ATTEMPT", got)
-	}
+		mexp := &metricCapture{}
+		if err := set.Export(context.Background(), mexp, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := mexp.sum("journal_lines_total"); got != 1 {
+			t.Errorf("journal_lines_total = %v after 2 failed attempts and 1 delivery, want 1 — "+
+				"the record is observed once per export ATTEMPT", got)
+		}
+	})
 }

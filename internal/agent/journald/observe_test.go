@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -94,91 +95,93 @@ func (s *feedSource) close() error { return nil }
 // observation is once per delivery: these series are cumulative, and nothing downstream
 // can undo a double count.
 func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
-	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
-		Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	rules, err := logline.NewLineFilter([]logline.LineRule{
-		{Action: "drop", MatchRegexp: []string{"__line__=noise"}},
+	synctest.Test(t, func(t *testing.T) {
+		set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
+			Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rules, err := logline.NewLineFilter([]logline.LineRule{
+			{Action: "drop", MatchRegexp: []string{"__line__=noise"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fd := &feeder{all: []rawEntry{
+			mkEntry("c01", "kubelet.service", "first", "6"),
+			mkEntry("c02", "kubelet.service", "two", "6"),
+			mkEntry("c03", "kubelet.service", "noise three", "6"),
+			mkEntry("c04", "kubelet.service", "four", "6"),
+			mkEntry("c05", "kubelet.service", "five", "6"),
+			mkEntry("c06", "kubelet.service", "six", "6"),
+		}}
+		pos, err := positions.Open(filepath.Join(t.TempDir(), "positions.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp := &captureExporter{}
+		r := New(Config{
+			Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 5 * time.Millisecond,
+			Chain: logchain.Config{LogMetrics: set, Rules: rules}, Positions: pos,
+		})
+		r.open = fd.open
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		// Land one entry first, so the reader has a committed cursor to re-read from.
+		fd.release(1)
+		testsupport.WaitFor(t, "the first entry exported", func() bool { return len(exp.records()) == 1 })
+		// Read through the positions store, whose accessor is locked: r.pos.cursor
+		// belongs to the Run goroutine.
+		testsupport.WaitFor(t, "the cursor committed", func() bool { return pos.JournalCursor() != "" })
+		dropped := obs.LogRulesDropped.Value()
+		failures := obs.JournalExportFailures.Value()
+		rewinds := obs.LogExportFailures.Value()
+
+		// The collector goes away for eight attempts.
+		exp.mu.Lock()
+		exp.failures = 8
+		exp.mu.Unlock()
+		fd.release(5)
+		testsupport.WaitFor(t, "the batch delivered once the collector returns",
+			func() bool { return len(exp.records()) == 5 })
+		time.Sleep(60 * time.Millisecond) // nothing further may arrive
+
+		mexp := &metricCapture{}
+		if err := set.Export(context.Background(), mexp, 0); err != nil {
+			t.Fatal(err)
+		}
+		// The rules drop "noise three", but metrics see every entry.
+		if got := mexp.sum("journal_lines_total"); got != 6 {
+			t.Errorf("journal_lines_total = %v after an outage spanning 8 failed attempts, want 6 — "+
+				"one observation per entry per DELIVERY, not per export attempt", got)
+		}
+		if got := obs.LogRulesDropped.Value() - dropped; got != 1 {
+			t.Errorf("kubescrape_log_rules_dropped_total delta = %v, want 1: "+
+				"the one dropped entry was re-counted on every retry", got)
+		}
+		if got := obs.JournalExportFailures.Value() - failures; got != 8 {
+			t.Errorf("kubescrape_journal_export_failures_total delta = %v, want 8 "+
+				"(one per failed attempt)", got)
+		}
+		// kubescrape_log_export_failures_total counts the tailer's rewound files, and
+		// this reader has none.
+		if got := obs.LogExportFailures.Value() - rewinds; got != 0 {
+			t.Errorf("kubescrape_log_export_failures_total delta = %v, want 0: "+
+				"journald must not bump the tailer's files-rewound counter", got)
+		}
+		// A failed export must not restart the source, which would re-read the batch.
+		if fd.openCount() != 1 {
+			t.Errorf("journal source opened %d times, want 1: an export failure must "+
+				"retry in place, not restart the reader", fd.openCount())
+		}
+		if got := exp.records(); len(got) != 5 || got[1] != "two" {
+			t.Errorf("delivered %v, want the first entry plus the four kept ones of the outage batch", got)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fd := &feeder{all: []rawEntry{
-		mkEntry("c01", "kubelet.service", "first", "6"),
-		mkEntry("c02", "kubelet.service", "two", "6"),
-		mkEntry("c03", "kubelet.service", "noise three", "6"),
-		mkEntry("c04", "kubelet.service", "four", "6"),
-		mkEntry("c05", "kubelet.service", "five", "6"),
-		mkEntry("c06", "kubelet.service", "six", "6"),
-	}}
-	pos, err := positions.Open(filepath.Join(t.TempDir(), "positions.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	exp := &captureExporter{}
-	r := New(Config{
-		Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 5 * time.Millisecond,
-		Chain: logchain.Config{LogMetrics: set, Rules: rules}, Positions: pos,
-	})
-	r.open = fd.open
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-
-	// Land one entry first, so the reader has a committed cursor to re-read from.
-	fd.release(1)
-	testsupport.WaitFor(t, "the first entry exported", func() bool { return len(exp.records()) == 1 })
-	// Read through the positions store, whose accessor is locked: r.pos.cursor
-	// belongs to the Run goroutine.
-	testsupport.WaitFor(t, "the cursor committed", func() bool { return pos.JournalCursor() != "" })
-	dropped := obs.LogRulesDropped.Value()
-	failures := obs.JournalExportFailures.Value()
-	rewinds := obs.LogExportFailures.Value()
-
-	// The collector goes away for eight attempts.
-	exp.mu.Lock()
-	exp.failures = 8
-	exp.mu.Unlock()
-	fd.release(5)
-	testsupport.WaitFor(t, "the batch delivered once the collector returns",
-		func() bool { return len(exp.records()) == 5 })
-	time.Sleep(60 * time.Millisecond) // nothing further may arrive
-
-	mexp := &metricCapture{}
-	if err := set.Export(context.Background(), mexp, 0); err != nil {
-		t.Fatal(err)
-	}
-	// The rules drop "noise three", but metrics see every entry.
-	if got := mexp.sum("journal_lines_total"); got != 6 {
-		t.Errorf("journal_lines_total = %v after an outage spanning 8 failed attempts, want 6 — "+
-			"one observation per entry per DELIVERY, not per export attempt", got)
-	}
-	if got := obs.LogRulesDropped.Value() - dropped; got != 1 {
-		t.Errorf("kubescrape_log_rules_dropped_total delta = %v, want 1: "+
-			"the one dropped entry was re-counted on every retry", got)
-	}
-	if got := obs.JournalExportFailures.Value() - failures; got != 8 {
-		t.Errorf("kubescrape_journal_export_failures_total delta = %v, want 8 "+
-			"(one per failed attempt)", got)
-	}
-	// kubescrape_log_export_failures_total counts the tailer's rewound files, and
-	// this reader has none.
-	if got := obs.LogExportFailures.Value() - rewinds; got != 0 {
-		t.Errorf("kubescrape_log_export_failures_total delta = %v, want 0: "+
-			"journald must not bump the tailer's files-rewound counter", got)
-	}
-	// A failed export must not restart the source, which would re-read the batch.
-	if fd.openCount() != 1 {
-		t.Errorf("journal source opened %d times, want 1: an export failure must "+
-			"retry in place, not restart the reader", fd.openCount())
-	}
-	if got := exp.records(); len(got) != 5 || got[1] != "two" {
-		t.Errorf("delivered %v, want the first entry plus the four kept ones of the outage batch", got)
-	}
 }
 
 // A failed export retries in place, so nothing reaches a reopen with a batch buffered.

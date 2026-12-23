@@ -191,54 +191,56 @@ func (b *blockingResolver) FillContainerResource(ctx context.Context, res pcommo
 // not run on the sampling goroutine: that would gap the sampling of EVERY container
 // on the node, followed by a catch-up tick.
 func TestASlowDiscoveryPassDoesNotStopTheSampling(t *testing.T) {
-	root := newRoot(t)
-	makeContainer(t, systemdContainerDir(root, 1, hexID(1)), 1000, 1<<20, 1<<18)
-	res := &blockingResolver{blockID: hexID(2), release: make(chan struct{}), entered: make(chan struct{})}
-	s, err := New(Config{
-		Root: root, Interval: MinInterval, DiscoverInterval: MinDiscoverInterval,
-		Resolver: res, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+	synctest.Test(t, func(t *testing.T) {
+		root := newRoot(t)
+		makeContainer(t, systemdContainerDir(root, 1, hexID(1)), 1000, 1<<20, 1<<18)
+		res := &blockingResolver{blockID: hexID(2), release: make(chan struct{}), entered: make(chan struct{})}
+		s, err := New(Config{
+			Root: root, Interval: MinInterval, DiscoverInterval: MinDiscoverInterval,
+			Resolver: res, Logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.closeAll()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.Run(ctx, &fakeExporter{}, time.Hour) // no export inside the test
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+
+		// Wait until sampling is running before arming the block: Run's FIRST discovery
+		// pass is synchronous, so a container created before it would block the startup
+		// rather than a periodic pass.
+		testsupport.WaitFor(t, "the sampler to take its first readings", func() bool {
+			return cpuSamples(s, hexID(1)) >= 2
+		})
+
+		// The second container is the one whose resolution blocks.
+		makeContainer(t, systemdContainerDir(root, 2, hexID(2)), 1000, 1<<20, 1<<18)
+		select {
+		case <-res.entered:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the discovery pass never reached the blocking lookup")
+		}
+
+		// Discovery is now stuck, for less than resolveBudget. 800ms is eight sweeps, of
+		// which the last may tie with the end of the sleep.
+		before := cpuSamples(s, hexID(1))
+		time.Sleep(800 * time.Millisecond)
+		got := cpuSamples(s, hexID(1)) - before
+		close(res.release)
+		if got < 7 {
+			t.Errorf("the sampler took %d readings while a discovery pass was blocked in a metadata lookup, want at least 7: "+
+				"a pass is bounded by resolveBudget (2s), and sharing the goroutine turns every slow pass into a node-wide gap plus a catch-up tick", got)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.closeAll()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.Run(ctx, &fakeExporter{}, time.Hour) // no export inside the test
-	}()
-	defer func() {
-		cancel()
-		<-done
-	}()
-
-	// Wait until sampling is running before arming the block: Run's FIRST discovery
-	// pass is synchronous, so a container created before it would block the startup
-	// rather than a periodic pass.
-	testsupport.WaitFor(t, "the sampler to take its first readings", func() bool {
-		return cpuSamples(s, hexID(1)) >= 2
-	})
-
-	// The second container is the one whose resolution blocks.
-	makeContainer(t, systemdContainerDir(root, 2, hexID(2)), 1000, 1<<20, 1<<18)
-	select {
-	case <-res.entered:
-	case <-time.After(20 * time.Second):
-		t.Fatal("the discovery pass never reached the blocking lookup")
-	}
-
-	// Discovery is now stuck. At the 100ms period 800ms is ~8 sweeps; the bar is a
-	// small fraction of that so a loaded CI machine cannot fail it.
-	before := cpuSamples(s, hexID(1))
-	time.Sleep(800 * time.Millisecond)
-	got := cpuSamples(s, hexID(1)) - before
-	close(res.release)
-	if got < 3 {
-		t.Errorf("the sampler took %d readings while a discovery pass was blocked in a metadata lookup, want at least 3: "+
-			"a pass is bounded by resolveBudget (2s), and sharing the goroutine turns every slow pass into a node-wide gap plus a catch-up tick", got)
-	}
 }
 
 // cpuSamples is the number of CPU RATE samples in the container's current window,

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -218,25 +219,27 @@ func TestPathAttributesValidation(t *testing.T) {
 }
 
 func TestSourceIncludeExclude(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "skip"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exp := &fakeExporter{}
-	tl := newSourceTailer(exp, []Source{{
-		Include: []string{filepath.Join(dir, "**", "*.log")},
-		Exclude: []string{filepath.Join(dir, "skip", "*.log")},
-	}}, false)
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "skip"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exp := &fakeExporter{}
+		tl := newSourceTailer(exp, []Source{{
+			Include: []string{filepath.Join(dir, "**", "*.log")},
+			Exclude: []string{filepath.Join(dir, "skip", "*.log")},
+		}}, false)
+		stop := startTailer(t, tl)
+		defer stop()
 
-	writeLines(t, filepath.Join(dir, "keep.log"), "kept")
-	writeLines(t, filepath.Join(dir, "skip", "dropped.log"), "dropped")
-	testsupport.WaitFor(t, "the kept record", func() bool { return len(exp.get()) == 1 })
-	time.Sleep(150 * time.Millisecond) // give the excluded file a chance to (wrongly) appear
-	if got := exp.get(); len(got) != 1 || got[0] != "kept" {
-		t.Fatalf("records = %v (excluded file leaked?)", got)
-	}
+		writeLines(t, filepath.Join(dir, "keep.log"), "kept")
+		writeLines(t, filepath.Join(dir, "skip", "dropped.log"), "dropped")
+		testsupport.WaitFor(t, "the kept record", func() bool { return len(exp.get()) > 0 })
+		time.Sleep(150 * time.Millisecond) // several discovery passes and flushes
+		if got := exp.get(); len(got) != 1 || got[0] != "kept" {
+			t.Fatalf("records = %v (excluded file leaked?)", got)
+		}
+	})
 }
 
 // plainTrace counts records with a Python traceback header, and those that also hold the

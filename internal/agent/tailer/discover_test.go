@@ -431,6 +431,7 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 		Exporter:      exp,
 	})
 	tl.retryBackoff = 10 * time.Millisecond
+	tl.statusEvery = 0 // publish every sweep: the test waits on ReadPos
 	stop := startTailer(t, tl)
 	defer stop()
 
@@ -441,8 +442,12 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (a) an append in the target dir.
-	time.Sleep(200 * time.Millisecond) // let discovery + watch registration land
+	// (a) an append in the target dir, once it is watched: opening the file registers
+	// the watch before the first read.
+	testsupport.WaitFor(t, "the linked file read to its end", func() bool {
+		fs := tl.Status()
+		return len(fs) == 1 && fs[0].ReadPos == int64(len("\n"))
+	})
 	writeLines(t, target, "2026-07-05T10:00:00Z stdout F via-target-watch")
 	testsupport.WaitFor(t, "append in the symlink target dir delivered by watch", func() bool { return slices.Contains(exp.get(), "via-target-watch") })
 

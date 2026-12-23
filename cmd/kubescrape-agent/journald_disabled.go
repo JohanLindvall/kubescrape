@@ -6,25 +6,13 @@ package main
 
 import "context"
 
-// journaldBuilt reports that this build does NOT contain the journal reader:
-// the `journald` build tag was not set.
-//
-// This file is the whole tag-less build: because it does not import
-// internal/agent/journald, the linker never sees
-// coreos/go-systemd/v22/sdjournal, and with it goes the ONE cgo dependency in
-// the agent — so this binary builds under CGO_ENABLED=0, links statically, and
-// needs neither libsystemd nor its six transitive .so files in the image.
-//
-// The Makefile's TAGS default puts the tag back, so `make build` and
-// `make image` are unchanged; a bare `go build` lands here.
+// journaldBuilt is false without the `journald` build tag. This file must not
+// import internal/agent/journald, the agent's one cgo dependency: without it the
+// binary builds with CGO_ENABLED=0 and links statically.
 const journaldBuilt = false
 
-// startJournald refuses to start a pipeline this binary does not contain.
-//
-// Unreachable in practice — validateConfig raises the same error first, from
-// both a real start and -check-config — but it is what keeps the refusal true
-// no matter how the pipeline is reached, and it is cheaper than a fake reader
-// that would silently export nothing.
+// startJournald is unreachable in practice: validateConfig raises the same error
+// first.
 func (p *pipelines) startJournald(context.Context) error {
 	if !*journaldOn {
 		return nil

@@ -15,7 +15,7 @@ GOFLAGS := -trimpath
 #   azure     the Azure diagnostics consumer; links franz-go.
 #   events    the Kubernetes events reader and its leader election: the only
 #             reason the agent links client-go, more than half the stripped
-#             binary (measurement in cmd/kubescrape-agent/buildtags.go).
+#             binary.
 #
 #   make build TAGS=azure,events    # no journald: CGO_ENABLED=0, static agent
 #   make build TAGS=                # none of them

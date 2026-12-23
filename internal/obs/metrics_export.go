@@ -10,22 +10,12 @@ var (
 			"payload and no retry can help, so a producer drops it). A sustained transient rate means the "+
 			"destination is down; any permanent rate means telemetry is being lost — the accompanying warning "+
 			"names the endpoint, the class and the likeliest cause.", "signal", "outcome")
-	// ExportDuration is what the outcome counter cannot say: a collector that
-	// is SLOW rather than down. Every attempt takes -otlp-timeout to fail when
-	// the collector hangs, and a p90 climbing towards that timeout is the
-	// warning before Exports{outcome="transient"} starts moving.
 	ExportDuration = Registry.HistogramVec("kubescrape_export_duration_seconds",
 		"Wall-clock duration of one OTLP export attempt by signal, successful or not (retries and split parts "+
 			"are separate attempts). The outcome counter says whether the collector answered; this says how "+
 			"long it took to, and a p90 climbing towards -otlp-timeout (15s) is the collector back-pressuring "+
 			"or a network path degrading before a single attempt fails — the tailer's flush and the ingest "+
 			"receiver's push both wait on exactly this.", durationBuckets, "signal")
-	// ExportSplitParts reports the size-split firing. It is otherwise
-	// invisible: a payload over -otlp-max-send-bytes is quietly delivered in
-	// pieces, each its own round trip, auth build and gzip pass — and the one
-	// shape the splitter cannot rescue (a SINGLE record larger than the cap) is
-	// sent alone and rejected by the collector, which surfaces only as a
-	// permanent export failure with no hint of where the size came from.
 	ExportSplitParts = Registry.CounterVec("kubescrape_export_split_parts_total",
 		"Extra parts an over-cap OTLP payload was split into before sending (a payload sent whole adds "+
 			"nothing). Counted per export ATTEMPT, like kubescrape_export_requests_total: the split is "+
@@ -33,11 +23,6 @@ var (
 			"attempt counter, not as a payload count. A sustained rate means a producer is batching past "+
 			"-otlp-max-send-bytes: lower its batch size, or raise the cap if the collector's receive limit "+
 			"allows it.", "signal")
-	// The other half of the split's story: what it could NOT rescue. Both
-	// reasons ship a part the collector is expected to reject wholesale, which
-	// on its own surfaces only as a permanent export failure naming no size —
-	// and the framing arm is a REFUSAL TO KEEP SPLITTING, so without a series
-	// of its own the loss it trades for would be invisible.
 	ExportOversizeParts = Registry.CounterVec("kubescrape_export_oversize_parts_total",
 		"OTLP parts sent knowingly larger than -otlp-max-send-bytes, by signal and reason — the collector "+
 			"rejects each one, so any rate here is telemetry being lost. Counted per export ATTEMPT, like "+
@@ -67,23 +52,9 @@ var (
 		"Requests to the metadata service by outcome.", "outcome")
 )
 
-// BearerTokenReadErrors counts failed reads of a mounted bearer-token file, by
-// which half of the rotation contract was reading (internal/bearer).
-//
-// Both halves SURVIVE the failure — that is the package's whole point — so
-// neither produces an immediate symptom, and the counter is what turns a
-// broken projection into something alertable before the delayed symptom
-// arrives. role="client" is the token this process PRESENTS (the kubelet
-// scrape, the OTLP export, the agent's /v1/scrape-auth calls): it keeps
-// sending the last good value, or — when nothing has ever been read — sends
-// none at all and every request it feeds is rejected unauthenticated.
-// role="receiver" is the ACCEPT set (the metadata service's /v1/scrape-auth,
-// the trace tier's internal hop): it keeps accepting the last good token, so
-// the failure surfaces only once the clients have rotated past it, as a
-// fleet-wide 401 with nothing on the receiver to explain it. A nonzero rate
-// sustained past one rotation means an unreadable, empty or unmounted Secret
-// projection: fix the mount. Each failure also carries a throttled Warn naming
-// the path and the error.
+// BearerTokenReadErrors counts failed re-reads of a mounted bearer-token file, by
+// which half of the rotation was reading (internal/bearer). Neither half shows an
+// immediate symptom, because both keep their last good token.
 var BearerTokenReadErrors = Registry.CounterVec("kubescrape_bearer_token_read_errors_total",
 	"Failed re-reads of a mounted bearer-token file, by rotation role. client = the token this process "+
 		"presents (it keeps presenting the last good one, or none at all if it never read one, and every "+
@@ -97,32 +68,23 @@ var BearerTokenReadErrors = Registry.CounterVec("kubescrape_bearer_token_read_er
 var (
 	Routed = Registry.CounterVec("kubescrape_routed_payload_parts_total",
 		"Payload parts forwarded to a non-default routing destination.", "route", "signal")
-	// RouteFailures is the missing half of Routed. Routed counts only parts a
-	// destination ACCEPTED, so a route that has never worked reads as absence —
-	// indistinguishable from a route nothing matched, which is the likelier
-	// first-run mistake and needs the opposite response. Route destinations are
-	// unbuffered by design, so a failure here is back-pressure onto the
-	// producer (and, for a producer that cannot rewind, loss).
+	// RouteFailures is what Routed cannot say: a route that never worked would
+	// otherwise look like one that nothing matched.
 	RouteFailures = Registry.CounterVec("kubescrape_routed_failures_total",
 		"Payload parts a routing destination refused, by route and signal. The whole export fails when any "+
 			"destination does, so the producer retries and destinations that already accepted the payload see "+
 			"duplicates; a sustained rate means that tenant's telemetry is not arriving — the accompanying "+
 			"warning names the class and the likeliest cause.", "route", "signal")
-	// RouteUnknown deliberately carries NO label. The name a script routes to
-	// is script-chosen and unbounded — exactly what a label must not be — so it
-	// rides the (throttled) log line instead, the same rule the ingest door
-	// follows for a sender's peer address.
+	// RouteUnknown carries no label, because the name is script-chosen and
+	// unbounded. The throttled log line names it.
 	RouteUnknown = Registry.Counter("kubescrape_routed_unknown_total",
 		"Payloads a transform script routed to a name no route defines. They fall back to the default chain "+
 			"rather than being dropped, so the effect is silent mis-tenanting; the throttled warning names the "+
 			"route the script asked for.")
 	TransformErrors = Registry.CounterVec("kubescrape_transform_errors_total",
 		"Transform program invocations that failed (the batch is NOT exported; the error propagates to the producer's retry path).", "signal")
-	// A transform drop is INTENDED loss, which is exactly why it needs a
-	// counter: the intent lives in an operator-edited Starlark file that hot-
-	// reloads, so a one-character edit can silently discard a node's whole log
-	// stream with no error logged and every other metric green. That has
-	// already happened once (see transform/hostobj.go).
+	// A script's drop is intended loss, but the script hot-reloads, so a small
+	// edit can discard a whole log stream with every other metric green.
 	TransformDropped = Registry.CounterVec("kubescrape_transform_dropped_total",
 		"Records a transform script called drop() on, by signal: logs (log records), metrics (data points — a dropped metric counts all of its points), traces (spans) and targets (whole scrape targets the targets: hook dropped, which stop being scraped from that cycle on; there is no other signal for one, since a target that is never fetched has no up series to go to 0). Counted once the batch's records SETTLE: its export is ACKED (a delivered forward, or a payload transformed to nothing and acked without a send), so a retry that brings the same records back to the script never re-counts them — a copy-path producer's retry, an ingest sender's retransmission, the log-metrics set's retained samples, a tailer re-reading the files a failed flush rewound (the tailer counts when its offsets commit). A FAILED forward also counts when it is final for its records (a transform.Consumed payload: promscrape's take()n chunks, cgroupstats' reset windows, and the cumulative renders of the self-metrics, span-metrics and service-graph exporters, whose next export is a new point), or those drops would be counted nowhere during exactly the collector outage this counter is read in; so does the tailer dropping a permanently rejected batch.", "signal")
 	TransformEmitSkipped = Registry.Counter("kubescrape_transform_emit_skipped_total",
@@ -132,15 +94,8 @@ var (
 )
 
 // RegisterTransformReloadFailing publishes how many watched transforms files
-// currently fail to compile (or cannot be read) — on an agent, which watches
-// one file, 0 or 1. It is the STATE beside kubescrape_transform_reloads_total
-// {outcome="failed"}, which is deduped by content hash and so moves once per
-// distinct broken EDIT: an increase() alert on it resolves one window after
-// the edit while every node keeps running the last good program against a
-// broken file on disk — and the startup compile is fatal, so the next
-// restart, reboot or eviction of any node CrashLoops it. Registered by the
-// reloader itself, exactly when it runs (-transforms-file set), so a published
-// 0 means "watching, and the file compiles", never "off".
+// currently fail to compile or cannot be read. The reloader calls it only when it
+// runs, so a published 0 means "watching, and the file compiles".
 func RegisterTransformReloadFailing(failing func() float64) {
 	Registry.GaugeFunc("kubescrape_transform_reload_failing",
 		"Watched transforms files whose current content fails to compile or cannot be read (an agent watches one, "+

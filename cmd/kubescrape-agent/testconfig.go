@@ -2,13 +2,8 @@
 
 package main
 
-// -test-config: offline unit tests for the log pipeline configuration. An
-// operator editing a drop rule or scrub regex for a whole fleet gets CI proof
-// of what it does to sample lines — today the first evidence of a too-greedy
-// regex is missing production logs. Cases run through the same compiled
-// chains a real start builds, in the same order the tailer applies them
-// (scrub → logAttributes → enrich → logMetrics → rules → transforms), with
-// nothing acquired: no listeners, no files but the configs, no network.
+// -test-config: offline tests of the log pipeline configuration. Cases run through
+// the compiled chains a real start builds, and nothing is acquired.
 
 import (
 	"context"
@@ -44,8 +39,7 @@ type configTestCase struct {
 	Name string `json:"name"`
 	// Line is the raw log line fed through the pipeline.
 	Line string `json:"line"`
-	// Resource are resource attributes visible to selectors/labels (the pod's
-	// k8s metadata in production; whatever the case needs here).
+	// Resource are resource attributes visible to selectors and labels.
 	Resource map[string]string `json:"resource,omitempty"`
 	Expect   configExpect      `json:"expect"`
 }
@@ -66,12 +60,9 @@ type configExpect struct {
 	Metrics []string `json:"metrics,omitempty"`
 }
 
-// runConfigTests loads and executes the cases, reporting each failure; a
-// non-nil error means at least one case failed (the process exits non-zero).
-//
-// cc is what compileConfig compiled for cfg — the chains a real start builds,
-// not variants of them, and the transforms program that was just validated
-// rather than a second read of the file.
+// runConfigTests runs the cases, reporting each failure; a non-nil error means at
+// least one failed. cc must be what compileConfig compiled for cfg, so that the
+// chains tested are the ones a real start builds.
 func runConfigTests(cfg agentConfig, cc *compiledConfig, testsFile string, log *slog.Logger) error {
 	raw, err := os.ReadFile(testsFile)
 	if err != nil {
@@ -108,11 +99,8 @@ func runConfigTests(cfg agentConfig, cc *compiledConfig, testsFile string, log *
 	return nil
 }
 
-// captureProducer is the harness's half of the chain (logchain.Producer): a
-// kept record lands in dest, and Stamp writes the one thing the harness knows
-// about the line — its body. Production stamps timestamps and per-entry
-// stream facts here; a test case has none (see the not-modelled note in
-// runConfigCase).
+// captureProducer is the harness's logchain.Producer: a kept record lands in dest,
+// stamped with only its body.
 type captureProducer struct {
 	dest plog.LogRecordSlice
 	body string
@@ -121,37 +109,20 @@ type captureProducer struct {
 func (c *captureProducer) Dest() plog.LogRecordSlice { return c.dest }
 func (c *captureProducer) Stamp(lr plog.LogRecord)   { lr.Body().SetStr(c.body) }
 
-// runConfigCase pushes one line through the SAME per-record chain every log
-// producer runs (logchain.Chain: scrub → lift line attributes → stamp →
-// enrich → logMetrics → rules) and returns the assertion failures. The chain
-// used to be re-implemented here step by step, which could only prove what the
-// re-implementation does; now the harness drives Chain.Line + Chain.Emit and
-// keeps only the producer half every pipeline keeps (the resource, and where
-// records land).
+// runConfigCase pushes one line through the per-record chain every log producer
+// runs (logchain.Chain) and returns the assertion failures.
 //
-// The chain runs twice: once WITHOUT the rules, so the record is still there
-// to assert body/severity/attributes/metrics on even when the rules drop it
-// (the assertions are about the line, not the verdict), and once WITH them for
-// the verdict — same Config otherwise, so the second pass is the production
-// evaluation (rules after enrichment, __severity__ from the enriched severity,
-// lifted resource attributes ranked between record and resource). Transforms
-// stay in the harness AFTER the chain: they are an exporter-seam feature, not
-// part of the per-record chain.
+// The chain runs twice: without the rules, so that a dropped record can still be
+// asserted on, and with them for the verdict. Transforms run after the chain, as
+// they do at the exporter.
 func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *logattrs.Extractor,
 	rules *logline.LineFilter, transforms *transform.Program, tc configTestCase) []string {
 	var problems []string
 	fail := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
-	// Metrics observe EVERY line (before rules), exactly as in production; a
-	// fresh set per case keeps cases independent. Compiled through the shared
-	// helper so the prefix participates exactly as it does at a real start.
-	//
-	// Whenever the config HAS the section, not only when a case asserts on it:
-	// the set is also the emit_metric target the transform seam needs below,
-	// and compiling it on demand meant a transforms file using that sanctioned
-	// verb failed every case with "no logMetrics section is configured" —
-	// naming the one section that was in fact present, for a pair a real start
-	// runs correctly.
+	// A fresh set per case keeps cases independent. Build it whenever the config
+	// has the section, not only for metric assertions: the transforms'
+	// emit_metric needs it too.
 	var set *metrics.DynamicMetricSet
 	if cfg.LogMetrics != nil {
 		var err error
@@ -168,21 +139,15 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 	observe.LogMetrics = set
 	chain := logchain.NewChain[struct{}](observe, false)
 
-	// Scrub + extract precede grouping, as in every producer; the body
-	// assertion reads the post-scrub line.
 	body, ext := chain.Line(tc.Line, false)
 	if tc.Expect.Body != "" && body != tc.Expect.Body {
 		fail("body = %q, want %q", body, tc.Expect.Body)
 	}
 
-	// Build the payload the way the tailer's grouper does: the case's resource
-	// plus this line's lifted resource attributes, the tailer's own scope
-	// (name and version, so the harness models what production ships rather
-	// than a nameless scope of its own), the lifted scope attributes. Not
-	// modelled: the tailer's per-ENTRY facts (log.iostream, log.truncated,
-	// log.multiline.match, log.file.*) and pod-annotation rules. Those are
-	// runtime data rather than config, so a case cannot produce them — a rule
-	// keyed on one of them is outside what this harness can prove.
+	// The payload as the tailer's grouper builds it. Not modelled: the tailer's
+	// per-entry facts (log.iostream, log.truncated, log.multiline.match,
+	// log.file.*) and pod-annotation rules, so a rule keyed on one is outside
+	// what this harness can prove.
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
 	for k, v := range tc.Resource {
@@ -194,10 +159,8 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 	sl.Scope().SetVersion(obs.ScopeVersion)
 	logattrs.Put(sl.Scope().Attributes(), ext.Scope)
 
-	// The group's resource is what metric labels and rule keys resolve against
-	// (after the record's attributes and the line's lifted values) and what
-	// log-metrics bind to — the case resource plus the lifted resource
-	// attributes, as in every producer.
+	// Metric labels and rule keys resolve against the case resource plus the
+	// lifted resource attributes, as in every producer.
 	in := logchain.Input[struct{}]{Body: body, Lifted: ext, Resource: rl.Resource().Attributes()}
 	chain.Emit(&captureProducer{dest: sl.LogRecords(), body: body}, in)
 	lr := sl.LogRecords().At(0)
@@ -226,13 +189,8 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 		sink := &captureLogs{}
 		w := transform.Wrap(sink, nil, transforms)
 		if set != nil {
-			// The emit_metric bridge, wired exactly as run() wires it
-			// (main.go: transforms.SetMetricEmitter(logMetrics)), including
-			// the typed-value guard — a nil *DynamicMetricSet boxed into the
-			// interface would defeat the builtin's own nil check. Without this
-			// the harness rejected every case of a script using the verb,
-			// which is the opposite of what a CI proof of a transform edit is
-			// for.
+			// As run() wires it. Guarded because a nil set boxed into the interface
+			// would defeat the builtin's nil check.
 			w.SetMetricEmitter(set)
 		}
 		if err := w.ExportLogs(context.Background(), ld); err != nil {
@@ -242,11 +200,8 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 		}
 	}
 
-	// AFTER the transform arm, so expect.metrics can also assert a series a
-	// script emitted — the export firedMetricNames runs consumes the set, so
-	// asserting before it would have made emit_metric unobservable even once
-	// the emitter is wired. Ordinary chain observations happened further up and
-	// are unaffected by the move.
+	// After the transforms, so that a metric a script emitted can be asserted:
+	// firedMetricNames consumes the set.
 	if set != nil {
 		fired := firedMetricNames(set)
 		for _, want := range tc.Expect.Metrics {

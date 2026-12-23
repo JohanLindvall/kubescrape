@@ -16,70 +16,39 @@ var (
 		"Span-metric series dropped at export because their dimensions went unobserved for traceMetrics.staleAfter (this is what frees cardinality-cap slots).")
 )
 
-// Service-graph edges (the -service-graph shard). Every one of these counts a
-// place where the graph is INCOMPLETE, and each names its cause — a config
-// bound for all but the unnamed-spans counter, because those bounds trade
-// completeness for memory and an operator has to be able to see which one is
-// binding: an edge missing from Grafana's Service Graph view looks exactly
-// like a call that never happened.
+// Service-graph edges (the -service-graph shard). Each counts a place where the
+// graph is incomplete, which otherwise looks like a call that never happened.
 var (
 	ServiceGraphDropped = Registry.Counter("kubescrape_service_graph_dropped_total",
 		"Edges not aggregated because the serviceGraph.maxCardinality series cap was reached (existing edges keep reporting; a new one is lost until eviction frees a slot).")
 	ServiceGraphEvicted = Registry.Counter("kubescrape_service_graph_evicted_total",
 		"Edge series dropped at export because they went unobserved for serviceGraph.staleAfter (this is what frees cardinality-cap slots).")
-	// ServiceGraphStoreFull is the pairing store's back-pressure. It is bumped
-	// per SPAN, not per edge: the span is never stored, so its partner will
-	// later expire unpaired too, and both counters move for one lost request.
+	// Counted per span, not per edge: the partner of a span that was never stored
+	// later expires unpaired, so both counters move for one lost request.
 	ServiceGraphStoreFull = Registry.Counter("kubescrape_service_graph_store_full_total",
 		"Spans dropped because the pairing store held serviceGraph.maxItems half-edges (the request cannot become an edge).")
-	// ServiceGraphExpired is the OTHER shape of an incomplete graph, and a
-	// non-zero baseline is normal: a client half whose server is uninstrumented
-	// expires by design (and may then become a virtual-node edge). A RISING rate
-	// means serviceGraph.wait is shorter than the real client-to-server span
-	// delivery gap, or the two halves are landing on different shards.
+	// A non-zero baseline is normal: a client half whose server is uninstrumented
+	// expires by design. A rising rate means serviceGraph.wait is too short, or
+	// the two halves land on different shards.
 	ServiceGraphExpired = Registry.Counter("kubescrape_service_graph_expired_total",
 		"Half-edges that expired after serviceGraph.wait without their partner arriving.")
-	// ServiceGraphUnnamed is the one counter in this block with no config bound
-	// behind it: the incompleteness is the SENDER's. A resource without
-	// service.name gives the graph no label value to name a node with, and
-	// pairing its spans anyway minted one anonymous ""-labeled vertex that
-	// every unattributable sender in the cluster shared, accreting edges to
-	// real services (Tempo skips such resources too).
-	//
-	// It counts only the spans PAIRING WOULD HAVE USED — client, server,
-	// producer, consumer — because the named arm counts nothing at all for an
-	// INTERNAL or UNSPECIFIED span, and an ordinary batch is mostly those. The
-	// two arms of one question have to be in one unit or the ratio against
-	// _completed_total is inflated by a fraction that could never be an edge.
-	// Two such spans make one request, so the ratio is still against half the
-	// spans a completed edge takes.
+	// Counts only the kinds pairing would have used, or INTERNAL spans would
+	// inflate its ratio against kubescrape_service_graph_completed_total. That one
+	// counts edges, so halve this one first.
 	ServiceGraphUnnamed = Registry.Counter("kubescrape_service_graph_unnamed_spans_total",
 		"Edge-capable spans (client/server/producer/consumer) skipped by the service-graph processor because their resource carries no service.name — nothing to name a graph node with. INTERNAL and UNSPECIFIED spans are not counted: pairing would have skipped them too. The shipped tier enriches at entry and derives service.name for every attributable sender, so a sustained rate means unattributable senders whose spans can mint no edge (they still forward to the collector; only the graph skips them); two counted spans are one lost request.")
 )
 
-// RegisterServiceGraphStats publishes the pairing store's own numbers on the
-// shard (-service-graph): what pairing ACHIEVED, plus the one leading
-// indicator the counters above cannot give.
+// RegisterServiceGraphStats publishes the pairing store's own numbers on the shard:
+// the backlog, a leading indicator for the counters above, and the completed count
+// they are read against. ServiceGraphStat mirrors servicegraph.Stats because that
+// package imports obs.
 //
-// The counters above all move only once the graph has already lost something.
-// The pending gauge is the backlog against serviceGraph.maxItems — "the store
-// is at 80% and climbing" — the same reason RegisterBufferStats exists beside
-// the disk buffer's drop counters. Completed is what makes the rest readable:
-// an expiry rate means nothing without the pairing rate it is a fraction of.
+// Stats.Dropped and Stats.Unpaired are not published: the first is
+// kubescrape_service_graph_store_full_total, the second is
+// kubescrape_service_graph_expired_total minus the virtual-node counter.
 //
-// Published through a registration function because the values are owned by
-// servicegraph's store, which obs cannot reach — that package imports obs, so
-// the dependency runs one way only. ServiceGraphStat mirrors
-// servicegraph.Stats for exactly that reason.
-//
-// Stats.Dropped and Stats.Unpaired are deliberately NOT published here: the
-// first is already kubescrape_service_graph_store_full_total, and the second is
-// kubescrape_service_graph_expired_total minus the virtual-node counter below
-// (every expiry goes exactly one of those two ways). A second series carrying a
-// number two others already determine is one more thing to keep consistent.
-//
-// stats is sampled ONCE per export or scrape and its one snapshot serves all
-// four series (metrics.PerPass), like every struct-shaped hook here.
+// stats is sampled once per export or scrape (metrics.PerPass).
 func RegisterServiceGraphStats(stats func() ServiceGraphStat) {
 	stats = metrics.PerPass(Registry, stats)
 	Registry.GaugeFunc("kubescrape_service_graph_pending_edges",
@@ -104,21 +73,9 @@ type ServiceGraphStat struct {
 	Unkeyable   uint64
 }
 
-// RegisterServiceGraphResharder publishes the tier's INTERNAL hop: how a shard
-// that received an application push distributed those spans to the shards that
-// own their traces.
-//
-// These are the numbers only the resharder knows. The wire outcome of each hop
-// lands in kubescrape_export_requests_total{signal="traces"} together with the
-// ordinary collector exports, where a hop failure is indistinguishable from a
-// collector failure — and the two mean very different things: one is a shard
-// that cannot be reached, the other is a destination outside the cluster.
-//
-// A failed hop is NOT silent, unlike the best-effort side channel this replaced:
-// the entry shard holds the only copy of a pushed span, so it refuses the
-// application's push, and the sender retries unless every failure was a shard's
-// permanent refusal. SendsFailed therefore moves in step with the senders' own
-// error rate.
+// RegisterServiceGraphResharder publishes the tier's internal hop: how a shard
+// distributed pushed spans to the shards that own their traces. In
+// kubescrape_export_requests_total a failed hop looks like a collector failure.
 func RegisterServiceGraphResharder(stats func() ServiceGraphReshardStat) {
 	Registry.CounterFunc("kubescrape_service_graph_spans_forwarded_total",
 		"Spans this shard handed to ANOTHER shard because that shard owns their trace, and which it accepted. Roughly (N-1)/N of everything pushed to this pod on an N-shard tier: the remainder is kubescrape_service_graph_spans_local_total. This is the tier's internal bandwidth.",
@@ -137,9 +94,8 @@ func RegisterServiceGraphResharder(stats func() ServiceGraphReshardStat) {
 		func() float64 { return float64(stats().LoopsBlocked) })
 }
 
-// ServiceGraphReshardStat is the resharder's snapshot
-// (servicegraph.ReshardStats' shape; see RegisterServiceGraphStats on why obs
-// declares its own).
+// ServiceGraphReshardStat is the resharder's snapshot (servicegraph.ReshardStats'
+// shape).
 type ServiceGraphReshardStat struct {
 	SpansForwarded uint64
 	SpansLocal     uint64
@@ -148,11 +104,7 @@ type ServiceGraphReshardStat struct {
 	LoopsBlocked   uint64
 }
 
-// Tail sampling (the -service-graph shard's buffering layer). Two things need
-// counting here that no other layer knows: WHICH rule decided a trace — the
-// policy engine returns it precisely so the answer is not "some subset of the
-// list" — and what the memory bounds cost when they bind, since every bound
-// trades trace completeness for a smaller buffer.
+// Tail sampling (the -service-graph shard's buffering layer).
 var (
 	TailSampleTraces = Registry.CounterVec("kubescrape_tail_sampling_traces_total",
 		"Traces decided by the tail sampler, by verdict (keep, drop) and by the policy that decided. policy=\"none\" is the default drop — no policy had an opinion — which is what a policy list matching nothing looks like. Every configured policy gets its series at startup, so a policy that has never fired reads as zero rather than as absent. This counts DECISIONS: whether the kept trace then reached the collector is kubescrape_tail_sampling_spans_total.", "decision", "policy")
@@ -167,15 +119,11 @@ var (
 )
 
 // RegisterTailSamplingStats publishes what the tail-sampling buffer is holding.
+// Buffered spans are acked but not durable, so this is what a hard kill would lose,
+// and a leading indicator for the early-decision counter.
 //
-// This is the one number the counters above cannot give and the one an operator
-// most needs: buffered spans are ACKED but not durable (see agent/tailbuffer's
-// package doc), so this gauge is exactly what a hard kill of the shard would
-// lose at that instant. It is also the leading indicator for the memory bounds,
-// the same reason RegisterBufferStats exists beside the disk buffer's drop
-// counters — the early-decision counter only moves once a bound has ALREADY
-// bound. stats is sampled once per export or scrape (metrics.PerPass): it takes
-// the buffer's mutex, and both gauges must describe one instant.
+// stats is sampled once per export or scrape (metrics.PerPass): it takes the
+// buffer's mutex, and both gauges must describe one instant.
 func RegisterTailSamplingStats(stats func() TailSamplingStat) {
 	stats = metrics.PerPass(Registry, stats)
 	Registry.GaugeFunc("kubescrape_tail_sampling_buffered_traces",
@@ -186,8 +134,7 @@ func RegisterTailSamplingStats(stats func() TailSamplingStat) {
 		func() float64 { return float64(stats().Spans) })
 }
 
-// TailSamplingStat is the buffer's occupancy (tailbuffer.Stats' shape; see
-// RegisterServiceGraphStats on why obs declares its own).
+// TailSamplingStat is the buffer's occupancy (tailbuffer.Stats' shape).
 type TailSamplingStat struct {
 	Traces int
 	Spans  int

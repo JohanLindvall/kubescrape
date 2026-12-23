@@ -35,8 +35,8 @@ func debugScraper(cfg Config, buf *strings.Builder) *Scraper {
 	return New(cfg)
 }
 
-// The classification is by TYPE, never by message text: a library rewording an
-// error must not silently re-bucket a fleet's failures.
+// Classification is by TYPE, never by message text: a library rewording an error must not
+// re-bucket failures.
 func TestFailureReasonClassifiesByType(t *testing.T) {
 	cases := []struct {
 		name string
@@ -56,16 +56,14 @@ func TestFailureReasonClassifiesByType(t *testing.T) {
 		{"dns", fmt.Errorf("get: %w", &net.DNSError{Err: "no such host", IsNotFound: true}), reasonDNS},
 		{"dns timeout", fmt.Errorf("get: %w", &net.DNSError{Err: "timeout", IsTimeout: true}), reasonTimeout},
 		{"refused", fmt.Errorf("get: %w", &net.OpError{Op: "dial", Err: errors.New("connection refused")}), reasonConnect},
-		// A body that ended mid-stream is the TARGET's fault, and every reader
-		// in the chain (net/http's Content-Length check, gzip, the protobuf
-		// framing) reports it the same way.
+		// A body that ended mid-stream is the TARGET's fault, and every reader in the chain
+		// (net/http, gzip, the protobuf framing) reports it the same way.
 		{"body cut mid-stream", fmt.Errorf("read: %w", io.ErrUnexpectedEOF), reasonBody},
 		// ...unless the scrape's own deadline is what cut it.
 		{"cut by the deadline", errors.Join(io.ErrUnexpectedEOF, context.DeadlineExceeded), reasonTimeout},
 		{"classified", classify(reasonExport, errors.New("collector said no")), reasonExport},
-		// The explicit wrapper wins over anything the classifier could infer:
-		// an export that failed with a deadline is still an export failure, and
-		// pointing an operator at the target would be the wrong diagnosis.
+		// The explicit wrapper wins over inference: an export that failed with a deadline
+		// is still an export failure, not the target's.
 		{"classified beats inference", classify(reasonExport, context.DeadlineExceeded), reasonExport},
 		{"unknown", errors.New("something new"), reasonOther},
 	}
@@ -78,21 +76,14 @@ func TestFailureReasonClassifiesByType(t *testing.T) {
 	}
 }
 
-// Every failure reason this package can emit must be DEFINED in the help text
-// of kubescrape_scrape_failures_total — the metric an operator is told to read
-// first when targets are up=0, and whose help is the only definition of each
-// value (docs/METRICS.md is generated from it). The repo-wide guard for this,
-// obs.TestHelpEnumeratingLabelValuesNamesThemAll, says plainly that it cannot
-// see a value reached through a constant, and reportScrapeFailure passes a
-// variable, so this is that guard for this one metric.
+// Every failure reason must be DEFINED in the help text of
+// kubescrape_scrape_failures_total, the only definition of each value.
+// obs.TestHelpEnumeratingLabelValuesNamesThemAll cannot see a value passed through a
+// variable, so this covers that metric.
 //
-// The domain is read from failures.go's SOURCE (every string constant named
-// reason*) rather than from a hand-kept list, so a new reason cannot be added
-// without either being defined or failing here. The help is matched in its
-// DEFINITION form, `<reason> (`, not as a bare word: several values are common
-// English (other, status, body, export, timeout) and `auth` sits inside the
-// help's own `-scrape-auth-secrets`, so a bare-word match would pass on
-// incidental prose — exactly for the values most worth checking.
+// The reasons are read from failures.go's SOURCE so a new one cannot be missed. They are
+// matched as `<reason> (` and not as a bare word, since several (other, status, body) are
+// common English and would match incidental prose.
 func TestFailureReasonsAreDocumented(t *testing.T) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "failures.go", nil, parser.SkipObjectResolution)
@@ -123,13 +114,12 @@ func TestFailureReasonsAreDocumented(t *testing.T) {
 			}
 		}
 	}
-	// The vacuity check: a broken extractor must fail, not pass silently.
+	// A broken extractor must fail, not pass silently.
 	if len(reasons) < 14 {
 		t.Fatalf("found %d reason constants in failures.go (%v); the extractor is broken", len(reasons), reasons)
 	}
 
-	// The package DIRECTORY, never one file: registrations live in several
-	// files there, and a single-file read stops seeing one the moment it moves.
+	// The package DIRECTORY: registrations live in several files there.
 	docs, err := obs.ParseMetricDocs("../../obs")
 	if err != nil {
 		t.Fatal(err)
@@ -171,13 +161,10 @@ func isNameByte(c byte) bool {
 	return c == '_' || c == '-' || c == '.' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
-// A response body that ENDS mid-stream is a body failure, on both fronts —
-// counted under `body`, not under `other`, the value whose help reads a rate as
-// a gap in this classifier. The text front sees it as net/http's short-body
-// error when a target declares a Content-Length it does not deliver; the
-// protobuf front as a length prefix promising more than arrives, including the
-// case where NOTHING of the promised message arrives (io.ReadFull's bare EOF,
-// which must not be mistaken for the clean end of the exposition).
+// A response body that ENDS mid-stream is reason=body on both fronts, not `other`. The text
+// front sees net/http's short-body error; the protobuf front a length prefix promising more
+// than arrives, including when NOTHING of the message does (a bare EOF, not to be mistaken
+// for the clean end).
 func TestTruncatedBodyIsABodyFailure(t *testing.T) {
 	msg := protoBody(t, &dto.MetricFamily{Name: new("g"), Type: dto.MetricType_GAUGE.Enum(),
 		Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: new(1.0)}}}})
@@ -219,9 +206,8 @@ func TestTruncatedBodyIsABodyFailure(t *testing.T) {
 	}
 }
 
-// A protobuf message whose length prefix is over maxProtoMessageBytes is
-// exactly "a response body over this pipeline's cap", the definition of
-// reason=body — it used to be a bare error counted under `other`.
+// A length prefix over maxProtoMessageBytes is a response over the pipeline's cap, i.e.
+// reason=body.
 func TestOverCapProtoMessageIsABodyFailure(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: time.Hour, NativeHistograms: true,
 		Targets: staticTargets{}, Exporter: &captureExporter{}, StartTime: time.Now()})
@@ -236,8 +222,7 @@ func TestOverCapProtoMessageIsABodyFailure(t *testing.T) {
 	}
 }
 
-// Wrapping must not change what anything downstream reads: the message is the
-// cause's verbatim, and errors.Is still reaches through.
+// Wrapping keeps the cause's message verbatim and errors.Is still reaches through.
 func TestClassifiedErrorIsTransparent(t *testing.T) {
 	inner := errors.New("boom")
 	err := classify(reasonAuth, inner)
@@ -249,8 +234,8 @@ func TestClassifiedErrorIsTransparent(t *testing.T) {
 	}
 }
 
-// A 403 on a target must move the counter under `unauthorized` and put the URL
-// — the one thing the counter cannot hold — into the log.
+// A 403 on a target moves the counter under `unauthorized` and puts the URL, which the
+// counter cannot hold, into the log.
 func TestScrapeFailureIsCountedAndNamed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -276,12 +261,9 @@ func TestScrapeFailureIsCountedAndNamed(t *testing.T) {
 	}
 }
 
-// A kubelet token that has never been readable is reason=auth — nothing was
-// sent, so nothing refused it — but its note must be the KUBELET's remedy. The
-// shared note told this operator to run the metadata service with
-// -scrape-auth-secrets and share -scrape-auth-token-file, neither of which the
-// cadvisor/node/summary pipelines ever use, and it re-warned every 5 minutes
-// while the accurate token-file line was said once.
+// An unreadable kubelet token is reason=auth, but the note must be the KUBELET's remedy:
+// the targets' one names -scrape-auth-secrets and -scrape-auth-token-file, which the
+// kubelet pipelines never use.
 func TestKubeletTokenAuthFailureNamesTheTokenFile(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("up 1\n"))
@@ -327,9 +309,8 @@ func TestKubeletTokenAuthFailureNamesTheTokenFile(t *testing.T) {
 	}
 }
 
-// The line is throttled per (target, reason) — fifty broken targets on two
-// hundred nodes would otherwise be 20k identical lines a minute — while the
-// counter keeps moving on every cycle.
+// The line is throttled per (target, reason), or broken targets across a fleet flood the
+// logs; the counter moves on every cycle.
 func TestRepeatedScrapeFailuresAreThrottledButStillCounted(t *testing.T) {
 	var buf strings.Builder
 	s := debugScraper(Config{Node: "node1", Exporter: &captureExporter{}, Targets: staticTargets{}}, &buf)
@@ -344,17 +325,15 @@ func TestRepeatedScrapeFailuresAreThrottledButStillCounted(t *testing.T) {
 	if n := strings.Count(buf.String(), "scrape failed"); n != 1 {
 		t.Errorf("logged %d times, want 1 (the rest are inside the window)", n)
 	}
-	// A failure that changes SHAPE reports at once rather than hiding behind
-	// the previous message's window: the remedy has changed.
+	// A failure that changes reason reports at once, since the remedy has changed.
 	s.reportScrapeFailure(pipelineTargets, t1.URL, warnTarget(t1), &statusError{code: 403}, false)
 	if n := strings.Count(buf.String(), "scrape failed"); n != 2 {
 		t.Errorf("logged %d times, want 2 (a new reason re-fires)", n)
 	}
 }
 
-// A rolling update cancels every in-flight scrape. That is not the target's
-// fault and must not put one accusation per target into the last seconds of
-// every deploy — but the counter still records it.
+// A rolling update cancels every in-flight scrape. That is not the target's fault, so it is
+// counted but not logged.
 func TestShutdownCancellationIsCountedButNotLogged(t *testing.T) {
 	var buf strings.Builder
 	s := debugScraper(Config{Node: "node1", Exporter: &captureExporter{}, Targets: staticTargets{}}, &buf)

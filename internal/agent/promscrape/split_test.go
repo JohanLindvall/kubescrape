@@ -16,9 +16,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// TestMemoSplitDropLabelsPerRule pins that the dropLabels memo is keyed by
-// (rule, label) and not by label name alone: two rules disagreeing about the
-// same label name must each get their own verdict.
+// The dropLabels memo is keyed by (rule, label): two rules disagreeing about one label name
+// must each get their own verdict.
 func TestMemoSplitDropLabelsPerRule(t *testing.T) {
 	sp, err := NewSplitters([]SplitterConfig{{
 		Match: SplitterMatch{PodLabels: map[string]string{"app.kubernetes.io/name": "kube-state-metrics"}},
@@ -81,9 +80,8 @@ kube_b_metric{namespace="ns1",extra="e2",other="o2"} 2
 	}
 }
 
-// TestMemoSplitRuleNilCached pins the map-miss vs stored-nil distinction in
-// ruleMemo (families matching no rule stay on the target's own resource) and
-// that the memo survives a chunk flush.
+// ruleMemo must tell a miss from a stored nil (a family matching no rule stays on the
+// target's own resource), and must survive a chunk flush.
 func TestMemoSplitRuleNilCached(t *testing.T) {
 	body := `# TYPE ksm_own_metric gauge
 ksm_own_metric{i="1"} 1
@@ -118,17 +116,16 @@ kube_namespace_labels{namespace="ns1",label_team="core"} 1
 		t.Fatalf("chunked split scrape differs:\nwhole:\n%s\n\nchunked:\n%s",
 			strings.Join(whole, "\n"), strings.Join(chunked, "\n"))
 	}
-	// The two non-matching families must land on the KSM pod's own resource,
-	// i.e. share one resource carrying url.full.
+	// The two non-matching families share the KSM pod's own resource, which carries
+	// url.full.
 	joined := strings.Join(whole, "\n")
 	if !strings.Contains(joined, "ksm_own_metric|") || !strings.Contains(joined, "ksm_own_metric2|") {
 		t.Fatalf("self-resource families missing: %s", joined)
 	}
 }
 
-// richMeta resolves every pod with a realistic metadata set (owner chain, node,
-// container), as the metadata service does in a real cluster: the split
-// resources then carry ~12 attributes each.
+// richMeta resolves every pod with a realistic metadata set, so split resources carry ~12
+// attributes each.
 type richMeta struct{}
 
 func (richMeta) PodByName(_ context.Context, ns, name string) (*kubemeta.Pod, error) {
@@ -151,21 +148,13 @@ func (richMeta) Container(_ context.Context, _ string, _ time.Duration) (*kubeme
 	return nil, errors.New("not found")
 }
 
-// TestSplitChunkBytesRespectGRPCLimit: the BatchBytes guard exists to stop a
-// collector rejecting an oversized DECOMPRESSED message, which loses a
-// target's metrics entirely — so the ESTIMATE it flushes on has to cover
-// everything the chunk encodes, not just the data points.
+// The byte ESTIMATE must cover everything a chunk encodes, or the collector rejects the
+// oversized message whole. A split or cadvisor chunk holds one ResourceMetrics PER
+// DESCRIBED OBJECT, each with its resource attributes and its own copy of every descriptor,
+// and a rule demoting resource attributes repeats those on every point.
 //
-// For the split (kube-state-metrics) and cadvisor batchers a chunk holds one
-// ResourceMetrics PER DESCRIBED OBJECT, each with a full resource attribute
-// set plus its own copy of every metric descriptor; a rule demoting resource
-// attributes onto the points repeats those on every point. Each of those was
-// once uncounted, and each on its own put the encoded message 1.7-2.5x over
-// its estimate and past the 4 MiB gRPC default.
-//
-// Each case below isolates ONE of those omissions, with the guard that would
-// otherwise mask it taken out of the way — a case where two estimate errors
-// cancel proves nothing, which is what the last two cases are about.
+// Each case isolates ONE of those terms with the guard that would mask it out of the way,
+// since two estimate errors that cancel prove nothing.
 func TestSplitChunkBytesRespectGRPCLimit(t *testing.T) {
 	const objects = 12000
 	body := func(fams ...string) string {
@@ -179,9 +168,8 @@ func TestSplitChunkBytesRespectGRPCLimit(t *testing.T) {
 		return sb.String()
 	}
 
-	// leanBody carries ONE label per series, so the estimate's habitual
-	// over-charging of stripped groupBy labels is nearly absent and cannot
-	// silently make up for an uncharged data-point attribute.
+	// leanBody carries ONE label per series, so over-charging of stripped groupBy labels
+	// cannot make up for an uncharged data-point attribute.
 	leanBody := func() string {
 		var sb strings.Builder
 		for _, f := range []string{"kube_pod_status_ready", "kube_pod_status_phase"} {
@@ -200,36 +188,20 @@ func TestSplitChunkBytesRespectGRPCLimit(t *testing.T) {
 		splitters   []*Splitter
 		batchPoints int // 0 = default 10k
 	}{
-		// The byte bound as the only guard (a deployment raising -metrics-batch-points):
-		// chunks flush at the 3 MiB estimate and encode to > 5 MiB.
+		// The byte bound as the only guard, as with a raised -metrics-batch-points.
 		{"byte-bound-only", body("kube_pod_info", "kube_pod_status_phase", "kube_pod_owner"),
 			&fakeMetaSource{}, ksmSplitters(t), 1 << 20},
-		// Stock defaults, with the split resources enriched as in a real
-		// cluster (~12 attributes each). The BYTE bound is what fires here —
-		// at ~4k points, well short of the 10k cap — precisely BECAUSE
-		// resourceBytes is charged; while it was not, the point cap was the
-		// only thing stopping the chunk and 10k enriched per-object resources
-		// encoded past 4 MiB.
+		// Stock defaults with enriched resources (~12 attributes each): the BYTE bound
+		// fires well short of the 10k point cap, because resourceBytes is charged.
 		{"defaults-enriched", body("kube_pod_info"), richMeta{}, enrichSplitters(t), 0},
-		// Several attributes DEMOTED onto every data point. They are removed
-		// from the resource before it is charged and the per-point estimators
-		// only measure the sample's own labels, so #attrs x #points bytes were
-		// encoded and counted nowhere — the one case where the estimate's
-		// habitual over-charging of stripped labels does not cancel it out.
+		// Attributes DEMOTED onto every data point are removed from the resource before it
+		// is charged, and the per-point estimators measure only the sample's own labels, so
+		// they need a charge of their own.
 		{"datapoint-attributes", body("kube_pod_info"), richMeta{}, demotingSplitters(t), 0},
-		// The case that actually CROSSES the limit when the demoted attributes
-		// go uncharged, and the reason the one above does not: there, every
-		// demoted attribute came from a groupBy LABEL, and the estimate
-		// over-charges stripped labels by almost exactly what it was missing —
-		// the two cancelled, leaving the chunk under the limit either way.
-		//
-		// Here the demoted attributes are rule `attributes` (properties of the
-		// described object, the cmb-alloy placement) with no label behind them
-		// to over-charge, the series carry one label instead of five, and the
-		// point cap is out of the way — so the byte bound is the only thing
-		// deciding chunk size and it is deciding it on numbers that are ~60%
-		// wrong. The chunk grows past 4 MiB and every export of the target is
-		// rejected.
+		// Above, the demoted attributes come from groupBy LABELS, whose over-charge cancels
+		// a missing one. Here they are rule `attributes` with no label behind them, the
+		// series carry one label, and the point cap is out of the way, so an uncharged
+		// attribute pushes the chunk past 4 MiB.
 		{"demoted-object-attributes", leanBody, &fakeMetaSource{}, objectAttrSplitters(t), 1 << 20},
 	}
 	var m pmetric.ProtoMarshaler
@@ -266,8 +238,8 @@ func TestSplitChunkBytesRespectGRPCLimit(t *testing.T) {
 	}
 }
 
-// enrichSplitters groups by namespace/pod/node (no uid, so enrichment is not
-// uid-cross-checked) with enrichment on — the standard KSM setup.
+// enrichSplitters groups by namespace/pod/node with enrichment on, the standard KSM setup.
+// There is no uid, so enrichment is not uid-cross-checked.
 func enrichSplitters(t *testing.T) []*Splitter {
 	t.Helper()
 	sp, err := NewSplitters([]SplitterConfig{{
@@ -295,8 +267,7 @@ kube_namespace_labels{namespace="ns1",label_team="core"} 1
 ksm_own_metric 42
 `
 
-// demotingSplitters moves several attributes off the resource onto every data
-// point, which is what datapointAttributes is for.
+// demotingSplitters moves several attributes off the resource onto every data point.
 func demotingSplitters(t *testing.T) []*Splitter {
 	t.Helper()
 	sp, err := NewSplitters([]SplitterConfig{{
@@ -317,11 +288,9 @@ func demotingSplitters(t *testing.T) []*Splitter {
 	return sp
 }
 
-// objectAttrSplitters demotes attributes that came from the rule's own
-// `attributes` fallbacks rather than from a groupBy label — the described
-// object's cluster/zone/node, which is exactly what datapointAttributes is
-// for. Nothing in the series over-charges for them, so if the per-point
-// splitDest.dp charge stops counting them the estimate is simply missing them.
+// objectAttrSplitters demotes attributes from the rule's own `attributes` fallbacks, not
+// from a groupBy label, so nothing in the series over-charges for them and splitDest.dp
+// must.
 func objectAttrSplitters(t *testing.T) []*Splitter {
 	t.Helper()
 	demoted := []string{
@@ -444,8 +413,8 @@ func TestSplitterScrape(t *testing.T) {
 	if attrStr(rm.Resource(), "k8s.pod.uid") != ghostUID {
 		t.Fatalf("ghost resource = %v", rm.Resource().Attributes().AsRaw())
 	}
-	// k8s.node.name is a data-point attribute on a split resource, not a
-	// resource attribute (cmb-alloy placement).
+	// k8s.node.name is a data-point attribute on a split resource, not a resource
+	// attribute.
 	if _, onRes := rm.Resource().Attributes().Get("k8s.node.name"); onRes {
 		t.Fatalf("k8s.node.name leaked onto the split resource: %v", rm.Resource().Attributes().AsRaw())
 	}
@@ -657,12 +626,8 @@ kube_node_labels{node="node9",label_zone="eu-1"} 1
 	}
 }
 
-// A split rule's `attributes` fallbacks are applied AFTER Build, i.e. after the
-// operator's global enable/disable filter has run — so they have to be filtered
-// again, exactly as the tailer re-filters its post-Build source statics. The
-// filter is global by design (a `pipelines:` section may not set enable/disable
-// at all), so a rule fallback silently surviving a `disable` list is the filter
-// not being global after all.
+// A split rule's `attributes` fallbacks are applied AFTER Build, so they must pass through
+// the operator's global enable/disable filter again.
 func TestSplitterAttributesRespectTheAttributeFilter(t *testing.T) {
 	body := "# TYPE kube_pod_info gauge\n" +
 		`kube_pod_info{namespace="ns1",pod="pod1"} 1` + "\n"
@@ -767,9 +732,9 @@ func TestSplitterAttributesDontOverride(t *testing.T) {
 	t.Fatal("pod1 resource not produced")
 }
 
-// Two rules with equal-cardinality groupBy sets must not merge objects whose
-// label VALUES collide: kube_pod_info{pod="worker-1"} and
-// kube_node_info{node="worker-1"} describe different objects.
+// Rules with equal-cardinality groupBy sets must not merge objects whose label VALUES
+// collide: kube_pod_info{pod="worker-1"} and kube_node_info{node="worker-1"} describe
+// different objects.
 func TestSplitterRuleIdentityInResourceKey(t *testing.T) {
 	body := `# TYPE kube_pod_info gauge
 kube_pod_info{pod="worker-1"} 1
@@ -947,12 +912,9 @@ kube_pod_size_bytes_count{namespace="ns1",pod="pod1"} 8
 	}
 }
 
-// Every groupBy label must reach the resource as its mapped attribute, whether
-// or not the pod lookup resolved. putSplitLabels strips them from the data
-// points unconditionally, so writing them only on the enrichment-failed path
-// destroyed any groupBy attribute the k8s attribute build does not itself
-// produce: the rows then collapse onto one identical resource as
-// indistinguishable duplicate points, and only one survives downstream.
+// Every groupBy label must reach the resource as its mapped attribute, whether or not the
+// pod lookup resolved. putSplitLabels strips them from the points unconditionally, so a
+// missing one leaves indistinguishable duplicate points.
 func TestSplitterGroupByAttrsSurviveEnrichment(t *testing.T) {
 	body := `# TYPE kube_pod_container_resource_requests gauge
 kube_pod_container_resource_requests{namespace="ns1",pod="pod1",resource="cpu"} 0.5
@@ -967,8 +929,7 @@ kube_pod_container_resource_requests{namespace="ns1",pod="pod1",resource="memory
 		Match: SplitterMatch{PodLabels: map[string]string{"app.kubernetes.io/name": "kube-state-metrics"}},
 		Rules: []SplitRule{{
 			Metrics: `kube_pod_container_resource_.+`,
-			// namespace/pod resolve through the metadata service; `resource` is
-			// a groupBy attribute nothing else can supply.
+			// Nothing but the groupBy label can supply `resource`.
 			GroupBy: map[string]string{"namespace": "k8s.namespace.name", "pod": "k8s.pod.name", "resource": "k8s.resource_name"},
 			Enrich:  true,
 		}},
@@ -1001,15 +962,10 @@ kube_pod_container_resource_requests{namespace="ns1",pod="pod1",resource="memory
 	}
 }
 
-// TestSplitterCoalescingGroupByMergesSpellings pins that the route key is the
-// RENDERED identity — one effective value per distinct ATTRIBUTE — not the
-// per-label value vector. Several groupBy labels may map to one attribute
-// (namespace vs exported_namespace, the relabeled-exporter shape), and a
-// per-label key minted one resource per SPELLING: two rows naming the same
-// object through different labels rendered byte-identical attribute sets on
-// two ResourceMetrics, whose points — every groupBy label stripped by
-// putSplitLabels — became byte-identical duplicate series in one payload, the
-// exact duplicate class the parser rejects per line.
+// Several groupBy labels may map to one attribute (namespace and exported_namespace). The
+// route key must be the RENDERED identity, one value per distinct ATTRIBUTE: a per-label
+// key gives two rows naming one object two resources with identical attributes, and so
+// duplicate series.
 func TestSplitterCoalescingGroupByMergesSpellings(t *testing.T) {
 	body := `# TYPE kube_namespace_status_phase gauge
 kube_namespace_status_phase{namespace="ns1",phase="Active"} 1
@@ -1072,14 +1028,10 @@ kube_namespace_status_phase{exported_namespace="ns1",phase="Terminating"} 0
 	}
 }
 
-// The other half of the coalescing contract: rows naming genuinely DIFFERENT
-// objects keep distinct resources, and when both coalescing labels are set the
-// LAST non-empty in sorted-label order wins — the same precedence the rendered
-// attributes give it (non-empty overwrites), so the key can never disagree
-// with the resource it selects.
+// Rows naming DIFFERENT objects keep distinct resources, and when both coalescing labels
+// are set the LAST non-empty in sorted-label order wins, as in the rendered attributes.
 func TestSplitterCoalescingGroupByKeepsDistinctObjects(t *testing.T) {
-	// Sorted-label coalesce order is exported_namespace, then namespace: the
-	// third row must key on "ns1", not "shadow".
+	// The order is exported_namespace, then namespace: the third row must key on "ns1".
 	body := `# TYPE kube_namespace_status_phase gauge
 kube_namespace_status_phase{namespace="ns1",phase="Active"} 1
 kube_namespace_status_phase{exported_namespace="ns2",phase="Active"} 1
@@ -1112,9 +1064,8 @@ kube_namespace_status_phase{exported_namespace="shadow",namespace="ns1",phase="T
 		t.Fatal(err)
 	}
 
-	// Exactly TWO resources: counting points per namespace alone would also
-	// pass on the old per-label keying, which minted a third resource for the
-	// both-labels row and still rendered it as ns1.
+	// The resource count matters: a per-label key would mint a third resource that still
+	// renders as ns1, which counting points per namespace would not catch.
 	rms := exp.batches[0].ResourceMetrics()
 	if rms.Len() != 2 {
 		t.Fatalf("got %d resources, want 2 (ns1 and ns2)", rms.Len())
@@ -1129,12 +1080,8 @@ kube_namespace_status_phase{exported_namespace="shadow",namespace="ns1",phase="T
 	}
 }
 
-// TestSplitterCoalescingExtractionKeepsNonEmptyIdentity pins the identity
-// EXTRACTION feeding resolveContext against the same last-non-empty coalesce:
-// it used to assign per groupBy entry unconditionally, so a coalescing rule
-// whose later-sorted label was EMPTY blanked the pod name the row did carry —
-// enrichment then failed (or resolved another object) while the rendered
-// attributes, which skip empties, still named the right one.
+// The identity EXTRACTION feeding resolveContext must coalesce last-non-empty too: an EMPTY
+// later-sorted label must not blank the pod name the row did carry, or enrichment fails.
 func TestSplitterCoalescingExtractionKeepsNonEmptyIdentity(t *testing.T) {
 	body := "# TYPE kube_pod_info gauge\n" +
 		`kube_pod_info{namespace="ns1",pod="pod1"} 1` + "\n"
@@ -1146,8 +1093,8 @@ func TestSplitterCoalescingExtractionKeepsNonEmptyIdentity(t *testing.T) {
 		Match: SplitterMatch{PodLabels: map[string]string{"app.kubernetes.io/name": "kube-state-metrics"}},
 		Rules: []SplitRule{{
 			Metrics: `kube_pod_.+`,
-			// "pod" and "pod_name" coalesce onto k8s.pod.name; "pod_name"
-			// sorts LAST and is absent from the row.
+			// Both coalesce onto k8s.pod.name; "pod_name" sorts LAST and is absent from the
+			// row.
 			GroupBy: map[string]string{
 				"namespace": "k8s.namespace.name",
 				"pod":       "k8s.pod.name",
@@ -1174,8 +1121,7 @@ func TestSplitterCoalescingExtractionKeepsNonEmptyIdentity(t *testing.T) {
 		t.Fatalf("got %d resources, want 1", rms.Len())
 	}
 	res := rms.At(0).Resource()
-	// Only a successful pod resolution can supply the uid and the owner chain:
-	// the row carries neither.
+	// Only a successful pod resolution can supply the uid and the owner chain.
 	if got := attrStr(res, "k8s.pod.uid"); got != uid1 {
 		t.Fatalf("k8s.pod.uid = %q, want %s: the empty pod_name label blanked the extracted pod name and enrichment never resolved (attrs %v)",
 			got, uid1, res.Attributes().AsRaw())
@@ -1185,12 +1131,9 @@ func TestSplitterCoalescingExtractionKeepsNonEmptyIdentity(t *testing.T) {
 	}
 }
 
-// A kube-state-metrics exposition is FAMILY-major: consecutive rows describe
-// DIFFERENT objects, so the batcher's last-seen memos miss on essentially every
-// row and the key path underneath them is what runs. It built the resource key
-// in a strings.Builder and the metric key by concatenation — two allocations per
-// row, ~500k per cycle at 12k pods — where the sibling cadvisor batcher had
-// already established the reused-scratch + map[string(buf)] discipline.
+// A kube-state-metrics exposition is FAMILY-major, so consecutive rows describe DIFFERENT
+// objects and the last-seen memos miss on nearly every row. The key path beneath them must
+// not allocate.
 func TestSplitBatcherRoutingIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -1215,9 +1158,7 @@ func TestSplitBatcherRoutingIsAllocationFree(t *testing.T) {
 	target.Pod.Name = "ksm-abc"
 	cb := newSplitBatcher(context.Background(), s, target, sp[0], time.Unix(2, 0))
 
-	// Two described objects of one family, visited alternately: every call is a
-	// last-seen memo MISS and a map HIT, which is the steady state of a
-	// family-major exposition.
+	// Two objects visited alternately: every call is a last-seen MISS and a map HIT.
 	rows := [2][]Label{}
 	for i := range rows {
 		rows[i] = []Label{
@@ -1227,9 +1168,8 @@ func TestSplitBatcherRoutingIsAllocationFree(t *testing.T) {
 			{Name: "phase", Value: "Running"},
 		}
 	}
-	// The shape is a closure CAPTURING monotonic and built per call, exactly as
-	// splitBatcher.addNumber (and cadvisorBatcher.addNumber) passes it: it is
-	// free only while metric() never retains shape, and this is what pins that.
+	// The shape is a closure CAPTURING monotonic, built per call as addNumber does. It is
+	// free only while metric() never retains it.
 	monotonic := false
 	for i := range rows {
 		cb.metric("kube_pod_status_phase", metricMeta{}, rows[i], func(m pmetric.Metric) { shapeNumber(m, monotonic) }) // create both resources and metrics
@@ -1244,19 +1184,12 @@ func TestSplitBatcherRoutingIsAllocationFree(t *testing.T) {
 	}
 }
 
-// A coalescing groupBy must render the SAME value the route key selected, and
-// the enriching arm is where the two used to part company: the render loop
-// skipped an attribute that already existed on the resource, which under
-// `resolved` could not tell an attribute resolveContext had written from one
-// this same loop had written an iteration earlier — so the render was
-// FIRST-non-empty-wins while the route key (and the identity extraction) are
-// LAST-non-empty-wins. Two rows differing only in the later-sorted label then
-// keyed as two resources and rendered byte-identical ones, with putSplitLabels
-// stripping every groupBy label off the points: the duplicate-resource class
-// groupMapping.slot exists to prevent, in one payload.
+// A coalescing groupBy must render the value the route key selected (LAST non-empty wins)
+// on the enriching arm too. Skipping an attribute already on the resource would render
+// FIRST-non-empty instead, so two rows could key as two resources that render identically.
 func TestSplitterCoalescingRendersWhatTheRouteKeySelectedWhenEnriched(t *testing.T) {
-	// Sorted-label coalesce order is exported_resource, then resource, so
-	// "resource" is what both the key and the render must take.
+	// The order is exported_resource, then resource, so key and render both take
+	// "resource".
 	body := "# TYPE kube_pod_container_resource_requests gauge\n" +
 		`kube_pod_container_resource_requests{namespace="ns1",pod="pod1",exported_resource="shadow",resource="cpu"} 1` + "\n" +
 		`kube_pod_container_resource_requests{namespace="ns1",pod="pod1",exported_resource="shadow",resource="memory"} 2` + "\n"
@@ -1294,7 +1227,7 @@ func TestSplitterCoalescingRendersWhatTheRouteKeySelectedWhenEnriched(t *testing
 	if rms.Len() != 2 {
 		t.Fatalf("got %d resources, want 2 (one per resource dimension)", rms.Len())
 	}
-	// The resolve must have happened, or the branch under test never ran.
+	// Without the resolve, the branch under test never ran.
 	if got := attrStr(rms.At(0).Resource(), "k8s.pod.uid"); got != uid1 {
 		t.Fatalf("k8s.pod.uid = %q, want %s — enrichment did not resolve, so the resolved arm was never exercised", got, uid1)
 	}

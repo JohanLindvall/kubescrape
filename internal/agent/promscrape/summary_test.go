@@ -4,15 +4,10 @@ package promscrape
 
 // Tests for the kubelet /stats/summary scrape.
 //
-// FIXTURE PROVENANCE: testdata/summary-*.json are hand-written against
-// k8s.io/kubelet/pkg/apis/stats/v1alpha1 (the Summary/NodeStats/PodStats/
-// ContainerStats/VolumeStats/FsStats/RlimitStats/ProcessStats shapes), not
-// captured from a live cluster — there is none in this repo's test
-// environment. They carry the version-dependent shapes a mixed fleet really
-// serves: 1.28 has no runtime.containerFs, 1.30 has it, 1.33 adds the
-// feature-gated io/psi blocks. Every one of them also carries the cpu, memory,
-// network and swap blocks this pipeline refuses to export, so the refusal is
-// exercised rather than assumed.
+// testdata/summary-*.json are hand-written against k8s.io/kubelet/pkg/apis/stats/v1alpha1,
+// not captured from a cluster. 1.28 has no runtime.containerFs, 1.30 has it, and 1.33 adds
+// the feature-gated io/psi blocks. All carry the cpu, memory, network and swap blocks this
+// pipeline refuses to export, so the refusal is exercised.
 
 import (
 	"bytes"
@@ -39,8 +34,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The scrape clock every fixture-driven test converts against: the fixtures'
-// stat times sit at or just before it, as a real payload's do.
+// The fixtures' stat times sit at or just before this, as a real payload's do.
 var summaryScrape = time.Date(2026, 8, 13, 10, 0, 5, 0, time.UTC)
 
 func loadSummary(t *testing.T, name string) []byte {
@@ -53,9 +47,7 @@ func loadSummary(t *testing.T, name string) []byte {
 }
 
 // newSummaryScraper is newKubeletScraper with the summary scrape on and a real
-// attrs.Builders, which production always has (cmd/kubescrape-agent calls
-// buildAttrs unconditionally) and which is what carries the per-pipeline
-// instance prefixes this pipeline's identity depends on.
+// attrs.Builders, which carries the per-pipeline instance prefixes.
 func newSummaryScraper(t *testing.T, url string, meta MetaSource, exp MetricExporter) *Scraper {
 	t.Helper()
 	s := newKubeletScraper(t, url, meta, exp, false)
@@ -68,8 +60,7 @@ func newSummaryScraper(t *testing.T, url string, meta MetaSource, exp MetricExpo
 	return s
 }
 
-// useAttrs gives an already built Scraper the attribute builders New would have
-// given it: the config's and the resolver's.
+// useAttrs gives an already built Scraper the attribute builders New would have.
 func useAttrs(s *Scraper, b *attrs.Builders) {
 	s.cfg.Attrs = b
 	s.objects = NewResolver(ResolverConfig{Meta: s.cfg.Kubelet.Meta, Node: s.cfg.Node, NodeInfo: s.cfg.NodeInfo, Attrs: b})
@@ -94,9 +85,8 @@ type summaryPoint struct {
 	attrs  map[string]any
 	value  int64
 	ts     time.Time
-	// resIdx identifies the ResourceMetrics the point sits on, which is what
-	// "these points share a resource" has to be asserted against — equal
-	// attribute maps are not the same thing as one resource.
+	// resIdx identifies the ResourceMetrics the point sits on: equal attribute maps do not
+	// mean one resource.
 	resIdx string
 }
 
@@ -159,26 +149,17 @@ func metricNameSet(pts []summaryPoint) []string {
 	return out
 }
 
-// THE test. The whole point of the feature is that a summary series JOINS the
-// cadvisor series for the same container, and a join is decided entirely by the
-// resource attributes: the OTLP→Prometheus translation derives `job` and
-// `instance` from them and nothing else lines the two up.
-//
-// So: feed a cadvisor row for ns1/pod1's `app` container through the cadvisor
-// batcher, feed a /stats/summary payload naming the same pod and container
-// through the summary path, and require the two resources to be equal attribute
-// for attribute. It is the direct sibling of
-// TestFillContainerResourceMatchesTheCadvisorRow, and what it catches is
-// somebody giving this pipeline an identity path of its own — which passes
-// every other test in this file.
+// A summary series must JOIN the cadvisor series for the same container, and the resource
+// attributes alone decide that (`job` and `instance` derive from them). Both paths are fed
+// the same pod and container and must build equal resources, which fails if this pipeline
+// gets an identity path of its own.
 func TestSummaryContainerResourceMatchesTheCadvisorRow(t *testing.T) {
 	body := loadSummary(t, "summary-1.30.json")
 
 	cadvisorExp := &captureExporter{}
 	cs := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, cadvisorExp)
 	cb := newCadvisorBatcher(context.Background(), cs, summaryScrape)
-	// container_fs_usage_bytes is the cadvisor row this pipeline's rootfs point
-	// sits beside, and a gauge, so the two flatten the same way.
+	// container_fs_usage_bytes is a gauge, so both sides flatten the same way.
 	row := fmt.Sprintf("# TYPE container_fs_usage_bytes gauge\n"+
 		"container_fs_usage_bytes{namespace=\"ns1\",pod=\"pod1\",container=\"app\",id=%q,image=\"img:1\"} 24576\n",
 		"/kubepods/burstable/pod"+uid1+"/"+appCID)
@@ -207,10 +188,8 @@ func TestSummaryContainerResourceMatchesTheCadvisorRow(t *testing.T) {
 	if want := cadvisorRes[0].res; !reflect.DeepEqual(want, got) {
 		t.Fatalf("the summary container resource differs from the cadvisor row's, so the series will not join:\ncadvisor: %v\nsummary:  %v", want, got)
 	}
-	// And it is not vacuously equal: the attributes that decide the join have to
-	// be in there. container.id in particular is the one the summary payload does
-	// NOT carry — it comes from the pod document, through the shared identity
-	// path, which is the whole mechanism under test.
+	// Not vacuously equal: the attributes that decide the join must be in there. The
+	// summary payload does NOT carry container.id; it comes from the pod document.
 	for _, k := range []string{"k8s.namespace.name", "k8s.pod.name", "k8s.container.name", "container.id", "service.name", "service.instance.id"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("%s is missing from the summary container resource: %v", k, got)
@@ -221,9 +200,8 @@ func TestSummaryContainerResourceMatchesTheCadvisorRow(t *testing.T) {
 	}
 }
 
-// A batcher keyed on the pod rather than on the container passes every other
-// test here and fails this one: two containers of one pod, each with its own
-// numbers, must land on two resources carrying their own k8s.container.name.
+// Two containers of one pod must land on two resources, each with its own
+// k8s.container.name.
 func TestSummaryContainerStatsDoNotCrossContainers(t *testing.T) {
 	body := []byte(`{"pods":[{"podRef":{"name":"pod1","namespace":"ns1","uid":"` + uid1 + `"},
       "containers":[
@@ -254,8 +232,8 @@ func TestSummaryContainerStatsDoNotCrossContainers(t *testing.T) {
 	}
 }
 
-// Pod-level statistics belong to the POD: one resource, no container name on
-// it, and exactly one point however many containers the pod has.
+// Pod-level statistics belong to the POD: one resource, no container name, and one point
+// however many containers the pod has.
 func TestSummaryPodStatsLandOnThePodResource(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -284,15 +262,10 @@ func TestSummaryPodStatsLandOnThePodResource(t *testing.T) {
 	}
 }
 
-// Volume statistics ride the POD's resource — the same ResourceMetrics its
-// ephemeral-storage points sit on, not a sibling — with the volume named on the
-// data point.
-//
-// The resource IDENTITY is compared, not the attribute maps: two resources with
-// equal attributes are exactly the failure this arrangement exists to prevent
-// (attrs.Identity has no volume component, so per-volume resources would share
-// one job and instance and flap target_info), so an assertion that could not
-// tell them apart would pass on the broken shape.
+// Volume statistics ride the POD's own ResourceMetrics, with the volume named on the data
+// point. attrs.Identity has no volume component, so per-volume resources would share one
+// job and instance and flap target_info. The resource IDENTITY is compared, since equal
+// attribute maps would pass on that broken shape.
 func TestSummaryVolumeStatsRideThePodResource(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -340,14 +313,9 @@ func TestSummaryVolumeStatsRideThePodResource(t *testing.T) {
 	}
 }
 
-// The negative of the test above, stated as the failure it prevents and run
-// over the whole payload: no two resources in one export may share
-// (service.name, service.namespace, service.instance.id). That triple is the
-// Prometheus (job, instance), and two resources sharing it with different
-// attribute sets is a target_info that flaps between them every scrape.
-//
-// It catches the per-volume-resource design, a lost instance prefix, and any
-// future change to how attrs.Identity derives an instance.
+// No two resources in one export may share (service.name, service.namespace,
+// service.instance.id): that is the Prometheus (job, instance), and sharing it with
+// different attributes makes target_info flap every scrape.
 func TestSummaryResourcesDoNotShareAJobAndInstance(t *testing.T) {
 	for _, fixture := range []string{"summary-1.28.json", "summary-1.30.json", "summary-1.33.json"} {
 		t.Run(fixture, func(t *testing.T) {
@@ -370,16 +338,12 @@ func TestSummaryResourcesDoNotShareAJobAndInstance(t *testing.T) {
 	}
 }
 
-// A pod the metadata service cannot place is still EXPORTED, with the identity
-// the payload itself carries — cadvisor's policy, deliberately not
-// cgroupstats'. The summary names the namespace, pod, uid and container, i.e.
-// more than a cadvisor row, so the label fallback yields a resource with a
-// service.name and therefore a Prometheus job; a cgroup path yields two ids and
-// nothing to fall back to, which is why the sampler drops instead.
+// An unplaceable pod is still EXPORTED with the payload's own identity, as cadvisor does
+// and cgroupstats does not: the summary names the pod, so the label fallback yields a
+// service.name.
 //
-// What is lost meanwhile is the JOIN, and the test says so: the unresolved
-// container resource has no container.id, so its instance differs from the one
-// the cadvisor row for the same container would carry.
+// What is lost is the JOIN: with no container.id, the container's instance differs from the
+// one its cadvisor row carries.
 func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -412,7 +376,7 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 	if ctrRes["k8s.container.name"] != "worker" || ctrRes["service.name"] != "ghost" {
 		t.Errorf("unresolved container resource lost its identity: %v", ctrRes)
 	}
-	// The bounded, self-healing cost: no container.id to key the instance on.
+	// The cost: no container.id to key the instance on.
 	if _, ok := ctrRes["container.id"]; ok {
 		t.Errorf("an unresolved container gained a container.id from nowhere: %v", ctrRes)
 	}
@@ -420,19 +384,17 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 		t.Errorf("unresolved container instance = %v, want %v", ctrRes["service.instance.id"], want)
 	}
 
-	// And it is built by the SAME function an unresolved cadvisor row goes
-	// through. For the POD the two agree exactly: the unresolved cadvisor
-	// pod-cgroup row carries the same namespace, pod and uid and nothing more.
+	// For the POD this agrees exactly with an unresolved cadvisor pod-cgroup row, which
+	// carries the same namespace, pod and uid.
 	cadvisorPod := pcommon.NewResource()
 	s.objects.fillIdentityResource(context.Background(), cadvisorPod,
 		cadvisorIdentity{namespace: "ns2", pod: "ghost", podUID: ghostUID, hasCgroup: true})
 	if want := cadvisorPod.Attributes().AsRaw(); !reflect.DeepEqual(want, podRes) {
 		t.Errorf("the unresolved summary POD resource diverges from the unresolved cadvisor pod row:\ncadvisor: %v\nsummary:  %v", want, podRes)
 	}
-	// For the CONTAINER they differ, and exactly by what the cadvisor row takes
-	// from its cgroup path and labels — container.id and container.image.name —
-	// plus the service.instance.id derived from the id: that is the join loss,
-	// and nothing else may differ.
+	// For the CONTAINER they differ exactly by what the cadvisor row takes from its cgroup
+	// path and labels: container.id, container.image.name, and the service.instance.id
+	// derived from the id.
 	const ghostCID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	cadvisorCtr := pcommon.NewResource()
 	s.objects.fillIdentityResource(context.Background(), cadvisorCtr, cadvisorIdentity{
@@ -456,8 +418,7 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 		t.Errorf("the unresolved summary and cadvisor container resources differ on %v, want exactly %v:\ncadvisor: %v\nsummary:  %v", differ, want, cRaw, ctrRes)
 	}
 
-	// What the summary adds of its own is nothing: its container resource is
-	// what fillIdentityResource makes of the summary's own identity.
+	// The summary adds nothing of its own to what fillIdentityResource makes.
 	own := pcommon.NewResource()
 	s.objects.fillIdentityResource(context.Background(), own,
 		cadvisorIdentity{namespace: "ns2", pod: "ghost", podUID: ghostUID, container: "worker"})
@@ -466,11 +427,9 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 	}
 }
 
-// The node-level resource must not collide with the /metrics scrape's, which
-// carries the same service.name and the same node. Only the summary pipeline's
-// own instance prefix keeps them apart — without it the two differ on url.full
-// alone, which the OTLP→Prometheus translation makes no label of, so one series
-// would be described by two attribute sets flapping every cycle.
+// The node-level resource shares its service.name and node with the /metrics scrape's. Only
+// the instance prefix keeps them apart: they otherwise differ on url.full alone, which
+// becomes no Prometheus label.
 func TestSummaryNodeInstanceDoesNotCollideWithNodeMetrics(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -496,11 +455,9 @@ func TestSummaryNodeInstanceDoesNotCollideWithNodeMetrics(t *testing.T) {
 	}
 }
 
-// exportHealth's kubelet branch resolves its builder through attrsFor, whose
-// default arm returns the TARGETS builder. Without a summary case the summary
-// scrape's up / scrape_duration_seconds / scrape_samples_scraped would be
-// emitted on (job=kubelet, instance=<node>) — the same identity the /metrics
-// scrape's health uses, with a different value, in one payload.
+// attrsFor's default arm returns the TARGETS builder, so without a summary case this
+// scrape's health gauges would share (job=kubelet, instance=<node>) with the /metrics
+// scrape's.
 func TestSummaryHealthMetricsHaveTheirOwnInstance(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -528,11 +485,9 @@ func TestSummaryHealthMetricsHaveTheirOwnInstance(t *testing.T) {
 	}
 }
 
-// A kubelet pipeline's health gauges (up, scrape_duration_seconds,
-// scrape_samples_scraped) describe that pipeline's data only while both land on
-// ONE resource: exportHealth's kubelet arm and the scrape's own batcher each
-// build it through fillKubeletResource. A real cycle holds them to it, for the
-// /metrics scrape and for the summary's node resource.
+// A kubelet pipeline's health gauges describe its data only while both land on ONE
+// resource; exportHealth and the scrape's batcher each build it through
+// fillKubeletResource.
 func TestKubeletHealthLandsOnTheResourceItsScrapeExports(t *testing.T) {
 	summary := loadSummary(t, "summary-1.33.json")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -550,9 +505,8 @@ func TestKubeletHealthLandsOnTheResourceItsScrapeExports(t *testing.T) {
 	s := newSummaryScraper(t, srv.URL, &fakeMetaSource{}, exp)
 	s.cfg.Kubelet.Cadvisor = false
 	s.cfg.HealthMetrics = true
-	// Read the token up front: the cycle's two kubelet scrapes run
-	// concurrently, and a first read still in flight answers the other one
-	// with no token at all.
+	// Read the token up front: the kubelet scrapes run concurrently, and a first read still
+	// in flight answers the other with no token.
 	if _, err := s.kubeletToken.Read(); err != nil {
 		t.Fatal(err)
 	}
@@ -600,21 +554,17 @@ func TestKubeletHealthLandsOnTheResourceItsScrapeExports(t *testing.T) {
 	}
 }
 
-// An absent field is NOT a zero. The kubelet's schema is pointers throughout
-// and a nil means "not reported"; a container exported as using 0 bytes of
-// ephemeral storage looks healthy and is unmeasured, which is the worst thing
-// this pipeline can do.
-//
-// The expected names are enumerated exactly — a len(metrics) > 0 assertion
-// passes on every wrong answer here.
+// An absent field is NOT a zero: nil means "not reported", and exporting 0 would make an
+// unmeasured container look healthy. The expected names are enumerated exactly, since a
+// count would pass on wrong answers.
 func TestSummaryNilFieldsAreNotZero(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
 	pts := flattenSummary(convertFixture(t, s, exp, loadSummary(t, "summary-sparse.json")))
 
-	// The fixture: no ephemeral-storage on the pod, no logs on the container, no
-	// inodesUsed on its rootfs, no runtime and no rlimit on the node, and only
-	// three of the node filesystem's six leaves.
+	// The fixture has no ephemeral-storage on the pod, no logs on the container, no
+	// inodesUsed on its rootfs, no runtime or rlimit on the node, and three of the node
+	// filesystem's six leaves.
 	want := []string{
 		metContainerEphemeralUsage.name,
 		metPodProcessCount.name,
@@ -633,10 +583,7 @@ func TestSummaryNilFieldsAreNotZero(t *testing.T) {
 	}
 }
 
-// The complement, and it matters as much: a field PRESENT and zero is a fact. A
-// container that genuinely wrote nothing to its rootfs, and a pod running no
-// processes, must both be exported as 0 — absent and zero have to be
-// distinguishable in BOTH directions.
+// The complement: a field PRESENT and zero is a fact and must be exported as 0.
 func TestSummaryZeroIsExported(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -652,10 +599,8 @@ func TestSummaryZeroIsExported(t *testing.T) {
 	}
 }
 
-// Every point takes the STAT's own time, not the scrape's. The kubelet's
-// volume-stats calculator refreshes on its own ~1 minute period and the summary
-// serves that cache, so most scrapes carry a volume reading older than the
-// scrape; stamping scrape time would fabricate freshness.
+// Every point takes the STAT's own time. The kubelet refreshes volume stats on its own ~1
+// minute period, so stamping scrape time would fabricate freshness.
 func TestSummaryTimestampIsTheStatsOwn(t *testing.T) {
 	stat := summaryScrape.Add(-2 * time.Minute).UTC()
 	body := []byte(`{"pods":[{"podRef":{"name":"pod1","namespace":"ns1","uid":"` + uid1 + `"},
@@ -677,13 +622,9 @@ func TestSummaryTimestampIsTheStatsOwn(t *testing.T) {
 	}
 }
 
-// Per-element degradation, pkg/promparse' rule applied to JSON: one element
-// that does not decode costs its own metrics and nothing else.
-//
-// "Does not decode" is the boundary the array walk can express — an element
-// that WALKS but is not a pod/container/volume object. A byte-level syntax
-// error inside the array is a document failure (nothing can say where the next
-// element starts), which is the sibling test below.
+// One element that WALKS but is not a pod/container/volume object costs its own metrics and
+// nothing else. A byte-level syntax error is a document failure, since nothing can say
+// where the next element starts; see the test below.
 func TestSummaryMalformedElementIsSkipped(t *testing.T) {
 	cases := []struct {
 		name string
@@ -731,7 +672,6 @@ func TestSummaryMalformedElementIsSkipped(t *testing.T) {
 			}
 		})
 	}
-	// The good elements really did survive.
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
 	if _, err := s.convertSummary(context.Background(), "u", []byte(cases[0].body), summaryScrape); err != nil {
@@ -743,10 +683,8 @@ func TestSummaryMalformedElementIsSkipped(t *testing.T) {
 	}
 }
 
-// A DOCUMENT-level failure fails the scrape and exports nothing: a body whose
-// shape is not what was assumed says nothing trustworthy about the part already
-// walked, unlike a streamed exposition whose prefix was parsed from complete
-// lines.
+// A DOCUMENT-level failure fails the scrape and exports nothing: unlike a streamed
+// exposition, a malformed body says nothing trustworthy about the part already walked.
 func TestSummaryMalformedDocumentFailsTheScrape(t *testing.T) {
 	cases := map[string]string{
 		"truncated":     `{"node":{"nodeName":"node1"},"pods":[{"podRef":{"name":"a",`,
@@ -766,9 +704,8 @@ func TestSummaryMalformedDocumentFailsTheScrape(t *testing.T) {
 			if len(exp.batches) != 0 {
 				t.Errorf("a malformed document exported %d batches", len(exp.batches))
 			}
-			// The per-element counter is for elements. A document that could not be
-			// read is kubescrape_scrapes_total{outcome="error"}, and counting it
-			// here too would make a broken kubelet look like a partially broken one.
+			// The malformed counter is for elements. Counting an unreadable document here
+			// too would make a broken kubelet look partially broken.
 			if got := obs.ScrapeMalformed.WithLabelValues(pipelineSummary).Value() - before; got != 0 {
 				t.Errorf("a document-level failure moved the per-element malformed counter by %v", got)
 			}
@@ -776,8 +713,7 @@ func TestSummaryMalformedDocumentFailsTheScrape(t *testing.T) {
 	}
 }
 
-// The body cap is a bound on a response this process does not control, and
-// hitting it exports nothing partial: a truncated JSON document has no meaning.
+// Hitting the body cap exports nothing: a truncated JSON document has no meaning.
 func TestSummaryBodyCapIsEnforced(t *testing.T) {
 	// A syntactically valid document, far over the cap.
 	var sb strings.Builder
@@ -810,11 +746,9 @@ func TestSummaryBodyCapIsEnforced(t *testing.T) {
 	}
 }
 
-// The kubelet versions a mixed fleet really runs. Nothing this pipeline exports
-// depends on a field newer than 1.24; what genuinely differs is
-// runtime.containerFs (absent before 1.30 and whenever the runtime does not
-// split it), which must be absent rather than zero — and the 1.33 io/psi blocks,
-// which must not appear at all.
+// Across a mixed fleet only runtime.containerFs differs (absent before 1.30 and whenever
+// the runtime does not split it), and it must be absent rather than zero. The 1.33 io/psi
+// blocks must not appear at all.
 func TestSummaryAcrossKubeletVersions(t *testing.T) {
 	// The names every version must produce, containerfs aside.
 	common := []string{
@@ -853,8 +787,8 @@ func TestSummaryAcrossKubeletVersions(t *testing.T) {
 			if hasContainerFs != tc.containerFs {
 				t.Errorf("containerfs metrics present = %v, want %v (an absent runtime.containerFs must be absent, never zero)", hasContainerFs, tc.containerFs)
 			}
-			// The refusal, exercised against payloads that carry every refused
-			// block: cpu, memory, network, swap and (1.33) psi.
+			// The payloads carry every refused block: cpu, memory, network, swap and (1.33)
+			// psi.
 			for _, name := range got {
 				if !slices.ContainsFunc(summaryMetrics, func(e struct {
 					m     summaryMetric
@@ -869,10 +803,9 @@ func TestSummaryAcrossKubeletVersions(t *testing.T) {
 	}
 }
 
-// The metric table is wire-visible and the UNIT half rewrites the NAME: the
-// OTLP→Prometheus translation appends the unit, so a bare "1" on a gauge turns
-// k8s.volume.inodes into k8s_volume_inodes_ratio. Both halves are pinned by
-// exact match, cgroupstats' metricNames one column wider.
+// The metric table is wire-visible, and the UNIT rewrites the NAME: OTLP→Prometheus
+// translation appends it, so a bare "1" turns k8s.volume.inodes into
+// k8s_volume_inodes_ratio.
 func TestSummaryMetricNamesAndUnits(t *testing.T) {
 	want := []struct{ name, unit, level string }{
 		{"k8s.container.ephemeral_storage.usage", "By", "container"},
@@ -922,16 +855,13 @@ func TestSummaryMetricNamesAndUnits(t *testing.T) {
 		if got.m.desc == "" {
 			t.Errorf("%s has no description", got.m.name)
 		}
-		// Descriptions repeat per RESOURCE in a one-resource-per-object payload,
-		// which is where cgroupstats measured 480-byte descriptions at 81% of the
-		// batch. One sentence is the budget.
+		// Descriptions repeat per RESOURCE here, and long ones dominate the batch. One
+		// sentence is the budget.
 		if len(got.m.desc) > 160 {
 			t.Errorf("%s has a %d-byte description; a descriptor is repeated per described object", got.m.name, len(got.m.desc))
 		}
 	}
-	// The unit field must never rewrite a name into something else: "1" is the
-	// one that does (_ratio on a gauge), and a plain word would be appended
-	// verbatim.
+	// "1" rewrites a gauge's name (_ratio), and a plain word is appended verbatim.
 	for _, e := range summaryMetrics {
 		switch e.m.unit {
 		case "By":
@@ -943,10 +873,8 @@ func TestSummaryMetricNamesAndUnits(t *testing.T) {
 	}
 }
 
-// The refusal to export cpu/memory/network/swap is what keeps this pipeline
-// from shipping, under second names and on byte-identical resources, data
-// /metrics/cadvisor already carries. A comment cannot enforce that; adding one
-// metric is all it would take.
+// cpu/memory/network/swap are refused because /metrics/cadvisor already carries them on
+// byte-identical resources.
 func TestSummaryDoesNotDuplicateCadvisorSeries(t *testing.T) {
 	banned := []string{"cpu", "memory", "network", "swap", "psi", "pressure", "rss", "page_fault", "accelerator"}
 	for _, e := range summaryMetrics {
@@ -958,9 +886,8 @@ func TestSummaryDoesNotDuplicateCadvisorSeries(t *testing.T) {
 	}
 }
 
-// One test instead of five separate failures, and the checklist a ninth
-// pipeline copies: "summary" has to be registered in every list that decides
-// what a pipeline name means.
+// A pipeline name must be registered in every list that decides what it means; this is the
+// checklist for adding one.
 func TestSummaryPipelineIsRegisteredEverywhere(t *testing.T) {
 	if !slices.Contains(filterPipelineNames, pipelineSummary) {
 		t.Errorf("%q is not in filterPipelineNames, so metrics.pipelines.summary is rejected as a typo", pipelineSummary)
@@ -1004,9 +931,8 @@ func TestSummaryPipelineIsRegisteredEverywhere(t *testing.T) {
 	}
 }
 
-// -cadvisor-rollups=false drops pod-level rows of container-scoped cadvisor
-// families. Reusing cadvisorBatcher.addNumber here would put every pod-level
-// summary series through that same drop() — silently, on a non-default flag.
+// -cadvisor-rollups=false drops pod-level rows of container-scoped cadvisor families.
+// Pod-level summary series must not go through that same drop().
 func TestSummaryRollupFlagDoesNotDropPodStats(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
@@ -1020,10 +946,8 @@ func TestSummaryRollupFlagDoesNotDropPodStats(t *testing.T) {
 	}
 }
 
-// A bare "status 403" against a kubelet is undiagnosable, and it is the most
-// likely first-contact failure of this pipeline: /stats/* authorizes against
-// nodes/stats while the agent's ClusterRole has historically held only
-// nodes/metrics, so the other two kubelet scrapes keep working.
+// /stats/* authorizes against nodes/stats, not nodes/metrics, so this scrape can get a 403
+// while the other two kubelet scrapes keep working. The line must name the rule.
 func TestSummaryForbiddenNamesTheRBACRule(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
@@ -1048,12 +972,9 @@ func TestSummaryForbiddenNamesTheRBACRule(t *testing.T) {
 	}
 }
 
-// A kubelet refusal is described in two places — the once-per-process line that
-// names the status, and the note on the throttled "scrape failed" line — and
-// both must name THIS pipeline's remedy. They used to disagree: a summary 401
-// got no line of its own at all (only the 403 was reported), and every kubelet
-// pipeline's `unauthorized` note named nodes/metrics, which on /stats/summary is
-// the rule the operator already has.
+// A kubelet refusal is described by the once-per-process line and by the note on the
+// throttled "scrape failed" line. Both must name THIS pipeline's remedy: nodes/metrics is
+// not the rule /stats/summary needs.
 func TestKubeletRefusalNamesThePipelinesOwnRemedy(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -1084,17 +1005,14 @@ func TestKubeletRefusalNamesThePipelinesOwnRemedy(t *testing.T) {
 			t.Errorf("%s: the unauthorized note must name %s and not %s: %q", c.pipeline, c.want, c.not, note)
 		}
 	}
-	// A discovered target has no subresource at all: its note is the monitor's
-	// credential, never an RBAC rule it cannot have.
+	// A discovered target's note is the monitor's credential, never an RBAC rule.
 	if note := failureNote(pipelineTargets, reasonUnauthorized); strings.Contains(note, "nodes/") {
 		t.Errorf("a target's unauthorized note names a kubelet subresource: %q", note)
 	}
 }
 
-// The byte estimate is what keeps a chunk under the collector's 4 MiB receive
-// limit, and the one-resource-per-object shape is exactly where a missing
-// resourceBytes/chargeDescriptor call goes unnoticed: the split batcher's
-// uncharged datapoint-attributes bug left ~1 MB uncounted the same way.
+// The byte estimate keeps a chunk under the collector's 4 MiB receive limit, and one
+// resource per object is where a missing resourceBytes/chargeDescriptor call adds up.
 func TestSummaryByteEstimateTracksTheEncodedSize(t *testing.T) {
 	exp := &captureExporter{}
 	s := newSummaryScraper(t, "http://unused", &denseMetaSource{}, exp)
@@ -1116,9 +1034,8 @@ func TestSummaryByteEstimateTracksTheEncodedSize(t *testing.T) {
 	estimated := sb.size()
 	encoded := (&pmetric.ProtoMarshaler{}).MetricsSize(sb.take())
 
-	// Slightly low is by design (the constants are approximations with the
-	// BatchBytes headroom absorbing them); badly low is the failure that gets a
-	// whole payload rejected.
+	// Slightly low is by design (BatchBytes has headroom); badly low gets a payload
+	// rejected.
 	if estimated > encoded*115/100 || estimated < encoded*85/100 {
 		t.Errorf("estimated %d bytes for a %d-byte payload (%.0f%%), want within 15%%", estimated, encoded, 100*float64(estimated)/float64(encoded))
 	}
@@ -1163,11 +1080,8 @@ func denseSummary(pods, containers, volumes int) []byte {
 	return []byte(sb.String())
 }
 
-// BenchmarkScrapeSummary reports the conversion cost of a dense node. It is
-// REPORTING only, with no asserted ceiling: this is a once-per-interval walk
-// rather than a per-line hot path, and the repo's rule is that a claimed
-// allocation budget must also be a Test — claiming one the code has not been
-// shaped for would be a budget nobody maintains.
+// BenchmarkScrapeSummary reports the conversion cost of a dense node. No allocation budget
+// is asserted: this is a once-per-interval walk, not a hot path.
 func BenchmarkScrapeSummary(b *testing.B) {
 	body := denseSummary(110, 2, 2)
 	s := New(Config{
@@ -1193,12 +1107,9 @@ type discardExporter struct{}
 
 func (discardExporter) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// denseMetaSource resolves every pod denseSummary names — with the UID the
-// fixture gives it, which resolveContext cross-checks — so both the benchmark
-// and the byte estimate see the RESOLVED path: a resolved resource carries the
-// owners and labels that make up most of its attribute bytes, and an estimate
-// measured against the unresolved shape would be measuring a payload production
-// never sends.
+// denseMetaSource resolves every pod denseSummary names, with the UID resolveContext
+// cross-checks, so the benchmark and byte estimate see the RESOLVED path, whose owners and
+// labels are most of a resource's bytes.
 type denseMetaSource struct{}
 
 func (denseMetaSource) PodByName(_ context.Context, namespace, name string) (*kubemeta.Pod, error) {
@@ -1211,9 +1122,8 @@ func (denseMetaSource) PodByName(_ context.Context, namespace, name string) (*ku
 		Owners: []kubemeta.Owner{{Kind: "ReplicaSet", Name: name + "-rs"}, {Kind: "Deployment", Name: "workload"}},
 		Labels: map[string]string{"app.kubernetes.io/name": "workload", "team": namespace},
 		Containers: []kubemeta.Container{
-			// Distinct per pod: a shared container id would give every pod's
-			// container resource one service.instance.id, which is the collision
-			// the fixtures are here to make visible rather than to manufacture.
+			// Distinct per pod: a shared container id would give every pod's container
+			// resource one service.instance.id.
 			{Name: "container-0", ID: fmt.Sprintf("%064x", idx*2+1), Image: "registry.example/app:1.2.3"},
 			{Name: "container-1", ID: fmt.Sprintf("%064x", idx*2+2), Image: "registry.example/sidecar:4.5.6"},
 		},
@@ -1227,12 +1137,10 @@ func (denseMetaSource) Container(context.Context, string, time.Duration) (*kubem
 // denseUID is the pod uid denseSummary stamps for pod index i.
 func denseUID(i int) string { return fmt.Sprintf("%08x-1111-2222-3333-444455556666", i) }
 
-// The static-pod fixture's identities. staticPodUID is what the KUBELET
-// reports in podRef.uid: it mints a static pod's UID from the manifest itself
-// (an md5, hence the undashed form no API-server UID ever takes) and stamps
-// that same value on the mirror pod as kubernetes.io/config.hash.
-// mirrorPodUID is the UID the API server assigned the mirror pod, and the only
-// one the metadata service can ever serve.
+// staticPodUID is what the KUBELET reports in podRef.uid: it mints a static pod's UID from
+// the manifest (an undashed md5) and stamps it on the mirror pod as
+// kubernetes.io/config.hash. mirrorPodUID is the one the API server assigned the mirror
+// pod, and the only one the metadata service can serve.
 const (
 	staticPodUID    = "1b4f0e9851971998e732078544c96b36"
 	mirrorPodUID    = "5d41402a-abc4-1a2b-9c3d-4e5f60718293"
@@ -1242,9 +1150,9 @@ const (
 	staticPodCgroup = "/kubepods/besteffort/pod" + staticPodUID + "/" + apiserverCID
 )
 
-// apiserverMirrorPod is what the metadata service serves for the fixture's
-// static pod: the MIRROR object, under the API server's own UID, carrying the
-// two annotations the kubelet writes to say which static pod it mirrors.
+// apiserverMirrorPod is the MIRROR object the metadata service serves for the fixture's
+// static pod: the API server's UID, and the annotations the kubelet writes to say which
+// static pod it mirrors.
 var apiserverMirrorPod = kubemeta.Pod{
 	Name: "kube-apiserver-node1", Namespace: "kube-system", UID: mirrorPodUID, NodeName: "node1",
 	Annotations: map[string]string{
@@ -1257,10 +1165,9 @@ var apiserverMirrorPod = kubemeta.Pod{
 	Containers: []kubemeta.Container{{Name: "kube-apiserver", ID: apiserverCID, Image: apiserverImage}},
 }
 
-// mirrorMetaSource answers for one pod by namespace/name and by container id,
-// delegating everything else to fakeMetaSource. The pod is a field so the
-// same fixture can be run against the mirror pod and against an impostor that
-// merely shares its name.
+// mirrorMetaSource answers for one pod by namespace/name and by container id, delegating
+// the rest to fakeMetaSource. The pod is a field so a test can swap in an impostor that
+// shares its name.
 type mirrorMetaSource struct {
 	fakeMetaSource
 	pod kubemeta.Pod
@@ -1284,27 +1191,16 @@ func (m *mirrorMetaSource) Container(ctx context.Context, id string, wait time.D
 	return m.fakeMetaSource.Container(ctx, id, wait)
 }
 
-// A STATIC pod — kube-apiserver, etcd, kube-scheduler, kube-controller-manager
-// — is reported by the kubelet under a UID no API server ever held: the kubelet
-// mints it from the manifest, while the object the API server admits is a
-// MIRROR pod under a UID of its own. So the by-name lookup's UID cross-check
-// refuses the answer, and the whole control plane resolves to nothing on every
-// scrape, forever — the pods whose ephemeral-storage numbers are worth the
-// most, on the node whose disk fills up.
-//
-// Their CADVISOR rows resolve fine (a container id is a container id), which
-// makes this a JOIN failure rather than a missing series, so the assertion is
-// the join itself: the same resource as the cadvisor row for the same
-// container, attribute for attribute.
+// The kubelet reports a STATIC pod (kube-apiserver, etcd) under a UID no API server ever
+// held, so a strict UID cross-check on the by-name lookup would refuse the whole control
+// plane. Its cadvisor rows resolve by container id, so the assertion is the join: both
+// resources equal, attribute for attribute.
 func TestSummaryStaticPodJoinsTheCadvisorRow(t *testing.T) {
 	cadvisorExp := &captureExporter{}
 	cs := newSummaryScraper(t, "http://unused", &mirrorMetaSource{pod: apiserverMirrorPod}, cadvisorExp)
 	cb := newCadvisorBatcher(context.Background(), cs, summaryScrape)
-	// A static pod's cgroup carries that same kubelet-minted UID, in the undashed
-	// form cgroupid reads as a pod uid alongside the canonical one. This row
-	// resolves through its container id regardless — an id is an id — which is
-	// why the cadvisor half of the join has always worked while the summary's
-	// did not.
+	// The cgroup carries the kubelet-minted UID in the undashed form, but this row resolves
+	// through its container id regardless.
 	row := fmt.Sprintf("# TYPE container_fs_usage_bytes gauge\n"+
 		"container_fs_usage_bytes{namespace=\"kube-system\",pod=\"kube-apiserver-node1\",container=\"kube-apiserver\",id=%q,image=%q} 229376\n",
 		staticPodCgroup, apiserverImage)
@@ -1341,7 +1237,7 @@ func TestSummaryStaticPodJoinsTheCadvisorRow(t *testing.T) {
 	if want := cadvisorPts[0].res; !reflect.DeepEqual(want, ctrRes) {
 		t.Fatalf("the static pod's summary resource differs from its cadvisor row's, so the series will not join:\ncadvisor: %v\nsummary:  %v", want, ctrRes)
 	}
-	// And it RESOLVED, rather than the two sides agreeing on a label fallback.
+	// It RESOLVED, rather than both sides agreeing on a label fallback.
 	for k, want := range map[string]any{
 		"k8s.pod.uid":         mirrorPodUID, // the API server's, not the one the kubelet reported
 		"container.id":        apiserverCID,
@@ -1351,8 +1247,7 @@ func TestSummaryStaticPodJoinsTheCadvisorRow(t *testing.T) {
 			t.Errorf("the static pod's container resource has %s = %v, want %v", k, ctrRes[k], want)
 		}
 	}
-	// The pod-level statistics — the ephemeral-storage number this pipeline
-	// exists for — carry the mirror pod's metadata too, not just the container's.
+	// The pod-level statistics carry the mirror pod's metadata too.
 	for k, want := range map[string]any{
 		"k8s.pod.uid":             mirrorPodUID,
 		"k8s.pod.label.component": "kube-apiserver",
@@ -1371,17 +1266,13 @@ func TestSummaryStaticPodJoinsTheCadvisorRow(t *testing.T) {
 	}
 }
 
-// The other half of the same rule, and the reason the UID cross-check is
-// REDIRECTED rather than dropped: a pod recreated under a name must not lend
-// its identity to statistics about its predecessor. The metadata service
-// answers for this namespace/name with a pod that claims to mirror nothing, so
-// the payload is describing something else — and the resource must fall back to
-// the label identity, exactly as for a pod the service has never heard of.
+// The UID cross-check is REDIRECTED for mirror pods, not dropped: a pod recreated under a
+// name must not lend its identity to statistics about its predecessor. This one claims to
+// mirror nothing, so the resource falls back to the label identity.
 func TestSummaryRecreatedPodDoesNotLendItsIdentity(t *testing.T) {
 	impostor := apiserverMirrorPod
 	impostor.UID = "77777777-8888-9999-aaaa-bbbbccccdddd"
-	// An ordinary API-created pod: no config.hash, no config.mirror, so nothing
-	// ties it to the static pod whose UID the kubelet reported.
+	// No config.hash or config.mirror, so nothing ties it to the static pod.
 	impostor.Annotations = map[string]string{"kubernetes.io/config.source": "api"}
 	impostor.Labels = map[string]string{"pod-template-hash": "successor"}
 	impostor.Owners = []kubemeta.Owner{{Kind: "Deployment", Name: "successor"}}
@@ -1420,7 +1311,6 @@ func TestSummaryRecreatedPodDoesNotLendItsIdentity(t *testing.T) {
 	if id, ok := ctrRes["container.id"]; ok {
 		t.Errorf("container.id = %v: the successor's container incarnation was stamped on statistics about another one", id)
 	}
-	// And the condition is counted, since this is exactly the unresolved state.
 	if d := obs.SummaryUnresolved.WithLabelValues(levelPod).Value() - beforePods; d != 1 {
 		t.Errorf("unresolved pods counted %v, want 1", d)
 	}
@@ -1429,18 +1319,14 @@ func TestSummaryRecreatedPodDoesNotLendItsIdentity(t *testing.T) {
 	}
 }
 
-// A /stats/summary container resolves by NAME inside its pod's document, and a
-// name is not an incarnation: after a restart the document podCache serves for
-// up to a minute still names the PREVIOUS container — its id, its restart count
-// — so the new incarnation's statistics went out as container.id=<old id> and
-// service.instance.id=cadvisor-<old id> while cadvisor, resolving the same
-// container by its new cgroup id, stamped the new one. The two stopped joining
-// after every restart, and nothing counted it because container.id was present.
+// A summary container resolves by NAME, and a name is not an incarnation: after a restart
+// the cached pod document still names the PREVIOUS container, whose id would then stop the
+// series joining cadvisor's, with nothing counting it.
 func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	started := func(d time.Duration) *time.Time { ts := now.Add(d); return &ts }
-	// A body whose one container was created at `created` (the fixture's other
-	// timestamps are an hour old, which no assertion below reads).
+	// body's one container was created at `created`; the fixture's other timestamps are an
+	// hour old, which no assertion below reads.
 	body := func(created time.Time) []byte {
 		b := loadSummary(t, "summary-static-pod.json")
 		old := []byte(`"startTime": "2026-08-13T09:00:14Z"`)
@@ -1472,9 +1358,8 @@ func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) 
 		return nil
 	}
 	firstCreated := now.Add(-10 * time.Minute)
-	// After the cached document below was fetched, with room for a slow machine
-	// between the two conversions; a creation time in the future is inside the
-	// window like any other.
+	// After the cached document was fetched, with room for a slow machine between the two
+	// conversions. A creation time in the future is inside the window like any other.
 	restarted := now.Add(30 * time.Second)
 
 	t.Run("the cached document is re-asked", func(t *testing.T) {
@@ -1485,8 +1370,8 @@ func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) 
 			t.Fatalf("the first incarnation did not resolve, so the restart proves nothing: %v", res)
 		}
 
-		// The container restarts and the service learns the new incarnation;
-		// this scraper's cache still holds the document from before.
+		// The service learns the new incarnation; this scraper's cache still holds the old
+		// document.
 		src.pod = incarnation(successorCID, &restarted, 1)
 		res := containerRes(t, s, exp, restarted)
 		if res["container.id"] == apiserverCID {
@@ -1509,8 +1394,8 @@ func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) 
 		s := newSummaryScraper(t, "http://unused", src, exp)
 		containerRes(t, s, exp, firstCreated)
 
-		// The kubelet has not posted the new status yet: asking again returns
-		// the same old document.
+		// The kubelet has not posted the new status yet, so asking again returns the same
+		// old document.
 		before := obs.SummaryUnresolved.WithLabelValues(levelContainer).Value()
 		res := containerRes(t, s, exp, restarted)
 		if _, ok := res["container.id"]; ok {
@@ -1523,8 +1408,8 @@ func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) 
 			t.Errorf("unresolved containers moved by %v, want 1: the withheld incarnation must be counted", d)
 		}
 
-		// The status lands: the very next scrape resolves it, because the
-		// behind document was not kept for a minute.
+		// Once the status lands the next scrape resolves it: the outdated document was not
+		// kept.
 		src.pod = incarnation(successorCID, &restarted, 1)
 		if res := containerRes(t, s, exp, restarted); res["container.id"] != successorCID {
 			t.Fatalf("container.id = %v once the service caught up, want %s", res["container.id"], successorCID)
@@ -1532,8 +1417,8 @@ func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) 
 	})
 
 	t.Run("an old container is taken as the document says", func(t *testing.T) {
-		// Outside the window a cached document cannot be stale for this reason,
-		// so a start time the creation time disagrees with is not second-guessed.
+		// Outside the window a cached document cannot be stale for this reason, so a
+		// disagreeing start time is not second-guessed.
 		src := &mirrorMetaSource{pod: incarnation(apiserverCID, started(-20*time.Minute), 0)}
 		exp := &captureExporter{}
 		s := newSummaryScraper(t, "http://unused", src, exp)
@@ -1543,15 +1428,11 @@ func TestSummaryContainerRestartIsNotStampedWithTheOldIncarnation(t *testing.T) 
 	})
 }
 
-// The pipeline's headline risk is that its series join nothing, and an operator
-// has to be able to ALERT on it: the log line is said once per process, so
-// without a counter a fleet-wide metadata outage is invisible from the
-// monitoring side. Counted per OBJECT — a pod with four statistics is one
-// unplaceable pod, not four — and split by level: `pod` is a pod the service
-// could not place, `container` a container whose resource carries no
-// container.id, which an unplaceable pod always implies (so the two do move
-// together here) and a placed pod can still cause on its own — see
-// TestSummaryUnresolvedCountsAContainerWhosePodResolved.
+// The log line is said once per process, so this counter is what an operator can ALERT on.
+// It counts OBJECTS, not statistics, by level: `pod` is a pod the service could not place,
+// `container` a container whose resource carries no container.id. An unplaceable pod
+// implies the second; a placed pod can also cause it
+// (TestSummaryUnresolvedCountsAContainerWhosePodResolved).
 func TestSummaryUnresolvedObjectsAreCounted(t *testing.T) {
 	beforePods := obs.SummaryUnresolved.WithLabelValues(levelPod).Value()
 	beforeCtrs := obs.SummaryUnresolved.WithLabelValues(levelContainer).Value()
@@ -1560,17 +1441,15 @@ func TestSummaryUnresolvedObjectsAreCounted(t *testing.T) {
 	s := newSummaryScraper(t, "http://unused", &fakeMetaSource{}, exp)
 	pts := flattenSummary(convertFixture(t, s, exp, loadSummary(t, "summary-1.30.json")))
 
-	// The fixture: ns1/pod1 resolves, ns2/ghost and ns1/partial do not (one
-	// container each), and ns1/starting reports no statistic at all, so it mints
-	// no resource and cannot be unresolved.
+	// ns1/pod1 resolves; ns2/ghost and ns1/partial do not (one container each);
+	// ns1/starting reports no statistic, so it mints no resource and cannot be unresolved.
 	if got := obs.SummaryUnresolved.WithLabelValues(levelPod).Value() - beforePods; got != 2 {
 		t.Errorf("unresolved pods counted %v, want 2 (ghost and partial, once each however many points they carry)", got)
 	}
 	if got := obs.SummaryUnresolved.WithLabelValues(levelContainer).Value() - beforeCtrs; got != 2 {
 		t.Errorf("unresolved containers counted %v, want 2 (ghost/worker and partial/sparse)", got)
 	}
-	// Not vacuous: the resolved pod really is in this payload, and it did not
-	// count.
+	// Not vacuous: the resolved pod is in this payload.
 	var resolved bool
 	for _, p := range pts {
 		if p.res["k8s.pod.name"] == "pod1" && p.res["container.id"] == appCID {
@@ -1582,12 +1461,9 @@ func TestSummaryUnresolvedObjectsAreCounted(t *testing.T) {
 	}
 }
 
-// kubescrape_scrape_samples_total documents itself as the count "before
-// filtering", and kubescrape_scrape_samples_dropped_total is the term
-// subtracted from it — that arithmetic is how an operator sees a keep/drop rule
-// that emptied a pipeline. Counting a summary point only once it had survived
-// the filter broke it for every consumer of the metric: scraped fell with
-// dropped, and the difference stayed the same number it had always been.
+// kubescrape_scrape_samples_total counts before filtering and
+// kubescrape_scrape_samples_dropped_total is subtracted from it, so a summary point must be
+// counted before the filter sees it.
 func TestSummarySampleCountIsBeforeFiltering(t *testing.T) {
 	body := loadSummary(t, "summary-1.30.json")
 
@@ -1630,13 +1506,9 @@ func TestSummarySampleCountIsBeforeFiltering(t *testing.T) {
 	}
 }
 
-// startingPodMetaSource answers for ns1/pod1 with a document that LISTS the
-// container the summary reports and has no ID for it. That is not a contrived
-// shape: kubemeta builds Pod.Containers from the pod SPEC with the status
-// folded in, so between a container starting and its status reaching the API
-// server (widened to podMetaCacheTTL by this scraper's own cache) the document
-// names it with an empty ID — the common way a summary container fails to
-// carry the container.id its join is made of.
+// startingPodMetaSource answers for ns1/pod1 with a document that LISTS the container but
+// has no ID for it. kubemeta builds Pod.Containers from the pod SPEC, so this is what the
+// document says between a container starting and its status reaching the API server.
 type startingPodMetaSource struct{}
 
 func (startingPodMetaSource) PodByName(_ context.Context, namespace, name string) (*kubemeta.Pod, error) {
@@ -1655,20 +1527,13 @@ func (startingPodMetaSource) Container(context.Context, string, time.Duration) (
 	return nil, notFound()
 }
 
-// TestSummaryUnresolvedCountsAContainerWhosePodResolved is the pin for what
-// level="container" means.
+// level="container" counts a container the service could not place even when its POD
+// resolved: with no container.id the join with cadvisor is lost and nothing else reports
+// it. fillIdentityResource's `resolved` answers only about the pod, so it cannot drive this
+// counter alone.
 //
-// The counter used to be driven by fillIdentityResource's `resolved` alone,
-// which answers about the POD: it is true whenever the pod was placed, however
-// little of the container was. So the two labels always moved together and the
-// container half could not report the case it exists for — a container of a pod
-// the service HAS, which the service could not place. The join really is lost
-// there (no container.id, so service.instance.id is cadvisor-<uid>/<name> while
-// the cadvisor row for the same container carries cadvisor-<id>), nothing else
-// reports it, and an operator alerting on the counter saw a flat zero.
-//
-// Both ways of getting there are pinned, because they are not the same input:
-// a name the document does not carry at all, and a name it carries with no ID.
+// Both ways of getting there are pinned: a name the document does not carry, and one it
+// carries with no ID.
 func TestSummaryUnresolvedCountsAContainerWhosePodResolved(t *testing.T) {
 	body := func(container string) []byte {
 		return []byte(`{"pods":[{"podRef":{"name":"pod1","namespace":"ns1","uid":"` + uid1 + `"},
@@ -1716,8 +1581,7 @@ func TestSummaryUnresolvedCountsAContainerWhosePodResolved(t *testing.T) {
 			if d := obs.SummaryUnresolved.WithLabelValues(levelContainer).Value() - beforeCtrs; d != 1 {
 				t.Errorf("unresolved containers counted %v, want 1 — the container the service could not place is the case this label documents", d)
 			}
-			// And the loss it stands for: no container.id, so the instance is not
-			// the one the cadvisor row for this container carries.
+			// The loss it stands for: the instance is not the one the cadvisor row carries.
 			if id, ok := missed["container.id"]; ok {
 				t.Fatalf("the unplaceable container gained a container.id (%v), so there would be nothing to count", id)
 			}
@@ -1729,11 +1593,9 @@ func TestSummaryUnresolvedCountsAContainerWhosePodResolved(t *testing.T) {
 	}
 }
 
-// A collector rejecting a /stats/summary chunk is reason=export, as it is for
-// every exposition pipeline (scrapeSession.export): the kubelet answered, and
-// left unclassified the failure was inferred against the KUBELET's URL —
-// `other` on gRPC, `connect`/`timeout` on OTLP/HTTP. Both flush sites: the
-// final one, and a mid-walk one whose error travels out through ArrayEach.
+// A collector rejecting a summary chunk is reason=export: left unclassified, the failure
+// would be inferred against the KUBELET's URL. Both flush sites are covered: the final one,
+// and a mid-walk one whose error travels out through ArrayEach.
 func TestSummaryExportFailureIsReasonExport(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -1755,10 +1617,9 @@ func TestSummaryExportFailureIsReasonExport(t *testing.T) {
 	}
 }
 
-// reason=body is defined as "a response body over this pipeline's cap". A read
-// that FAILED mid-body — the scrape budget expiring, a reset — was wrapped as
-// body too, and the explicit wrapper beats inference, so a kubelet that stalled
-// read as one that sent too much.
+// reason=body here means a response over the pipeline's cap. A read that FAILED mid-body
+// (an expired budget, a reset) must keep its own reason: the explicit wrapper beats
+// inference, so wrapping it as body would mislabel a stalled kubelet.
 func TestSummaryReadFailureKeepsItsOwnReason(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1788,19 +1649,13 @@ func TestSummaryReadFailureKeepsItsOwnReason(t *testing.T) {
 	}
 }
 
-// FuzzConvertSummary drives the /stats/summary decoder — a lightning JSON walk
-// over a document the kubelet, not this agent, shapes — the way FuzzConverter
-// drives the exposition converter. It matters more here than a recovered panic
-// would elsewhere: there is no recover() in this binary, so a shape the walk
-// cannot survive takes the node's whole agent down.
+// FuzzConvertSummary drives the /stats/summary decoder. There is no recover() in this
+// binary, so a panic takes the node's agent down.
 //
-// The properties are the ones the pipeline promises for ANY input: every
-// exported metric is one of the documented summary gauges, every point is an
-// Int >= 0 (parseCount refuses anything else, so a negative or fractional value
-// becomes an absent point, never a wrong one), every chunk marshals, and on
-// success the count returned is exactly the points exported (no filter is
-// configured, so nothing is dropped between the two). mode sets the chunk
-// size, so a small one exercises the mid-walk flush.
+// For ANY input: every exported metric is one of the documented summary gauges, every point
+// is an Int >= 0 (parseCount refuses anything else), every chunk marshals, and on success
+// the count returned is exactly the points exported. mode sets the chunk size, so a small
+// one exercises the mid-walk flush.
 func FuzzConvertSummary(f *testing.F) {
 	for _, name := range []string{"summary-1.28.json", "summary-1.30.json", "summary-1.33.json", "summary-sparse.json", "summary-static-pod.json"} {
 		b, err := os.ReadFile(filepath.Join("testdata", name))

@@ -12,7 +12,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// point is one exported data point flattened for comparison.
+// flatPoint is one exported data point flattened for comparison.
 type flatPoint struct {
 	metric string
 	attrs  string
@@ -83,34 +83,19 @@ func sortedAttrKeys(m pcommon.Map) []string {
 	return keys
 }
 
-// Two DELIBERATE divergences from Prometheus, pinned here so they are a known
-// cost rather than something a reviewer rediscovers as a bug — the shape
-// TestKnownPartialRedactions uses in agent/logscrub. Both put two data points
-// with ONE series identity in one payload, which is precisely what promparse
-// refuses a duplicate label NAME to avoid, so the asymmetry needs saying out
-// loud: promparse can refuse a duplicate it sees on ONE LINE for free, and
-// neither of these can be seen without state that scales with the scrape.
+// Two DELIBERATE divergences from Prometheus. Both put two data points with ONE series
+// identity in one payload and move no counter, because detecting either needs state that
+// scales with the scrape:
 //
 //  1. A histogram/summary family whose component series are NOT CONTIGUOUS is
-//     flushed twice, once per run of its lines. The converter holds
-//     accumulators for the CURRENT family only — that constant-memory property
-//     is the whole reason this parser exists instead of expfmt, which buffers
-//     whole families and cannot survive the 100k-series requirement — so
-//     rejoining the runs would mean holding every family of the exposition
-//     until the end.
+//     flushed once per run of its lines. The converter holds accumulators for the
+//     CURRENT family only; rejoining runs would mean holding every family.
 //  2. The same series appearing twice, literally or with its labels in another
-//     order, becomes two points. Detecting it needs a per-scrape set of series
-//     fingerprints (O(series) memory), or a labelKey fingerprint computed for
-//     every number sample — a sort per sample on the path whose per-sample cost
-//     the parser, the interning and the last-seen memos all exist to protect.
+//     order, becomes two points. Detecting it needs an O(series) fingerprint set
+//     or a label sort per number sample.
 //
-// Both triggers are targets breaking the exposition format's own MUST ("all
-// lines for a given metric must be provided as one single group", no repeated
-// series), which is why the trade is affordable: Prometheus tolerates the first
-// silently too, and rejects the second with a scrape error. What a reader
-// should take from this test is that kubescrape does NEITHER — it ships both
-// points and moves no counter — and that changing that means paying one of the
-// two costs above, deliberately.
+// Both triggers break the exposition format's own MUST. Prometheus tolerates the first
+// silently and rejects the second with a scrape error.
 func TestKnownDuplicateDataPointDivergences(t *testing.T) {
 	t.Run("non-contiguous histogram family is flushed twice", func(t *testing.T) {
 		got := scrapePoints(t, "# TYPE requests histogram\n"+

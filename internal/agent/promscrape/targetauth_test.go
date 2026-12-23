@@ -37,8 +37,7 @@ func (m *mapAuth) ScrapeAuth(_ context.Context, ref string) (string, error) {
 	return m.vals[ref], nil
 }
 
-// kube-prometheus-stack monitors commonly use basicAuth; before this the only
-// interpreted credential was a bearer token.
+// basicAuth is what kube-prometheus-stack monitors commonly use.
 func TestScrapeTargetBasicAuth(t *testing.T) {
 	var got atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,8 +68,7 @@ func TestScrapeTargetBasicAuth(t *testing.T) {
 	}
 }
 
-// `authorization: {type, credentials}` is the modern spelling of a bearer
-// token and supports other schemes.
+// `authorization: {type, credentials}` supports schemes other than Bearer.
 func TestScrapeTargetAuthorizationHeader(t *testing.T) {
 	var got atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -96,9 +94,7 @@ func TestScrapeTargetAuthorizationHeader(t *testing.T) {
 	}
 }
 
-// A private CA must be usable WITHOUT turning verification off: previously
-// insecureSkipVerify was the only interpreted TLS field, so the choice was
-// "trust everything" or "cannot scrape".
+// A private CA must be usable WITHOUT turning verification off.
 func TestScrapeTargetPrivateCA(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("m 1\n"))
@@ -123,7 +119,7 @@ func TestScrapeTargetPrivateCA(t *testing.T) {
 		t.Fatalf("points = %d, want 1: the target's own CA was not used to verify it", exp.points())
 	}
 
-	// A wrong CA must FAIL rather than silently fall back to skip-verify.
+	// A wrong CA must FAIL, not silently fall back to skip-verify.
 	bad := testTarget(srv.URL)
 	bad.TLSCA = "ns/tls/other.crt"
 	bad.TLSServerName = "example.com"
@@ -140,9 +136,8 @@ func TestScrapeTargetPrivateCA(t *testing.T) {
 	}
 }
 
-// Clients are cached by their resolved material, so many targets sharing a CA
-// share one transport — and a ROTATED secret yields a new client rather than
-// silently reusing the old credentials.
+// Clients are cached by their resolved material, so targets sharing a CA share one
+// transport, and a ROTATED secret yields a new client.
 func TestTLSClientCacheKeyedByMaterial(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: time.Second,
 		Auth: &mapAuth{vals: map[string]string{"ns/tls/ca.crt": otherCAPEM}}})
@@ -173,12 +168,9 @@ func TestTLSClientCacheKeyedByMaterial(t *testing.T) {
 	}
 }
 
-// A target's timeout travels on its scrape CONTEXT, whose deadline is set
-// before the client is even chosen — so it must not key the per-target TLS
-// client. It used to: the client baked a Timeout in (one that could never fire
-// first) and the cache key carried it, so two monitors sharing TLS material but
-// asking for different scrapeTimeouts got two transports, two connection pools
-// and two handshakes, and spent two slots of maxTLSClients.
+// A target's timeout travels on its scrape CONTEXT, so it must not key the TLS client:
+// targets differing only in scrapeTimeout would otherwise get separate transports,
+// handshakes and slots of maxTLSClients.
 func TestTLSClientIsSharedAcrossTargetTimeouts(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("m 1\n"))
@@ -217,10 +209,9 @@ func TestTLSClientIsSharedAcrossTargetTimeouts(t *testing.T) {
 	}
 }
 
-// Two goroutines missing the cache for one key both build; the insert must
-// re-check under the write lock so the second adopts the first's client
-// instead of overwriting it — the overwritten client was already serving the
-// winner's scrape, and nothing would ever close its pooled connections.
+// Two goroutines missing the cache for one key both build. The insert must re-check under
+// the write lock so the second adopts the first's client: overwriting one already in use
+// would leave its pooled connections unclosed.
 func TestTLSClientCacheConcurrentBuildYieldsOneClient(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: time.Second,
 		Auth: &mapAuth{vals: map[string]string{"ns/tls/ca.crt": otherCAPEM}}})
@@ -306,11 +297,9 @@ type errAuth struct{ err error }
 
 func (e errAuth) ScrapeAuth(context.Context, string) (string, error) { return "", e.err }
 
-// A tlsConfig secret ref that will not RESOLVE is the same failure as a bearer
-// or basicAuth ref that will not: the scrape never left this agent, and the
-// remedy is -scrape-auth-secrets and the shared token. It was counted
-// reason=tls, whose note steers the operator toward insecureSkipVerify — which
-// cannot help, since the ref is still required.
+// A tlsConfig secret ref that will not RESOLVE is reason=auth, like a bearer or basicAuth
+// ref: the remedy is -scrape-auth-secrets and the shared token. reason=tls would steer the
+// operator toward insecureSkipVerify, which cannot help.
 func TestUnresolvableTLSRefIsAnAuthFailure(t *testing.T) {
 	for _, field := range []string{"ca", "cert", "key"} {
 		t.Run(field, func(t *testing.T) {
@@ -333,9 +322,8 @@ func TestUnresolvableTLSRefIsAnAuthFailure(t *testing.T) {
 			}
 		})
 	}
-	// Material that RESOLVED but is unusable is still the TLS failure it was:
-	// an empty CA must not degrade to the system trust store, and its note is
-	// the right one.
+	// Material that RESOLVED but is unusable is a TLS failure, and an empty CA must not
+	// degrade to the system trust store.
 	tgt := testTarget("https://127.0.0.1:1/metrics")
 	tgt.TLSCA = "ns/tls/ca.crt"
 	s := New(Config{
@@ -347,11 +335,9 @@ func TestUnresolvableTLSRefIsAnAuthFailure(t *testing.T) {
 	}
 }
 
-// A target refusing this agent's CLIENT CERTIFICATE does it with a TLS alert,
-// which crypto/tls surfaces as &net.OpError{Op: "remote error"} around an
-// unexported alert type. It matched none of the TLS types and fell into the
-// generic *net.OpError arm — reason=connect, no note — pointing the operator
-// at networking for the main per-target mTLS failure.
+// A target refusing this agent's CLIENT CERTIFICATE sends a TLS alert, which crypto/tls
+// surfaces as &net.OpError{Op: "remote error"}. It must be reason=tls: the generic
+// *net.OpError arm would say connect.
 func TestClientCertificateRefusalIsATLSFailure(t *testing.T) {
 	if got := failureReason(fmt.Errorf("get: %w", &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")})); got != reasonTLS {
 		t.Errorf("a remote TLS alert: reason = %q, want %q", got, reasonTLS)
@@ -384,8 +370,8 @@ func TestClientCertificateRefusalIsATLSFailure(t *testing.T) {
 	}
 }
 
-// testCA is a throwaway certificate authority for the client-certificate
-// tests: the server trusts it for client auth, and issue mints a leaf under it.
+// testCA is a throwaway CA for the client-certificate tests: the server trusts it for
+// client auth, and issue mints a leaf under it.
 type testCA struct {
 	cert *x509.Certificate
 	key  *ecdsa.PrivateKey
@@ -423,9 +409,8 @@ func (ca *testCA) pool() *x509.CertPool {
 	return p
 }
 
-// issue mints a client certificate under the CA, returning its certificate and
-// key PEM (what the tls.crt and tls.key secret keys hold) and the leaf's DER,
-// which is what the server sees as the peer certificate.
+// issue mints a client certificate under the CA, returning its certificate and key PEM and
+// the leaf's DER, which is what the server sees as the peer certificate.
 func (ca *testCA) issue(t *testing.T, cn string, serial int64) (certPEM, keyPEM string, leaf []byte) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -483,11 +468,8 @@ func mtlsTarget(srv *httptest.Server) kubemeta.ScrapeTarget {
 	return tgt
 }
 
-// Nothing scraped with a client certificate anywhere in this package's tests,
-// so the cert/key resolution, the X509KeyPair parse, the certificate actually
-// reaching the target and the cache turning over on a rotated key could all
-// regress with the suite green — kube-prometheus-stack's etcd and control-plane
-// monitors authenticate exactly this way.
+// The declared client certificate must reach the target, and a rotated key must turn the
+// client cache over.
 func TestScrapeTargetPresentsItsClientCertificate(t *testing.T) {
 	ca := newTestCA(t, "client-ca")
 	srv, peer := clientAuthServer(t, ca, tls.RequireAndVerifyClientCert)
@@ -512,9 +494,8 @@ func TestScrapeTargetPresentsItsClientCertificate(t *testing.T) {
 		t.Fatal("the target did not see the client certificate the monitor's tlsConfig names")
 	}
 
-	// A rotated key pair must build a NEW client and be the one presented: the
-	// cache is keyed by the resolved material, so the old client (holding the
-	// old private key) is never reused for the new credential.
+	// The cache is keyed by the resolved material, so the client holding the old private
+	// key is never reused for the new credential.
 	before, err := s.clientFor(context.Background(), tgt)
 	if err != nil {
 		t.Fatal(err)
@@ -539,15 +520,10 @@ func TestScrapeTargetPresentsItsClientCertificate(t *testing.T) {
 	}
 }
 
-// Material that RESOLVED but is empty — the metadata service answers a
-// present-but-empty secret key as a 200 with "" — must be refused, never read
-// as "none asked for". For the CA that is the guard against falling back to the
-// system trust store; for the client certificate it is the guard against
-// scraping under an ANONYMOUS identity: against a target whose client auth is
-// optional, both refs resolving empty used to scrape successfully with no
-// certificate at all, and against one requiring it the refusal named neither
-// ref. mapAuth answers "" for an unknown ref too, so every ref is listed with an
-// explicit "" — otherwise this would only prove the lookup miss.
+// Material that RESOLVED but is empty (a present-but-empty secret key) must be refused,
+// never read as "none asked for". An empty CA would fall back to the system trust store,
+// and an empty client certificate would scrape under an ANONYMOUS identity. mapAuth also
+// answers "" for an unknown ref, so every ref is listed explicitly.
 func TestEmptyTLSMaterialIsRefused(t *testing.T) {
 	ca := newTestCA(t, "client-ca")
 	srv, peer := clientAuthServer(t, ca, tls.VerifyClientCertIfGiven)
@@ -596,9 +572,9 @@ func TestEmptyTLSMaterialIsRefused(t *testing.T) {
 	}
 }
 
-// The refusal must not depend on which targets were scraped earlier: a target
-// that never declared the empty refs resolves to the same material, so its
-// cached client must not serve the one that did.
+// The refusal must not depend on earlier scrapes: a target that never declared the empty
+// refs resolves to the same material, and its cached client must not serve the one that
+// did.
 func TestEmptyTLSMaterialIsRefusedWithAWarmClientCache(t *testing.T) {
 	ca := newTestCA(t, "client-ca")
 	srv, peer := clientAuthServer(t, ca, tls.VerifyClientCertIfGiven)
@@ -676,10 +652,9 @@ func TestEmptyTLSMaterialIsRefusedWithAWarmClientCache(t *testing.T) {
 	}
 }
 
-// A client certificate is a pair, and a tlsConfig naming only one half is a CR
-// mistake. Handed to X509KeyPair the lone half failed with "failed to find any
-// PEM data in key input", naming neither the missing field nor the monitor's
-// ref; the refusal must name both, and the target must never be contacted.
+// A client certificate is a pair, and a tlsConfig naming only one half is a CR mistake. The
+// refusal must name the missing field and the monitor's ref, which X509KeyPair's error does
+// not, and the target must never be contacted.
 func TestUnpairedClientCertificateIsRefusedByName(t *testing.T) {
 	ca := newTestCA(t, "client-ca")
 	srv, peer := clientAuthServer(t, ca, tls.VerifyClientCertIfGiven)
@@ -721,13 +696,9 @@ func TestUnpairedClientCertificateIsRefusedByName(t *testing.T) {
 	}
 }
 
-// No test pinned redirect refusal on any of the four scrape clients, and the
-// kubelet client — the one carrying the node's ServiceAccount token — once
-// shipped without it: deleting every `CheckRedirect: noRedirect` left the
-// package green. Go copies Authorization across a redirect to the same host
-// (only a hostname change strips it), and a per-target client presents its
-// client certificate wherever a redirect points, so following one is a
-// credential leak. Every client must stop at the 302.
+// Every scrape client must stop at a redirect. Go keeps Authorization across a redirect to
+// the same host, and a per-target client presents its client certificate wherever one
+// points, so following it leaks credentials, the node's ServiceAccount token included.
 func TestScrapeClientsRefuseRedirects(t *testing.T) {
 	var reached atomic.Int64
 	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

@@ -17,11 +17,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// emptyMetricsMessage is the hostile shape the wire cap does not bound: one
-// in-cap MetricFamily message of EMPTY Metric entries, each two bytes on the
-// wire (field 4, length 0) and a whole decoded struct on the heap. Built by
-// hand, because marshalling two million dto.Metric values would itself
-// allocate the heap the guard exists to refuse.
+// emptyMetricsMessage is one in-cap MetricFamily message of EMPTY Metric entries, each two
+// bytes on the wire and a whole decoded struct on the heap. Built by hand because
+// marshalling two million dto.Metric values would itself allocate that heap.
 func emptyMetricsMessage() []byte {
 	head := []byte{
 		0x0a, 0x01, 'x', // name = "x"
@@ -31,12 +29,9 @@ func emptyMetricsMessage() []byte {
 	return append(binary.AppendUvarint(nil, uint64(len(msg))), msg...)
 }
 
-// A protobuf message is bounded by what it would DECODE to, not only by its
-// wire size: proto.Unmarshal materialises the whole message, and a message of
-// empty Metric entries (~4 KiB gzipped) measured 265 MiB of live heap per
-// scrape — the maxProtoMessageBytes comment claimed this shape was refused, and
-// it was not. It must be refused BEFORE the decode (so the heap is never
-// built), classified body, and counted malformed.
+// A protobuf message is bounded by what it would DECODE to, not only by its wire size:
+// proto.Unmarshal materialises all of it, and a ~4 KiB gzipped body can cost hundreds of
+// MiB. It must be refused BEFORE the decode, classified body, and counted malformed.
 func TestProtoMessageRefusedBeforeDecodePastItsDecodedBudget(t *testing.T) {
 	body := emptyMetricsMessage()
 	if n, k := binary.Uvarint(body); n > maxProtoMessageBytes || k <= 0 {
@@ -60,18 +55,15 @@ func TestProtoMessageRefusedBeforeDecodePastItsDecodedBudget(t *testing.T) {
 	if malformed != 1 {
 		t.Errorf("malformed = %d, want 1 (the refused family)", malformed)
 	}
-	// The body and the one message buffer are ~8 MiB between them; the decode
-	// alone would have allocated hundreds.
+	// The body and the one message buffer are ~8 MiB; decoding would allocate hundreds.
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 48<<20 {
 		t.Errorf("refusing the message allocated %d MiB: it was decoded before it was refused", alloc>>20)
 	}
 }
 
-// And the budget must ADMIT what a real target sends. A dense classic-histogram
-// family (3 labels, 12 buckets per metric) is the most submessage-heavy shape a
-// real exposition has — measured 9x wire-to-heap — so a message of that density
-// at the full wire cap must estimate inside the decoded budget, or the guard
-// refuses legitimate traffic outright.
+// The budget must ADMIT what a real target sends: a dense classic-histogram family (3
+// labels, 12 buckets) is the most submessage-heavy real shape, and must fit at the full
+// wire cap.
 func TestDenseRealisticFamilyFitsTheDecodedBudget(t *testing.T) {
 	body := protoHistBody(t, 2000)
 	n, k := binary.Uvarint(body)
@@ -86,7 +78,7 @@ func TestDenseRealisticFamilyFitsTheDecodedBudget(t *testing.T) {
 		t.Fatalf("a %d-byte message of this density estimates at %d decoded bytes, over the %d budget: "+
 			"a legitimate full-size family would be refused", maxProtoMessageBytes, atCap, maxProtoDecodedBytes)
 	}
-	// And the estimate is not vacuous: it must see the family's submessages.
+	// Not vacuous: the estimate must see the family's submessages.
 	if est < 2000*14*protoSubmessageBytes {
 		t.Fatalf("estimate %d is below one submessage per metric, bucket and label (%d): the walk is not descending",
 			est, 2000*14*protoSubmessageBytes)
@@ -108,13 +100,10 @@ func protoMetricsByName(exp *captureExporter) map[string]pmetric.Metric {
 	return out
 }
 
-// HELP and UNIT ride on every point a family emits, and the text front bounds
-// the text it keeps per exposition (promparse.MaxMetaBytes): past it, a field
-// simply is not carried. The protobuf front spends the same budget — a refused
-// field is not charged, so a later small one is still admitted (too_long keeps
-// its unit), while a budget SPENT by earlier families leaves the next one
-// undescribed. This is parity, not a guarantee against an oversized OTLP leaf
-// (a bucket count does that on either front).
+// The protobuf front spends the same HELP/UNIT budget as the text front
+// (promparse.MaxMetaBytes). A refused field is not charged, so a later small one is still
+// admitted (too_long keeps its unit), while a budget SPENT by earlier families leaves the
+// next one undescribed.
 func TestProtoHelpAndUnitShareTheTextFrontsBudget(t *testing.T) {
 	gauge := func(name, help, unit string) *dto.MetricFamily {
 		return &dto.MetricFamily{Name: new(name), Help: new(help), Unit: new(unit), Type: dto.MetricType_GAUGE.Enum(),
@@ -220,13 +209,9 @@ func sameDescriptions(t *testing.T, families []metaFamily) map[string][2]string 
 	return text
 }
 
-// Which families carry a Description and a Unit must not depend on the format
-// a target negotiated: -scrape-native-histograms moves every client_golang
-// target to the protobuf front at once. The text front charges a family's NAME
-// against the HELP/UNIT budget on its first admitted field (it keeps the name
-// as a table key), and admits HELP and UNIT separately; a protobuf front that
-// charged only the text, and both fields as one, described every family of the
-// first exposition here and a different set in the second.
+// Which families carry a Description and a Unit must not depend on the negotiated format.
+// The text front charges a family's NAME on its first admitted field and admits HELP and
+// UNIT separately, so the protobuf front must account the same way.
 func TestProtoFrontDescribesTheSameFamiliesAsTheTextFront(t *testing.T) {
 	t.Run("family names are charged", func(t *testing.T) {
 		families := make([]metaFamily, 20_000)
@@ -243,8 +228,8 @@ func TestProtoFrontDescribesTheSameFamiliesAsTheTextFront(t *testing.T) {
 				described++
 			}
 		}
-		// Neither none nor all: the fixture must straddle the budget, or it
-		// cannot tell the two accountings apart.
+		// The fixture must straddle the budget, or it cannot tell the two accountings
+		// apart.
 		if described == 0 || described == len(families) {
 			t.Fatalf("%d of %d families described: the fixture does not reach the budget's edge", described, len(families))
 		}
@@ -277,11 +262,9 @@ func TestProtoFrontDescribesTheSameFamiliesAsTheTextFront(t *testing.T) {
 	})
 }
 
-// The text front stops describing once MaxTrackedFamilies families hold an
-// entry, however much of the byte budget is left, and the protobuf front counts
-// the same families. Driven on the budget directly: an exposition of 100,001
-// families through both fronts would pin the same branch at a hundred times
-// the cost.
+// Both fronts stop describing once MaxTrackedFamilies families hold an entry, whatever is
+// left of the byte budget. Driven on the budget directly, since a 100,001-family exposition
+// would pin the same branch at a hundred times the cost.
 func TestProtoMetaBudgetStopsDescribingAtTheFamilyCap(t *testing.T) {
 	b := protoMetaBudget{families: maxTrackedFamilies - 1}
 	if help, unit := b.admit("last", "help", "unit"); help != "help" || unit != "unit" {

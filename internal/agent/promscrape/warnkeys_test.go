@@ -2,17 +2,13 @@
 
 package promscrape
 
-// The warnOnce dedupe table is the one table in this repo with a ZERO re-warn
-// window: nothing in it ever expires, so reaching maxWarnKeys suppresses every
-// FUTURE distinct warning for the life of the process (internal/logdedupe's
-// rule, and the right one — clearing instead is a permanent storm).
+// Nothing in the warnOnce table ever expires, so reaching maxWarnKeys suppresses every
+// FUTURE distinct warning for the life of the process (clearing it instead would be a
+// permanent storm).
 //
-// That makes the KEY a security boundary. Anything that can mint distinct keys
-// can shut this package's diagnostics: the kubelet's RBAC refusal, a monitor's
-// uncompilable regex, a target refusing to honour the Accept header. Two doors
-// used to be open — a metric family name taken straight off the SCRAPED BODY,
-// and the free-form VALUE of a monitor's duration field — and each test here is
-// that attack, not a paraphrase of it.
+// That makes the KEY a security boundary: anything that can mint distinct keys, such as
+// text from a SCRAPED BODY or a monitor's free-form field VALUE, can silence this package's
+// diagnostics.
 
 import (
 	"bytes"
@@ -30,17 +26,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// recordingLogger captures rendered lines so a test can assert both HOW MANY
-// warnings were emitted and WHICH — the saturation notice in particular, which
-// is the tell that the table has been wedged shut.
+// recordingLogger captures rendered lines so a test can assert HOW MANY warnings were
+// emitted and WHICH, the saturation notice in particular.
 func recordingLogger() (*slog.Logger, func() string) {
 	var buf bytes.Buffer
 	h := slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
 	return slog.New(h), buf.String
 }
 
-// mixedHistogramFamily is a family carrying BOTH representations, which is what
-// makes protoFamily report. The name is the attacker-controlled part.
+// mixedHistogramFamily carries BOTH representations, which is what makes protoFamily
+// report. The name is the attacker-controlled part.
 func mixedHistogramFamily(name string) *dto.MetricFamily {
 	native := &dto.Metric{
 		Label: []*dto.LabelPair{{Name: new("svc"), Value: new("a")}},
@@ -64,11 +59,9 @@ func mixedHistogramFamily(name string) *dto.MetricFamily {
 	return &dto.MetricFamily{Name: new(name), Type: dto.MetricType_HISTOGRAM.Enum(), Metric: []*dto.Metric{native, classic}}
 }
 
-// THE ATTACK: one target serves a protobuf exposition whose every family is
-// mixed and uniquely named. Each family used to mint a permanent key, so a
-// single scrape of a churning (or hostile) target filled the table and every
-// later complaint in this package — from any pipeline, about any target — was
-// suppressed for the process' life.
+// A target serving mixed, uniquely named histogram families must not mint a permanent key
+// per family: one scrape would fill the table and suppress every later complaint in this
+// package.
 func TestScrapedBodyCannotMintWarnKeys(t *testing.T) {
 	log, dump := recordingLogger()
 	s := New(Config{
@@ -96,8 +89,7 @@ func TestScrapedBodyCannotMintWarnKeys(t *testing.T) {
 		t.Errorf("a single scrape saturated the warning table:\n%s", firstLines(dump(), 3))
 	}
 
-	// The consequence is what the table is FOR: an unrelated complaint, later,
-	// must still reach the operator.
+	// An unrelated complaint, later, must still reach the operator.
 	before := strings.Count(dump(), "kubelet refused")
 	s.warnOnce("kubeletauth:https://node:10250:cadvisor:403", "the kubelet refused the scrape")
 	if strings.Count(dump(), "kubelet refused")-before != 1 {
@@ -105,9 +97,8 @@ func TestScrapedBodyCannotMintWarnKeys(t *testing.T) {
 	}
 }
 
-// The family name still has to REACH the operator — it is the whole diagnosis —
-// so it rides as an attribute, clipped: a target that names a family with a
-// megabyte of text must not put a megabyte into a log record either.
+// The family name still has to REACH the operator, so it rides as an attribute, clipped: a
+// target's megabyte-long name must not land in a log record.
 func TestMixedHistogramNamesTheFamilyOnTheLineClipped(t *testing.T) {
 	log, dump := recordingLogger()
 	s := New(Config{
@@ -130,9 +121,8 @@ func TestMixedHistogramNamesTheFamilyOnTheLineClipped(t *testing.T) {
 	}
 }
 
-// The same door on the CONFIGURATION side: the value of a monitor's duration
-// field is free-form text somebody with edit rights on one ServiceMonitor can
-// rewrite at will, and it used to be part of the key.
+// A monitor's duration field is free-form text that anyone with edit rights on one
+// ServiceMonitor can rewrite at will, so its value may not be part of the key.
 func TestMonitorFieldValueCannotMintWarnKeys(t *testing.T) {
 	log, dump := recordingLogger()
 	s := New(Config{Interval: time.Minute, Timeout: 5 * time.Second, Logger: log})
@@ -151,8 +141,8 @@ func TestMonitorFieldValueCannotMintWarnKeys(t *testing.T) {
 	if strings.Contains(dump(), "dedupe table is full") {
 		t.Errorf("editing one CR field saturated the warning table:\n%s", firstLines(dump(), 3))
 	}
-	// A DIFFERENT monitor is a different problem and still gets through: the
-	// key is identity, and identity is bounded by the cluster's own objects.
+	// A DIFFERENT monitor still gets through: identity is bounded by the cluster's own
+	// objects.
 	other := testTarget("http://10.9.9.9:9090/metrics")
 	other.Source, other.Monitor, other.Interval = "servicemonitor", "monitoring/other", "10 pancakes"
 	s.targetInterval(other)
@@ -162,8 +152,7 @@ func TestMonitorFieldValueCannotMintWarnKeys(t *testing.T) {
 }
 
 func TestClipForLogCutsOnARuneBoundary(t *testing.T) {
-	// One ASCII byte then 3-byte runes, so the cut at maxLoggedValueBytes lands
-	// INSIDE a rune rather than conveniently between two.
+	// One ASCII byte then 3-byte runes, so the cut lands INSIDE a rune.
 	v := "x" + strings.Repeat("€", maxLoggedValueBytes)
 	got := clipForLog(v)
 	if len(got) > maxLoggedValueBytes+len("…") {
@@ -185,17 +174,12 @@ func firstLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// The third door, and the one the key rule's own argument missed: "bounded by
-// the cluster's own objects" is bounded PER INSTANT, while this table lives for
-// the PROCESS. A cluster that keeps creating owner-less annotated pods (kubectl
-// run, debug pods carrying prometheus.io/scrape=true) minted one permanent key
-// per incarnation, so past maxWarnKeys the agent could never again warn about a
-// kubelet 403 or a monitor it cannot compile. No target content is involved —
-// the churn is Kubernetes' own — which is why it is keyed by namespace alone.
+// This table lives for the PROCESS, so a cluster that keeps creating owner-less annotated
+// pods (kubectl run, debug pods) would mint one permanent key per incarnation. They are
+// keyed by namespace alone.
 func TestOwnerlessPodsDoNotChurnWarnKeys(t *testing.T) {
 	keys := map[string]bool{}
 	for i := range 4096 {
-		// A fresh owner-less pod every time.
 		keys[warnTarget(podTargetIn("debug", fmt.Sprintf("shell-%d", i), nil))] = true
 	}
 	if len(keys) != 1 {
@@ -203,8 +187,8 @@ func TestOwnerlessPodsDoNotChurnWarnKeys(t *testing.T) {
 			4096, len(keys), maxWarnKeys)
 	}
 
-	// The distinctions that still MATTER are kept: namespace, source, and the
-	// workload root of an owned pod.
+	// The distinctions that MATTER are kept: namespace, source, and the workload root of an
+	// owned pod.
 	distinct := map[string]bool{}
 	for _, tgt := range []kubemeta.ScrapeTarget{
 		podTargetIn("debug", "shell-1", nil),

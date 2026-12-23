@@ -41,7 +41,7 @@ func TestRelabelKeepDrop(t *testing.T) {
 	if !f2.Keep("go_goroutines", nil) {
 		t.Fatal("unanchored partial match dropped a sample")
 	}
-	// Bad regex fails the session (never silently exports what was dropped).
+	// A bad regex fails the session, never silently exports what was to be dropped.
 	if _, _, err := c.session([]kubemeta.RelabelRule{{Action: "drop", Regex: "("}}); err == nil {
 		t.Fatal("bad regex must error")
 	}
@@ -51,11 +51,9 @@ func TestRelabelKeepDrop(t *testing.T) {
 	}
 }
 
-// The per-rule last-seen memo must never change a verdict: a session reused
-// across a whole scrape answers every sample exactly as a FRESH session (no memo
-// state at all) answers it — through runs of one join, alternations, a join
-// longer than the memo keeps, and a rule whose join repeats while another's
-// changes.
+// The per-rule last-seen memo must never change a verdict: a session reused across a scrape
+// answers every sample as a FRESH one does, through runs of one join, alternations, a join
+// longer than the memo keeps, and a rule whose join repeats while another's changes.
 func TestRelabelMemoAgreesWithTheRegex(t *testing.T) {
 	rules := []kubemeta.RelabelRule{
 		{Action: "drop", SourceLabels: []string{"__name__"}, Regex: "go_.*"},
@@ -98,15 +96,10 @@ func TestRelabelMemoAgreesWithTheRegex(t *testing.T) {
 	}
 }
 
-// The compiled-chain cache is bounded: a controller minting monitors with
-// distinct (templated/hashed) regexes must not leak a compiled chain per
-// fingerprint for the process' life. Evict-one at the cap keeps it hot.
-// The compiled-chain cache is process-global and keyed by relabelFingerprint,
-// so a collision is not a cache miss but a WRONG ANSWER: one endpoint gets
-// another's keep/drop chain and exports series its own rule asked to drop.
-// Every pair below aliases under a naive join of the rule text; the random
-// half then throws delimiter-heavy chains at it and requires that two keys
-// agree only when the chains do.
+// The compiled-chain cache is process-global and keyed by relabelFingerprint, so a
+// collision is a WRONG ANSWER: one endpoint would run another's keep/drop chain. Every pair
+// below aliases under a naive join of the rule text; the random half then requires that two
+// keys agree only when the chains do.
 func TestRelabelFingerprintIsInjective(t *testing.T) {
 	type chain = []kubemeta.RelabelRule
 	pairs := []struct {
@@ -169,6 +162,8 @@ func TestRelabelFingerprintIsInjective(t *testing.T) {
 	}
 }
 
+// A controller minting monitors with distinct (templated) regexes must not leak a compiled
+// chain per fingerprint for the process' life.
 func TestRelabelCacheBounded(t *testing.T) {
 	var c relabelCache
 	for i := range maxRelabelChains * 3 {
@@ -181,8 +176,8 @@ func TestRelabelCacheBounded(t *testing.T) {
 		if f == nil {
 			t.Fatal("nil session for a rule-bearing target")
 		}
-		// An evicted chain must not invalidate a live session (it holds its own
-		// compiled slice): its drop rule still matches its own metric name.
+		// An evicted chain must not invalidate a live session, which holds its own compiled
+		// slice.
 		if f.Keep(fmt.Sprintf("metric_%d_x", i), nil) {
 			t.Fatalf("session %d did not apply its own compiled chain (matching name not dropped)", i)
 		}
@@ -205,8 +200,7 @@ func (f *fakeAuth) ScrapeAuth(_ context.Context, ref string) (string, error) {
 	return "tok-" + ref, nil
 }
 
-// A target carrying AuthSecret scrapes with the resolved bearer token; the
-// token is cached across scrapes.
+// The resolved bearer token is sent, and cached across scrapes.
 func TestScrapeTargetBearerAuth(t *testing.T) {
 	var gotAuth atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -224,9 +218,7 @@ func TestScrapeTargetBearerAuth(t *testing.T) {
 		Exporter: exp, StartTime: time.Now(),
 	})
 	s.cycle(context.Background())
-	// Every target is scheduled now, so clear the schedule to stand in for an
-	// interval elapsing; the point of the test is that two SCRAPES resolve the
-	// token once.
+	// Clearing the schedule stands in for an interval elapsing.
 	s.setSchedule(nil, nil)
 	s.cycle(context.Background())
 	if got, _ := gotAuth.Load().(string); got != "Bearer tok-ns/tok/token" {
@@ -240,7 +232,6 @@ func TestScrapeTargetBearerAuth(t *testing.T) {
 	}
 }
 
-// A target with metricRelabelings drops the matching series end-to-end.
 func TestScrapeTargetMetricRelabelings(t *testing.T) {
 	srv := serveBody(t, "go_goroutines 5\nhttp_requests_total 7\n")
 	exp := &captureExporter{}
@@ -259,11 +250,8 @@ func TestScrapeTargetMetricRelabelings(t *testing.T) {
 	}
 }
 
-// A chain that will not compile fails the scrape whatever the target answers,
-// so the target must not be fetched at all. Compiled after the request, a
-// broken monitor cost a full HTTP scrape of every matched target every cycle —
-// and a fresh handshake whenever the body outran drainClose's bound — only for
-// the response to be thrown away.
+// A chain that will not compile fails the scrape whatever the target answers, so the target
+// must not be fetched at all.
 func TestUncompilableRelabelChainFailsBeforeTheTargetIsFetched(t *testing.T) {
 	srv, hits := countingTarget(t)
 	tgt := testTarget(srv.URL)

@@ -13,9 +13,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// A monitor endpoint's own `interval` must be honoured. Collapsing every
-// monitor onto one global -scrape-interval silently coarsens targets that
-// asked for 10s and multiplies the sample bill of targets that asked for 5m.
+// A monitor endpoint's own `interval` must be honoured, not collapsed onto the global
+// -scrape-interval.
 func TestPerTargetIntervalRespected(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	exp := &captureExporter{}
@@ -33,10 +32,8 @@ func TestPerTargetIntervalRespected(t *testing.T) {
 		t.Fatalf("points = %d, want 1: a target with interval=1h must not be re-scraped in the next cycle", got)
 	}
 
-	// A target with NO interval follows the AGENT's interval — it is scheduled
-	// like every other target. Leaving such targets unscheduled meant a single
-	// monitor asking for 10s re-clocked the whole node, because Run ticks at
-	// the finest requested cadence.
+	// A target with NO interval follows the AGENT's. Run ticks at the finest requested
+	// cadence, so leaving it unscheduled would let one 10s monitor re-clock the whole node.
 	exp2 := &captureExporter{}
 	s2 := New(Config{
 		Node: "n1", Interval: time.Minute, Timeout: 5 * time.Second,
@@ -49,9 +46,8 @@ func TestPerTargetIntervalRespected(t *testing.T) {
 	}
 }
 
-// An unparseable interval falls back to the default rather than dropping the
-// target: the CR is the user's, and losing their metrics over a typo in an
-// optional field is worse than scraping at the default cadence.
+// An unparseable interval falls back to the default: a typo in an optional field must not
+// lose the target's metrics.
 func TestInvalidIntervalFallsBack(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	exp := &captureExporter{}
@@ -82,10 +78,8 @@ func TestTimeoutClampedToInterval(t *testing.T) {
 	}
 }
 
-// The KUBELET scrapes get the same clamp as every target: cycle() waits for
-// every scrape it started, so a -scrape-timeout 60s with -scrape-interval 30s
-// stretched the whole node's cadence whenever a kubelet hung — the two kubelet
-// endpoints were the one pair using the raw timeout.
+// The KUBELET scrapes get the same clamp as every target: cycle() waits for every scrape it
+// started, so an unclamped timeout lets a hung kubelet stretch the node's cadence.
 func TestKubeletTimeoutClampedToInterval(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: 30 * time.Second, Timeout: time.Minute})
 	if got := s.kubeletTimeout(); got != 30*time.Second {
@@ -95,16 +89,14 @@ func TestKubeletTimeoutClampedToInterval(t *testing.T) {
 	if got := s.kubeletTimeout(); got != 10*time.Second {
 		t.Fatalf("kubeletTimeout = %v, want the shorter 10s timeout", got)
 	}
-	// A non-positive interval means "the loop will not run", not "clamp to
-	// nothing": the timeout stands alone.
+	// A non-positive interval means the loop will not run, not "clamp to nothing".
 	s = New(Config{Node: "n1", Timeout: 10 * time.Second})
 	if got := s.kubeletTimeout(); got != 10*time.Second {
 		t.Fatalf("kubeletTimeout = %v with no interval, want the 10s timeout", got)
 	}
 }
 
-// countingHandler is a slog handler that just tallies records, so a test can
-// assert on how often a warnOnce fired.
+// countingHandler is a slog handler that tallies records.
 type countingHandler struct{ n int }
 
 func (h *countingHandler) Enabled(context.Context, slog.Level) bool  { return true }
@@ -112,15 +104,14 @@ func (h *countingHandler) Handle(context.Context, slog.Record) error { h.n++; re
 func (h *countingHandler) WithAttrs([]slog.Attr) slog.Handler        { return h }
 func (h *countingHandler) WithGroup(string) slog.Handler             { return h }
 
-// The per-target warning dedupe must key on the CONFIGURATION, not the URL: the
-// URL carries the pod IP, so every pod restart used to re-fire the "once"
-// warning AND leak another map entry for the process' whole life.
+// The per-target warning dedupe must key on the CONFIGURATION, not the URL: the URL carries
+// the pod IP, so every pod restart would re-fire the warning and leak a map entry.
 func TestWarnOnceSurvivesPodRestarts(t *testing.T) {
 	h := &countingHandler{}
 	s := New(Config{Interval: time.Minute, Timeout: 5 * time.Second, Logger: slog.New(h)})
 
-	// The same monitor endpoint, re-resolved across 500 pod incarnations: a new
-	// pod IP (hence URL) and a new pod name each time, same broken CR field.
+	// One monitor endpoint across 500 pod incarnations: new pod IP and name each time, same
+	// broken CR field.
 	for i := range 500 {
 		tgt := testTarget(fmt.Sprintf("http://10.4.%d.%d:9090/metrics", i/256, i%256))
 		tgt.Pod.Name = fmt.Sprintf("dep1-7f9c4b6d5-%05x", i)
@@ -138,17 +129,15 @@ func TestWarnOnceSurvivesPodRestarts(t *testing.T) {
 		t.Errorf("dedupe table holds %d keys, want 1: it grows per pod incarnation", s.warned.Len())
 	}
 
-	// A genuinely different problem still gets through: another monitor.
+	// Another monitor is a different problem and still gets through.
 	other := testTarget("http://10.9.9.9:9090/metrics")
 	other.Source, other.Monitor, other.Interval = "servicemonitor", "monitoring/other", "10 pancakes"
 	s.targetInterval(other)
 	if h.n != 2 {
 		t.Errorf("logged %d warnings, want 2: a different monitor is a different problem", h.n)
 	}
-	// A DIFFERENT bad value on the same field of the same monitor is NOT: the
-	// value is content somebody can rewrite at will, and this table never
-	// expires, so it may not choose keys (see warnkeys_test.go). The line
-	// carries the value; the key carries the identity.
+	// A DIFFERENT bad value on the same field is not a new key: the value is free-form and
+	// this table never expires (see warnkeys_test.go). The line carries the value.
 	same := testTarget("http://10.9.9.9:9090/metrics")
 	same.Source, same.Monitor, same.Interval = "servicemonitor", "monitoring/api", "12 waffles"
 	s.targetInterval(same)
@@ -196,23 +185,19 @@ func TestWarnOnceTableIsBounded(t *testing.T) {
 	}
 }
 
-// The bound must not turn into a warning STORM. Clearing the table at the cap
-// looks bounded ("re-warns once per refill") but is not: with cap+1 distinct
-// keys the table re-fills, overflows and clears on every scrape cycle, so all
-// of them print every cycle forever — worse than the unbounded map. Reaching
-// the cap suppresses instead, and says so once.
+// Reaching the cap suppresses, and says so once. Clearing the table instead would re-warn
+// every key on every cycle once there are cap+1 of them.
 func TestWarnOnceDoesNotStormAtTheCap(t *testing.T) {
 	h := &countingHandler{}
 	s := New(Config{Interval: time.Minute, Logger: slog.New(h)})
 
-	// Fill past the cap, then replay the same key set over several "cycles".
+	// Replay the same over-cap key set over several "cycles".
 	for range 4 {
 		for i := range maxWarnKeys + 1 {
 			s.warnOnce(fmt.Sprintf("k%d", i), "msg")
 		}
 	}
-	// At most the cap's worth of distinct warnings plus the one saturation
-	// notice; a clearing table emits (maxWarnKeys+1) * 4.
+	// At most the cap's worth of warnings plus the one saturation notice.
 	if h.n > maxWarnKeys+1 {
 		t.Errorf("logged %d warnings for %d distinct keys over 4 cycles; the table is re-warning every cycle", h.n, maxWarnKeys+1)
 	}
@@ -237,12 +222,9 @@ func (m *mutableTargets) set(list ...kubemeta.ScrapeTarget) {
 	m.list = list
 }
 
-// A SHORTENED interval must take effect at the new cadence, not at the due time
-// the OLD one scheduled. The schedule key is stable across the edit, so nothing
-// but this clamp pulls the stored time in: an endpoint edited from `interval:
-// 2h` to 30s — or a deleted monitor whose target falls back to -scrape-interval
-// — went unscraped for the whole residual 2h while every cycle re-committed the
-// stale time, recoverable only by restarting the agent.
+// A SHORTENED interval must take effect at the new cadence. The schedule key is stable
+// across the edit, so without the clamp the endpoint goes unscraped until the due time the
+// OLD interval scheduled.
 func TestShortenedIntervalPullsInTheDueTime(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	exp := &captureExporter{}
@@ -273,21 +255,18 @@ func TestShortenedIntervalPullsInTheDueTime(t *testing.T) {
 	}
 }
 
-// Two targets can share a URL: the metadata service dedupes them only per POD,
-// so two hostNetwork pods on the node's IP with the same annotated port produce
-// identical URLs with different pod documents. Keying the schedule on the URL
-// alone gave them one slot, so the last one processed in a cycle overwrote the
-// other's due time and interval — one target inherited the other's cadence.
+// Two targets can share a URL: the metadata service dedupes per POD, so two hostNetwork
+// pods with the same port collide. Keying the schedule on the URL alone would let one
+// inherit the other's cadence.
 func TestSameURLTargetsScheduleIndependently(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	exp := &captureExporter{}
 
 	fast := testTarget(srv.URL)
 	fast.Pod.Name, fast.Pod.UID = "pod-a", "uid-a"
-	// 1s, not something shorter: targetTimeout clamps a target's WHOLE scrape
-	// (round trip, parse, export) to its own interval, so a 10ms target failed
-	// its scrape on a loaded machine and the test flaked. The second cycle is
-	// made due by seeding the schedule below, not by sleeping past it.
+	// targetTimeout clamps the WHOLE scrape to the target's interval, so a very short one
+	// would fail its scrape on a loaded machine. The second cycle is made due by seeding
+	// the schedule below.
 	fast.Interval = "1s"
 	slow := testTarget(srv.URL)
 	slow.Pod.Name, slow.Pod.UID = "pod-b", "uid-b"
@@ -305,8 +284,7 @@ func TestSameURLTargetsScheduleIndependently(t *testing.T) {
 		t.Fatal("two targets of different pods share one schedule key")
 	}
 
-	// The fast target is due again; the slow one's slot is left as the first
-	// cycle committed it.
+	// Only the fast target is due again.
 	s.dueMu.Lock()
 	s.due[scheduleKey(fast)] = time.Now().Add(-time.Millisecond)
 	s.dueMu.Unlock()
@@ -323,11 +301,8 @@ func TestSameURLTargetsScheduleIndependently(t *testing.T) {
 	}
 }
 
-// A non-positive Timeout is not "no timeout": targetTimeout takes the MINIMUM
-// of it and the intervals, so an unset (or -scrape-timeout=0) value produced an
-// already-expired context and every target plus both kubelet scrapes failed
-// with "context deadline exceeded" on every cycle — total metric loss with
-// nothing but per-scrape warn logs to name it.
+// A non-positive Timeout is not "no timeout": targetTimeout takes the MINIMUM of it and the
+// intervals, so it must be defaulted or every scrape starts with an expired context.
 func TestNonPositiveTimeoutIsDefaulted(t *testing.T) {
 	for _, tmo := range []time.Duration{0, -5 * time.Second} {
 		srv := serveBody(t, "m 1\n")
@@ -349,11 +324,9 @@ func TestNonPositiveTimeoutIsDefaulted(t *testing.T) {
 	}
 }
 
-// dueNow encodes three scheduling rules, each written after a bug, and only the
-// shortened-interval clamp was pinned: reverting the advance-from-the-due-time
-// rule to `now + iv`, or dropping the early-tick slack, left the whole package
-// green. The clock is explicit, so each rule is asserted exactly rather than by
-// sleeping on the wall clock.
+// dueNow's rules: a shortened interval pulls the due time in, the next due time advances
+// from the due time and not from now, and an early tick is absorbed by the slack. The clock
+// is explicit so each is asserted exactly.
 func TestDueNowAbsorbsAnEarlyTickAndAdvancesFromTheDueTime(t *testing.T) {
 	const key = "k"
 	iv := time.Hour
@@ -410,9 +383,8 @@ func TestDueNowAbsorbsAnEarlyTickAndAdvancesFromTheDueTime(t *testing.T) {
 		})
 	}
 
-	// And cycle() really schedules through it: a 1h target whose slot is 3m
-	// out (inside the 6m slack) is scraped now and next due one interval after
-	// its SEEDED time, not after the tick.
+	// cycle() schedules through it: a 1h target whose slot is 3m out (inside the 6m slack)
+	// is scraped now and next due one interval after its SEEDED time.
 	srv := serveBody(t, "m 1\n")
 	exp := &captureExporter{}
 	tgt := testTarget(srv.URL)

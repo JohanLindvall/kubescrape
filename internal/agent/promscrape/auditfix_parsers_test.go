@@ -18,9 +18,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// textConvert is protoConvert's text-front twin: the same session, the same
-// batcher, the other parser — so a shape can be fed to both fronts and their
-// verdicts compared.
+// textConvert is protoConvert's text-front twin, so one shape can be fed to both fronts and
+// their verdicts compared.
 func textConvert(t *testing.T, body string) map[string]pmetric.Metric {
 	t.Helper()
 	exp := &captureExporter{}
@@ -46,14 +45,9 @@ func textConvert(t *testing.T, body string) map[string]pmetric.Metric {
 	return out
 }
 
-// A duplicate label name is the one malformed shape the protobuf wire format
-// admits and the text grammar cannot express, so the two fronts must still
-// agree on it: the text parser fails the line, and the protobuf front rejected
-// only EMPTY names, which let the pair through. Both readings of such a metric
-// disagree with what ships — labelValue takes the FIRST pair, pcommon.Map
-// upserts so the LAST one is exported — so a drop rule matches a value the
-// export does not carry, and a bucket row's own `le` shadows the synthesized
-// one until every bucket collapses into a single accumulator with malformed=0.
+// Both fronts must refuse a duplicate label name. labelValue takes the FIRST pair while
+// pcommon.Map exports the LAST, so a drop rule would match a value the export does not
+// carry, and a bucket row's own `le` would shadow the synthesized one.
 func TestProtoRejectsDuplicateLabelNames(t *testing.T) {
 	dup := &dto.MetricFamily{
 		Name: new("dup_gauge"),
@@ -81,28 +75,24 @@ func TestProtoRejectsDuplicateLabelNames(t *testing.T) {
 	if malformed != 1 {
 		t.Errorf("malformed = %d, want 1", malformed)
 	}
-	// The text front's verdict on the identical shape, so the two cannot drift.
+	// The text front's verdict on the identical shape.
 	if text := textConvert(t, "dup_gauge{a=\"keep\",a=\"drop_me\"} 1\ngood_gauge 3\n"); len(text) != 1 {
 		t.Errorf("text front exported %v, want only good_gauge", slices.Sorted(maps.Keys(text)))
 	}
 }
 
-// The chunk-size estimate gates every flush, and the split and cadvisor
-// batchers create one ScopeMetrics per described object — so a scope field the
-// estimate does not charge for is thousands of uncounted bytes per scrape. The
-// version is a 40-char VCS revision in a shipped build and 7 characters under
-// `go test`, which is why the absolute chunk-limit guards cannot see it: the
-// assertion has to be a delta.
+// The split and cadvisor batchers create one ScopeMetrics per described object, so an
+// uncharged scope field is thousands of uncounted bytes per scrape. The version is far
+// shorter under `go test` than in a shipped build, so the assertion is made with a
+// build-sized one.
 func TestScopeVersionChargedToSizeEstimate(t *testing.T) {
-	// The shipped stamp: obs.BuildVersion() is the raw 40-hex vcs.revision
-	// whenever no -X supplies a Version, which is every build of this image.
+	// obs.BuildVersion() is a raw 40-hex vcs.revision in shipped builds.
 	defer func(old string) { obs.ScopeVersion = old }(obs.ScopeVersion)
 	obs.ScopeVersion = strings.Repeat("a", 40)
 	bt := newBatcher(func(r pcommon.Resource) {
 		r.Attributes().PutStr("k8s.node.name", "node-1")
 	}, time.Unix(1, 0), time.Unix(2, 0))
-	// A point-less batch: what is left is exactly the per-resource charge, so
-	// the comparison isolates it from every other term of the estimate.
+	// A point-less batch isolates the per-resource charge.
 	est := bt.size()
 	var m pmetric.ProtoMarshaler
 	if enc := m.MetricsSize(bt.take()); est < enc {
@@ -110,10 +100,9 @@ func TestScopeVersionChargedToSizeEstimate(t *testing.T) {
 	}
 }
 
-// The `le`/`quantile` component labels are SYNTHESIZED after protoLabels has
-// run, so a target carrying its own collides where the duplicate scan can no
-// longer see it — and a histogram whose every bucket row reads the target's
-// single `le` collapses into one bound with the wrong counts, silently.
+// `le` and `quantile` are synthesized after protoLabels has run, where its duplicate scan
+// cannot see a collision with the target's own label; accepting one collapses every bucket
+// into a single bound with wrong counts.
 func TestProtoRejectsSynthesizedLabelCollision(t *testing.T) {
 	hist := &dto.MetricFamily{
 		Name: new("rpc_seconds"),

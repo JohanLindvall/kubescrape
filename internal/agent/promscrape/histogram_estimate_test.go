@@ -12,13 +12,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// The byte estimate that gates a chunk flush must never fall below the encoded
-// size: the collector rejects an over-limit message outright, so overshooting
-// is TOTAL loss for that batch, not a partial one. Histogram buckets are the
-// one term large enough to blow the budget on their own — OTLP encodes both
-// explicit_bounds and bucket_counts as packed fixed64 (8 B each, and there is
-// always one more count than bound), so a bucket costs 16. Charging 12 made a
-// bucket-heavy family encode ~33% over its estimate and flush past the limit.
+// The byte estimate must never fall below the encoded size: the collector rejects an
+// over-limit message whole. OTLP packs explicit_bounds and bucket_counts as fixed64, so a
+// bucket costs 16 bytes, enough for buckets alone to blow the budget.
 func TestBucketHeavyHistogramStaysUnderCollectorLimit(t *testing.T) {
 	const (
 		nBounds = 1200

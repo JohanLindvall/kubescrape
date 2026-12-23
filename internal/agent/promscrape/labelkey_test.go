@@ -13,16 +13,14 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// The converter's label fingerprint must be injective. The text format permits
-// any byte but \, " and newline inside a quoted value, so a value carrying the
-// delimiters could forge another series' key: the two histogram series merged
-// into one data point, and the duplicate-le dedupe then destroyed one series'
-// value outright.
+// The label fingerprint must be injective. A quoted value may contain any byte but \, " and
+// newline, so one carrying the delimiters could otherwise forge another series' key and
+// merge the two.
 func TestLabelKeyIsInjectiveAcrossDelimiterBytes(t *testing.T) {
 	body := "# TYPE h histogram\n" +
 		"h_bucket{a=\"1\",b=\"2\",le=\"1\"} 5\n" +
 		"h_bucket{a=\"1\\u0001b\\u00002\",le=\"1\"} 99\n"
-	// Real NUL/SOH bytes, not escapes — the parser passes them through.
+	// Real NUL/SOH bytes, which the parser passes through.
 	body = strings.ReplaceAll(body, "\\u0001", "\x01")
 	body = strings.ReplaceAll(body, "\\u0000", "\x00")
 
@@ -53,16 +51,14 @@ func TestLabelKeyIsInjectiveAcrossDelimiterBytes(t *testing.T) {
 	}
 }
 
-// labelKey memoises the previous call's fingerprint so the 13 component samples
-// of one histogram point cost one sort/fingerprint/map probe instead of 13.
-// The memo must never merge distinct label sets nor split one, whatever order
-// the exposition interleaves them in, and must not survive a family boundary
-// (the accumulators it caches are recycled through the freelists there).
+// labelKey memoises the previous call's fingerprint, since a histogram point's component
+// samples share it. The memo must never merge distinct label sets nor split one, whatever
+// the interleaving, and must not survive a family boundary, where the accumulators it
+// caches are recycled.
 func TestLabelKeyMemoGroupsInterleavedSets(t *testing.T) {
-	// Two label sets interleaved bucket-by-bucket, one of them with its labels
-	// written in a DIFFERENT order on some rows (the fingerprint is
-	// order-insensitive, so those rows must still land in the same point), then
-	// a summary family reusing the very same label sets.
+	// Two label sets interleaved bucket-by-bucket, some rows with their labels in a
+	// DIFFERENT order (the fingerprint is order-insensitive), then a summary family reusing
+	// the same label sets.
 	body := "# TYPE h histogram\n" +
 		"h_bucket{a=\"1\",b=\"x\",le=\"1\"} 1\n" +
 		"h_bucket{a=\"2\",b=\"x\",le=\"1\"} 10\n" +
@@ -145,10 +141,9 @@ func TestLabelKeyMemoGroupsInterleavedSets(t *testing.T) {
 	}
 }
 
-// A timestamp large enough to overflow the nanosecond conversion must not wrap
-// into a bogus (often 1970s) time — and a NEGATIVE one (pre-epoch; the classic
-// format's timestamp is a signed int64, so `foo 1 -1` parses cleanly) must not
-// wrap through pcommon.Timestamp's unsigned model into a far-future stamp.
+// A timestamp that overflows the nanosecond conversion must not wrap into a bogus time, and
+// a NEGATIVE one (legal in the classic format) must not wrap through pcommon.Timestamp's
+// unsigned model into the far future.
 func TestOversizedTimestampDoesNotWrap(t *testing.T) {
 	scrape := pcommon.Timestamp(1_700_000_000 * 1e9)
 	for _, ms := range []int64{math.MaxInt64, math.MaxInt64 / 1000, 99999999999999999, math.MinInt64, -1, -1000} {

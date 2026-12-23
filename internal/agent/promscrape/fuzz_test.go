@@ -25,9 +25,8 @@ import (
 // FuzzParser so a seed added for a parser bug reaches the converter too.
 const fuzzSeedsFile = "../../../pkg/promparse/testdata/fuzzseeds.txt"
 
-// loadFuzzSeeds reads a seed file in fuzzseeds.txt's format (see its header);
-// the same few lines as pkg/promparse's, which a test helper cannot share
-// across the package boundary.
+// loadFuzzSeeds reads a seed file in fuzzseeds.txt's format (see its header). It duplicates
+// pkg/promparse's helper, which a test cannot import.
 func loadFuzzSeeds(tb testing.TB, path string) []string {
 	tb.Helper()
 	data, err := os.ReadFile(path)
@@ -100,11 +99,8 @@ func FuzzConverter(f *testing.F) {
 	})
 }
 
-// protoFuzzSeeds are delimited-protobuf expositions of the family shapes the
-// protobuf front converts — and refuses — built with the same dto messages
-// protoparse_test.go pins each behaviour with, plus raw byte shapes no
-// marshaller would produce (a length prefix cut mid-varint, one promising more
-// than the body holds).
+// protoFuzzSeeds are delimited-protobuf expositions of the family shapes the protobuf front
+// converts and refuses, plus raw byte shapes no marshaller would produce.
 func protoFuzzSeeds(tb testing.TB) [][]byte {
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	ex := func(v float64) *dto.Exemplar {
@@ -231,16 +227,11 @@ func protoFuzzSeeds(tb testing.TB) [][]byte {
 	return append(seeds, protoBody(tb, counter, intNative, classic, noSubmessage, summary, nhcb, gaugeHist, gauge))
 }
 
-// FuzzProtoExposition drives the protobuf front — the delimited reader, the
-// decoded-size guard, span decoding, native and classic histogram conversion
-// and exemplar handling — over target-controlled bytes, through the same
-// scrapeProto entry the targets pipeline calls. Invariants: no panic (nothing
-// in the agent recovers one, so a reachable panic here is a crashed DaemonSet
-// pod re-scraping the same target every cycle), and every exported chunk
-// marshals, names every metric, carries no point-less metric, keeps each
-// exponential scale inside the [-4, 8] Prometheus defines and satisfies
-// checkHistogramsSumToCount. mode varies the exemplar gate and the chunk size,
-// so mid-family flushes are exercised too.
+// FuzzProtoExposition drives the protobuf front over target-controlled bytes through
+// scrapeProto. Invariants: no panic (nothing in the agent recovers one), and every exported
+// chunk marshals, names every metric, carries no point-less metric, keeps each exponential
+// scale inside [-4, 8] and satisfies checkHistogramsSumToCount. mode varies the exemplar
+// gate and the chunk size, so mid-family flushes are exercised too.
 func FuzzProtoExposition(f *testing.F) {
 	for _, body := range protoFuzzSeeds(f) {
 		f.Add(body, byte(1))
@@ -259,8 +250,7 @@ func FuzzProtoExposition(f *testing.F) {
 		cb := newBatcher(func(res pcommon.Resource) {
 			res.Attributes().PutStr("url.full", "http://fuzz.local/metrics")
 		}, time.Unix(1e9, 0), time.Unix(1e9+60, 0))
-		// An error is a verdict about the input (a truncated body, an over-cap
-		// message), never a failure of the target under test.
+		// An error is a verdict about the input, not a test failure.
 		_, _ = s.scrapeProto(context.Background(), bytes.NewReader(data), cb, nil, "fuzz", "fuzz")
 		for i, md := range exp.batches {
 			if md.ResourceMetrics().Len() != 1 {
@@ -296,27 +286,13 @@ func FuzzProtoExposition(f *testing.F) {
 	})
 }
 
-// checkHistogramsSumToCount asserts the one OTLP invariant a histogram point
-// cannot express its way out of: sum(bucket_counts) == count. It is checked on
-// every batch BOTH conversion fuzz targets produce (seed corpora included, so a
-// plain `go test` runs it) rather than only on hand-written bodies, because the
-// inputs that break it are exactly the ones nobody writes by hand — a
-// cumulative sequence that decreases, a bucket claiming more than _count, the
-// same le spelled twice. A point that violates it is invalid OTLP, and a
-// validating collector may answer by rejecting the whole chunk, which costs
-// every other target batched with it.
+// checkHistogramsSumToCount asserts sum(bucket_counts) == count on every histogram point. A
+// point violating it is invalid OTLP, and a validating collector may reject the whole
+// chunk, costing every other target in it.
 //
-// EXPONENTIAL points are checked too, and skipping them is how the invariant
-// escaped once already: the native-histogram path rounds the sample count, the
-// zero count and every float bucket independently, so a wire-consistent message
-// converted to buckets carrying up to twice the observations their count
-// declared. Only FuzzProtoExposition produces them — FuzzConverter feeds the
-// text parser, which has no native histograms — and its seeds carry integer and
-// float native histograms, so the exponential branch runs on every plain
-// `go test`. Their assertion is the ONE-DIRECTIONAL half — buckets may never
-// claim MORE than count, while count may legitimately exceed them, since a NaN
-// observation increments a Prometheus histogram's count without entering any
-// bucket and that shape is passed through as the target reported it.
+// EXPONENTIAL points get the ONE-DIRECTIONAL half: buckets may never claim MORE than count,
+// but count may exceed them, since a NaN observation increments a Prometheus histogram's
+// count without entering any bucket.
 func checkHistogramsSumToCount(t *testing.T, md pmetric.Metrics) {
 	t.Helper()
 	rms := md.ResourceMetrics()
@@ -362,11 +338,10 @@ func checkHistogramsSumToCount(t *testing.T, md pmetric.Metrics) {
 	}
 }
 
-// fuzzSpans decodes a span list and its values from fuzz bytes: data[0] is the
-// span count (at most 16), then 8 bytes per span — an int32 offset and a uint32
-// length, full range, since the index arithmetic is what is under test — and
-// every remaining byte is one value. Lengths the values cannot back are refused
-// by decodeSpans as soon as the values run out, so a huge length costs nothing.
+// fuzzSpans decodes a span list and its values from fuzz bytes: data[0] is the span count
+// (at most 16), then 8 bytes per span (int32 offset, uint32 length, full range), and every
+// remaining byte is one value. decodeSpans refuses lengths the values cannot back, so a
+// huge length costs nothing.
 func fuzzSpans(data []byte) (spans []*dto.BucketSpan, values []byte) {
 	if len(data) == 0 {
 		return nil, nil
@@ -386,15 +361,12 @@ func fuzzSpans(data []byte) (spans []*dto.BucketSpan, values []byte) {
 	return spans, data
 }
 
-// FuzzDecodeSpans drives the span/delta decoder directly with target-controlled
-// offsets and lengths. FuzzProtoExposition reaches it too, but only through a
-// protobuf body the mutator must keep decodable; the int32 wrap its doc
-// records got past the gap guard, which is exactly the kind of arithmetic a
-// direct target explores. Invariants: no panic; an accepted decoding holds at
-// most maxExpBuckets counts, its last Prometheus index stays in int32 range,
-// and it agrees bucket for bucket with the sparse DEFINITION of the encoding
-// (each span's offset relative to the index after the previous span; integer
-// counts delta-encoded, float ones absolute, deltas winning when both are sent).
+// FuzzDecodeSpans drives the span/delta decoder directly with target-controlled offsets and
+// lengths. Invariants: no panic; an accepted decoding holds at most maxExpBuckets counts,
+// its last Prometheus index stays in int32 range, and it agrees bucket for bucket with the
+// sparse DEFINITION of the encoding (each span's offset relative to the index after the
+// previous span; integer counts delta-encoded, float ones absolute, deltas winning when
+// both are sent).
 func FuzzDecodeSpans(f *testing.F) {
 	span := func(off int32, length uint32) []byte {
 		return binary.LittleEndian.AppendUint32(binary.LittleEndian.AppendUint32(nil, uint32(off)), length)
@@ -435,8 +407,8 @@ func FuzzDecodeSpans(f *testing.F) {
 			t.Fatalf("offset %d + %d buckets reaches Prometheus index %d, past int32", offset, len(counts), last)
 		}
 
-		// The definition, in int64 with no guards: bounded here because an
-		// accepted decoding consumed one value per bucket and no more.
+		// The definition, in int64 with no guards. It is bounded because an accepted
+		// decoding consumed one value per bucket.
 		want := map[int64]uint64{}
 		var idx, cur int64
 		di := 0

@@ -9,12 +9,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The /debug/targets snapshot MERGES across cycles: per-target cadences mean
-// a cycle scrapes only what was due, and a snapshot of one cycle's outcomes
-// made a long-interval target's standing failure invisible nine cycles out of
-// ten. A known-but-unscraped target keeps its last outcome, a
-// never-yet-scraped one shows as pending, a removed one is dropped — and a
-// failed target-list fetch drops nothing.
+// Per-target cadences mean a cycle scrapes only what was due, so the /debug/targets
+// snapshot MERGES across cycles: an unscraped target keeps its last outcome, a
+// never-scraped one shows as pending, a removed one is dropped, and a failed target-list
+// fetch drops nothing.
 func TestScrapeStatusMergesAcrossCycles(t *testing.T) {
 	s := New(Config{
 		Node: "n", Interval: time.Hour, Targets: staticTargets{},
@@ -37,8 +35,7 @@ func TestScrapeStatusMergesAcrossCycles(t *testing.T) {
 		t.Fatalf("pending target must sort first among non-failures: %+v", st.Targets[0])
 	}
 
-	// Cycle 2: nothing due. Both targets and the kubelet entry carry, with
-	// their original scrape times.
+	// Cycle 2: nothing due. Everything carries, with its original scrape time.
 	s.publishStatus(nil, []kubemeta.ScrapeTarget{a, b}, true, t0.Add(time.Minute))
 	st = s.Status()
 	if len(st.Targets) != 3 {
@@ -50,14 +47,14 @@ func TestScrapeStatusMergesAcrossCycles(t *testing.T) {
 		}
 	}
 
-	// Cycle 3: the target list could not be fetched — nothing is dropped.
+	// Cycle 3: the target list could not be fetched, so nothing is dropped.
 	s.publishStatus(nil, nil, false, t0.Add(2*time.Minute))
 	if st = s.Status(); len(st.Targets) != 3 {
 		t.Fatalf("cycle 3 (fetch failed): %d targets, want 3 kept", len(st.Targets))
 	}
 
-	// Cycle 4: b is gone from a SUCCESSFUL listing — dropped; the kubelet
-	// entry (not part of the target list) stays.
+	// Cycle 4: b is gone from a SUCCESSFUL listing, so it is dropped; the kubelet entry is
+	// not part of that list and stays.
 	s.publishStatus(nil, []kubemeta.ScrapeTarget{a}, true, t0.Add(3*time.Minute))
 	st = s.Status()
 	if len(st.Targets) != 2 {
@@ -70,11 +67,9 @@ func TestScrapeStatusMergesAcrossCycles(t *testing.T) {
 	}
 }
 
-// Two targets can share a URL (two hostNetwork pods on the node's IP with the
-// same annotated port — the exact case scheduleKey exists for), so the status
-// merge must key by the same identity: keyed by pipeline|URL, the two shared
-// one row and alternately masked each other's standing failure on the debug
-// page.
+// Two targets can share a URL (two hostNetwork pods with the same port), so the merge must
+// key by scheduleKey's identity: keyed by pipeline and URL, they would mask each other's
+// failures.
 func TestScrapeStatusKeepsBothSameURLTargets(t *testing.T) {
 	s := New(Config{
 		Node: "n", Interval: time.Hour, Targets: staticTargets{},
@@ -96,8 +91,7 @@ func TestScrapeStatusKeepsBothSameURLTargets(t *testing.T) {
 		t.Fatalf("cycle 1: %d rows, want 2: same-URL targets must not share a status slot", len(st.Targets))
 	}
 
-	// Cycle 2: only a is due and scraped. b's failing row must carry, not be
-	// masked by a's fresh success on the shared URL.
+	// Cycle 2: only a is due. b's failing row must not be masked by a's success.
 	s.publishStatus([]scrapeOutcome{
 		{pipeline: "targets", url: a.URL, target: &a, ok: true, samples: 3},
 	}, []kubemeta.ScrapeTarget{a, b}, true, t0.Add(time.Minute))

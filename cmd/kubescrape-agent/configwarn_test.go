@@ -272,12 +272,8 @@ func TestEveryConfigSectionIsClassified(t *testing.T) {
 	for _, sec := range tierOnly {
 		tier[sec.name] = true
 	}
-	var sections []string
-	for _, name := range sectionNames() {
-		if name == "" {
-			continue
-		}
-		sections = append(sections, name)
+	sections := sectionNames()
+	for _, name := range sections {
 		switch {
 		case tier[name] && everywhere[name]:
 			t.Errorf("section %q is classified both ways", name)

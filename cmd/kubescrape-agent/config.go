@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -80,37 +80,44 @@ type agentConfig struct {
 	Export *otlpexport.ExportConfig `json:"export,omitempty"`
 }
 
-// sectionNames is the JSON name of each agentConfig field, by field index ("" for a
-// field that is not a section). The -config help and the startup summary both
-// derive from it.
+// configSectionTable is every agentConfig section, in declaration order. The -config
+// help and the startup summary read it, so a section missing here is reported as
+// not configured. TestConfigSectionTableMatchesTheStruct checks it.
+var configSectionTable = []struct {
+	name    string
+	present func(agentConfig) bool
+}{
+	{"resourceAttributes", func(c agentConfig) bool { return c.ResourceAttributes != nil }},
+	{"logs", func(c agentConfig) bool { return c.Logs != nil }},
+	{"logAttributes", func(c agentConfig) bool { return c.LogAttributes != nil }},
+	{"logMetrics", func(c agentConfig) bool { return c.LogMetrics != nil }},
+	{"metrics", func(c agentConfig) bool { return c.Metrics != nil }},
+	{"traceMetrics", func(c agentConfig) bool { return c.TraceMetrics != nil }},
+	{"routing", func(c agentConfig) bool { return c.Routing != nil }},
+	{"logScrubbing", func(c agentConfig) bool { return c.LogScrubbing != nil }},
+	{"serviceGraph", func(c agentConfig) bool { return c.ServiceGraph != nil }},
+	{"serviceGraphShards", func(c agentConfig) bool { return c.ServiceGraphShards != nil }},
+	{"traceSampling", func(c agentConfig) bool { return c.TraceSampling != nil }},
+	{"tailSampling", func(c agentConfig) bool { return c.TailSampling != nil }},
+	{"export", func(c agentConfig) bool { return c.Export != nil }},
+}
+
 func sectionNames() []string {
-	t := reflect.TypeFor[agentConfig]()
-	names := make([]string, t.NumField())
-	for i := range t.NumField() {
-		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "-" {
-			names[i] = name
-		}
+	names := make([]string, 0, len(configSectionTable))
+	for _, sec := range configSectionTable {
+		names = append(names, sec.name)
 	}
 	return names
 }
 
-func configSections() string {
-	var present []string
-	for _, name := range sectionNames() {
-		if name != "" {
-			present = append(present, name)
-		}
-	}
-	return strings.Join(present, ", ")
-}
+func configSections() string { return strings.Join(sectionNames(), ", ") }
 
 // presentSections lists the sections cfg carries, in declaration order.
 func presentSections(cfg agentConfig) []string {
-	v := reflect.ValueOf(cfg)
 	var present []string
-	for i, name := range sectionNames() {
-		if name != "" && !v.Field(i).IsZero() {
-			present = append(present, name)
+	for _, sec := range configSectionTable {
+		if sec.present(cfg) {
+			present = append(present, sec.name)
 		}
 	}
 	return present
@@ -151,82 +158,77 @@ var flagWasSet = func(name string) bool {
 // Only typed values, and regardless of whether the pipeline reading them is on: an
 // unrelated toggle must not make the same value legal or illegal.
 func checkFlagValues() error {
-	// The value is each request's whole context budget, so a non-positive one
-	// expires before the request goes out.
-	if flagWasSet("scrape-timeout") && *scrapeTimeout <= 0 {
-		return fmt.Errorf("-scrape-timeout=%s does not mean 'no timeout': the value IS each request's context budget, so a non-positive one expires before the request goes out and every target plus both kubelet scrapes fail with 'context deadline exceeded'. "+
-			"Pass a positive duration (the default is 15s); this flag has no spelling for 'unbounded'", *scrapeTimeout)
-	}
-	// A line costs one whole token, so a smaller bucket never grants. Zero is the
-	// sentinel for "derive it", and the chart always passes it.
-	if flagWasSet("logs-rate-burst") && *logsRateBurst != 0 && *logsRateBurst < 1 {
-		return fmt.Errorf("-logs-rate-burst=%g is a bucket that can never admit a line: a line spends one WHOLE token and the bucket never holds more than the burst, so pause mode stops reading every log file on this node forever (with -logs-rate-drop, every line is discarded instead). "+
-			"Pass a burst of 1 or more, or -logs-rate-burst=0 to derive it as 2x -logs-rate-limit", *logsRateBurst)
-	}
-	// time.NewTicker panics on a non-positive period, when the pipeline starts.
-	if flagWasSet("cgroup-stats-interval") && *cgroupStatsIv <= 0 {
-		return fmt.Errorf("-cgroup-stats-interval=%s is not a sampling period: this flag has no spelling for 'as fast as possible' or for 'off' (-cgroup-stats=false is off). "+
-			"Pass a positive duration well below -scrape-interval, which is the window the distribution describes (the default is %s)", *cgroupStatsIv, cgroupstats.DefaultInterval)
-	}
-	// One sweep is three cgroup reads per container, so a very short period is a
-	// busy loop on the process that also tails every log file.
-	if flagWasSet("cgroup-stats-interval") && *cgroupStatsIv > 0 && *cgroupStatsIv < cgroupstats.MinInterval {
-		return fmt.Errorf("-cgroup-stats-interval=%s is below the %s floor: one sweep is three cgroup file reads per container, so this asks the node agent for %.0f reads a second per 100 containers and buys no burst resolution that survives a %s export window. "+
-			"Pass %s or more (the default is %s)",
-			*cgroupStatsIv, cgroupstats.MinInterval, 300*float64(time.Second)/float64(*cgroupStatsIv),
-			*scrapeInterval, cgroupstats.MinInterval, cgroupstats.DefaultInterval)
-	}
-	// As above: a ticker panic, and below the floor every pass re-offers every
-	// unresolved cgroup to the metadata service.
-	if flagWasSet("cgroup-stats-discover-interval") && *cgroupDiscoverIv <= 0 {
-		return fmt.Errorf("-cgroup-stats-discover-interval=%s is not a discovery cadence: this flag has no spelling for 'never re-scan' or for 'off' (-cgroup-stats=false is off), and discovery is the ONLY way a container enters the sampled set. "+
-			"Pass a positive duration (the default is %s)", *cgroupDiscoverIv, cgroupstats.DefaultDiscoverInterval)
-	}
-	if flagWasSet("cgroup-stats-discover-interval") && *cgroupDiscoverIv > 0 && *cgroupDiscoverIv < cgroupstats.MinDiscoverInterval {
-		return fmt.Errorf("-cgroup-stats-discover-interval=%s is below the %s floor: every pass walks the cgroup hierarchy AND asks the metadata service about each cgroup that has not resolved yet, which on a fresh node is one per pod (the sandbox cgroup, which never resolves) for the first few minutes. "+
-			"Pass %s or more (the default is %s)",
-			*cgroupDiscoverIv, cgroupstats.MinDiscoverInterval, cgroupstats.MinDiscoverInterval, cgroupstats.DefaultDiscoverInterval)
-	}
-	// cumagg.Store.Run substitutes a minute for a non-positive period, while the
-	// startup lines print the typed value.
-	if flagWasSet("ingest-span-metrics-interval") && *spanMetricsIv <= 0 {
-		return fmt.Errorf("-ingest-span-metrics-interval=%s is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-ingest-span-metrics=false is off). "+
-			"Pass a positive duration (the default is 1m)", *spanMetricsIv)
-	}
-	if flagWasSet("service-graph-interval") && *serviceGraphIv <= 0 {
-		return fmt.Errorf("-service-graph-interval=%s is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-service-graph=false is off). "+
-			"Pass a positive duration (the default is 1m)", *serviceGraphIv)
-	}
-	// A non-positive period stops the scraper, while the cgroup sampler substitutes
-	// its own window and keeps exporting.
-	if flagWasSet("scrape-interval") && *scrapeInterval <= 0 {
-		return fmt.Errorf("-scrape-interval=%s is not a scrape period: a non-positive one stops the whole scrape loop — every annotation-discovered target and all three kubelet scrapes — while -cgroup-stats keeps exporting on a 30s window of its own; this flag has no spelling for 'off' "+
-			"(-metrics=false -cadvisor=false -node-metrics=false -kubelet-summary=false is off). Pass a positive duration (the default is 30s)", *scrapeInterval)
-	}
-	// metrics.DynamicMetricSet.Run reads a non-positive period as "never export"
-	// but still observes every line.
-	if flagWasSet("logs-metrics-interval") && *logsMetricsEvery <= 0 {
-		return fmt.Errorf("-logs-metrics-interval=%s is not an export period: a non-positive one still matches and observes every log line and never exports the result (only the final flush at shutdown sends); this flag has no spelling for 'off' "+
-			"(removing the logMetrics section is off). Pass a positive duration (the default is 30s)", *logsMetricsEvery)
-	}
-	// A relative root resolves against the working directory and finds nothing,
-	// without an error.
-	if flagWasSet("cgroup-stats-root") && *cgroupRoot != "" && !filepath.IsAbs(*cgroupRoot) {
-		return fmt.Errorf("-cgroup-stats-root=%q must be an absolute path (empty autodetects %s): a relative one resolves against the container's working directory and would find no cgroups while reporting no error",
-			*cgroupRoot, cgroupstats.DefaultRoot)
-	}
-	// otlpingest.NewServer turns a negative into the default, but the neighbouring
-	// -otlp-max-send-bytes documents "negative disables", so -1 would be typed for
-	// "no bound". There is none to offer: it protects an unauthenticated listener.
-	if flagWasSet("ingest-max-in-flight") && *ingestMaxInFlight < 0 {
-		return fmt.Errorf("-ingest-max-in-flight=%d is not 'unbounded': a negative value is normalised to the built-in default (32), so the concurrency bound runs at the default while the flag reads as unbounded. "+
-			"Pass a positive bound, or 0 for the default; this flag has no spelling for 'no bound' — it is what keeps an unauthenticated listener from being an OOM the process cannot defend against (the neighbouring -otlp-max-send-bytes is the flag where a negative disables)",
-			*ingestMaxInFlight)
-	}
-	if flagWasSet("ingest-grpc-max-recv-bytes") && *ingestGRPCMaxRecv < 0 {
-		return fmt.Errorf("-ingest-grpc-max-recv-bytes=%d is not 'no cap': a negative value is normalised to gRPC's own default (4 MiB), and every larger push is then refused with ResourceExhausted while the cap looks disabled. "+
-			"Pass a positive byte count, or 0 for the default; unlike -otlp-max-send-bytes, this flag has no spelling for 'unbounded'",
-			*ingestGRPCMaxRecv)
+	for _, r := range []struct {
+		flag    string
+		value   any
+		refused bool
+		reason  string
+	}{
+		// The value is each request's whole context budget, so a non-positive one
+		// expires before the request goes out.
+		{"scrape-timeout", *scrapeTimeout, *scrapeTimeout <= 0,
+			"does not mean 'no timeout': the value IS each request's context budget, so a non-positive one expires before the request goes out and every target plus both kubelet scrapes fail with 'context deadline exceeded'. " +
+				"Pass a positive duration (the default is 15s); this flag has no spelling for 'unbounded'"},
+		// A line costs one whole token, so a smaller bucket never grants. Zero is the
+		// sentinel for "derive it", and the chart always passes it.
+		{"logs-rate-burst", *logsRateBurst, *logsRateBurst != 0 && *logsRateBurst < 1,
+			"is a bucket that can never admit a line: a line spends one WHOLE token and the bucket never holds more than the burst, so pause mode stops reading every log file on this node forever (with -logs-rate-drop, every line is discarded instead). " +
+				"Pass a burst of 1 or more, or -logs-rate-burst=0 to derive it as 2x -logs-rate-limit"},
+		// time.NewTicker panics on a non-positive period, when the pipeline starts.
+		{"cgroup-stats-interval", *cgroupStatsIv, *cgroupStatsIv <= 0,
+			fmt.Sprintf("is not a sampling period: this flag has no spelling for 'as fast as possible' or for 'off' (-cgroup-stats=false is off). "+
+				"Pass a positive duration well below -scrape-interval, which is the window the distribution describes (the default is %s)", cgroupstats.DefaultInterval)},
+		// One sweep is three cgroup reads per container, so a very short period is a
+		// busy loop on the process that also tails every log file.
+		{"cgroup-stats-interval", *cgroupStatsIv, *cgroupStatsIv < cgroupstats.MinInterval,
+			fmt.Sprintf("is below the %s floor: one sweep is three cgroup file reads per container, so this asks the node agent for %.0f reads a second per 100 containers and buys no burst resolution that survives a %s export window. "+
+				"Pass %s or more (the default is %s)",
+				cgroupstats.MinInterval, 300*float64(time.Second)/float64(*cgroupStatsIv),
+				*scrapeInterval, cgroupstats.MinInterval, cgroupstats.DefaultInterval)},
+		// As above: a ticker panic, and below the floor every pass re-offers every
+		// unresolved cgroup to the metadata service.
+		{"cgroup-stats-discover-interval", *cgroupDiscoverIv, *cgroupDiscoverIv <= 0,
+			fmt.Sprintf("is not a discovery cadence: this flag has no spelling for 'never re-scan' or for 'off' (-cgroup-stats=false is off), and discovery is the ONLY way a container enters the sampled set. "+
+				"Pass a positive duration (the default is %s)", cgroupstats.DefaultDiscoverInterval)},
+		{"cgroup-stats-discover-interval", *cgroupDiscoverIv, *cgroupDiscoverIv < cgroupstats.MinDiscoverInterval,
+			fmt.Sprintf("is below the %s floor: every pass walks the cgroup hierarchy AND asks the metadata service about each cgroup that has not resolved yet, which on a fresh node is one per pod (the sandbox cgroup, which never resolves) for the first few minutes. "+
+				"Pass %s or more (the default is %s)",
+				cgroupstats.MinDiscoverInterval, cgroupstats.MinDiscoverInterval, cgroupstats.DefaultDiscoverInterval)},
+		// cumagg.Store.Run substitutes a minute for a non-positive period, while the
+		// startup lines print the typed value.
+		{"ingest-span-metrics-interval", *spanMetricsIv, *spanMetricsIv <= 0,
+			"is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-ingest-span-metrics=false is off). " +
+				"Pass a positive duration (the default is 1m)"},
+		{"service-graph-interval", *serviceGraphIv, *serviceGraphIv <= 0,
+			"is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-service-graph=false is off). " +
+				"Pass a positive duration (the default is 1m)"},
+		// A non-positive period stops the scraper, while the cgroup sampler substitutes
+		// its own window and keeps exporting.
+		{"scrape-interval", *scrapeInterval, *scrapeInterval <= 0,
+			"is not a scrape period: a non-positive one stops the whole scrape loop — every annotation-discovered target and all three kubelet scrapes — while -cgroup-stats keeps exporting on a 30s window of its own; this flag has no spelling for 'off' " +
+				"(-metrics=false -cadvisor=false -node-metrics=false -kubelet-summary=false is off). Pass a positive duration (the default is 30s)"},
+		// metrics.DynamicMetricSet.Run reads a non-positive period as "never export"
+		// but still observes every line.
+		{"logs-metrics-interval", *logsMetricsEvery, *logsMetricsEvery <= 0,
+			"is not an export period: a non-positive one still matches and observes every log line and never exports the result (only the final flush at shutdown sends); this flag has no spelling for 'off' " +
+				"(removing the logMetrics section is off). Pass a positive duration (the default is 30s)"},
+		// A relative root resolves against the working directory and finds nothing,
+		// without an error.
+		{"cgroup-stats-root", strconv.Quote(*cgroupRoot), *cgroupRoot != "" && !filepath.IsAbs(*cgroupRoot),
+			fmt.Sprintf("must be an absolute path (empty autodetects %s): a relative one resolves against the container's working directory and would find no cgroups while reporting no error", cgroupstats.DefaultRoot)},
+		// otlpingest.NewServer turns a negative into the default, but the neighbouring
+		// -otlp-max-send-bytes documents "negative disables", so -1 would be typed for
+		// "no bound". There is none to offer: it protects an unauthenticated listener.
+		{"ingest-max-in-flight", *ingestMaxInFlight, *ingestMaxInFlight < 0,
+			"is not 'unbounded': a negative value is normalised to the built-in default (32), so the concurrency bound runs at the default while the flag reads as unbounded. " +
+				"Pass a positive bound, or 0 for the default; this flag has no spelling for 'no bound' — it is what keeps an unauthenticated listener from being an OOM the process cannot defend against (the neighbouring -otlp-max-send-bytes is the flag where a negative disables)"},
+		{"ingest-grpc-max-recv-bytes", *ingestGRPCMaxRecv, *ingestGRPCMaxRecv < 0,
+			"is not 'no cap': a negative value is normalised to gRPC's own default (4 MiB), and every larger push is then refused with ResourceExhausted while the cap looks disabled. " +
+				"Pass a positive byte count, or 0 for the default; unlike -otlp-max-send-bytes, this flag has no spelling for 'unbounded'"},
+	} {
+		if r.refused && flagWasSet(r.flag) {
+			return fmt.Errorf("-%s=%v %s", r.flag, r.value, r.reason)
+		}
 	}
 	return nil
 }

@@ -2078,17 +2078,34 @@ inside it (`{"password":"he said \"hi\" ok"}` goes whole) and the
 escaped-quote spelling a payload stringified into a JSON field takes
 (`{"msg":"password=\"hunter2\" tail"}`, which used to emit
 `password=[REDACTED]"hunter2\"` — a line that CLAIMS a redaction and still
-carries the secret). Two shapes are **not** fully redacted, both visible in
-the output: an UNQUOTED value containing one of the value class' own
-delimiters (`&`, `,`, `;`, `}`, `]`, `)`, whitespace or a quote) is redacted
-only up to that delimiter — quote the value, which every structured logger
-already does — and more than ONE level of escaping is not decoded.
+carries the secret). The separators are `:`, `=`, `:=`, `=>` and `==`. A quoted
+value may also stand inside `(` or `Some(`, and a list of strings collapses to
+one element, so `{"X-Auth-Token":["a","b"]}` becomes
+`{"X-Auth-Token":["[REDACTED]"]}` and stays valid JSON.
+
+These shapes are **not** fully redacted in text lines. The line can say
+`[REDACTED]` and still carry the rest of the secret:
+
+| Shape | Example | What you can do |
+|---|---|---|
+| Unquoted value with a space, a quote or one of `&` `,` `;` `}` `]` `)` | `password=correct horse`, `password={noop}hunter2` | Quote the value |
+| Nested object, object in a list, or nested list | `{"secret":{"data":"hunter2"}}`, `{"token":[{"v":"hunter2"}]}` | Add a rule, or do not log it |
+| List that mixes strings with other values or quote kinds | `["a", b]`, `['a', "b"]` | Add a rule, or quote every element the same way |
+| Quoted value after any other prefix | `password=b'hunter2'`, `password: Ok("hunter2")` | Add a rule, or log the plain string |
+| YAML block value | `password: \|` with the value on the next line | Write the value quoted on the key's line; the next line is usually a separate record |
+| More than one level of escaping | `{\\\"password\\\":\\\"hunter2\\\"}` | Add a rule, or stringify once |
+
+A rule runs after the built-ins, so write it for the line they leave behind. The
+shapes are pinned by `TestKnownPartialRedactions`. Scrubbing covers log bodies,
+not the attributes that an OTLP sender puts on a record or resource: drop or
+rewrite those in the sender or in a transform.
+
 `url-userinfo` redacts to the LAST `@` in the token, so a DSN password
 containing one (`svc:p@ss@db-1`) goes whole.
 
 The opposite direction is accepted, deliberately — over-redaction is far safer
 than under-redaction in a compliance control, though it is not free, since
-scrubbing runs before every downstream extraction. Four shapes lose more than
+scrubbing runs before every downstream extraction. Five shapes lose more than
 the secret:
 
 * **A quoted keyword followed by `:` or `=`** is, to RE2, indistinguishable
@@ -2110,6 +2127,9 @@ the secret:
   in a quoted value are lost:
   `{"password":"-----BEGIN PRIVATE KEY----- bad header","msg":"kept"}` becomes
   `{"password":"[REDACTED]`.
+* **An assignment that ends its string**, with or without an opening `(` or
+  `[`, runs into the next field: `{"msg":"parse token: (","user":"bob"}` becomes
+  `{"msg":"parse token: ("[REDACTED]"user":"bob"}`.
 
 Each is pinned by a test (`TestKnownOverRedactionsAreAccepted`,
 `TestSecretValueSuffixOverReachesOnSDKCallNames`), so a future change to the

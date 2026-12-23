@@ -148,7 +148,9 @@ zero-allocation no-match budget.
 
 Credential parsing decodes one level of escaping, distinguishes plain from
 escaped opening quotes, and redacts URL userinfo through the last `@` in a
-token. Keep whole-quoted-credential, known-partial and accepted-overredaction
+token. The openers before a quoted value or list are a closed set, because a
+quote after other text usually ends the surrounding string. Keep
+whole-quoted-credential, known-partial and accepted-overredaction
 tests. Scrubbing is per record; PEM fragments split across records cannot be
 fully recognized as a key.
 

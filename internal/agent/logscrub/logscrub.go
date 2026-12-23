@@ -85,7 +85,7 @@ var builtins = map[string]pattern{
 	"secret-kv": {
 		name:      "secret-kv",
 		re:        secretKVRegexp,
-		repl:      "${1}${2}${3}${4}${5}" + redacted,
+		repl:      "${1}${2}${3}${4}${5}${6}${7}${8}${9}${10}" + redacted,
 		prefilter: secretKVCandidate,
 	},
 	"url-userinfo": {

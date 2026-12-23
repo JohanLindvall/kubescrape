@@ -543,8 +543,7 @@ pipeline is off, never that it is healthy.
 
 ## Accepted security residuals
 
-An adversarial review of this repo's own security work found seven things that
-were argued about and **left in place**. They are written here, in the document
+These things were argued about and **left in place**. They are written here, in the document
 an operator reads, rather than only in the comment at the code that leaves
 them — a residual nobody can find is indistinguishable from one nobody thought
 about. Each says what it is, why the obvious closure was rejected, and what
@@ -726,7 +725,26 @@ so. **What you can do**: the same NetworkPolicies as residual 1
 memory limit, which turns the worst case into a restart rather than a node
 problem.
 
-**An eighth, smaller one is documented at its flag rather than here**: with
+**8. Log scrubbing misses some shapes of secret, and never looks at OTLP
+attributes.** Three gaps are accepted, all described under
+[Agent: log scrubbing](#agent-log-scrubbing):
+
+* *Text lines* in the partial-redaction table there, such as
+  `{"secret":{"data":"hunter2"}}` or `password=correct horse`. The line can say
+  `[REDACTED]` and still carry the secret. Finding where such a value ends needs
+  a scanner, and guessing would redact into the next field.
+* *A nested map under a secret key* in a structured OTLP body. The map is judged
+  by its own keys, so `secret: {value: hunter2}` is forwarded unchanged.
+* *OTLP attributes* on resources, scopes and log records. Scrubbing covers
+  bodies only.
+
+`kubescrape_log_scrubbed_total` cannot show any of them. **What you can do**:
+quote values, avoid nesting objects under secret keys, add `logScrubbing` rules
+for the text and body shapes your applications write, and drop or rewrite
+sensitive attributes with a [transform](#agent-transforms-starlark) or in the
+sender.
+
+**A smaller one is documented at its flag rather than here**: with
 `-debug-token-file` set, the `/debug/otlp/ui` page cannot present the token from
 its own `fetch`, so the UI is reachable through a port-forward or a
 header-adding proxy but not by pasting a token into the page. A token is
@@ -2068,7 +2086,7 @@ too often to be defaults).
 Built-ins run in the order listed, except that `private-key`, when selected,
 always runs first: another pattern could otherwise redact part of the PEM
 header and leave the key body in the line. An unquoted `SECRET_KEY=<PEM>`
-therefore becomes `SECRET_KEY=[REDACTED]]` and counts under both `private-key`
+therefore counts under both `private-key`
 and `secret-kv`.
 
 `secret-kv` keeps the key and separator so the line stays readable, and
@@ -2076,12 +2094,13 @@ redacts a QUOTED value to its closing quote, so a passphrase containing
 spaces or commas does not survive as a tail. That includes a quote ESCAPED
 inside it (`{"password":"he said \"hi\" ok"}` goes whole) and the
 escaped-quote spelling a payload stringified into a JSON field takes
-(`{"msg":"password=\"hunter2\" tail"}`, which used to emit
-`password=[REDACTED]"hunter2\"` — a line that CLAIMS a redaction and still
-carries the secret). The separators are `:`, `=`, `:=`, `=>` and `==`. A quoted
+(`{"msg":"password=\"hunter2\" tail"}`). The separators are `:`, `=`, `:=`, `=>` and `==`. A quoted
 value may also stand inside `(` or `Some(`, and a list of strings collapses to
 one element, so `{"X-Auth-Token":["a","b"]}` becomes
-`{"X-Auth-Token":["[REDACTED]"]}` and stays valid JSON.
+`{"X-Auth-Token":["[REDACTED]"]}` and stays valid JSON. Inside a JSON string the
+list may be pretty-printed, with its line breaks written as `\n`. A list of
+numbers or bare words goes whole, like a bare number: `{"token":[1234,5678]}`
+becomes `{"token":[REDACTED]}`, and so does an empty list.
 
 These shapes are **not** fully redacted in text lines. The line can say
 `[REDACTED]` and still carry the rest of the secret:
@@ -2089,7 +2108,7 @@ These shapes are **not** fully redacted in text lines. The line can say
 | Shape | Example | What you can do |
 |---|---|---|
 | Unquoted value with a space, a quote or one of `&` `,` `;` `}` `]` `)` | `password=correct horse`, `password={noop}hunter2` | Quote the value |
-| Nested object, object in a list, or nested list | `{"secret":{"data":"hunter2"}}`, `{"token":[{"v":"hunter2"}]}` | Add a rule, or do not log it |
+| Nested object, object in a list, or nested list | `{"secret":{"data":"hunter2"}}`, `{"token":[{"v":"hunter2"}]}`, `{"token":[[1,2],[3]]}` | Add a rule, or do not log it |
 | List that mixes strings with other values or quote kinds | `["a", b]`, `['a', "b"]` | Add a rule, or quote every element the same way |
 | Quoted value after any other prefix | `password=b'hunter2'`, `password: Ok("hunter2")` | Add a rule, or log the plain string |
 | YAML block value | `password: \|` with the value on the next line | Write the value quoted on the key's line; the next line is usually a separate record |

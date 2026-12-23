@@ -41,7 +41,7 @@ func TestDefaultsRedact(t *testing.T) {
 // first would destroy the PEM header private-key matches on.
 func TestPrivateKeyAfterSecretKeyIsRedactedWhole(t *testing.T) {
 	const in = "loaded SECRET_KEY=-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- from env"
-	const want = "loaded SECRET_KEY=[REDACTED]] from env"
+	const want = "loaded SECRET_KEY=[REDACTED] from env"
 	for name, builtin := range map[string][]string{
 		"defaults":         {"defaults"},
 		"pinned list":      {"bearer", "basic-auth", "secret-kv", "aws-key", "private-key", "url-userinfo"},
@@ -338,7 +338,8 @@ func TestSecretKVPrefilterCoversEveryMatchingShape(t *testing.T) {
 	values := []string{"hunter2", "0", `"quoted"`, "sk-12345", "\vraw", `"don't"`, `'a"b'`, `"'"`,
 		`\"escaped\"`, `\'escaped\'`, `C:\Users\svc`,
 		`"a\"b"`, `'a\'b'`, `"C:\Users\svc"`,
-		`("x")`, `(x)`, `Some("x")`, `Some(\"x\")`, `["x","y"]`, `[ 'x' 'y' ]`, `[\"x\"]`, `Some(["x"])`, `[""]`}
+		`("x")`, `(x)`, `Some("x")`, `Some(\"x\")`, `["x","y"]`, `[ 'x' 'y' ]`, `[\"x\"]`, `Some(["x"])`, `[""]`,
+		`[]`, `[1, 2]`, `[\n  \"x\"]`, `Some(\n  'x')`, `[\n]`}
 	matched := 0
 	for _, kw := range keywords {
 		for _, pre := range prefixes {
@@ -397,7 +398,7 @@ func FuzzBuiltinPrefiltersNotNarrower(f *testing.F) {
 		`password="C:\Users\svc"`, `{"password":"a\\","user":"bob"}`, `password="\`,
 		`password := "x"`, `{"password"=>"x"}`, `token == \'x\'`, `password==`,
 		`password: Some("x")`, `token=("x", "y")`, `{"X-Auth-Token":["x","y"]}`,
-		`{\"token\":[\"x\",\"y\"]}`, `token=[`, `token: Some(`,
+		`{\"token\":[\"x\",\"y\"]}`, `{\"token\":[\n \"x\",\n \"y\"]}`, `{"token":[1,2]}`, `{"token":[]}`, `token=[`, `token: Some(`,
 	} {
 		f.Add(s)
 	}

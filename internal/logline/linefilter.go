@@ -9,33 +9,25 @@ import (
 	"sync/atomic"
 )
 
-// LineRule is one ordered keep/drop rule over log lines (the `rules` list of
-// the logs config). Selectors use the same DSL and key resolution as the
-// log-metrics `match`/`matchRegexp`: keys resolve against the caller's lookup
-// (record and resource attributes, plus the synthetic `__severity__` —
-// logchain.Resolver.RuleFn supplies it for every log producer and for the
-// ingest path alike) with the line's own JSON/logfmt fields as fallback, and
-// `__line__` matches the whole raw line.
+// LineRule is one ordered keep/drop rule over log lines (the `rules` list of the
+// logs config). Selector keys resolve against the caller's lookup (attributes and
+// `__severity__`), then the line's own JSON/logfmt fields; `__line__` is the whole
+// raw line.
 type LineRule struct {
 	// Action is "keep" or "drop".
 	Action string `json:"action"`
-	// Match / MatchRegexp must all hold for the rule to match (exact and
-	// regex selectors respectively; key!=value negates). MatchRegexp patterns
-	// are RE2, passed to the engine VERBATIM (backslash is the regex escape:
-	// `\\d` is a literal backslash then 'd', `\d` a digit class); Match values
-	// may spell a literal backslash or double quote as \\ and \".
+	// Match (exact) and MatchRegexp selectors must all hold; key!=value
+	// negates. For escaping see ParseSelectors.
 	Match       []string `json:"match,omitempty"`
 	MatchRegexp []string `json:"matchRegexp,omitempty"`
-	// Sample, on a keep rule, keeps only this fraction of the matching lines,
-	// dropping the rest: deterministic and exact to 1e-9 over each run of 1e9
-	// matching lines, spread evenly rather than bunched (0.75 keeps three of
-	// every four; a reciprocal like 0.1 keeps the first line and every tenth
-	// after it).
+	// Sample, on a keep rule, keeps this fraction of the matching lines, evenly
+	// spread, with a resolution of 1e-9. 0.75 keeps three of every four; 0.1
+	// the first and every tenth after it.
 	Sample float64 `json:"sample,omitempty"`
 }
 
-// LineFilter is an ordered first-match-wins line filter; lines matching no
-// rule are kept. Compiled once, evaluated per exported log record.
+// LineFilter is an ordered first-match-wins line filter; lines matching no rule
+// are kept.
 type LineFilter struct {
 	rules []lineFilterRule
 	keys  KeyIndex
@@ -45,33 +37,24 @@ type LineFilter struct {
 type lineFilterRule struct {
 	match *Selectors
 	drop  bool
-	// keep is Sample in units of sampleDen: of every sampleDen matching lines
-	// numbered k = 0, 1, ..., line k is kept iff (k*keep) mod sampleDen < keep —
-	// exactly keep of them, evenly spaced (see sampled). 0 = no sampling.
+	// keep is Sample in units of sampleDen; 0 = no sampling.
 	keep   uint64
 	picked atomic.Uint64
 }
 
-// sampleDen is the resolution of Sample: one part in a billion, the floor
-// NewLineFilter admits. k*keep stays below 1e18, inside uint64.
+// sampleDen is the resolution of Sample. k*keep stays below 1e18, inside uint64.
 const sampleDen = 1_000_000_000
 
-// sampled reports whether the rule's next matching line is inside its sample.
-//
-// It used to keep every round(1/sample)-th line, which is exact only for
-// reciprocals and silently wrong everywhere else — measured over 10k lines,
-// 0.7, 0.75 and 0.9 kept 100%, 0.6 and 0.66 kept 50%, 0.4 kept 33% — while the
-// documentation promised "this fraction". This keeps exactly Sample of every
-// sampleDen matching lines. For a reciprocal whose period divides sampleDen
-// (0.5, 0.25, 0.1, …) it keeps the very lines the old rule kept — the first,
-// then every Nth — so an existing configuration does not churn.
+// sampled reports whether the rule's next matching line is kept: of every
+// sampleDen lines exactly r.keep are, evenly spaced. Rounding to every Nth line
+// instead would be right only for reciprocals.
 func (r *lineFilterRule) sampled() bool {
 	k := (r.picked.Add(1) - 1) % sampleDen
 	return k*r.keep%sampleDen < r.keep
 }
 
-// filterCtx is the pooled per-line evaluation state, mirroring addContext:
-// the lookup closure is bound once so evaluation allocates nothing.
+// filterCtx is the pooled per-line state; fn is bound once so evaluation allocates
+// nothing.
 type filterCtx struct {
 	ctx    MatchContext
 	line   Fields
@@ -81,8 +64,6 @@ type filterCtx struct {
 	fn     func(string) string
 }
 
-// resolve delegates to ResolveKey — the one attrs-then-line-fields resolution
-// tier, shared with internal/metrics' addContext.labelLookup.
 func (fc *filterCtx) resolve(key string) string {
 	return ResolveKey(key, fc.raw, fc.lookup, &fc.filter.keys, &fc.line)
 }
@@ -108,13 +89,12 @@ func NewLineFilter(rules []LineRule) (*LineFilter, error) {
 			if cr.drop {
 				return nil, fmt.Errorf("logs rule %d: sample is only valid on keep rules", i)
 			}
-			// The 1e-9 floor is the resolution sampled() works at (sampleDen):
-			// anything finer would round to keeping nothing.
+			// Finer than sampleDen would round to keeping nothing.
 			if r.Sample < 1e-9 || r.Sample > 1 {
 				return nil, fmt.Errorf("logs rule %d: sample %v (want 1e-9 <= sample <= 1)", i, r.Sample)
 			}
 			if keep := uint64(math.Round(r.Sample * sampleDen)); keep < sampleDen {
-				cr.keep = max(keep, 1) // sample == 1 keeps everything: no sampling at all
+				cr.keep = max(keep, 1) // 1 keeps everything
 			}
 		}
 		if len(r.Match) == 0 && len(r.MatchRegexp) == 0 {
@@ -137,9 +117,9 @@ func NewLineFilter(rules []LineRule) (*LineFilter, error) {
 	return f, nil
 }
 
-// Keep reports whether the line should be exported. lookup resolves attribute
-// keys (nil allowed); line is the raw body. Safe on a nil receiver (keep) and
-// for concurrent use.
+// Keep reports whether the line should be exported. lookup resolves attribute keys
+// (nil allowed); line is the raw body. A nil receiver keeps; safe for concurrent
+// use.
 func (f *LineFilter) Keep(lookup func(string) string, line string) bool {
 	if f == nil {
 		return true
@@ -162,7 +142,7 @@ func (f *LineFilter) Keep(lookup func(string) string, line string) bool {
 		break
 	}
 	fc.lookup, fc.raw = nil, ""
-	fc.line.Release() // the line string and the raws views into it go with it
+	fc.line.Release()
 	f.pool.Put(fc)
 	return keep
 }

@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-// Package logline is the log-line matching and field-extraction DSL shared
-// by the log-derived metrics engine (internal/metrics) and the keep/drop log
-// rules every log producer and the ingest path apply: label selectors (exact
-// and regex, with per-line memoization), the keep/drop/sample LineFilter, and
-// single-pass JSON/logfmt field extraction for exactly the keys the rules
-// reference. Both synthetic keys live here, in the shared DSL, even though
-// neither tier resolves both: LineKey ("__line__") is the whole raw line, and
-// SeverityKey ("__severity__") is the RULES tier's enriched severity — named
-// here so the metrics engine, which shares the selector language but cannot
-// resolve it, refuses a config using it instead of compiling a rule that
-// matches nothing.
+// Package logline is the log-line matching and field-extraction DSL shared by the
+// log-metrics engine (internal/metrics) and the keep/drop log rules: label
+// selectors, the LineFilter, and single-pass JSON/logfmt extraction of exactly the
+// keys the rules reference.
 package logline
 
 import (
@@ -22,12 +15,10 @@ import (
 	"github.com/JohanLindvall/haste/rapidhash"
 )
 
-// A Selectors matches a line against a conjunction of label selectors. Every
-// selector must hold for the set to match. Selectors are either exact
-// (key=value / key!=value) or a regex against the value, spelled the same
-// way (key=re / key!=re) and told apart only by which input list carries them
-// — see ParseSelectors. There is no =~ operator: "key=~re" in the regex list
-// compiles to a pattern beginning with '~'.
+// Selectors matches a line against a conjunction of label selectors: exact
+// (key=value / key!=value) or a regex against the value. Both are spelled the same
+// and told apart by the input list; there is no =~ operator, so "key=~re" compiles
+// to a pattern beginning with '~'.
 type Selectors struct {
 	exact []exactSelector
 	regex []regexSelector
@@ -46,58 +37,43 @@ type regexSelector struct {
 	want  bool
 }
 
-// MatchContext memoizes selector outcomes across the metrics evaluated for a
-// single line: two metrics that share a selector (same label+expression, hence
-// same hash) evaluate the underlying lookup once. Reset it per line.
+// MatchContext memoizes selector outcomes for one line, so metrics sharing a
+// selector evaluate it once. Reset it per line.
 //
-// It is an open-addressed table keyed by the selector hash, and every slot
-// carries the GENERATION (line) that wrote it, so Reset is one increment
-// rather than a clear. It used to be two slices searched linearly — and a TRUE
-// shared selector scanned the whole false list first — which made one line
-// QUADRATIC in the distinct selectors it evaluated: at 50 two-selector rules
-// the memo cost more than evaluating without it, at 200 about five times more
-// (33-38 us against 6-7 us per line, on every line through logMetrics and the
-// logs rules). A lookup is now one masked index and, at the half-full load
-// the table keeps, a probe or two. The table grows only when a line evaluates
-// more distinct selectors than any line before it, so a pooled context is
-// allocation-free once warm, as the slices were.
+// It is an open-addressed table keyed by selector hash: a linear search would be
+// quadratic in the selectors per line. Slots carry the generation that wrote them,
+// so Reset is one increment, and a pooled context stops allocating once warm.
 type MatchContext struct {
 	slots []memoSlot // power-of-two length; nil until the first Store
 	gen   uint32     // this line's stamp; a slot stamped otherwise is empty
 	n     int        // slots stamped with gen
 }
 
-// memoSlot is one memoized outcome, live only while gen is the context's.
 type memoSlot struct {
 	hash uint64
 	gen  uint32
 	hit  bool
 }
 
-// minMemoSlots is the table's first size: 8 selectors before it grows.
 const minMemoSlots = 16
 
-// Reset forgets the memoized results: once per line, before the selectors run.
 func (c *MatchContext) Reset() {
 	c.n = 0
 	c.gen++
 	if c.gen == 0 {
-		// Wrapped after 2^32 lines: a slot stamped 2^32 lines ago would read
-		// as current. Clear once and restart the stamps.
+		// After a wrap, a slot stamped 2^32 lines ago would read as current.
 		clear(c.slots)
 		c.gen = 1
 	}
 }
 
-// Cached returns the memoized result for hash, if known; Store records one.
-// (Two calls rather than an eval(hash, func() bool) so the hot path does not
-// allocate a closure per selector per line.)
+// Cached returns the memoized result for hash, if known. Two calls with Store,
+// rather than one taking a func, to avoid a closure per selector per line.
 func (c *MatchContext) Cached(hash uint64) (result, known bool) {
 	if c.n == 0 {
 		return false, false
 	}
-	// The load factor stays at or below one half, so the probe always
-	// reaches an empty slot.
+	// At most half full, so the probe always reaches an empty slot.
 	mask := uint64(len(c.slots) - 1)
 	for i := hash & mask; ; i = (i + 1) & mask {
 		s := &c.slots[i]
@@ -119,19 +95,17 @@ func (c *MatchContext) Store(hash uint64, result bool) {
 	s.hit = result
 }
 
-// slot is Cached and Store's probe done once, for Match: the slot holding
-// hash, or — known false — the empty slot it belongs in, which the caller
-// fills through claim before the next slot call. It makes room for that one
-// insertion first, so the pointer stays valid.
+// slot returns the slot holding hash or, with known false, the empty slot it
+// belongs in, which the caller must claim before the next slot call. It grows the
+// table first, so the pointer stays valid for that insertion.
 func (c *MatchContext) slot(hash uint64) (s *memoSlot, known bool) {
 	if c.gen == 0 {
-		c.gen = 1 // used without a Reset: 0 is what an empty slot carries
+		c.gen = 1 // used without a Reset; 0 marks an empty slot
 	}
 	if 2*(c.n+1) > len(c.slots) {
 		c.grow()
 	}
-	// The selector hashes are avalanche-finished (pairHash), so the low bits
-	// index the table without a further mix.
+	// pairHash ends in an avalanche, so the low bits need no further mix.
 	mask := uint64(len(c.slots) - 1)
 	for i := hash & mask; ; i = (i + 1) & mask {
 		s = &c.slots[i]
@@ -150,8 +124,6 @@ func (c *MatchContext) claim(s *memoSlot, hash uint64) {
 	c.n++
 }
 
-// grow doubles the table and re-inserts this line's entries; the stale ones
-// from earlier lines are simply not carried.
 func (c *MatchContext) grow() {
 	old := c.slots
 	c.slots = make([]memoSlot, max(minMemoSlots, 2*len(old)))
@@ -168,8 +140,7 @@ func (c *MatchContext) grow() {
 	}
 }
 
-// LabelKeys returns the distinct label names the selectors read, so a caller
-// can arrange for those to be resolvable.
+// LabelKeys returns the label names the selectors read, repeats included.
 func (s *Selectors) LabelKeys() []string {
 	keys := make([]string, 0, len(s.exact)+len(s.regex))
 	for _, sel := range s.exact {
@@ -208,16 +179,12 @@ func (s *Selectors) Match(lookup func(string) string, ctx *MatchContext) bool {
 	return true
 }
 
-// ParseSelectors compiles exact and regex selector strings into a Selectors.
-// Empty inputs yield a set that matches everything.
+// ParseSelectors compiles exact and regex selector strings ("label=value" or
+// "label!=value") into a Selectors. Empty inputs match everything.
 //
-// The selector language: "label=value" / "label!=value". An EXACT value may
-// spell a literal backslash or double quote as \\ and \" (one left-to-right
-// pass; anything else after a backslash is verbatim). A REGEX value is passed
-// to RE2 UNTOUCHED — backslash is the regex escape character there, and an
-// extra unescape layer silently rewrote patterns (`C:\\data`, the standard
-// spelling for a literal `C:\data`, became `C:\data`, where \d is a digit
-// class matching `C:5ata`).
+// An exact value may spell a backslash or double quote as \\ and \". A regex value
+// goes to RE2 untouched: unescaping would turn `C:\\data` into `C:\data`, where \d
+// is a digit class.
 func ParseSelectors(exact, regex []string) (*Selectors, error) {
 	set := &Selectors{}
 	for _, in := range exact {
@@ -236,24 +203,18 @@ func ParseSelectors(exact, regex []string) (*Selectors, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid regex selector %q: %w", in, err)
 		}
-		// The memo caches raw match outcomes by hash; an exact and a regex
-		// selector over the same label+expression text test different things,
-		// so the regex kind must not share the exact kind's slot.
+		// The same text as exact and as regex tests different things, so the two
+		// must not share a memo slot.
 		hash = pairHash(hash, regexSelectorKind)
 		set.regex = append(set.regex, regexSelector{label: label, re: re, want: want, hash: hash})
 	}
 	return set, nil
 }
 
-// parseSelector splits "label=value" or "label!=value" into its parts. want is
-// false for the negated form. regex leaves the expression verbatim for RE2
-// (see ParseSelectors); exact values get the \\ / \" unescape.
+// parseSelector splits a selector into its parts; want is false when negated.
 //
-// The grammar is strict where leniency compiled into silent misbehavior: an
-// empty label ("=") resolved every lookup to "" and MATCHED EVERY LINE —
-// {action: drop, match: ["="]} silently dropped a node's whole log stream,
-// defeating NewLineFilter's deliberate refusal of an empty match list — and a
-// bare '!' with no '=' ("a!b") read as a != "b" instead of erroring.
+// It refuses an empty label, which would resolve to "" and could match every line
+// (a drop rule would then discard the whole stream), and a '!' without '='.
 func parseSelector(in string, regex bool) (label, expr string, want bool, hash uint64, err error) {
 	i := strings.IndexAny(in, "!=")
 	if i <= 0 {
@@ -272,21 +233,16 @@ func parseSelector(in string, regex bool) (label, expr string, want bool, hash u
 	if !regex {
 		expr = unescapeSelector(rest)
 	}
-	// Hash label and expression separately: a "\n"-joined string let
-	// "a\nb"="c" and "a"="b\nc" share a memo slot.
+	// Hash separately: joined text would let "a\nb"="c" and "a"="b\nc" share a
+	// memo slot.
 	hash = pairHash(rapidhash.Sum64String(label), rapidhash.Sum64String(expr))
 	return label, expr, want, hash, nil
 }
 
-// regexSelectorKind discriminates regex-selector memo hashes from exact ones.
 const regexSelectorKind = 0x9e3779b97f4a7c15
 
-// unescapeSelector decodes an exact selector value's escapes — \\ and \" —
-// in ONE left-to-right pass; any other byte after a backslash is verbatim.
-// The old sequential ReplaceAll pair made the language ambiguous: pass one
-// (\\→\) manufactured a \" that pass two consumed, so the input `\\"` (a
-// literal backslash followed by a bare quote, legal since quotes need no
-// escaping) decoded to `"` instead of `\"`.
+// unescapeSelector decodes \\ and \" in one left-to-right pass; two sequential
+// replacements would decode `\\"` to `"`. Any other escape is verbatim.
 func unescapeSelector(s string) string {
 	i := strings.IndexByte(s, '\\')
 	if i < 0 {
@@ -304,9 +260,8 @@ func unescapeSelector(s string) string {
 	return b.String()
 }
 
-// pairHash folds two 64-bit hashes into one memo key with an avalanche
-// finish. It keys ONLY the per-line selector match memo — it need not (and
-// deliberately does not) match internal/metrics' series hash domain.
+// pairHash folds two hashes into a memo key with an avalanche finish. It is
+// independent of internal/metrics' series hash.
 func pairHash(h1, h2 uint64) uint64 {
 	const (
 		prime1 uint64 = 11400714785074694791

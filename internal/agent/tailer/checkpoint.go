@@ -28,19 +28,16 @@ func (t *Tailer) saveCheckpoints() {
 	if !t.checkpointing() {
 		return
 	}
-	// Rebuilding the map from t.files drops untracked files' entries, which
-	// is only safe after a successful listing. After a failed one t.files
-	// may be short, and losing an offset can make the next start skip
-	// that file to its end: keep the stored entries.
+	// Rebuilding the map drops untracked files' entries. After a failed listing
+	// t.files may be short, and a lost offset can make the next start skip that
+	// file to its end: keep the stored entries.
 	cps := make(map[string]checkpoint, len(t.files))
 	if !t.lastListingOK {
 		maps.Copy(cps, t.cfg.Positions.Logs())
 	}
-	// Entries not yet matched to a discovered file must survive: claimPath
-	// keeps a path here when its stat failed without proving it absent.
+	// claimPath keeps a path here when its stat failed without proving it absent.
 	for path, cp := range t.checkpoints {
-		// Clone Pending: SetLogsOwned takes ownership of cps, while
-		// t.checkpoints outlives the call.
+		// SetLogsOwned takes ownership of cps, while t.checkpoints outlives it.
 		if len(cp.Pending) > 0 {
 			cp.Pending = append([]positions.Prefix(nil), cp.Pending...)
 		}
@@ -63,13 +60,10 @@ func (t *Tailer) saveCheckpoints() {
 		}
 		cps[path] = cp
 	}
-	// SetLogsOwned avoids SetLogs' defensive copy, on the sweep goroutine;
-	// nothing may touch cps afterwards.
+	// Nothing may touch cps afterwards.
 	if err := t.cfg.Positions.SetLogsOwned(cps); err != nil {
-		// Leave the unsaved flags armed: clearing them would let a file
-		// take a second unsaved hop, and a crash would lose the
-		// intermediate inode. Logging is throttled; the counter carries
-		// the rate.
+		// Leave the unsaved flags armed: clearing them would let a file take a
+		// second unsaved hop, and a crash would lose the intermediate inode.
 		now := time.Now()
 		if first, loud := t.positionsOutage.Fail(now, time.Minute); loud {
 			if first {
@@ -91,11 +85,10 @@ func (t *Tailer) saveCheckpoints() {
 	}
 }
 
-// discoverySaveWindow coalesces the saves of a discovery burst: each save
-// marshals the whole document and fsyncs twice on the sweep goroutine. A
-// discovery after a quiet period still saves at once. Rotation hops (noteHop)
-// must not be coalesced: nothing on disk names a lost intermediate inode, while
-// a lost discovery entry only re-reads the file under -logs-unknown-files=auto.
+// discoverySaveWindow coalesces the saves of a discovery burst, since each fsyncs
+// twice on the sweep goroutine. Rotation hops (noteHop) must not be coalesced:
+// nothing on disk names a lost intermediate inode, while a lost discovery entry
+// only re-reads the file under -logs-unknown-files=auto.
 const discoverySaveWindow = 250 * time.Millisecond
 
 // saveDiscovery persists a discovery pass, or leaves it for housekeeping when
@@ -107,9 +100,8 @@ func (t *Tailer) saveDiscovery() {
 	}
 }
 
-// discoverySaveDue reports that a coalesced discovery save is waiting and its
-// window has elapsed. Not while the store is failing: the flag stays armed, so
-// a full disk would be retried once per window instead of on the 10s cadence.
+// discoverySaveDue reports that a coalesced discovery save is due. Not while the
+// store is failing, or a full disk would be retried once per window.
 func (t *Tailer) discoverySaveDue() bool {
 	return t.discoveryUnsaved && !t.positionsOutage.Failing() && time.Since(t.lastCheckpoint) >= discoverySaveWindow
 }

@@ -13,9 +13,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// FileStatus is one tracked file's position snapshot, for the agent's
-// /debug/tailer endpoint. Lag is the backlog: bytes on disk not yet exported
-// and committed.
+// FileStatus is one tracked file's snapshot, for /debug/tailer. Lag is the bytes on
+// disk not yet exported and committed.
 type FileStatus struct {
 	Path        string `json:"path"`
 	Source      string `json:"source,omitempty"`
@@ -28,24 +27,21 @@ type FileStatus struct {
 	Compressed  bool   `json:"compressed,omitempty"`
 	Segments    int    `json:"segments,omitempty"`
 	RateLimited bool   `json:"rateLimited,omitempty"`
-	// Stalled: the live tail is not being read because a rotated segment's
-	// replay cannot proceed (see file.stalledReplay). Lag grows while it
-	// holds; nothing is lost yet.
+	// Stalled: the live tail is gated behind a rotated segment's replay (see
+	// file.stalledReplay). Lag grows while it holds; nothing is lost yet.
 	Stalled bool `json:"stalled,omitempty"`
-	// PodConfigError: the pod's kubescrape.io/logs annotation failed to
-	// parse and was ignored.
+	// PodConfigError: the pod's log annotation was unusable and ignored.
 	PodConfigError string `json:"podConfigError,omitempty"`
 	// Oversized: lines of this file discarded for exceeding MaxEntryBytes.
 	Oversized int `json:"oversized,omitempty"`
-	// UnresolvedFor: how long this file has been tracked, unread, without
-	// its metadata resolving. Omitted once resolved.
+	// UnresolvedFor: how long this file has been tracked, unread, without its
+	// metadata resolving.
 	UnresolvedFor string `json:"unresolvedFor,omitempty"`
 }
 
-// stalledReplay reports whether the live tail is gated behind a rotated segment
-// that is not progressing. It tests the stall clock, not mere incompleteness: a
-// healthy replay of a large segment is unfinished for many sweeps and must not
-// raise the alert gauge.
+// stalledReplay reports whether the live tail is gated behind a rotated segment that
+// is not progressing. It tests the stall clock: a healthy replay is unfinished for
+// many sweeps and must not raise the alert gauge.
 func (f *file) stalledReplay() bool {
 	if f.segmentsFed {
 		return false
@@ -58,8 +54,7 @@ func (f *file) stalledReplay() bool {
 	return false
 }
 
-// Status returns the most recently published snapshot (refreshed every
-// statusEvery). Safe to call from any goroutine.
+// Status returns the most recently published snapshot. Safe from any goroutine.
 func (t *Tailer) Status() []FileStatus {
 	if s := t.status.Load(); s != nil {
 		return *s
@@ -67,20 +62,19 @@ func (t *Tailer) Status() []FileStatus {
 	return nil
 }
 
-// publishStatus snapshots every tracked file, updates the lag gauges and
-// publishes the snapshot for Status. Runs on the sweep goroutine.
+// publishStatus must run on the sweep goroutine, which owns t.files; other
+// goroutines read the published snapshot through Status.
 func (t *Tailer) publishStatus() {
 	out := make([]FileStatus, 0, len(t.files))
 	var maxLag, totalLag int64
 	var stalled, unresolved, limited, oversized int
-	// The file waiting longest for metadata: the least likely to be a
-	// container that has only just started.
+	// The longest wait is the least likely to be a container that just started.
 	var oldestPath string
 	var oldestFor time.Duration
 	now := time.Now()
 	for _, f := range t.files {
 		if f.excluded {
-			continue // annotation opt-out: nothing is read, lag is not real
+			continue // opted out: nothing is read, lag is not real
 		}
 		fs := FileStatus{
 			Path:        f.path,
@@ -124,9 +118,8 @@ func (t *Tailer) publishStatus() {
 		}
 		lag := fs.Size - fs.Committed
 		if f.compressed {
-			// Size is compressed bytes but the offsets are
-			// decompressed, so report the read-but-uncommitted
-			// backlog; the unread rest is unknowable.
+			// Size is compressed bytes, the offsets are decompressed; the unread rest
+			// is unknowable.
 			lag = fs.ReadPos - fs.Committed
 		}
 		if lag > 0 {
@@ -148,10 +141,8 @@ func (t *Tailer) publishStatus() {
 	t.reportStatus(out, unresolved, limited, oversized, stalled, totalLag, maxLag, oldestPath, oldestFor)
 }
 
-// reportStatus logs the periodic summary, and warns about unresolved files:
-// they are tracked but not read. The warning is age-gated because every file
-// starts unresolved. The Enabled guard avoids evaluating the arguments every
-// pass.
+// reportStatus logs the periodic summary, and warns about files that stay unresolved,
+// which nothing else would show. Age-gated, because every file starts unresolved.
 func (t *Tailer) reportStatus(out []FileStatus, unresolved, limited, oversized, stalled int,
 	totalLag, maxLag int64, oldestPath string, oldestFor time.Duration,
 ) {

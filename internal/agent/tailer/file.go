@@ -99,30 +99,27 @@ type file struct {
 	pendingBase []byte
 
 	// criStage joins CRI fragments into lines. Its data is the line's start
-	// position, captured at feed time because a carried rotation may change the
-	// tail id before emission. traces joins stack traces (nil when multiline is
-	// off); its data is the first line's timestamp.
+	// position, taken at feed time because a carried rotation may change the tail
+	// id before emission. traces joins stack traces (nil when multiline is off).
 	criStage *cri.Aggregator[pos]
 	traces   *multiline.Aggregator[time.Time]
 	ledger
 
 	resource pcommon.Resource // resolved metadata, valid when resolved
 	resolved bool
-	// discovered is when the file was first tracked. publishStatus warns about
-	// files unresolved for too long, which nothing else would show.
+	// discovered is when the file was first tracked.
 	discovered time.Time
-	// oversized counts this file's lines discarded for exceeding MaxEntryBytes;
-	// the metric cannot say which file.
+	// oversized counts this file's discarded lines; the metric cannot say which
+	// file.
 	oversized int
-	// meta is kept so that buildResource can re-render when the node metadata
-	// changes. Its maps are shared with metaclient and must not be modified.
+	// meta is kept so buildResource can re-render. Its maps are shared with
+	// metaclient and must not be modified.
 	meta *kubemeta.ContainerMetadata
 	// nodeInfo is what the resource was built from. refreshNodeAttrs compares
 	// pointers: the provider allocates a new value per successful resolve.
 	nodeInfo    *attrs.NodeInfo
 	nextMetaTry time.Time
-	// metaBackoff is the metadata retry interval, doubled per failure and reset
-	// on success.
+	// metaBackoff is the metadata retry interval, reset on success.
 	metaBackoff time.Duration
 	gone        bool
 	// unresolvedLost: the loss of a file deleted before it resolved is already
@@ -145,9 +142,8 @@ type file struct {
 	podConfigErr string
 	multiline    *bool
 	podRules     *logline.LineFilter
-	// podService and podAttrs are the annotation's vetted resource overrides.
-	// Kept for buildResource: parsing the annotation again on every re-render
-	// would count obs.LogPodAttrsRefused again.
+	// podService and podAttrs are the annotation's vetted resource overrides,
+	// kept so a re-render neither parses nor counts refusals again.
 	podService string
 	podAttrs   map[string]string
 
@@ -157,33 +153,27 @@ type file struct {
 	lastRefill time.Time
 	limited    bool
 	// rewindGen counts rewinds. A loop that flushes mid-pass must stop when it
-	// moved: what the loop had fed was purged unemitted.
+	// moved: what it had fed was purged unemitted.
 	rewindGen int
-	// exportedHighs are the ends of exported entries whose commit was withheld
-	// because another stream's group was still buffered. The next flush offers
-	// them again; otherwise committed would never reach them.
-	//
+	// exportedHighs are the ends of exported entries whose commit was withheld by
+	// a group still buffered on another stream; the next flush offers them again.
 	// Keyed by segment id: a single maximum would lose an older segment's high,
 	// and that segment could then never retire.
 	exportedHighs map[int]int64
-	// observed identifies entries that have been through the per-record chain
-	// and may be re-read after a rewind. They are rebuilt with
-	// logchain.Input.Observed set, so that retries do not inflate log-derived
-	// metrics.
+	// observed identifies entries already through the per-record chain that a
+	// rewind may re-read (logchain.Input.Observed).
 	//
-	// Per entry, never a byte range: a re-read may admit a line that the rate
-	// limiter dropped before, and a range would suppress its first observation
+	// Per entry, never a byte range: a re-read may admit a line the rate limiter
+	// dropped before, and a range would suppress its first observation
 	// (TestRateDroppedLineAdmittedLaterIsStillObserved).
 	observed map[obsKey]struct{}
-	// hopUnsaved: a segment was recorded that no save has persisted yet. See
-	// noteHop.
+	// hopUnsaved: a recorded segment is not persisted yet (see noteHop).
 	hopUnsaved bool
 	// discarding: the prefix of an oversized line was dropped, and the bytes up
 	// to its newline belong to it.
 	discarding bool
-	// idleClosed: closeIdleFiles released the fd of a caught-up file. readFile
-	// reopens it only when the path shows activity. Cleared by a successful
-	// open.
+	// idleClosed: closeIdleFiles released the fd; readFile reopens it only when
+	// the path shows activity.
 	idleClosed bool
 
 	// Pipeline keys ("<containerID>/<stream>") and their ledger states, cached
@@ -234,8 +224,7 @@ type entry struct {
 }
 
 // restartAt resets the byte-consumption state to off, with everything whose
-// lifetime is bound to pending. Every restart and rewind path uses it, so that
-// none omits a reset.
+// lifetime is bound to pending. Every restart and rewind path must use it.
 func (f *file) restartAt(off int64) {
 	f.readPos = off
 	f.lineStart = off
@@ -248,13 +237,12 @@ func (f *file) restartAt(off int64) {
 	f.skipEnd = 0
 }
 
-// beginIncarnation starts a new incarnation of the path at offset off. Every
-// path that finds different content goes through it, so that none omits a
-// reset.
+// beginIncarnation starts a new incarnation of the path at offset off. Every path
+// that finds different content must go through it.
 //
 // Left to the caller: exportedHighs, because reopen's belong to the segment it
-// just recorded and are all that can commit it; and the pipeline and identity,
-// because reopen may carry the pipeline and ensureOpen adopts the new identity.
+// just recorded; and the pipeline and identity, which reopen may carry and
+// ensureOpen adopts.
 func (f *file) beginIncarnation(off int64) {
 	f.newTail()
 	f.committed = off

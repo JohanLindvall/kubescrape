@@ -1,69 +1,36 @@
 # Repository guidance
 
-kubescrape has two binaries in one image: `cmd/kubescrape` serves Kubernetes
-metadata from informer caches; `cmd/kubescrape-agent` collects and exports
-telemetry. The per-node agent uses the metadata service for discovery. Events
-and Azure diagnostics run in a singleton Deployment; traces use a separate
-StatefulSet.
+kubescrape has two binaries in one image. `cmd/kubescrape` serves Kubernetes
+metadata from informer caches. `cmd/kubescrape-agent` collects and exports
+telemetry; it runs as a per-node DaemonSet, a singleton Deployment (Kubernetes
+events, Azure diagnostics) and the trace tier's StatefulSet.
 
-## Read the guide for the area you are changing
+Read before you change:
 
-These guides are part of the repository instructions. Read
-[development and verification](docs/AGENTS-DEVELOPMENT.md) for any change, then
-the relevant subsystem guides:
-
-| Area | Guide | Flags and config |
-|---|---|---|
-| Build tags, toolchain, releases, generated docs, e2e and chaos | [Development](docs/AGENTS-DEVELOPMENT.md) | [Runtime](docs/CONFIGURATION-RUNTIME.md) |
-| Shared helpers, configuration, attributes, logging and self-telemetry | [Shared contracts](docs/AGENTS-SHARED.md) | [Index](docs/CONFIGURATION.md) |
-| Informers, store, owners, HTTP API, monitors and scrape discovery | [Metadata service](docs/AGENTS-METADATA.md) | [Metadata](docs/CONFIGURATION-METADATA.md) |
-| Log chain, tailer, positions, scrubbing and log-derived metrics | [Logs](docs/AGENTS-LOGS.md) | [Logs](docs/CONFIGURATION-LOGS.md) |
-| Prometheus parsing, splitting, kubelet and cgroup sampling | [Metrics](docs/AGENTS-METRICS.md) | [Metrics](docs/CONFIGURATION-METRICS.md) |
-| OTLP export/ingest, buffering, routing, transforms and debug access | [Transport](docs/AGENTS-TRANSPORT.md) | [Export](docs/CONFIGURATION-EXPORT.md), [ingest](docs/CONFIGURATION-INGEST.md) |
-| Journald, Kubernetes events and Azure diagnostics | [Optional pipelines](docs/AGENTS-OPTIONAL.md) | [Optional](docs/CONFIGURATION-OPTIONAL.md) |
-| Trace sharding, service graph, span metrics and sampling | [Traces](docs/AGENTS-TRACES.md) | [Traces](docs/CONFIGURATION-TRACES.md) |
+- any code: [CODING_STANDARDS.md](CODING_STANDARDS.md), the comments on the symbols you
+  touch (constraints are stated there), and your subsystem's section of
+  [the invariants](docs/AGENTS-INVARIANTS.md);
+- build tags, dependencies, generated files, flags, benchmarks, e2e or a release:
+  [development](docs/AGENTS-DEVELOPMENT.md);
+- a flag, config key or operator-visible behavior: its page in
+  [the configuration index](docs/CONFIGURATION.md).
 
 ## Rules that apply everywhere
 
-- Follow [the coding standards](CODING_STANDARDS.md) when writing or reviewing code.
 - Preserve attribution and delivery contracts. Explain and count refusals,
-  degradation and data loss; do not turn a failed dependency into silent success.
-- New source files need the MIT SPDX identifier; generated documentation must
-  be regenerated through its owning test.
-- Run `make race` for concurrency changes and verify informer, store or HTTP
-  API changes against a real cluster.
-- Document accepted security residuals at the code and, when an operator can
-  act on them, in [the configuration roster](docs/CONFIGURATION.md#accepted-security-residuals).
-- Write guides about the current contract. Put change history in
-  commits and release notes.
+  degradation and data loss; a failed dependency must never look like success.
+- Run `make race` for concurrency changes, and verify informer, store or HTTP API
+  changes against a real cluster (`make e2e`).
+- Document accepted security residuals at the code and, when an operator can act on
+  them, in [the roster](docs/CONFIGURATION.md#accepted-security-residuals).
 
-The default log-scrubbing set is `bearer`, `basic-auth`, `secret-kv`, `aws-key`,
-`private-key` and `url-userinfo`. `email` and `credit-card` are opt-in.
-`TestDefaultSetIsDocumented` keeps this enumeration, the README and
-[the logs page](docs/CONFIGURATION-LOGS.md#agent-log-scrubbing) aligned with `logscrub.defaultSet`.
+## Commands
 
-## Common commands
-
-```sh
-make build             # both binaries; default tags: journald,azure,events
-make quick PKG=./internal/server   # vet and test only these packages, quietly; get it green first
-make check             # formatting, vet, lint, chart lint, tests, tag checks
-make check-all         # check plus race, tag-less tests and vulncheck, in parallel
-make race              # whole tree with the shipped tags
-make e2e               # local kind smoke test; leaves the cluster running
-make cluster-down      # remove that cluster
-```
-
-Use `make` or pass build tags explicitly: bare `go build` and `go test` do not
-select the optional agent pipelines. Operator documentation starts at
-[README.md](README.md) and [docs/FIRST-RUN.md](docs/FIRST-RUN.md).
+Use `make`, which passes the build tags; bare `go build` and `go test` leave out the
+optional agent pipelines. Loop on `make quick PKG=./internal/server`, finish with
+`make check`, and run `make check-all` before a merge.
 
 ## Agent skills
 
-### Issue tracker
-
-Issues and specs live as GitHub issues in `JohanLindvall/kubescrape`, driven with the `gh` CLI. See `docs/agents/issue-tracker.md`.
-
-### Domain docs
-
-Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, both created lazily. See `docs/agents/domain.md`.
+- Issues and specs are GitHub issues: [issue tracker](docs/agents/issue-tracker.md).
+- Glossary and ADRs: [domain docs](docs/agents/domain.md).

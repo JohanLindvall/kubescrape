@@ -8,6 +8,8 @@ headers are enforced by `make check`.
 - Restructure or rename code until it needs no comment.
 - Comment only what the code cannot show, such as a constraint and what breaks
   without it, and keep it very brief.
+- State a constraint once, at the code it governs. The agent guides hold only rules that
+  span packages or have no single code site.
 - Describe the current contract. Change history belongs in the commit message.
 - Delete comments that restate the code, or its history, in code you touch.
 
@@ -21,7 +23,7 @@ headers are enforced by `make check`.
 
 ## Structure
 
-- Reuse the shared primitives in [the shared guide](docs/AGENTS-SHARED.md)
+- Reuse the [shared primitives](docs/AGENTS-INVARIANTS.md#shared-primitives)
   instead of adding another implementation of the same decision.
 - Public packages under `pkg/` must never import `internal/`.
 - Do not add `recover()`. Fix panics at the parsing or conversion boundary.

@@ -12,6 +12,9 @@ package transform
 //
 // Each accessor FAILS OPEN: a script error must degrade to "the hook did nothing",
 // never to data loss, because an error here cannot be retried.
+//
+// Deliberately no hook runs per container log line or per scraped sample: a Starlark
+// call there would dominate those paths.
 
 import (
 	"context"

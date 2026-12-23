@@ -37,7 +37,8 @@ func defaultArchiveSeeds() string {
 
 // TestRandomArchiveOperations applies random writer, collector and agent events
 // to one compressed path and checks every delivered line and counted loss.
-// A seed always replays the same operations.
+// A seed always replays the same operations. After changing archive, replay or
+// drain code, run many more: -archive-seeds=1000-50000.
 func TestRandomArchiveOperations(t *testing.T) {
 	first, last, err := parseSeeds(*archiveSeeds)
 	if err != nil {

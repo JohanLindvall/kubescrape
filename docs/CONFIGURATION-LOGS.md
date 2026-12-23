@@ -1,6 +1,6 @@
 # Configuration: container and file logs
 
-[Configuration index](CONFIGURATION.md) · [Logs guide](AGENTS-LOGS.md)
+[Configuration index](CONFIGURATION.md) · [Logs invariants](AGENTS-INVARIANTS.md#logs)
 
 - [Agent: log collection](#agent-log-collection)
 - [Agent: log sources](#agent-log-sources)

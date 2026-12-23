@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -63,6 +64,11 @@ type Prefix struct {
 type doc struct {
 	Logs          map[string]LogPos `json:"logs,omitempty"`
 	JournalCursor string            `json:"journalCursor,omitempty"`
+	// JournalStart is the realtime (microseconds) at which the journald reader
+	// first started on an empty journal: the resume position until there is an
+	// entry whose cursor can take its place. An agent that predates it ignores
+	// it, and drops it on the next save.
+	JournalStart uint64 `json:"journalStart,omitempty"`
 }
 
 // Store persists positions to a single file.
@@ -199,7 +205,8 @@ func Open(path string) (*Store, error) {
 	// duplicate records arrive downstream. Counts only — a cursor is opaque and
 	// a path list is unbounded, and neither belongs on a startup line.
 	slog.Info("positions loaded", "path", path, "entries", len(s.doc.Logs),
-		"bytes", len(data), "journalCursor", s.doc.JournalCursor != "", "corrupt", s.corrupt)
+		"bytes", len(data), "journalCursor", s.doc.JournalCursor != "",
+		"journalStart", s.doc.JournalStart != 0, "corrupt", s.corrupt)
 	return s, nil
 }
 
@@ -275,11 +282,27 @@ func (s *Store) JournalCursor() string {
 	return s.doc.JournalCursor
 }
 
-// SetJournalCursor replaces the journald cursor and persists.
+// JournalStart returns the stored journald start time (0 if none, or once a
+// cursor is stored).
+func (s *Store) JournalStart() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.doc.JournalStart
+}
+
+// SetJournalStart records the journald start time and persists.
+func (s *Store) SetJournalStart(usec uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.doc.JournalStart = usec
+	return s.save()
+}
+
+// SetJournalCursor replaces the journald position with cursor and persists.
 func (s *Store) SetJournalCursor(cursor string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.doc.JournalCursor = cursor
+	s.doc.JournalCursor, s.doc.JournalStart = cursor, 0
 	return s.save()
 }
 
@@ -364,8 +387,8 @@ func (s *Store) encode() ([]byte, error) {
 		}
 		cursor = c
 	}
-	const logsKey, cursorKey = `"logs":`, `"journalCursor":`
-	data := make([]byte, 0, len(logsKey)+len(s.logsJSON)+len(cursorKey)+len(cursor)+3)
+	const logsKey, cursorKey, startKey = `"logs":`, `"journalCursor":`, `"journalStart":`
+	data := make([]byte, 0, len(logsKey)+len(s.logsJSON)+len(cursorKey)+len(cursor)+len(startKey)+24)
 	data = append(data, '{')
 	if s.logsJSON != nil {
 		data = append(data, logsKey...)
@@ -377,6 +400,13 @@ func (s *Store) encode() ([]byte, error) {
 		}
 		data = append(data, cursorKey...)
 		data = append(data, cursor...)
+	}
+	if s.doc.JournalStart != 0 {
+		if len(data) > 1 {
+			data = append(data, ',')
+		}
+		data = append(data, startKey...)
+		data = strconv.AppendUint(data, s.doc.JournalStart, 10)
 	}
 	return append(data, '}'), nil
 }

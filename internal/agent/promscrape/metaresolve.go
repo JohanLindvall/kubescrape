@@ -217,7 +217,7 @@ func (r *Resolver) fillIdentityResourceCreated(ctx context.Context, res pcommon.
 
 // resolveContext resolves a described object's pod/container through the metadata
 // service — an exact container incarnation by container id, else the pod by
-// namespace+name (accepted only when podAnswersFor says the object the API
+// namespace+name (accepted only when Pod.AnswersFor says the object the API
 // server holds is the one the kubelet described under uid) with a named
 // container matched within it. It returns the built attrs.Context (Node NOT
 // set — the caller adds it) and whether the row's IDENTITY resolved; on false
@@ -273,7 +273,7 @@ func (r *Resolver) resolveContextCreated(ctx context.Context, containerID, names
 		// this container id is unknown, and whether the pod lookup beside it
 		// also reached the service says nothing about that verdict.
 		if pod != "" {
-			if meta, _ := r.podMeta(ctx, namespace, pod, uid, &obj); meta != nil && podAnswersFor(meta, uid) {
+			if meta, _ := r.podMeta(ctx, namespace, pod, uid, &obj); meta != nil && meta.AnswersFor(uid) {
 				actx.Pod = meta
 			}
 		}
@@ -281,7 +281,7 @@ func (r *Resolver) resolveContextCreated(ctx context.Context, containerID, names
 	}
 	if pod != "" {
 		meta, answered := r.podMeta(ctx, namespace, pod, uid, &obj)
-		if meta != nil && podAnswersFor(meta, uid) {
+		if meta != nil && meta.AnswersFor(uid) {
 			if container != "" {
 				meta, actx.Container = r.containerIncarnation(ctx, meta, namespace, pod, uid, container, created, &obj)
 			}
@@ -339,7 +339,7 @@ func (r *Resolver) containerIncarnation(ctx context.Context, meta *kubemeta.Pod,
 	if r.cacheDrop(key, created) {
 		// The CACHE is why: the document was fetched before this container
 		// existed, so a fresh answer can differ.
-		if fresh, _ := r.podMeta(ctx, namespace, pod, uid, obj); fresh != nil && podAnswersFor(fresh, uid) {
+		if fresh, _ := r.podMeta(ctx, namespace, pod, uid, obj); fresh != nil && fresh.AnswersFor(uid) {
 			meta = fresh
 			if c = containerNamed(meta, container); c == nil || !namesEarlierIncarnation(c, created) {
 				return meta, c
@@ -390,63 +390,6 @@ func containerNamed(meta *kubemeta.Pod, name string) *kubemeta.Container {
 	return nil
 }
 
-// The two annotations the kubelet stamps on a mirror pod, both carrying the
-// STATIC pod's own UID: config.hash is written onto the static pod as the
-// kubelet generates that UID from the manifest, and the mirror client copies
-// that value into config.mirror when it creates the API object. Either one on
-// its own is the proof podAnswersFor needs, so both are read — they are written
-// by different code, and a pod that has one has the claim.
-const (
-	annConfigMirror = "kubernetes.io/config.mirror"
-	annConfigHash   = "kubernetes.io/config.hash"
-)
-
-// podAnswersFor reports whether the pod object the API server holds is the pod
-// the KUBELET described under uid. It is the ONE rule behind every by-name
-// resolution in this package, whichever kubelet endpoint the identity came from
-// — the cgroup path in a /metrics/cadvisor row's `id` label, or podRef.uid in a
-// /stats/summary element — because the two pipelines' series are only worth
-// having while they JOIN, and a pod one of them refuses to place must be a pod
-// the other refuses to place too.
-//
-// A UID match is the ordinary case. The MIRROR case is the one that needs
-// explaining: a static pod's UID is minted by the kubelet from its manifest and
-// is what every statistic about it carries, while the object the API server
-// holds is a MIRROR pod under a UID the API server assigned — so a plain UID
-// comparison refuses the answer, and kube-apiserver, etcd, kube-scheduler and
-// kube-controller-manager resolve to nothing on every scrape for the life of
-// the cluster. A mirror pod NAMES the static pod it was minted from, so there
-// is something to check against after all.
-//
-// The cross-check is REDIRECTED, never dropped: resolving a UID miss by name
-// alone lets a pod that merely shares the name lend its identity to statistics
-// about another object — the hazard internal/agent/events resolves its involved
-// objects by UID for, and the one the store's byPodName guard is about. A pod
-// claiming no mirror stays unresolved and is exported with its label identity.
-//
-// An EMPTY uid is the one permissive branch, and it is the caller's statement
-// that the kubelet reported no uid at all — a cgroup layout with no parseable
-// pod segment. There is nothing to check against and no evidence of a mismatch
-// either, so the name is all there is; podRef.uid is always present, so this
-// branch belongs to the cadvisor side alone.
-func podAnswersFor(meta *kubemeta.Pod, uid string) bool {
-	if uid == "" || meta.UID == uid {
-		return true
-	}
-	return isMirrorOf(meta, uid)
-}
-
-// isMirrorOf reports whether the pod the API server holds is the mirror of the
-// static pod whose UID the kubelet reported.
-func isMirrorOf(meta *kubemeta.Pod, staticUID string) bool {
-	if staticUID == "" {
-		// A pod carrying neither annotation would otherwise match "", which is
-		// every pod the metadata service cannot place a UID for.
-		return false
-	}
-	return meta.Annotations[annConfigMirror] == staticUID || meta.Annotations[annConfigHash] == staticUID
-}
-
 // podMetaCacheTTL bounds how long resolved (or not-found) metadata is reused
 // across cadvisor scrape cycles.
 const podMetaCacheTTL = time.Minute
@@ -493,7 +436,7 @@ type podCacheEntry struct {
 // none). It does not change the request — the lookup is by name — but it keys
 // the cache, and that is load-bearing: keyed by name alone, a StatefulSet pod
 // recreated under its old name (web-0) hit the still-fresh entry for its
-// PREDECESSOR, which podAnswersFor then refused, and the new incarnation went
+// PREDECESSOR, which AnswersFor then refused, and the new incarnation went
 // out unresolved — service.name falling back to "web-0" instead of "web" — for
 // up to podMetaCacheTTL without the metadata service ever being asked. Every
 // kubelet row carries a uid, so this adds no entries on the kubelet pipelines;

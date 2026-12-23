@@ -1280,17 +1280,25 @@ the log-metric and rules counters by the number of retries an outage spanned.
 The attempts are counted `kubescrape_journal_export_failures_total`. The cursor is
 persisted only through `-positions-file` (there is no standalone journald
 cursor file), at the tailer's cadence — at most every 10s, plus once at
-shutdown, and the very first commit at once — because each write rewrites and
+shutdown, and the first position at once — because each write rewrites and
 fsyncs that whole shared file: a hard kill re-reads up to ten seconds of
-entries (duplicates, never loss). Without it, every start begins at the journal tail — which the
-reader now says out loud at startup (`start=tail` or `start=cursor`), because
+entries (duplicates, never loss). A first start skips the existing backlog and
+saves where it started before anything is exported, so entries written while the
+agent restarts are delivered even from a unit that had been quiet. That position
+is the journal's newest entry of any unit or, on an empty journal, the time (if
+the clock is then set back and the agent restarts before its first export,
+entries stamped before that time are skipped). Without `-positions-file`, every
+start begins at the journal tail. The reader says which it is at startup
+(`start=tail`, `start=cursor` or `start=time`), because
 "everything already in the journal is never exported" is correct behaviour that
 reads exactly like a broken pipeline.
 
-Two read-side repairs change the exported record INVISIBLY and are therefore
+Three read-side repairs change the exported record INVISIBLY and are therefore
 counted, `kubescrape_journal_entry_defects_total{defect}`: `invalid_utf8` (the
 journal stores raw bytes, so U+FFFD replacement makes the body differ from what
-the producer wrote) and `no_timestamp` (the entry carried no realtime stamp, so
+the producer wrote), `invalid_identifier` (the same repair to the syslog
+identifier, which is `service.name` for an entry without a unit) and
+`no_timestamp` (the entry carried no realtime stamp, so
 the record is dated with the agent's clock at read time). Each carries a
 throttled warning naming the unit. An unknown PRIORITY is deliberately NOT
 counted — it is visible in the record's own severity field. Over-cap messages
@@ -1362,7 +1370,7 @@ exported as fresh occurrences. This reader's own node is never stamped on a
 record — the node an event is about is the involved object's property.
 
 A Pod that does **not** resolve — the metadata service could not answer, or a
-pod of that name exists with a different UID — is still exported, under the
+pod of that name exists but is not the one the event names — is still exported, under the
 identity the event itself carries, and counted
 `kubescrape_events_unresolved_total{reason}` (`lookup` or `uid_mismatch`) with a
 throttled Warn naming the pod. That is lost **correlation**, not lost data,
@@ -1370,7 +1378,11 @@ which is exactly why it needs its own counter: correlation is the point of this
 pipeline, the events keep flowing when it fails, and every other counter stays
 green. A sustained rate means the metadata service is not answering; a
 `uid_mismatch` rate means pods are being recreated under the same name faster
-than the events about them are delivered. Each lookup is bounded at 2s, and one
+than the events about them are delivered. Events about static pods are not
+refused: the kubelet names its own UID for the pod in them, and that UID is
+checked against the mirror pod's `kubernetes.io/config.mirror` and
+`kubernetes.io/config.hash` annotations, by the same rule as
+[the kubelet's statistics](#statssummary--ephemeral-storage-and-volumes). Each lookup is bounded at 2s, and one
 that runs out of it (a metadata service that hangs rather than refuses) pauses
 pod lookups for 30s, with a throttled Warn: the lookups run on the reader's only
 goroutine, so an unbounded hang would stall the event stream itself, and the
@@ -3965,8 +3977,8 @@ their exports, and for those the router sends the route shares first and, while
 a route fails transiently, **holds the default share back** for the retry
 instead of spooling a duplicate: the default tenant's records from that batch
 are delayed with the route, not copied. (A first run that restarts before its
-first successful export cannot re-read what it held — journald, events and
-Azure diagnostics resume from a committed position, and have none yet.) The
+first successful export cannot re-read what it held for events and Azure
+diagnostics, which resume from a committed position and have none yet.) The
 scrape, ingest and self-metrics paths never re-send a failed payload, so their
 default share still goes out on every attempt. Per-route destinations are **direct
 (unbuffered) by design** — only the default chain keeps the `-buffer-dir`

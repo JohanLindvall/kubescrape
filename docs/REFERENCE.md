@@ -1166,7 +1166,8 @@ the *only* reason for either, so it is behind the `journald`
 static agent on `distroless/static`, and `-journald` on such a binary then refuses to start
 rather than silently collecting nothing. Delivery is
 at-least-once: the cursor of the newest exported entry is persisted (via
-`-positions-file`) only after a successful export. A *reader* error restarts
+`-positions-file`) only after a successful export, and a first start saves where
+it began, so a restart skips nothing written since. A *reader* error restarts
 from the committed cursor with backoff; an *export* failure retries the same
 batch in place and never re-reads it, so a collector outage cannot multiply the
 log-metric and rules counters by the number of retries it spans (the attempts

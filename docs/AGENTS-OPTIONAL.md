@@ -21,12 +21,17 @@ kind's volatile journal does not exercise persistent-journal access.
 
 Resources group by systemd unit plus lifted resource/scope values. Use the
 named journald scope. Truncate oversized bodies on a rune boundary, mark their
-original length, and count truncation. Report invalid UTF-8 and missing
-timestamps as entry defects.
+original length, and count truncation. Report invalid UTF-8 (in the message
+or the syslog identifier) and missing timestamps as entry defects.
 
-Resume with SeekCursor and skip its entry once, or start with SeekTail plus
-Previous when no cursor exists. Commit the cursor after successful export and
-persist through the unified positions store. A hard kill may replay the
+Resume with SeekCursor and skip its entry once. A first start takes the newest
+entry of any unit, found with SeekTail plus Previous before the unit matches are
+added, and resumes from that cursor; on an empty journal it takes the time and
+uses SeekRealtimeUsec. Never read from a tail that Previous could not step back
+from: libsystemd then skips entries. Persist the starting position as soon as
+the journal is open, and commit the cursor after successful export, both
+through the unified positions store. The fake in `position_test.go` reproduces
+the seeks as measured on libsystemd 252 and 255. A hard kill may replay the
 unpersisted interval. Reader errors reopen with backoff; export failures retry
 the **same payload** so per-record observations are not multiplied. Settle
 permanent rejection explicitly. Measure flush intervals from the last flush
@@ -61,7 +66,8 @@ and apply immediately only with an empty batch. A redelivering stream drops
 its retained batch before restarting; preserve cold-start skip-backlog rules.
 
 Modified events are occurrences; Deleted events are TTL expiry. A Pod event
-uses the involved pod's resource after a name lookup and UID check. On failure
+uses the involved pod's resource after a name lookup and a UID check through
+`kubemeta.Pod.AnswersFor`, which also places static pods. On failure
 export the event's own identity, count and throttle the complaint, bound lookup
 time, and memoize failures briefly. Group unresolved and resolved records
 separately; do not attach the reader's node. Graceful shutdown persists a final

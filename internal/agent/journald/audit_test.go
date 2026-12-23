@@ -200,14 +200,14 @@ type recordingOpener struct {
 
 // opener resumes by cursor and injects a read error on the FIRST open only.
 func (o *recordingOpener) opener(all []rawEntry) openFunc {
-	return func(_ Config, after string) (source, error) {
+	return func(_ Config, from position) (source, position, error) {
 		o.mu.Lock()
 		first := len(o.opened) == 0
-		o.opened = append(o.opened, after)
+		o.opened = append(o.opened, from.cursor)
 		o.mu.Unlock()
 		var kept []rawEntry
 		for _, e := range all {
-			if after == "" || e.cursor > after {
+			if from.cursor == "" || e.cursor > from.cursor {
 				kept = append(kept, e)
 			}
 		}
@@ -215,7 +215,7 @@ func (o *recordingOpener) opener(all []rawEntry) openFunc {
 		if first {
 			err = errors.New("injected read error")
 		}
-		return &erroringSource{entries: kept, err: err}, nil
+		return &erroringSource{entries: kept, err: err}, from, nil
 	}
 }
 
@@ -275,7 +275,7 @@ func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
 	// Nothing flushes on its own (huge size + interval); only the shutdown flush can.
 	r := New(Config{Exporter: exp, BatchSize: 1000, FlushInterval: time.Hour, RestartBackoff: 5 * time.Millisecond})
 	src := &drainedSource{entries: entries, drained: make(chan struct{})}
-	r.open = func(Config, string) (source, error) { return src, nil }
+	r.open = func(_ Config, from position) (source, position, error) { return src, from, nil }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()

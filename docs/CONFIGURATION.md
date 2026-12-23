@@ -2086,6 +2086,20 @@ already does — and more than ONE level of escaping is not decoded.
 `url-userinfo` redacts to the LAST `@` in the token, so a DSN password
 containing one (`svc:p@ss@db-1`) goes whole.
 
+In a **structured** OTLP log body (a map or a list) the key decides. With
+`secret-kv` enabled, a key the pattern recognises replaces its whole value with
+`[REDACTED]`: a string with whatever spaces or delimiters it holds, a number, a
+boolean, bytes, and each such element of a list. The redaction counts under
+`secret-kv`, also when another pattern would have matched the value. Harmless
+text goes too (`token: expired for user bob`), while keys such as `secretName`
+and `token_count` are left alone. Not covered:
+
+* **Nested maps under a secret key**, in a list or not. A map is judged by its
+  own keys, so `secret: {value: hunter2}` is forwarded unchanged and
+  `secret: {password: hunter2}` is redacted.
+* **OTLP attributes** — resource, scope and log record attributes that a sender
+  pushes. Scrubbing covers bodies only.
+
 The opposite direction is accepted, deliberately — over-redaction is far safer
 than under-redaction in a compliance control, though it is not free, since
 scrubbing runs before every downstream extraction. Four shapes lose more than

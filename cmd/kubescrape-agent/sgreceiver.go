@@ -216,8 +216,8 @@ func (r *sgReceiver) Run(ctx context.Context) error {
 			otlpingest.MaxHeaderListSizeOption(),
 			// The wire-SHAPE guard, which MaxRecvMsgSize cannot give: pdata's
 			// generated unmarshaller recurses per nesting level, so a small
-			// message of deeply nested groups costs unbounded goroutine stack
-			// and only the codec — which runs before the decode — can refuse
+			// message of deeply nested values costs stack out of proportion to
+			// its size, and only the codec — which runs before the decode — can refuse
 			// it. Every OTLP gRPC listener in this repo carries it; this one
 			// assembles its own grpc.Server, so it takes the option form.
 			//

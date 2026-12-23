@@ -165,7 +165,7 @@ func TestExplainUnannotatedServiceGetsNothingOptsInHint(t *testing.T) {
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{"app": "plain"},
-			Ports:    []corev1.ServicePort{{Name: "web", Port: 80, TargetPort: intstr.FromInt(8080)}},
+			Ports:    []corev1.ServicePort{{Name: "web", Port: 80, TargetPort: intstr.FromInt32(8080)}},
 		},
 	})
 	srv := testServerWithServices(t, st, idx, closedChan())
@@ -400,7 +400,7 @@ func TestExplainHintSeesAnOptInTheBudgetClippedAway(t *testing.T) {
 	for i := range maxExplainServices + 1 {
 		name := "svc-" + strconv.Itoa(10+i)
 		ann := map[string]string(nil)
-		target := intstr.FromInt(8080)
+		target := intstr.FromInt32(8080)
 		if i == maxExplainServices {
 			ann = map[string]string{"prometheus.io/scrape": "true"}
 			target = intstr.FromString("nosuchport")

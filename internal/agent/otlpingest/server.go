@@ -367,7 +367,7 @@ func (s *Server) Run(ctx context.Context) error {
 			// And admissionOptions is the tap, the interceptor, the codec —
 			// what bounds the DECODE ITSELF (depth.go): the message is
 			// unmarshalled before the interceptor runs, so a payload's nesting,
-			// which costs unbounded goroutine stack, can only be refused from
+			// which costs goroutine stack per level, can only be refused from
 			// inside the codec, and so can what it inflates into (the
 			// decoded-structure charge, decodedClaims) — and the stats handler
 			// that returns a charge whose RPC never reached the interceptor.

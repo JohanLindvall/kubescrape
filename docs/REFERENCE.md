@@ -446,7 +446,7 @@ They carry no `internal/` dependencies, so they are usable outside this module.
 
 ## Running
 
-**Building needs Go 1.27.3 or newer.** That is a security and CI-parity
+**Building needs Go 1.27.5 or newer.** That is a security and CI-parity
 floor, not a language one: it includes the standard-library security fixes
 reported by the current vulnerability scan (see
 [Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor)
@@ -1364,9 +1364,9 @@ throttled warning naming the estimate, since "always 429" is otherwise
 indistinguishable from back-pressure; that sender must batch smaller. A body
 that NESTS deeper than 100 length-delimited levels is refused before it is
 decoded at all (`400` / gRPC `Internal`, counted
-`kubescrape_ingest_body_rejected_total{reason="too_deep"}`): pdata's decoder
-recurses without a limit of its own, so ~1.6 MiB of legal, well-inside-every-cap
-body is otherwise 128 MiB of goroutine stack for one decode. 100 wire levels is
+`kubescrape_ingest_body_rejected_total{reason="too_deep"}`): the decoder
+recurses per level, and without a depth bound ~1.6 MiB of legal,
+well-inside-every-cap body is 128 MiB of goroutine stack for one decode. 100 wire levels is
 about 31 levels of nested attribute structure and is also protobuf's own
 portability limit, so nothing a real sender emits comes near it.
 

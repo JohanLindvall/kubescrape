@@ -76,7 +76,7 @@ bounds, templates).
 
 ## Toolchain and build floor
 
-**Building kubescrape needs Go 1.27.3 or newer.** `go.mod` says `go 1.27.3`,
+**Building kubescrape needs Go 1.27.5 or newer.** `go.mod` says `go 1.27.5`,
 and nothing in the source needs that language version — it is a **security
 and CI-parity floor**. It was first raised (to 1.26.6) because `govulncheck` at
 `go 1.26.3` reported ten reachable standard-library advisories, six of them
@@ -105,10 +105,22 @@ The 2026-10-23 scan found twelve subsequent reachable advisories on 1.27.1:
 | [GO-2026-6600](https://pkg.go.dev/vuln/GO-2026-6600), [GO-2026-6599](https://pkg.go.dev/vuln/GO-2026-6599) | `html/template` — JavaScript context tracking | `hack/nhexporter`, the e2e fixture |
 
 These are static reachability results; protocol-specific exposure also depends
-on the listener and transport configuration. Go 1.27.3 fixes the standard-library
-findings, and `golang.org/x/net` v0.60.0 fixes the separate HTTP/2 dependency.
+on the listener and transport configuration. Go 1.27.3 fixed the standard-library
+findings, and `golang.org/x/net` v0.60.0 fixed the separate HTTP/2 dependency.
+The 2026-12-23 scan found eight more on 1.27.3 and the modules pinned with it:
+
+| Advisory | Package | Fixed in |
+|---|---|---|
+| [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859) | `net/http` — server crash on a `MaxBytesReader` header race | Go 1.27.4 |
+| [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049) | `net/http` — HTTPS-proxy HTTP/2 connection pooled under the target authority | Go 1.27.5 |
+| [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037) | `net/http`, `mime/multipart` — media type parsing allocations | Go 1.27.5 |
+| [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039) | `mime/multipart` — Content-Disposition headers pinned in memory | Go 1.27.5 |
+| [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038) | `encoding/json` — memory held by unused decoding errors | Go 1.27.5 |
+| [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052), [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051) | `net/http` and `golang.org/x/net` — trailer and IDNA CPU use | Go 1.27.5, `golang.org/x/net` v0.64.0 |
+| [GO-2026-6865](https://pkg.go.dev/vuln/GO-2026-6865) | `github.com/klauspost/compress` — panic on two-block zstd frames | v1.20.2 |
+
 `actions/setup-go` installs exactly the version the directive names, and both
-images build from `golang:1.27.3-bookworm`, so CI tests the toolchain that ships.
+images build from `golang:1.27.5-bookworm`, so CI tests the toolchain that ships.
 Re-run `govulncheck` (`make vulncheck` runs
 exactly that, over the build's `TAGS`) rather than trusting the directive.
 `go.mod` is the only ENFORCED statement of the floor, but not the only one:
@@ -123,9 +135,9 @@ is opt-in via `GRPC_GO_SERVER_GOROUTINE_LABELS`). Read the release's `GODEBUG`
 history (`$(go env GOROOT)/doc/godebug.md`) whenever the minor version moves.
 
 **The directive is enforced, and it fails loudly rather than silently.** Under
-the default `GOTOOLCHAIN=auto` a machine holding an older Go downloads 1.27.3
+the default `GOTOOLCHAIN=auto` a machine holding an older Go downloads 1.27.5
 and re-execs into it; with `GOTOOLCHAIN=local` the build is refused outright
-(`go.mod requires go >= 1.27.3`). There is no configuration in which an older
+(`go.mod requires go >= 1.27.5`). There is no configuration in which an older
 toolchain quietly produces a binary carrying those standard-library issues. What the directive does
 **not** govern is everything that is not Go — see
 [Accepted security residuals](#accepted-security-residuals) for the floating
@@ -635,14 +647,14 @@ least loud — every render becomes `additional properties … not allowed`, and
 loose is caught by nothing until a cluster rejects the object.
 
 **4. The container base images float.** Both `Dockerfile` and
-`Dockerfile.static` build `FROM golang:1.27.3-bookworm`, and the runtime is
+`Dockerfile.static` build `FROM golang:1.27.5-bookworm`, and the runtime is
 `gcr.io/distroless/base-debian12` (`static-debian12` for the static image) —
 tags, not digests. The **Go** half of the supply chain is nailed down anyway by
-`go.mod`'s `go 1.27.3` (see [Toolchain and build floor](#toolchain-and-build-floor)):
+`go.mod`'s `go 1.27.5` (see [Toolchain and build floor](#toolchain-and-build-floor)):
 an older toolchain either upgrades itself or refuses to build. The half that
 floats is everything else, and it is not only the runtime base: the default
 (journald) image COPIES `libsystemd` plus its six transitive `.so` files out of
-the **build** stage, so a cached or mirrored `golang:1.27.3-bookworm` layer puts
+the **build** stage, so a cached or mirrored `golang:1.27.5-bookworm` layer puts
 that library into a shipped image whose Go binary is current, while glibc and
 the CA bundle come from the equally floating distroless base. Two builds of the
 same commit are therefore not guaranteed to produce the same image. Pin the bases by digest in your own build
@@ -2401,12 +2413,12 @@ the sender's own estimate — make that sender batch smaller.
 A body that **nests** deeper than 100 length-delimited protobuf levels is
 refused before it is decoded at all — `400` on HTTP, gRPC `Internal`, counted
 `kubescrape_ingest_body_rejected_total{reason="too_deep"}`, on both transports
-including the gRPC codec. The decoder pdata generates recurses without a limit
-of its own (an `AnyValue` holding an `ArrayValue` calls back into `AnyValue`),
-so ~1.6 MiB of perfectly legal body — inside every cap above — peaks at 128 MiB
-of goroutine stack for ONE decode, and several such bodies fit inside the byte
-budget and the in-flight count at once; the outcome is an OOM-kill with no
-counter moving, because nothing survives the decode to move one. 100 WIRE levels
+including the gRPC codec. The decoder recurses per level (an `AnyValue` holding
+an `ArrayValue` calls back into `AnyValue`), so without a depth bound ~1.6 MiB
+of perfectly legal body — inside every cap above — peaks at 128 MiB of goroutine
+stack for ONE decode. Current pdata has a recursion limit of its own; this bound
+is checked first, so the refusal costs no decode and is counted as what it is
+rather than as `malformed`. 100 WIRE levels
 is roughly 31 levels of nested attribute structure (an OTLP log body already sits
 5 down, and each further map/array level costs three), an order of magnitude past
 what any SDK emits, and it is also protobuf's own portability limit — a payload

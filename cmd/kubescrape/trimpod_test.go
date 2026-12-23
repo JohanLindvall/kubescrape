@@ -191,7 +191,7 @@ func fatStatus() corev1.PodStatus {
 		Message: "pod message", Reason: "Evicted", NominatedNodeName: "node-2",
 		QOSClass:                    corev1.PodQOSBurstable,
 		HostIPs:                     []corev1.HostIP{{IP: "192.168.1.1"}},
-		Resize:                      "InProgress",
+		Resize:                      "InProgress", //nolint:staticcheck // deprecated, but an API server may still send it
 		ObservedGeneration:          4,
 		ResourceClaimStatuses:       []corev1.PodResourceClaimStatus{{Name: "claim"}},
 		ExtendedResourceClaimStatus: &corev1.PodExtendedResourceClaimStatus{ResourceClaimName: "erc"},
@@ -299,7 +299,7 @@ func TestTrimPodActuallyDropsTheHeavyStatusFields(t *testing.T) {
 		{"Status.NominatedNodeName", st.NominatedNodeName},
 		{"Status.QOSClass", st.QOSClass},
 		{"Status.HostIPs", st.HostIPs},
-		{"Status.Resize", st.Resize},
+		{"Status.Resize", st.Resize}, //nolint:staticcheck // as above
 		{"Status.ObservedGeneration", st.ObservedGeneration},
 		{"Status.ResourceClaimStatuses", st.ResourceClaimStatuses},
 		{"Status.ExtendedResourceClaimStatus", st.ExtendedResourceClaimStatus},

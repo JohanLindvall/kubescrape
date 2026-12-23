@@ -390,9 +390,9 @@ func (br *BodyReader) Read(r *http.Request) ([]byte, int64, error) {
 		return fail(br.tooLarge())
 	}
 	// The SHAPE check is the last thing at this door and the first thing that
-	// happens to the bytes: pdata's decoder recurses per nesting level with no
-	// bound of its own, so a body admitted by every size cap here can still
-	// take the process down inside UnmarshalProto (depth.go). It lives in the
+	// happens to the bytes: pdata's decoder recurses per nesting level, which no
+	// size cap here bounds, so the depth is judged before UnmarshalProto spends
+	// anything on it (depth.go). It lives in the
 	// reader rather than in the handler so the trace tier's internal hop — the
 	// other user of this seam — cannot be left without it.
 	if err := checkNesting(buf); err != nil {

@@ -41,9 +41,9 @@ var (
 			"Content-Type that is not application/x-protobuf), content_encoding (400, a Content-Encoding that "+
 			"is neither gzip nor identity), malformed (400, a body that would not decompress, or bytes that are "+
 			"not a valid OTLP payload) and too_deep (400 on HTTP, gRPC Internal from the codec: a body inside "+
-			"every SIZE cap whose length-delimited NESTING passes 100 levels, which pdata's decoder — it has no "+
-			"recursion limit of its own — would follow into an unbounded goroutine stack. It is deliberately "+
-			"NOT malformed: the body decodes perfectly, which is the problem). Each of those carries a "+
+			"every SIZE cap whose length-delimited NESTING passes 100 levels, refused before pdata's "+
+			"decoder recurses into it. It is deliberately NOT malformed: the bytes are well-formed protobuf, "+
+			"and it is their shape that is refused). Each of those carries a "+
 			"throttled Warn, naming the peer on the HTTP arm — which on a listener nothing authenticates is the "+
 			"only way to tell a misconfigured sender apart from a probe — while the gRPC codec runs with no "+
 			"peer in hand and names the depth bound instead. `aborted` is the ODD ONE OUT and carries no "+

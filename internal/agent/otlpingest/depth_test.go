@@ -98,6 +98,29 @@ func logsRequestAround(body []byte) []byte {
 	return protoField(nil, 1, rl)   // ExportLogsServiceRequest
 }
 
+// deepestDecodable is the deepest array chain pdata itself still decodes: its
+// RecursionLimit of 100 nested value messages holds the body's AnyValue plus two
+// per level. The guard refuses from 48 levels (5 + 2x48 wire levels), so this
+// chain is past the guard and inside the decoder, which is the only place a
+// walk that stopped early can be told apart from a decoder that refused.
+const deepestDecodable = 49
+
+// Both edges of that window, so a pdata bump that moves its limit is reported
+// here rather than by the bypass tests going vacuous.
+func TestDeepestDecodableChainIsPastTheGuardAndInsidePdata(t *testing.T) {
+	deep := deepLogsRequest(deepestDecodable)
+	if err := checkNesting(deep); err == nil {
+		t.Error("the guard admits the chain, so no bypass test built on it can fail")
+	}
+	if err := plogotlp.NewExportRequest().UnmarshalProto(deep); err != nil {
+		t.Errorf("pdata refuses the chain (%v), so no bypass test built on it asserts anything", err)
+	}
+	if err := plogotlp.NewExportRequest().UnmarshalProto(deepLogsRequest(deepestDecodable + 1)); err == nil {
+		t.Error("pdata decodes one level more: its recursion limit moved or is gone; re-derive deepestDecodable " +
+			"and depth.go's account of the limit")
+	}
+}
+
 // The guard has to bind on a payload the decoder would otherwise accept, and
 // leave an ordinary one alone. The depth arithmetic is the part worth pinning:
 // the OTLP envelope costs 5 wire levels before a sender's own structure starts
@@ -119,8 +142,8 @@ func TestDeeplyNestedPayloadIsRefusedBeforeItIsDecoded(t *testing.T) {
 			len(deep), maxIngestBody)
 	}
 	if err := checkNesting(deep); err == nil {
-		t.Fatalf("a %d-level payload of %d bytes was admitted for decoding; pdata recurses ~674 B of stack "+
-			"per level, so this is ~128 MiB of goroutine stack per push", 200000, len(deep))
+		t.Fatalf("a %d-level payload of %d bytes was admitted for decoding; the walk has to refuse "+
+			"the shape before the decoder is handed it", 200000, len(deep))
 	}
 }
 
@@ -266,7 +289,7 @@ func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 	}
 	err = conn.Invoke(ctx, "/opentelemetry.proto.collector.logs.v1.LogsService/Export", deep, &rawProto{})
 	if err == nil {
-		t.Fatal("a 400 000-level payload was decoded; that is ~256 MiB of goroutine stack per push")
+		t.Fatal("a 400 000-level payload was decoded")
 	}
 	if code := status.Code(err); code != codes.Internal {
 		t.Errorf("status = %v, want Internal (grpc-go's own rewrite of a codec failure, and NON-retryable "+
@@ -343,18 +366,17 @@ func hostileWrappers() map[string][]byte {
 }
 
 // The reported defect, at the size the guard's own comment quotes: 200 000
-// levels is ~1.6 MB on the wire, inside every cap this receiver has, and ~128
-// MiB of goroutine stack to decode. Two four-byte tags in front of it made
+// levels is ~1.6 MB on the wire, inside every cap this receiver has. Two four-byte tags in front of it made
 // checkNesting return nil.
 //
-// The 200 000-level fixture is only walked, never decoded — proving that pdata
-// reads straight past the prefix needs no depth at all, so that half uses a
-// cheap 200-level body rather than 128 MiB of test stack.
+// The 200 000-level fixture is only walked, never decoded: pdata's own limit
+// would refuse it, so proving that pdata reads straight past the prefix uses the
+// deepest chain it does decode.
 func TestGroupPrefixCannotBypassTheDepthGuard(t *testing.T) {
 	prefix := concatBytes(wireTag(100, 3), wireTag(100, 4)) // START_GROUP, END_GROUP
 
 	// The load-bearing fact: the prefix does not stop the DECODER.
-	decodable := concatBytes(prefix, deepLogsRequest(200))
+	decodable := concatBytes(prefix, deepLogsRequest(deepestDecodable))
 	if err := plogotlp.NewExportRequest().UnmarshalProto(decodable); err != nil {
 		t.Fatalf("pdata refuses a group-prefixed payload (%v); if that is now true the walk owes it nothing, "+
 			"but this test no longer pins anything and should be rewritten, not deleted", err)
@@ -367,8 +389,8 @@ func TestGroupPrefixCannotBypassTheDepthGuard(t *testing.T) {
 	}
 	if err := checkNesting(evil); err == nil {
 		t.Fatalf("a %d-byte payload was admitted behind a %d-byte group prefix: the walk abandoned the whole "+
-			"remaining buffer at wire type 3 and pdata decodes it anyway, so the ~128 MiB stack recursion is "+
-			"available on the HTTP door, the gRPC codec and the trace tier's internal hop", len(evil), len(prefix))
+			"remaining buffer at wire type 3, where pdata reads on, so the bound is bypassed "+
+			"on the HTTP door, the gRPC codec and the trace tier's internal hop", len(evil), len(prefix))
 	}
 }
 
@@ -376,7 +398,7 @@ func TestGroupPrefixCannotBypassTheDepthGuard(t *testing.T) {
 // pdata's ConsumeVarint does not, plus the group shapes that resume mid-group.
 // Each is its own bypass of the same bound.
 func TestHostileWrappersCannotBypassTheDepthGuard(t *testing.T) {
-	deep := deepLogsRequest(200) // ~605 wire levels: past the bound, cheap to decode
+	deep := deepLogsRequest(deepestDecodable)
 	if err := checkNesting(deep); err == nil {
 		t.Fatalf("the bare fixture is not deep enough to trip the bound; every case below would pass vacuously")
 	}
@@ -427,8 +449,8 @@ const maxDecodedDepthUnderTheBound = 1 + (maxNestingDepth-5)/2
 // KNOWN BLIND SPOT, and the reason the test below exists beside this one: a
 // chain that fails DURING its own descent leaves nothing behind. AnyValue's
 // oneof arms assign `orig.Value` only after the nested decode returns nil
-// (generated_proto_anyvalue.go case 5), so a 200-level chain truncated at its
-// innermost byte measures 1 here after spending 200 levels of stack. No
+// (generated_proto_anyvalue.go case 5), so a deep chain truncated at its
+// innermost byte measures 1 here after spending every level of stack. No
 // destination-based measurement can see that shape; the test that covers it
 // takes its "pdata reads past this wrapper" evidence from the chain's
 // OBSERVABLE twin instead.
@@ -485,14 +507,14 @@ func valueDepth(v pcommon.Value) int {
 // filter is the DECODED DEPTH the payload actually cost, not the verdict. That
 // is not a hypothetical widening: measured over this corpus, the verdict filter
 // asserted on 360 of the 484 (wrapper, wrapper, shape) cases and the depth
-// filter asserts on 400 — the extra 40 being payloads pdata recurses 201 levels
-// into and THEN rejects.
+// filter asserts on 400 — the extra 40 being payloads pdata recurses to the
+// bottom of and THEN rejects.
 func TestNothingPdataRecursesIntoCanEndTheWalkEarly(t *testing.T) {
-	deep := deepLogsRequest(200)
+	deep := deepLogsRequest(deepestDecodable)
 	// Non-vacuity for the MEASUREMENT: it has to see the chain, at the depth
 	// the fixture builds, or every case below is skipped rather than passed.
-	if got, want := decodedDepth(deep), 201; got != want {
-		t.Fatalf("decodedDepth(deepLogsRequest(200)) = %d, want %d: the measurement no longer sees the chain "+
+	if got, want := decodedDepth(deep), deepestDecodable+1; got != want {
+		t.Fatalf("decodedDepth of the deepest decodable chain = %d, want %d: the measurement no longer sees the chain "+
 			"it filters on, so this test would silently stop asserting anything", got, want)
 	}
 	// Non-vacuity for the THRESHOLD: the deepest payload the guard admits sits
@@ -536,7 +558,7 @@ func TestNothingPdataRecursesIntoCanEndTheWalkEarly(t *testing.T) {
 
 // The shape no destination-based measurement can see, and therefore the one the
 // property test above would silently skip: a chain that fails at its DEEPEST
-// point. pdata descends all 200 levels and only then unwinds an error, so the
+// point. pdata descends every level and only then unwinds an error, so the
 // stack is spent exactly as if it had succeeded, while the destination it
 // leaves behind measures 1.
 //
@@ -545,7 +567,7 @@ func TestNothingPdataRecursesIntoCanEndTheWalkEarly(t *testing.T) {
 // depth the destination does report — and then applied to the unobservable one,
 // which carries byte-for-byte the same prefix.
 func TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint(t *testing.T) {
-	blind := deepLogsRequestFailingDeep(200)
+	blind := deepLogsRequestFailingDeep(deepestDecodable)
 	if err := plogotlp.NewExportRequest().UnmarshalProto(blind); err == nil {
 		t.Fatal("the fixture decodes; it has to be the reject-AFTER-recursion shape or it pins nothing")
 	}
@@ -554,18 +576,18 @@ func TestWrappersCannotHideAChainThatFailsAtItsDeepestPoint(t *testing.T) {
 			"directly, and this one is redundant rather than wrong", got)
 	}
 	if err := checkNesting(blind); err == nil {
-		t.Fatalf("a %d-byte chain pdata recurses 200 levels into before rejecting was admitted: the guard is "+
+		t.Fatalf("a %d-byte chain pdata recurses to the bottom of before rejecting was admitted: the guard is "+
 			"there to stop the stack being spent, not to agree with the decoder's verdict", len(blind))
 	}
 	covered := 0
 	for name, w := range hostileWrappers() {
-		if decodedDepth(concatBytes(w, deepLogsRequest(200))) <= maxDecodedDepthUnderTheBound {
+		if decodedDepth(concatBytes(w, deepLogsRequest(deepestDecodable))) <= maxDecodedDepthUnderTheBound {
 			continue // pdata does not read past this wrapper, so it owes nothing behind it
 		}
 		covered++
 		if err := checkNesting(concatBytes(w, blind)); err == nil {
 			t.Errorf("%s: the walk admitted a chain behind a %d-byte wrapper pdata reads straight past; the "+
-				"decode spends 200 levels of stack and then reports an error nobody counts", name, len(w))
+				"decode spends the whole chain's stack and then reports an error nobody counts", name, len(w))
 		}
 	}
 	if covered == 0 {
@@ -592,7 +614,7 @@ func FuzzNestingWalkHasNoBypass(f *testing.F) {
 		f.Add([]byte(nil), w)
 		f.Add(w, w)
 	}
-	deep, blind := deepLogsRequest(200), deepLogsRequestFailingDeep(200)
+	deep, blind := deepLogsRequest(deepestDecodable), deepLogsRequestFailingDeep(deepestDecodable)
 	f.Fuzz(func(t *testing.T, prefix, suffix []byte) {
 		b := concatBytes(prefix, deep, suffix)
 		d := decodedDepth(b)

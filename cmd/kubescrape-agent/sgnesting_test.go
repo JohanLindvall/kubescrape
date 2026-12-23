@@ -4,9 +4,8 @@ package main
 
 // The wire-SHAPE guard on the trace tier's INTERNAL receiver.
 //
-// pdata's decoder recurses per nesting level with no limit of its own, so a
-// small, legal, in-cap message buys an unbounded goroutine stack — and the
-// decode happens before any interceptor, so only the codec can refuse it.
+// pdata's decoder recurses per nesting level, and the decode happens before any
+// interceptor, so only the codec can refuse a message for its depth first.
 // otlpingest.Server wires the guard itself; this receiver assembles its own
 // grpc.Server, which is why the option form exists and why the wiring needs a
 // test of its own: the port is authenticated, but a token holder is a sibling
@@ -101,12 +100,16 @@ func TestServiceGraphInternalReceiverRefusesADeeplyNestedPush(t *testing.T) {
 		metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer s3cr3t"), 10*time.Second)
 	defer rpcCancel()
 
-	// 400 nesting levels is a couple of kilobytes — inside every byte bound
-	// this listener has, which is exactly why the bound has to be on the SHAPE.
-	deep := &rawTraceProto{b: deepTraceRequest(400)}
+	// 48 array levels is a few hundred bytes, one level past the guard and still
+	// inside pdata's own recursion limit: anything deeper is refused by the
+	// decoder too, and would pass here with the guard unwired.
+	deep := &rawTraceProto{b: deepTraceRequest(48)}
+	if err := ptraceotlp.NewExportRequest().UnmarshalProto(deep.b); err != nil {
+		t.Fatalf("pdata itself refuses the fixture (%v), so its refusal below would not prove the guard is wired", err)
+	}
 	err = conn.Invoke(rpcCtx, "/opentelemetry.proto.collector.trace.v1.TraceService/Export", deep, &rawTraceProto{})
 	if err == nil {
-		t.Fatal("a 400-level payload was decoded on the internal hop: pdata recurses per level, so this is unbounded goroutine stack for a kilobyte on the wire")
+		t.Fatal("a payload past the nesting bound was decoded on the internal hop: the guard is not wired into its codec")
 	}
 
 	// And an ordinary push still lands: the guard must be a targeted refusal,

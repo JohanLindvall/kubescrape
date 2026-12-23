@@ -5,10 +5,20 @@ package otlpingest
 // Wire-SHAPE admission: how deeply a pushed payload nests, decided BEFORE the
 // protobuf decoder sees it.
 //
-// pdata's generated decoder recurses without a limit of its own: an AnyValue
-// holding an ArrayValue calls back into AnyValue (pdata v1.65
-// internal/generated_proto_anyvalue.go -> generated_proto_arrayvalue.go), and
-// nothing on either side counts. One legal, small body therefore buys an
+// The decoder has a limit of its own as well: pdata v1.73 fails a decode past
+// 100 nested AnyValue/ArrayValue/KeyValueList/KeyValue messages
+// (internal/proto RecursionLimit). This guard stays in front of it because it
+// refuses before anything is decoded or charged, answers and counts the refusal
+// as too_deep rather than malformed, bounds what the scrub has to walk
+// (maxBodyScrubDepth), and does not rest on an unexported constant of a
+// dependency. It is also slightly the stricter of the two, since it counts the
+// OTLP envelope: a few depths are refused here that pdata would decode, and
+// those are what the tests use to tell the two apart.
+//
+// What unbounded recursion costs, measured on pdata v1.65, which had no limit:
+// an AnyValue holding an ArrayValue calls back into AnyValue
+// (internal/generated_proto_anyvalue.go -> generated_proto_arrayvalue.go), and
+// nothing on either side counted. One legal, small body therefore bought an
 // unbounded goroutine stack: measured at ~619-674 B of stack per nesting level,
 // so 200k levels (1.6 MB on the wire, inside every cap this receiver has) peaks
 // at 128 MiB of stack for ONE decode and 435k levels at 256 MiB — several of
@@ -431,8 +441,8 @@ const tooDeepWarnEvery = time.Minute
 func (s *Server) noteTooDeep() {
 	obs.IngestBodyRejected.WithLabelValues(reasonTooDeep).Inc()
 	if s.tooDeepWarns.Allow(tooDeepWarnEvery) {
-		s.log.Warn("ingest: refused a gRPC push whose payload nests deeper than the decoder may recurse; "+
-			"decoding it costs unbounded goroutine stack, so the shape is refused before the decode",
+		s.log.Warn("ingest: refused a gRPC push whose payload nests deeper than the receiver decodes; "+
+			"the shape is refused before the decode",
 			"maxDepth", maxNestingDepth)
 	}
 }

@@ -52,19 +52,16 @@ func NewIndex() *Index {
 }
 
 // upsertMonitor stores a parsed monitor, or removes the key when the parse
-// failed. Keeping the previous version would diverge from the manifest and
-// leave /v1/scrape-auth willing to serve a Secret the live spec no longer
-// names.
+// failed: keeping the previous version would leave /v1/scrape-auth willing to
+// serve a Secret the live spec does not name.
 //
 // The change token moves only on a real change. An informer resync re-delivers
 // every monitor, and bumping for those would rebuild the server's
 // monitor→Service cross product on nearly every poll. An empty resourceVersion
 // (hand-built objects) counts as changed.
 //
-// news reports whether the delivery is worth logging and counting: false for a
-// re-delivery, including one of an object that still does not parse. "Not
-// indexed" cannot stand in for "already reported", because a broken monitor is
-// never indexed; the rejected tables tell the first sighting from later ones.
+// news is false for a re-delivery, including one of an object that still does not
+// parse; such an object is never indexed, hence the rejected tables.
 func upsertMonitor[M any, P interface {
 	*M
 	version() string

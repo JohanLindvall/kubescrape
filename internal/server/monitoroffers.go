@@ -5,17 +5,14 @@ package server
 import "github.com/JohanLindvall/kubescrape/internal/servicemonitors"
 
 // monitorOffers records which monitor endpoint declarations were already
-// offered to which URL for one pod, so each is offered exactly once.
+// offered to which URL for one pod. Each must be offered once, because
+// scrape.MergeMonitorEndpoint is a fold that cannot detect a repeat, and the sweep
+// reaches an endpoint once per matched Service.
 //
-// The sweep walks monitor endpoints once per matched Service, and
-// scrape.MergeMonitorEndpoint is a fold: a second offer of the same declaration
-// would append its relabel chain and count its auth conflict again. The merge
-// cannot detect a repeat itself, since a target does not record fold
-// boundaries.
-//
-// The key is the endpoint's pointer into the indexed monitor (the same for every
-// Service that monitor selects) plus the URL: one endpoint may resolve to
-// different URLs through two Services, and those are two targets.
+// The endpoint is keyed by its pointer into the indexed monitor, which is the same for
+// every Service the monitor selects, so callers must not pass a copy. The key holds the
+// URL too because one endpoint may resolve to different URLs through
+// two Services, and those are two targets.
 type monitorOffers struct {
 	seen map[monitorOfferKey]struct{}
 }

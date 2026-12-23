@@ -211,13 +211,8 @@ func (r *Resolver) resolveContextCreated(ctx context.Context, containerID, names
 // containerIncarnation matches container by name inside meta, returning the
 // document it settled on with the match: nil when the document does not name the
 // container, or describes an earlier incarnation than the one created at
-// `created` (zero = unknown, matching by name alone).
-//
-// A document cached before a restart names the previous incarnation's id, and
-// stamping that on the new one's statistics breaks the join with cadvisor. Such a
-// document is dropped from the cache and, if it predates the container, asked for
-// once more. If it is still older, the match is withheld and the document not
-// kept, so the next scrape asks again.
+// `created` (zero = unknown, matching by name alone). Stamping an earlier
+// incarnation's id on the new one's statistics would break the join with cadvisor.
 //
 // Checked only inside incarnationWindow of the creation: a creation time that is
 // wrong for another reason (cadvisor's is a cgroup directory mtime) then costs
@@ -235,6 +230,7 @@ func (r *Resolver) containerIncarnation(ctx context.Context, meta *kubemeta.Pod,
 			if c = containerNamed(meta, container); c == nil || !namesEarlierIncarnation(c, created) {
 				return meta, c
 			}
+			// Still older: not kept, so the next scrape asks again.
 			r.cacheDrop(key, time.Time{})
 		}
 	}

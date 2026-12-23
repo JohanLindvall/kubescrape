@@ -89,14 +89,12 @@ type Input[K comparable] struct {
 	PodRules *logline.LineFilter
 	// Observed says an earlier pass over the same bytes already counted this
 	// record. It is still built and the rules still run (their verdict may
-	// differ this time), but no counter whose unit is a record moves:
+	// differ this time), but no counter whose unit is a record moves, or a
+	// producer that re-reads a failed batch would count it once per attempt:
 	// LogMetrics, obs.LogRulesDropped, obs.LogEnriched,
-	// obs.LogEnrichTimeRejected, and obs.LogScrubbed (through Line). Otherwise
-	// a producer that re-reads a failed batch multiplies them by the number of
-	// export attempts.
-	//
-	// Counters a producer moves while reading, before a record exists, are not
-	// gated: they count passes over bytes.
+	// obs.LogEnrichTimeRejected and obs.LogScrubbed (through Line's observed).
+	// Gating another one means extending Config.CountsRecords. Counters of
+	// bytes read, before a record exists, are not gated.
 	//
 	// Set it only where the bytes provably went through the chain before: a
 	// false positive loses observations, a false negative only repeats them.

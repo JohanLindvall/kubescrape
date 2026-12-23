@@ -11,9 +11,7 @@ import (
 )
 
 // resourceModeSuffices reports whether enriching each ResourceMetrics from its
-// own resource attributes attributes everything correctly: no data point names a
-// different object than its resource, and no id-less resource has a point with an
-// id.
+// own resource attributes attributes everything correctly.
 //
 // The points must be checked even when the resource has an id: SDK container
 // detectors set container.id on exporters that describe other objects

@@ -167,17 +167,14 @@ func reportableUnresolved(ep *servicemonitors.Endpoint) bool {
 // warning. All of it is allocated lazily.
 //
 // pending is per pod: the ServiceMonitor endpoints that failed on some matched
-// Service. That is not a verdict on the pod, since another Service may resolve
-// them; warning early would be false and would use up the monitor's throttle
-// slot.
+// Service. Another Service may still resolve them, so warning early would be false
+// and would use up the monitor's throttle slot.
 //
-// asked is per request: the (kind, monitor) keys already put to the throttle.
-// Its answer cannot change within a derivation, and each question costs a mutex
-// and an allocation.
+// asked is per request: the (kind, monitor) keys already put to the throttle, which
+// costs a mutex and an allocation per question.
 //
-// offeredEPs is per pod: the endpoints that resolved to some URL, indexed from
-// monitorOffers when first needed. Scanning the offers per pending endpoint
-// would be quadratic in tenant-authored monitors.
+// offeredEPs is per pod: the endpoints that resolved to some URL. Scanning
+// monitorOffers per pending endpoint would be quadratic in tenant-authored monitors.
 type unresolvedReports struct {
 	pending    []monitorEndpoint
 	asked      map[unresolvedKey]struct{}

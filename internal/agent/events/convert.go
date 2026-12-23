@@ -286,7 +286,7 @@ func (r *Reader) buildResource(ctx context.Context, e *corev1.Event) (pcommon.Re
 			// identity it carries, so every other counter stays green. See
 			// obs.EventsUnresolved.
 			r.reportUnresolved(&obj, reasonLookup, err)
-		case obj.UID != "" && string(obj.UID) != pod.UID:
+		case !pod.AnswersFor(string(obj.UID)):
 			// A pod of that name exists but is a different incarnation, so
 			// adopting it would attribute this event to the wrong pod. Refusing
 			// is right; being silent about it is not — this arm issues a

@@ -86,7 +86,8 @@ use their own bounded export context.
 `/stats/summary` uses fixed-path JSON extraction. Missing fields remain absent,
 not zero. Export gauges with each stat's timestamp; inode units are `{inode}`.
 For static pods, accept a by-name mirror only when config.hash or config.mirror
-matches the reported UID, and verify container incarnation. Otherwise keep it
+matches the reported UID (`kubemeta.Pod.AnswersFor`, shared with events), and
+verify container incarnation. Otherwise keep it
 unresolved and count it. Summary node identity uses the summary builder;
 pod/container/volume identity uses the cadvisor builder for consistent joins.
 

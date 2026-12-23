@@ -48,17 +48,17 @@ func TestFlagsDocIsCurrent(t *testing.T) {
 	t.Errorf("docs/FLAGS.md is stale for kubescrape-agent; regenerate with:\n  go test ./cmd/kubescrape-agent -run TestFlagsDocIsCurrent -update-flags-doc")
 }
 
-// Every registered flag must be at least MENTIONED in CONFIGURATION.md — the
-// narrative doc is where an operator learns what a flag is for, and a flag
+// Every registered flag must be at least MENTIONED in the configuration guide
+// (docs/CONFIGURATION*.md) — the narrative doc is where an operator learns what a flag is for, and a flag
 // that exists only in the generated inventory is a feature nobody can find.
 func TestFlagsAreMentionedInConfigurationDoc(t *testing.T) {
-	doc, err := os.ReadFile("../../docs/CONFIGURATION.md")
+	doc, err := docscheck.ConfigurationGuide("../../docs")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range docscheck.DocumentedFlags(flag.CommandLine, harnessFlags...) {
-		if !docscheck.FlagMentioned(string(doc), f.Name) {
-			t.Errorf("-%s is not mentioned anywhere in docs/CONFIGURATION.md", f.Name)
+		if !docscheck.FlagMentioned(doc, f.Name) {
+			t.Errorf("-%s is not mentioned anywhere in docs/CONFIGURATION*.md", f.Name)
 		}
 	}
 }

@@ -37,6 +37,25 @@ func TestDefaultsRedact(t *testing.T) {
 	}
 }
 
+// An unquoted secret-kv value ends at the first space, so secret-kv running
+// first would destroy the PEM header private-key matches on.
+func TestPrivateKeyAfterSecretKeyIsRedactedWhole(t *testing.T) {
+	const in = "loaded SECRET_KEY=-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY----- from env"
+	const want = "loaded SECRET_KEY=[REDACTED]] from env"
+	for name, builtin := range map[string][]string{
+		"defaults":         {"defaults"},
+		"pinned list":      {"bearer", "basic-auth", "secret-kv", "aws-key", "private-key", "url-userinfo"},
+		"opt-ins first":    {"email", "credit-card", "defaults"},
+		"private key last": {"secret-kv", "email", "credit-card", "private-key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := mustNew(t, Config{Builtin: builtin}).Scrub(in); got != want {
+				t.Errorf("Scrub(%q)\n got %q\nwant %q", in, got, want)
+			}
+		})
+	}
+}
+
 // ScrubUncounted is the same redaction with kubescrape_log_scrubbed_total left
 // alone — the entry point for a record an earlier pass already counted (a
 // tailer rewind re-reading the same bytes; logchain.Input.Observed).

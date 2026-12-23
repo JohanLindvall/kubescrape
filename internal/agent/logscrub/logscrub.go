@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -196,6 +197,11 @@ func New(cfg Config) (*Scrubber, error) {
 		if err := add(name); err != nil {
 			return nil, err
 		}
+	}
+	// Any other pattern may redact part of the PEM header private-key matches on.
+	if i := slices.IndexFunc(s.patterns, func(p pattern) bool { return p.name == "private-key" }); i > 0 {
+		privateKey := s.patterns[i]
+		s.patterns = slices.Insert(slices.Delete(s.patterns, i, i+1), 0, privateKey)
 	}
 	for i, r := range cfg.Rules {
 		if r.Regexp == "" {

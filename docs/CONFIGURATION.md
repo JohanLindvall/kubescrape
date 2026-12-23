@@ -2061,6 +2061,12 @@ config dumps where no key=value shape exists) — all six = `defaults` — plus
 the opt-in-by-name `email` and `credit-card` (they redact legitimate content
 too often to be defaults).
 
+Built-ins run in the order listed, except that `private-key`, when selected,
+always runs first: another pattern could otherwise redact part of the PEM
+header and leave the key body in the line. An unquoted `SECRET_KEY=<PEM>`
+therefore becomes `SECRET_KEY=[REDACTED]]` and counts under both `private-key`
+and `secret-kv`.
+
 `secret-kv` keeps the key and separator so the line stays readable, and
 redacts a QUOTED value to its closing quote, so a passphrase containing
 spaces or commas does not survive as a tail. That includes a quote ESCAPED

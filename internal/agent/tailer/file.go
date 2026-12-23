@@ -78,13 +78,9 @@ type file struct {
 	// this the rewound file settled and released the ONLY handle to the
 	// unlinked inode with every line past the rewind still behind it.
 	goneDrained bool
-	// archiveDone marks a compressed file read to completion; size/mod pin
-	// the on-disk identity so sweeps skip it until the file changes.
-	archiveDone bool
-	// archiveEOF: the archive has been read to EOF in this pass, so readPos is
-	// its true end. Distinguishes "delivered" from the post-rewind state, where
-	// readPos == committed == 0 makes any offset comparison trivially true —
-	// closing the fd there would drop an unlinked archive's only handle.
+	// archiveEOF: an archive's stream was read to its end, as the file was at
+	// archiveSize/archiveMod, or the file is not gzip. Nothing is left to read
+	// until it changes. A rewind clears it.
 	archiveEOF  bool
 	archiveSize int64
 	archiveMod  time.Time

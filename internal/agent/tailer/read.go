@@ -27,7 +27,7 @@ import (
 // annotation-excluded (those are never opened), so the sweep reaches readFile;
 // a live file always ends at the path stat, either the segment gate's or the
 // post-read one. A compressed file takes readArchive, which short-circuits on
-// archiveDone without statting, and a file already marked gone is handled ahead
+// archiveEOF without a path check, and a file already marked gone is handled ahead
 // of readFile and needs a stat to be resurrected at all.
 func (f *file) swept() bool { return f.f != nil && !f.compressed && !f.gone }
 

@@ -480,6 +480,66 @@ func TestArchiveCompletedJustBeforeItsDeletionLosesNothing(t *testing.T) {
 	}
 }
 
+// The reader is still open on the part it saw, and does not look past the end
+// it found there.
+func TestArchiveCompletedAndDeletedWhileBeingReadLosesNothing(t *testing.T) {
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	loss := archiveLoss()
+	dir := t.TempDir()
+	tl := newArchiveTailer(dir, exp)
+	tl.cfg.MaxBytesPerSweep = 3000
+	a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
+	a.growTo(t, a.part(1, 3))
+	tl.scanDir(tl.loadCheckpoints(), true)
+	driveArchive(ctx, tl, 1)
+	if tl.files[a.path].gz == nil {
+		t.Fatal("setup: the archive is not being read")
+	}
+	a.growTo(t, len(a.data))
+	if err := os.Remove(a.path); err != nil {
+		t.Fatal(err)
+	}
+	driveArchive(ctx, tl, 5)
+	a.wantAllLines(t, exp.get())
+	wantArchiveLoss(t, loss, 0, "after the deletion")
+	if len(tl.files) != 0 {
+		t.Error("the deleted archive is still tracked")
+	}
+}
+
+// Members can end anywhere, so a finished stream that ends inside a line may
+// still be continued by another member.
+func TestArchiveMemberEndingInsideALineIsContinued(t *testing.T) {
+	for name, deleted := range map[string]bool{"while tracked": false, "deleted at once": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			loss := archiveLoss()
+			dir := t.TempDir()
+			tl := newArchiveTailer(dir, exp)
+			path := filepath.Join(dir, "app.log.gz")
+			writeGzipRaw(t, path, "a\nb-first-")
+			tl.scanDir(tl.loadCheckpoints(), true)
+			driveArchive(ctx, tl, 3)
+			appendGzip(t, path, "half", "c", "d")
+			if deleted {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			driveArchive(ctx, tl, 5)
+			if got, want := exp.get(), []string{"a", "b-first-half", "c", "d"}; !slices.Equal(got, want) {
+				t.Fatalf("exported %q, want %q", got, want)
+			}
+			wantArchiveLoss(t, loss, 0, "after the growth")
+			if f := tl.files[path]; f != nil && (deleted || f.f != nil) {
+				t.Error("the archive is still tracked or holds a descriptor")
+			}
+		})
+	}
+}
+
 func TestReplacedIncompleteArchiveIsCountedOnce(t *testing.T) {
 	for name, stallLimit := range map[string]time.Duration{"while waiting": time.Hour, "after the loss was counted": 0} {
 		t.Run(name, func(t *testing.T) {

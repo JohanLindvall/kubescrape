@@ -186,7 +186,7 @@ func TestInPlaceRewrittenArchiveClearsRateLimitPause(t *testing.T) {
 
 // The general form of the wedge, no rewrite involved: a pause-mode
 // rate-limited archive hits EOF with its tail lines still pending. The
-// archiveDone short-circuit must not starve the pending retry, or those lines
+// end-of-stream short-circuit must not starve the pending retry, or those lines
 // never export while the refilled tokens sit unconsulted.
 func TestRateLimitedArchiveTailIsNotStarvedByDoneShortCircuit(t *testing.T) {
 	dir := t.TempDir()
@@ -214,8 +214,8 @@ func TestRateLimitedArchiveTailIsNotStarvedByDoneShortCircuit(t *testing.T) {
 // After a failed export the tailer holds the old inode's fd, so:
 //   - openArchive re-decompresses the OLD inode forever; the NEW file at the
 //     path is never read, and
-//   - at EOF, archiveDone is stamped with os.Stat(f.path) — the NEW file's size
-//     and mtime — so every later sweep sees it "unchanged" and skips it.
+//   - at EOF, the NEW file must not count as read: taking its size and mtime
+//     for the old one's would make every later sweep skip it.
 //
 // The replacement archive's lines are lost permanently, with no error.
 func TestArchiveReplacementRead(t *testing.T) {
@@ -326,7 +326,7 @@ func TestPausedArchiveReopenDoesNotWedge(t *testing.T) {
 	tl.flush(ctx)
 
 	// Append a second gzip member: valid gzip, head intact — NOT a rewrite,
-	// so archiveDone clears and openArchive re-opens (wiping pending).
+	// so the archive is re-opened.
 	appendGzip(t, path, "b-1")
 
 	driveUntil(t, ctx, tl, func() bool {
@@ -353,8 +353,8 @@ func TestNonGzipArchiveQuarantinedUntilRewritten(t *testing.T) {
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
 	f := tl.files[path]
-	if f == nil || !f.archiveDone {
-		t.Fatalf("non-gzip archive not quarantined (archiveDone=%v)", f != nil && f.archiveDone)
+	if f == nil || !f.archiveEOF {
+		t.Fatalf("non-gzip archive not quarantined (archiveEOF=%v)", f != nil && f.archiveEOF)
 	}
 
 	// Rewritten with valid gzip: the identity change lifts the quarantine.
@@ -512,7 +512,7 @@ func TestConsumedArchiveReleasesFd(t *testing.T) {
 	if !slices.Contains(exp.get(), "only-line") {
 		t.Fatalf("archive line missing: %v", exp.get())
 	}
-	if !f.archiveDone {
+	if !f.archiveEOF {
 		t.Fatal("archive not marked done")
 	}
 	if f.f != nil || f.gz != nil {
@@ -607,7 +607,7 @@ func TestCorruptArchiveTailSettlesCounted(t *testing.T) {
 	tl.scanDir(tl.loadCheckpoints(), true)
 	driveUntil(t, ctx, tl, func() bool {
 		fl, tracked := tl.files[path]
-		return tracked && fl.archiveDone && fl.f == nil && fl.gz == nil
+		return tracked && fl.archiveEOF && fl.f == nil && fl.gz == nil
 	}, "corrupt archive settled and released")
 
 	if got := exp.get(); len(got) != 2 || got[0] != "one" || got[1] != "two" {
@@ -705,11 +705,9 @@ func TestArchiveFdReleasedDespiteUnfeedableTrailingBytes(t *testing.T) {
 		"archive fd released despite the unfed trailing blank line")
 }
 
-// An archive read to EOF while its path was already pruned: archiveDone
-// cannot stamp (the identity check has nothing to match), and the
-// pre-commit window used to fall through to openArchive every sweep —
-// re-decompressing from `committed` and RE-FEEDING lines already sitting in
-// the batch, one duplicate copy per sweep until the flush interval landed.
+// An archive read to EOF while its path was already pruned waits for its commit
+// without being read again: re-reading from `committed` would re-feed lines
+// already sitting in the batch.
 func TestConsumedArchiveAwaitingCommitIsNotRefed(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -846,7 +844,7 @@ func TestConsumedArchiveReplacementDoesNotCountLoss(t *testing.T) {
 	tl.flush(ctx)
 	tl.sweep(ctx, true) // EOF settling sweep: fd released, archive done
 	f := tl.files[path]
-	if f == nil || !f.archiveDone || f.f != nil {
+	if f == nil || !f.archiveEOF || f.f != nil {
 		t.Fatal("setup: archive not consumed and settled")
 	}
 

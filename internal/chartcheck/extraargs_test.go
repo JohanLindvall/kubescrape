@@ -92,7 +92,7 @@ func TestFlowSequenceExtraArgsExamplesDoNotSplitAtAComma(t *testing.T) {
 }
 
 // The doc corpus is markdown, where the snippet sits in inline backticks and,
-// in CONFIGURATION.md, inside a table cell beside other backticked text. This
+// in CONFIGURATION-METADATA.md, inside a table cell beside other backticked text. This
 // pins that the scan reads those shapes — and that an unquoted example there is
 // reported, which is the whole point of adding the docs to the scan.
 func TestExtraArgsScanReadsMarkdownSnippets(t *testing.T) {

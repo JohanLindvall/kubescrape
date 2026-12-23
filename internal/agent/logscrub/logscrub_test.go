@@ -519,7 +519,7 @@ func TestUserRulePrefilterMatchesUngated(t *testing.T) {
 }
 
 // maxEnumWindow bounds how far apart the default names may sit and still read
-// as ONE enumeration. The widest today is CONFIGURATION.md's, whose secret-kv
+// as ONE enumeration. The widest today is CONFIGURATION-LOGS.md's, whose secret-kv
 // entry carries a parenthetical gloss (~350 bytes); 600 leaves room for prose
 // without letting a mention on the other side of the file stand in for a list
 // entry.
@@ -539,7 +539,7 @@ const maxEnumWindow = 600
 func TestDefaultSetIsDocumented(t *testing.T) {
 	docs := []string{
 		"../../../README.md",
-		"../../../docs/CONFIGURATION.md",
+		"../../../docs/CONFIGURATION-LOGS.md",
 		"../../../AGENTS.md",
 	}
 	for _, name := range defaultSet {

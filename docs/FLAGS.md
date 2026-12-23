@@ -12,7 +12,7 @@ go test ./cmd/kubescrape-agent -run TestFlagsDocIsCurrent -update-flags-doc
 ```
 
 [CONFIGURATION.md](CONFIGURATION.md) is the narrative documentation — what the
-flags mean together, and every config-file section. This file is the exhaustive
+flags mean together, and every config-file section, one page per pipeline. This file is the exhaustive
 inventory; the defaults here are authoritative because they cannot drift.
 
 Both binaries accept flags with one or two dashes (`-listen` / `--listen`).
@@ -59,7 +59,7 @@ Both binaries accept flags with one or two dashes (`-listen` / `--listen`).
 The agent's optional pipelines (`-journald`, `-azure-diagnostics`, `-events`) always
 define their flags, whatever build tags produced the binary — enabling one on
 a build that lacks the pipeline is a startup error naming the tag (see
-[Build variants](CONFIGURATION.md#build-variants-optional-pipelines)).
+[Build variants](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines)).
 
 <!-- BEGIN GENERATED: kubescrape-agent flags -->
 

@@ -144,7 +144,7 @@ func (r *Resolver) label(k string) string {
 //
 // Every producer has already written the lift onto that resource, so there it
 // wins; ingest never writes it, so there the value the sender was RESOLVED to
-// wins. Documented (CONFIGURATION.md, log attributes) and pinned by otlpingest's
+// wins. Documented (CONFIGURATION-LOGS.md, log attributes) and pinned by otlpingest's
 // TestLiftsSelectLikeAProducersExceptForIdentity.
 func (r *Resolver) identityLabel(k string) string {
 	if v, ok := r.Resource.Get(k); ok {

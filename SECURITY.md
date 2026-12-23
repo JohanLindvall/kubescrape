@@ -39,4 +39,4 @@ CI runs [`govulncheck`](https://go.dev/doc/security/vuln/) over the shipped
 build tags on every push to `main` and every pull request (`make vulncheck`),
 and the Go toolchain floor in `go.mod` is set by the standard-library
 advisories that check found
-([Toolchain and build floor](docs/CONFIGURATION.md#toolchain-and-build-floor)).
+([Toolchain and build floor](docs/CONFIGURATION-RUNTIME.md#toolchain-and-build-floor)).

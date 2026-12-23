@@ -100,7 +100,7 @@ func TestKubeletRefusalNamesTheRBACRule(t *testing.T) {
 }
 
 // kubescrape_cadvisor_unresolved_total is read as "the metadata service is not
-// answering" (its help, CONFIGURATION.md, FIRST-RUN.md). A row cadvisor itself
+// answering" (its help, CONFIGURATION-METRICS.md, FIRST-RUN.md). A row cadvisor itself
 // could not attribute — CRI-O's crio-conmon-<id>.scope, kata's kata_<id> — names
 // no namespace, pod or container, so it is never looked up; counting it put two
 // increments per pod per scrape on every HEALTHY CRI-O or kata node.

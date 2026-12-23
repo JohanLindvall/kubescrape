@@ -72,7 +72,7 @@ which binary it is: `optionalPipelines=journald,azure,events`, or `=(none)`.
 logfmt and only logfmt. Go's `flag` package exits 2 on an undefined flag, so a
 `-log-format=json` still sitting in `agent.extraArgs`, `service.extraArgs` or a
 hand-edited manifest is a CrashLoop, not an ignored setting. Grep your values
-files. See [Logging](CONFIGURATION.md#logging).
+files. See [Logging](CONFIGURATION-RUNTIME.md#logging).
 
 **7. A quota for the priority classes, where the cluster demands one.** The
 agent schedules at `system-node-critical` and the metadata service at
@@ -196,7 +196,7 @@ startup, so a heap excursion costs GC instead of an OOMKill; a workload with no
 `limits.memory` — which is how the metadata service ships, on purpose — gets no
 limit and logs nothing at Info. `GOMEMLIMIT` in the environment overrides it,
 and `GOMAXPROCS` needs nothing (Go has derived it from a cpu limit since 1.25).
-See [Runtime memory and CPU](CONFIGURATION.md#runtime-memory-and-cpu-gomemlimit-gomaxprocs).
+See [Runtime memory and CPU](CONFIGURATION-RUNTIME.md#runtime-memory-and-cpu-gomemlimit-gomaxprocs).
 
 Read the `level=WARN` lines that follow them. They are the legal-but-surprising
 combinations, each naming the flag to change — an empty `-kubelet-endpoint`, a

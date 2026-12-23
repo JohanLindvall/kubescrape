@@ -2,7 +2,7 @@
 
 package otlpexport
 
-// CONFIGURATION.md promises that a start and -check-config WARN when an
+// CONFIGURATION-EXPORT.md promises that a start and -check-config WARN when an
 // own-endpoint export.<signal> stops presenting the flag base's collector
 // credentials. Only DroppedBaseCredentials was tested, so deleting the Warn
 // from ValidateAgainst — the one seam both paths cross — or gating it on the

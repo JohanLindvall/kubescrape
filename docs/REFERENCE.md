@@ -171,7 +171,7 @@ described (the rest are counted in `pod.ownersOmitted`), and each owner's labels
 are bounded at 16 KiB (a pod's and a namespace's own labels are served
 verbatim, since selectors match on them). Every refusal is named on the object
 itself, in `kubescrape.io/annotations-omitted` or `kubescrape.io/labels-omitted`.
-See [Scrape annotations](CONFIGURATION.md#scrape-annotations).
+See [Scrape annotations](CONFIGURATION-METADATA.md#scrape-annotations).
 
 `pod.ready` mirrors the PodReady condition (a Running pod may be failing
 every probe). Pods marked for deletion carry `pod.deletionTimestamp` while
@@ -450,7 +450,7 @@ They carry no `internal/` dependencies, so they are usable outside this module.
 **Building needs the Go version in [go.mod](../go.mod) or newer.** That is a security and CI-parity
 floor, not a language one: it includes the standard-library security fixes
 reported by the current vulnerability scan (see
-[Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor)
+[Toolchain and build floor](CONFIGURATION-RUNTIME.md#toolchain-and-build-floor)
 for the list and what each is reached from), and the patch level is the one
 the container image builds with, which CI installs from `go.mod`. An older
 toolchain either upgrades itself (`GOTOOLCHAIN=auto`, the default) or refuses
@@ -472,7 +472,7 @@ metadata service ships with no `limits.memory` because its footprint scales
 with the cluster. `GOMEMLIMIT` in the environment overrides it; `GOGC` is left
 alone; `GOMAXPROCS` needs nothing, Go having derived it from a cpu limit since
 1.25. See
-[Runtime memory and CPU](CONFIGURATION.md#runtime-memory-and-cpu-gomemlimit-gomaxprocs).
+[Runtime memory and CPU](CONFIGURATION-RUNTIME.md#runtime-memory-and-cpu-gomemlimit-gomaxprocs).
 
 ```sh
 make build           # or: go build ./cmd/kubescrape
@@ -569,7 +569,7 @@ The per-variant binary sizes (stripped release builds, as the Dockerfiles ship
 them — `make build` is deliberately unstripped and larger), what dropping
 `events` does to the shipped image, and the startup error a missing pipeline
 raises are in
-[docs/CONFIGURATION.md#build-variants-optional-pipelines](CONFIGURATION.md#build-variants-optional-pipelines).
+[docs/CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines).
 
 > **A bare `go build ./cmd/kubescrape-agent/` passes no tags and therefore
 > builds an agent with NONE of the three.** Build through `make`, or pass
@@ -863,7 +863,7 @@ semantic-convention attributes; the rest have no registry counterpart as of
 semconv v1.44.0 and are this project's own. On the Azure diagnostics pipeline
 `cloud.resource_id` and `azure.resource_group.id` are dropped from the record
 again, because there the *resource* already states the identity authoritatively
-— see [Azure diagnostics](CONFIGURATION.md#agent-azure-diagnostics).
+— see [Azure diagnostics](CONFIGURATION-OPTIONAL.md#agent-azure-diagnostics).
 
 **Log attributes from the line** (`logAttributes` section). Beyond the fixed
 set enrich recognizes, this section lifts *arbitrary* keys out of a structured
@@ -1146,7 +1146,7 @@ chart does it behind `agent.cgroupStats.enabled`, and
 [deploy/agent.yaml](../deploy/agent.yaml) carries the flag, mount and volume
 commented out together. cgroup **v2 only**: a v1 node disables this pipeline
 alone and logs an error, leaving every other pipeline running. See
-[docs/CONFIGURATION.md](CONFIGURATION.md#agent-high-frequency-cgroup-sampling).
+[docs/CONFIGURATION-METRICS.md](CONFIGURATION-METRICS.md#agent-high-frequency-cgroup-sampling).
 
 **journald** (opt-in, `-journald`). The agent reads the systemd journal
 natively through libsystemd (`coreos/go-systemd/sdjournal`) and exports the
@@ -1280,7 +1280,7 @@ pod's own `k8s.pod.uid` (on portmap CNIs, kind's included, the hostPort hop
 masquerades a same-node sender, so the peer-IP fallback cannot resolve it).
 Never a plain ClusterIP Service over the DaemonSet, which round-robins the push
 to another node's agent
-([how an application addresses the local agent](CONFIGURATION.md#how-an-application-addresses-the-local-agent)).
+([how an application addresses the local agent](CONFIGURATION-INGEST.md#how-an-application-addresses-the-local-agent)).
 For each pushed resource it finds a container ID (`container.id` /
 `k8s.container.id`, keys configurable) or a pod UID (`k8s.pod.uid`), resolves
 the metadata service (a container ID pins the exact incarnation), and merges
@@ -1301,7 +1301,7 @@ identity claim dies at the door, counted
 `kubescrape_ingest_identity_stripped_total{key}` and logged at debug, since
 every conformant SDK declares its own pod and the removal is a routine
 correction rather than an alarm (see
-[OTLP ingest](CONFIGURATION.md#agent-otlp-ingest), which also states the
+[OTLP ingest](CONFIGURATION-INGEST.md#agent-otlp-ingest), which also states the
 residual the strip does not close). Pushed log bodies additionally run the same line enrichment as the
 tailer (`-enrich`, filling only fields the sender left unset) — and the rest
 of the log chain reaches them too: `logScrubbing` redacts the bodies, and the
@@ -1448,7 +1448,7 @@ spooling would ack a sender whose retry was the durability. Because a hard kill
 here is most likely the OOM this buffer itself causes, `maxSpans` is checked
 against the pod's memory limit at startup: an unset ceiling is lowered to fit,
 and one that could only OOM is refused. See
-[docs/CONFIGURATION.md](CONFIGURATION.md#agent-tail-sampling) for the sizing
+[docs/CONFIGURATION-TRACES.md](CONFIGURATION-TRACES.md#agent-tail-sampling) for the sizing
 rule and the late-span cache.
 
 ### Traces: the trace tier
@@ -1548,7 +1548,7 @@ appear only as **virtual nodes** named from the client span's `peer.service` /
 `db.name` / `db.system` (symmetrically, an expired server half carrying one of
 those names its uninstrumented *caller*) — and a party naming none of them
 yields no edge at all. See
-[docs/CONFIGURATION.md](CONFIGURATION.md#agent-service-graph).
+[docs/CONFIGURATION-TRACES.md](CONFIGURATION-TRACES.md#agent-service-graph).
 
 **What this topology costs.** The tier is a hard, cluster-wide dependency for
 traces: while it is down or unreachable every application's trace export fails,
@@ -1805,7 +1805,7 @@ payload to a named `routing` route ahead of the namespace globs (the marker
 is reserved to scripts — a copy arriving on the wire is stripped and counted
 at ingest receipt, as are the Kubernetes identity keys a sender declares about
 itself, under their own counter because every SDK sets those; see
-[OTLP ingest](CONFIGURATION.md#agent-otlp-ingest)), and
+[OTLP ingest](CONFIGURATION-INGEST.md#agent-otlp-ingest)), and
 `emit_metric(name, value, labels)` observes into a **declared** `logMetrics`
 series (an undeclared name is a script error, as is a label named `le` on a
 histogram — it is generated from the histogram's own buckets). Scripts are predeclared `re`
@@ -1818,7 +1818,7 @@ cycle (drop or rewrite paths); `sample:` `decide(trace)` is the body of tail
 sampling's `type: script` policy; and `parse:` `parse(line)` pre-parses
 lines of plain log sources flagged `parseScript: true` (refused on
 containerd sources, whose per-line budget is allocation-pinned). See
-[docs/CONFIGURATION.md](CONFIGURATION.md#agent-transforms-starlark) for
+[docs/CONFIGURATION-EXPORT.md](CONFIGURATION-EXPORT.md#agent-transforms-starlark) for
 the full surface and its deliberate refusals.
 
 The file is **hot-reloaded** (fsnotify on the directory — mount its
@@ -1847,7 +1847,7 @@ certificate — those are per-route fields. The merged headers include
 when a route points at another host, put such a header in the per-signal
 overrides' `headers` instead, which routes do not inherit — an endpoint-less
 route, still shipping to the base destination, then carries it in its own
-`headers` (see [routing](CONFIGURATION.md#agent-routing)). Unmatched
+`headers` (see [routing](CONFIGURATION-EXPORT.md#agent-routing)). Unmatched
 resources use the default chain. Payloads are split per destination; a failed
 destination fails the whole export, and the producer's retry re-splits
 deterministically (destinations that already succeeded receive duplicates —
@@ -1877,7 +1877,7 @@ override naming its own endpoint, like a route with its own endpoint, never
 gets the base credentials: no bearer token file, CA or skip-verify from the
 flags, so set `bearerTokenFile`/`caFile` on the override itself (a start and
 `-check-config` warn naming what was dropped; see
-[per-signal destinations](CONFIGURATION.md#per-signal-destinations-export-section)).
+[per-signal destinations](CONFIGURATION-EXPORT.md#per-signal-destinations-export-section)).
 
 **Logging.** Both binaries take `-log-level` (`debug`/`info`/`warn`/`error`)
 and both log **logfmt and only logfmt** — there is no format flag, so one
@@ -1889,7 +1889,7 @@ what it will actually do, a readiness line, and then nothing.
 Levels, the key vocabulary to grep for, how to raise the level safely, and
 what is deliberately never logged (secrets; per-item lines on the
 allocation-pinned hot paths) are in
-[docs/CONFIGURATION.md#logging](CONFIGURATION.md#logging).
+[docs/CONFIGURATION-RUNTIME.md#logging](CONFIGURATION-RUNTIME.md#logging).
 **Upgraders:** `-log-format` is *gone*, not ignored — a leftover one in
 `extraArgs` is `flag provided but not defined` and exit 2.
 

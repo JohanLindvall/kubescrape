@@ -146,7 +146,7 @@ func TestValidateConfigAcceptsServiceGraphSections(t *testing.T) {
 // StatefulSet both fail to start on a config the docs, the chart's values
 // comments and README all show verbatim.
 func TestServiceGraphDocumentedYAMLDecodes(t *testing.T) {
-	// Copied from docs/CONFIGURATION.md and charts/kubescrape/values.yaml.
+	// Copied from docs/CONFIGURATION-TRACES.md and charts/kubescrape/values.yaml.
 	const doc = `
 serviceGraph:
   wait: 10s

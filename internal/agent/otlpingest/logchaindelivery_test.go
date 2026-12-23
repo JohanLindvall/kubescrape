@@ -290,7 +290,7 @@ func (f resourceFill) FillResource(res pcommon.Resource) {
 // resource` lift into a RESOLVED-IDENTITY key, which a producer writes onto its
 // resource and ingest must not (the resource is the sender's, shared by every
 // record beside this one). Both halves of that exception are pinned, because
-// CONFIGURATION.md states them.
+// CONFIGURATION-LOGS.md states them.
 func TestLiftsSelectLikeAProducersExceptForIdentity(t *testing.T) {
 	const (
 		ns   = "k8s.namespace.name"

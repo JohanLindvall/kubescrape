@@ -35,7 +35,7 @@ type Config struct {
 	// redact legitimate content too often to be defaults.
 	//
 	// Keep this enumeration in step with defaultSet. It, the README and
-	// CONFIGURATION.md all said "five" long after url-userinfo made it six, so
+	// CONFIGURATION-LOGS.md all said "five" long after url-userinfo made it six, so
 	// an operator who spelled the list out instead of writing `defaults` — the
 	// natural thing to do for a reviewable compliance control — silently lost
 	// DSN password redaction. TestDefaultSetIsDocumented pins it now.

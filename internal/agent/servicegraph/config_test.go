@@ -15,7 +15,7 @@ import (
 // config is YAML decoded through sigs.k8s.io/yaml (YAML -> JSON ->
 // encoding/json), which accepts only a raw nanosecond integer for a
 // time.Duration. The documented `wait: 10s` / `staleAfter: 15m` spellings —
-// what README, docs/CONFIGURATION.md and the chart's values all show — must
+// what README, docs/CONFIGURATION-TRACES.md and the chart's values all show — must
 // therefore decode, and because the agent config is UnmarshalStrict'ed a
 // failure here rejects the ENTIRE file: both the DaemonSet and the shard
 // StatefulSet fail to start.
@@ -139,7 +139,7 @@ func TestStaleAfterZeroDisablesEviction(t *testing.T) {
 // all three entries are deprecated upstream — db.name -> db.namespace
 // (v1.26.0), db.system -> db.system.name (v1.30.0), peer.service ->
 // service.peer.name (v1.39.0). The escape hatch is per-deployment config
-// (`serviceGraph.virtualNodePeerAttributes`), which CONFIGURATION.md documents
+// (`serviceGraph.virtualNodePeerAttributes`), which CONFIGURATION-TRACES.md documents
 // with the both-spellings list; widening the DEFAULT is a product decision.
 //
 // Note the asymmetry this preserves with processor.go's databaseAttrs, which

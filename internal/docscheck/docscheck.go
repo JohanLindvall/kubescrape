@@ -36,6 +36,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -78,11 +79,34 @@ func TableFlags(paths ...string) (map[string]string, error) {
 // FlagMentioned reports whether doc names the flag anywhere, as a whole word
 // preceded by a dash — `-scrape-interval` matches, `-scrape-interval-x` and
 // `-logs-scrape-interval` do not. This is the "every registered flag appears
-// in CONFIGURATION.md" direction, where a table row is not required (some
+// in the configuration guide" direction, where a table row is not required (some
 // flags are documented in prose).
 func FlagMentioned(doc, name string) bool {
 	re := regexp.MustCompile(`(^|[^A-Za-z0-9-])--?` + regexp.QuoteMeta(name) + `($|[^A-Za-z0-9-])`)
 	return re.MatchString(doc)
+}
+
+// ConfigurationGuide returns the text of the narrative configuration guide:
+// docs/CONFIGURATION.md and every docs/CONFIGURATION-*.md page beside it. The
+// pages are found by glob, so a new one is covered without being listed.
+func ConfigurationGuide(docsDir string) (string, error) {
+	pages, err := filepath.Glob(filepath.Join(docsDir, "CONFIGURATION*.md"))
+	if err != nil {
+		return "", err
+	}
+	if len(pages) == 0 {
+		return "", fmt.Errorf("no CONFIGURATION*.md under %s", docsDir)
+	}
+	var b strings.Builder
+	for _, page := range pages {
+		text, err := os.ReadFile(page)
+		if err != nil {
+			return "", err
+		}
+		b.Write(text)
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
 }
 
 // DocumentedFlags returns the flags of fs that the documentation covers, in

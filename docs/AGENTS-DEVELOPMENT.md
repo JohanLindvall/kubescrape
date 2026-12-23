@@ -45,7 +45,7 @@ goldens.
 The `go` line in `go.mod` is the security and CI-parity floor. Move both
 Dockerfiles' `golang:` tags with it (`TestDockerfilesBuildWithGoModsVersion`),
 and record newly fixed advisories in
-[Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor).
+[Toolchain and build floor](CONFIGURATION-RUNTIME.md#toolchain-and-build-floor).
 Other documents point at `go.mod` instead of quoting the version. Review the selected toolchain's `doc/godebug.md` and run
 `make vulncheck`. Container base tags float; a current Go binary alone does
 not ensure current native libraries in cached image layers.
@@ -81,7 +81,7 @@ shebang when present. `hack/TestEverySourceFileCarriesTheLicenseIdentifier`
 checks tracked and new files against `LICENSE`.
 
 The README's claims and example must match actual default behavior. Keep
-operator documentation, manifests and chart values aligned with any flag or
+operator documentation ([one page per pipeline](CONFIGURATION.md#pages)), manifests and chart values aligned with any flag or
 behavior change. The agent guides live directly under `docs/` so the existing
 documentation guards include them.
 
@@ -92,8 +92,9 @@ documentation guards include them.
 | Rendered chart goldens | `go test ./internal/chartcheck -run TestChartGolden -update-chart-golden` |
 
 `TestFlagsAreMentionedInConfigurationDoc` requires every registered flag in
-CONFIGURATION.md. `internal/docscheck` rejects table rows for unregistered
-flags. `TestDocumentedMetricsExist` checks documented metric and label names.
+`docs/CONFIGURATION*.md`. `internal/docscheck` rejects table rows for
+unregistered flags, broken relative links, and source comments naming a page or
+quoted section that does not exist. `TestDocumentedMetricsExist` checks documented metric and label names.
 Chart tests require the pinned Helm under CI; without it they skip locally.
 
 Use injectable clocks instead of sleeps in store/cache tests. Use `t.Parallel`

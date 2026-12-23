@@ -95,7 +95,7 @@ log_record:
 You need a Kubernetes cluster with Linux nodes, Helm, and a reachable OTLP
 collector. Replace `my-collector.observability:4317` with your collector's gRPC
 endpoint. The default example uses plaintext OTLP inside the cluster; see the
-[TLS and authentication options](docs/CONFIGURATION.md#agent-otlp-export) when
+[TLS and authentication options](docs/CONFIGURATION-EXPORT.md#agent-otlp-export) when
 configuring a secured receiver.
 
 ```sh
@@ -182,7 +182,7 @@ coverage and tradeoffs against Alloy, Vector, Fluent Bit and other collectors.
 | Migrate an Alloy pipeline | [Migration guide](docs/MIGRATING-FROM-ALLOY.md) |
 | Evaluate alternatives | [Comparison](docs/COMPARISON.md) |
 
-Optional [log scrubbing](docs/CONFIGURATION.md#agent-log-scrubbing) runs before
+Optional [log scrubbing](docs/CONFIGURATION-LOGS.md#agent-log-scrubbing) runs before
 log enrichment and export. Its `defaults` set is `bearer`, `basic-auth`,
 `secret-kv`, `aws-key`, `private-key` and `url-userinfo`; `email` and
 `credit-card` are opt-in.

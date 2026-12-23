@@ -12,16 +12,16 @@ These guides are part of the repository instructions. Read
 [development and verification](docs/AGENTS-DEVELOPMENT.md) for any change, then
 the relevant subsystem guides:
 
-| Area | Guide |
-|---|---|
-| Build tags, toolchain, releases, generated docs, e2e and chaos | [Development](docs/AGENTS-DEVELOPMENT.md) |
-| Shared helpers, configuration, attributes, logging and self-telemetry | [Shared contracts](docs/AGENTS-SHARED.md) |
-| Informers, store, owners, HTTP API, monitors and scrape discovery | [Metadata service](docs/AGENTS-METADATA.md) |
-| Log chain, tailer, positions, scrubbing and log-derived metrics | [Logs](docs/AGENTS-LOGS.md) |
-| Prometheus parsing, splitting, kubelet and cgroup sampling | [Metrics](docs/AGENTS-METRICS.md) |
-| OTLP export/ingest, buffering, routing, transforms and debug access | [Transport](docs/AGENTS-TRANSPORT.md) |
-| Journald, Kubernetes events and Azure diagnostics | [Optional pipelines](docs/AGENTS-OPTIONAL.md) |
-| Trace sharding, service graph, span metrics and sampling | [Traces](docs/AGENTS-TRACES.md) |
+| Area | Guide | Flags and config |
+|---|---|---|
+| Build tags, toolchain, releases, generated docs, e2e and chaos | [Development](docs/AGENTS-DEVELOPMENT.md) | [Runtime](docs/CONFIGURATION-RUNTIME.md) |
+| Shared helpers, configuration, attributes, logging and self-telemetry | [Shared contracts](docs/AGENTS-SHARED.md) | [Index](docs/CONFIGURATION.md) |
+| Informers, store, owners, HTTP API, monitors and scrape discovery | [Metadata service](docs/AGENTS-METADATA.md) | [Metadata](docs/CONFIGURATION-METADATA.md) |
+| Log chain, tailer, positions, scrubbing and log-derived metrics | [Logs](docs/AGENTS-LOGS.md) | [Logs](docs/CONFIGURATION-LOGS.md) |
+| Prometheus parsing, splitting, kubelet and cgroup sampling | [Metrics](docs/AGENTS-METRICS.md) | [Metrics](docs/CONFIGURATION-METRICS.md) |
+| OTLP export/ingest, buffering, routing, transforms and debug access | [Transport](docs/AGENTS-TRANSPORT.md) | [Export](docs/CONFIGURATION-EXPORT.md), [ingest](docs/CONFIGURATION-INGEST.md) |
+| Journald, Kubernetes events and Azure diagnostics | [Optional pipelines](docs/AGENTS-OPTIONAL.md) | [Optional](docs/CONFIGURATION-OPTIONAL.md) |
+| Trace sharding, service graph, span metrics and sampling | [Traces](docs/AGENTS-TRACES.md) | [Traces](docs/CONFIGURATION-TRACES.md) |
 
 ## Rules that apply everywhere
 
@@ -39,8 +39,8 @@ the relevant subsystem guides:
 
 The default log-scrubbing set is `bearer`, `basic-auth`, `secret-kv`, `aws-key`,
 `private-key` and `url-userinfo`. `email` and `credit-card` are opt-in.
-`TestDefaultSetIsDocumented` keeps this enumeration, the README and the
-configuration guide aligned with `logscrub.defaultSet`.
+`TestDefaultSetIsDocumented` keeps this enumeration, the README and
+[the logs page](docs/CONFIGURATION-LOGS.md#agent-log-scrubbing) aligned with `logscrub.defaultSet`.
 
 ## Common commands
 

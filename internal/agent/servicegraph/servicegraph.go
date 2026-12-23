@@ -284,7 +284,7 @@ func defaultBuckets() []float64 {
 //	serviceGraph:
 //	  virtualNodePeerAttributes: [peer.service, service.peer.name, db.name, db.system, db.namespace, db.system.name]
 //
-// which is the list CONFIGURATION.md documents, rather than this one.
+// which is the list CONFIGURATION-TRACES.md documents, rather than this one.
 func DefaultPeerAttributes() []string {
 	return []string{"peer.service", "db.name", "db.system"}
 }

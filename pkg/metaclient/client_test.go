@@ -839,15 +839,19 @@ func TestAudit_ConcurrentMixedURLsRace(t *testing.T) {
 			defer wg.Done()
 			ctx := context.Background()
 			for j := range 20 {
+				var err error
 				switch j % 4 {
 				case 0:
-					_, _ = c.Container(ctx, fmt.Sprintf("containerd://c%d", i%4), time.Second)
+					_, err = c.Container(ctx, fmt.Sprintf("containerd://c%d", i%4), time.Second)
 				case 1:
-					_, _ = c.PodByName(ctx, "ns", fmt.Sprintf("p%d", i%4))
+					_, err = c.PodByName(ctx, "ns", fmt.Sprintf("p%d", i%4))
 				case 2:
-					_, _ = c.PodByUID(ctx, fmt.Sprintf("u%d", i%4))
+					_, err = c.PodByUID(ctx, fmt.Sprintf("u%d", i%4))
 				case 3:
-					_, _ = c.PodByIP(ctx, fmt.Sprintf("10.0.0.%d", i%4))
+					_, err = c.PodByIP(ctx, fmt.Sprintf("10.0.0.%d", i%4))
+				}
+				if err != nil {
+					t.Errorf("lookup %d: %v", j%4, err)
 				}
 			}
 		}(i)

@@ -293,7 +293,7 @@ func (r *Reader) Run(ctx context.Context) {
 	//
 	// WithoutCancel, not Background: the values the caller put on ctx (the
 	// otlpexport ownership marker rides there) must survive.
-	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownFlushBudget)
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), logchain.ShutdownFlushBudget)
 	defer cancel()
 	if err := r.flush(fctx); err != nil {
 		r.log.Warn("final journal flush failed", "error", err)
@@ -308,11 +308,6 @@ func (r *Reader) Run(ctx context.Context) {
 // positions file — the tailer's checkpoint cadence, and for the same reason
 // (saveCursor).
 const cursorPersistEvery = 10 * time.Second
-
-// shutdownFlushBudget bounds the final flush above. It matches the tailer's
-// defaultShutdownBudget and the agent's other final exports; the sum has to fit
-// inside the pod's terminationGracePeriodSeconds.
-const shutdownFlushBudget = 10 * time.Second
 
 // maxDebugUnits and unitDebugEvery bound the per-unit Debug report (see
 // Reader.unitDebug). A node runs tens of units, so the cap is only ever reached

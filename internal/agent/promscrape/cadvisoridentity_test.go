@@ -152,3 +152,15 @@ func summaryPodResource(t *testing.T, pod kubemeta.Pod) map[string]any {
 	t.Fatalf("the fixture exported no pod-level statistic")
 	return nil
 }
+
+func TestEitherAnnotationAloneProvesAMirrorPod(t *testing.T) {
+	for _, ann := range []string{annConfigMirror, annConfigHash} {
+		pod := &kubemeta.Pod{UID: mirrorPodUID, Annotations: map[string]string{ann: staticPodUID}}
+		if !podAnswersFor(pod, staticPodUID) {
+			t.Errorf("%s alone was not accepted", ann)
+		}
+		if podAnswersFor(pod, "another-uid") {
+			t.Errorf("%s matched a UID it does not carry", ann)
+		}
+	}
+}

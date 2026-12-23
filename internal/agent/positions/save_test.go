@@ -276,3 +276,23 @@ func TestCursorCommitDoesNotReencodeTheLogSection(t *testing.T) {
 			"log entries: the log section is being re-marshalled", allocs)
 	}
 }
+
+func TestAFailedRenameIsReported(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "positions.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A file cannot be renamed onto a directory.
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetJournalCursor("c1"); err == nil {
+		t.Error("the save reported success")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Errorf("entries = %v, %v; want the temp file removed", entries, err)
+	}
+}

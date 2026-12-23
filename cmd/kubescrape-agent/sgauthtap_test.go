@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
@@ -94,5 +96,19 @@ func TestServiceGraphAuthTapNeverReadsTheTokenFile(t *testing.T) {
 			t.Fatal("authTap started a read of the token file: the tap must read the cached set (Rotating.Cached) and leave the refresh to Rotating.Run")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// authUnary would still refuse these, but only after the message is in memory.
+func TestServiceGraphAuthTapRefusesBadCredentials(t *testing.T) {
+	rcv := &sgReceiver{cached: func() []string { return []string{"s3cr3t"} }, log: slog.New(slog.DiscardHandler)}
+	for name, info := range map[string]*tap.Info{
+		"no info":     nil,
+		"no token":    {},
+		"wrong token": {Header: metadata.Pairs("authorization", "Bearer wrong")},
+	} {
+		if _, err := rcv.authTap(context.Background(), info); status.Code(err) != codes.Unauthenticated {
+			t.Errorf("%s: authTap = %v, want Unauthenticated", name, err)
+		}
 	}
 }

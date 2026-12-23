@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -500,5 +501,16 @@ func TestBearerTokenSurvivesAFailedReread(t *testing.T) {
 	defer func() { _ = c2.Close() }()
 	if err := c2.ExportMetrics(context.Background(), testMetrics()); err == nil {
 		t.Fatal("an unreadable token file with nothing cached must fail the export")
+	}
+}
+
+func TestTLSMaterialNeedsAnHTTPSEndpoint(t *testing.T) {
+	cfg := Config{Endpoint: "http://collector:4318", Protocol: "http", CAFile: "/ca.pem"}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "plain http") {
+		t.Errorf("Validate = %v, want the CA file refused on a plaintext endpoint", err)
+	}
+	cfg.Endpoint = "https://collector:4318"
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("Validate = %v for https", err)
 	}
 }

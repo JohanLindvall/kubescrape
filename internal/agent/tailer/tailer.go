@@ -387,12 +387,6 @@ func (t *Tailer) scratch() []byte {
 // before it gets on with reading the files it already knows about.
 const defaultResolveBudget = 5 * time.Second
 
-// defaultShutdownBudget bounds the tailer's final sweep, drain and flush. It
-// has to leave room inside the pod's termination grace period for everything
-// that runs after the tailer stops: the final log-metrics window, span metrics,
-// self-metrics and the disk-buffer drain.
-const defaultShutdownBudget = 10 * time.Second
-
 // defaultSegmentStallLimit is how long a rotated segment's replay may make no
 // progress before the file gives up on it and resumes collecting. Generous: an
 // EMFILE or an EACCES from a runtime mid-rotation is worth waiting out, and the
@@ -487,7 +481,7 @@ func New(cfg Config) *Tailer {
 		retryBackoff:      time.Second,
 		dirScanEvery:      defaultDirScanEvery,
 		resolveBudget:     defaultResolveBudget,
-		shutdownBudget:    defaultShutdownBudget,
+		shutdownBudget:    logchain.ShutdownFlushBudget,
 		segmentStallLimit: defaultSegmentStallLimit,
 		drainCap:          defaultDrainCap,
 		goneGrace:         defaultGoneGrace,

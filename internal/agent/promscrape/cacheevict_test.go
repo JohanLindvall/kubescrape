@@ -387,3 +387,28 @@ func ageAuthEntry(s *Scraper, ref string, fetched, used time.Duration) {
 	e.used = e.used.Add(-used)
 	s.authCache[ref] = e
 }
+
+func TestPodMetadataIsRefetchedOnceExpired(t *testing.T) {
+	src := &mirrorMetaSource{pod: kubemeta.Pod{Namespace: "ns", Name: "web", UID: "u1", PodIP: "10.0.0.1"}}
+	r := NewResolver(ResolverConfig{Meta: src})
+	ip := func() string {
+		t.Helper()
+		pod, _ := r.podMeta(context.Background(), "ns", "web", "u1", nil)
+		if pod == nil {
+			t.Fatal("pod not resolved")
+		}
+		return pod.PodIP
+	}
+	ip()
+	src.pod.PodIP = "10.0.0.2"
+	if got := ip(); got != "10.0.0.1" {
+		t.Fatalf("a fresh entry was not served from the cache: %s", got)
+	}
+	key := podCacheKey("ns", "web", "u1")
+	e := r.cache[key]
+	e.fetched = e.fetched.Add(-podMetaCacheTTL)
+	r.cache[key] = e
+	if got := ip(); got != "10.0.0.2" {
+		t.Errorf("pod IP = %s, want the expired entry refetched", got)
+	}
+}

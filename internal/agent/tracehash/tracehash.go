@@ -81,7 +81,7 @@ func Threshold(fraction float64) uint64 {
 //
 // The id is fed as its two little-endian halves rather than as a slice.
 // rapidhash.Sum64Uint128 hashes exactly the bytes Sum64(id[:]) would — the two
-// are equal for every input, which TestUint128FormEqualsRawBytes pins — but it
+// are equal for every input, which TestKeepIsTheHashComparison pins — but it
 // takes them in registers instead of through a slice header.
 //
 // Measured on the real Keep with VARYING ids (an in-binary A/B against the old

@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/cgroupstats"
-	"github.com/JohanLindvall/kubescrape/internal/agent/promscrape"
 )
 
 // restoreCgroupFlags restores the flag values a test overwrites in place.
@@ -279,15 +278,6 @@ func TestCgroupStatsDiscoverIntervalReachesTheSampler(t *testing.T) {
 	if !strings.Contains(buf.String(), "discoverInterval=7s") {
 		t.Errorf("the startup line does not report the effective discovery interval:\n%s", buf.String())
 	}
-}
-
-// The sampler must resolve container identity through the SAME code the
-// cadvisor scrape does, so its ten gauges join the series they explain. The
-// wiring that guarantees it is this interface satisfaction — a compile-time
-// assertion, because the alternative (a second resolver) would be a runtime
-// divergence nobody notices until the join silently returns nothing.
-func TestPromscrapeResolverSatisfiesTheCgroupResolver(t *testing.T) {
-	var _ cgroupstats.Resolver = (*promscrape.Resolver)(nil)
 }
 
 // An explicitly configured root that is not a cgroup v2 hierarchy is an

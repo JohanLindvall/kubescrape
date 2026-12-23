@@ -3,7 +3,6 @@
 package tracehash
 
 import (
-	"encoding/binary"
 	"math"
 	"testing"
 
@@ -105,31 +104,13 @@ func TestKeepAtTheExtremeThresholds(t *testing.T) {
 // other half of what both adopters spelled out.
 func TestKeepIsTheHashComparison(t *testing.T) {
 	thr := Threshold(0.5)
-	for i := range byte(200) {
-		var id pcommon.TraceID
-		id[0], id[15] = i, i^0x5a
-		if got, want := Keep(id, thr), rapidhash.Sum64(id[:]) < thr; got != want {
-			t.Fatalf("Keep(%v) = %v, want %v (raw hash comparison)", id, got, want)
-		}
-	}
-}
-
-// Keep feeds the trace id to rapidhash as its two little-endian halves rather
-// than as a slice, because that form takes them in registers on a path that
-// runs once per span in BOTH samplers (Keep's doc carries the measurement). It
-// is only a legitimate substitution because it hashes exactly the same bytes —
-// this pins that, so the fast form can never quietly drift from the definition
-// it shortcuts.
-func TestUint128FormEqualsRawBytes(t *testing.T) {
 	for i := range 5000 {
 		var id pcommon.TraceID
 		for j := range id {
 			id[j] = byte(i*7 + j*31)
 		}
-		lo := binary.LittleEndian.Uint64(id[0:8])
-		hi := binary.LittleEndian.Uint64(id[8:16])
-		if got, want := rapidhash.Sum64Uint128(lo, hi), rapidhash.Sum64(id[:]); got != want {
-			t.Fatalf("id %x: uint128 form = %x, raw-bytes form = %x", id, got, want)
+		if got, want := Keep(id, thr), rapidhash.Sum64(id[:]) < thr; got != want {
+			t.Fatalf("Keep(%v) = %v, want %v (raw hash comparison)", id, got, want)
 		}
 	}
 }

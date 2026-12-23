@@ -90,3 +90,38 @@ func TestProtoPartialScrapeExportedOnTruncatedBody(t *testing.T) {
 		t.Fatal("a truncated protobuf body exported nothing; the families parsed before the cut were discarded")
 	}
 }
+
+func TestSampleLimitBoundsNativeHistograms(t *testing.T) {
+	const limit = 10
+	var metrics []*dto.Metric
+	for i := range 3 * limit {
+		metrics = append(metrics, &dto.Metric{
+			Label: []*dto.LabelPair{{Name: new("i"), Value: new(fmt.Sprint(i))}},
+			Histogram: &dto.Histogram{
+				SampleCount: new(uint64(4)), SampleSum: new(1.5),
+				Schema: new(int32(2)), ZeroThreshold: new(1e-9), ZeroCount: new(uint64(1)),
+				PositiveSpan:  []*dto.BucketSpan{{Offset: new(int32(1)), Length: new(uint32(1))}},
+				PositiveDelta: []int64{3},
+			},
+		})
+	}
+	body := protoBody(t, &dto.MetricFamily{
+		Name: new("rpc_latency_seconds"), Type: dto.MetricType_HISTOGRAM.Enum(), Metric: metrics,
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.google.protobuf; encoding=delimited")
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	exp := &captureExporter{}
+	New(Config{
+		Node: "n1", Interval: time.Hour, Timeout: 5 * time.Second,
+		NativeHistograms: true, MaxSamples: limit, BatchPoints: 10_000,
+		Targets: staticTargets{testTarget(srv.URL)}, Exporter: exp, StartTime: time.Now(),
+	}).cycle(context.Background())
+
+	if got := exp.points(); got != limit {
+		t.Errorf("exported %d native points, want %d", got, limit)
+	}
+}

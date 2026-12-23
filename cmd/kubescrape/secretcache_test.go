@@ -168,3 +168,28 @@ func TestSecretCacheKeyIsUnambiguous(t *testing.T) {
 		}
 	}
 }
+
+// A rotated credential must be picked up once the cached value expires.
+func TestSecretReaderRefetchesAnExpiredValue(t *testing.T) {
+	var calls int
+	value := "old"
+	r := &k8sSecretReader{client: countingClient(t, &calls, func() (runtime.Object, error) {
+		return secret("ns", "tok", map[string][]byte{"token": []byte(value)}), nil
+	})}
+	get := func(want string, wantCalls int) {
+		t.Helper()
+		got, err := r.Get(context.Background(), "ns", "tok", "token")
+		if err != nil || got != want || calls != wantCalls {
+			t.Fatalf("Get = %q, %v after %d API reads; want %q after %d", got, err, calls, want, wantCalls)
+		}
+	}
+	get("old", 1)
+	value = "rotated"
+	get("old", 1)
+
+	ck := secretCacheKey("ns", "tok", "token")
+	e := r.cache[ck]
+	e.fetched = e.fetched.Add(-secretCacheTTL)
+	r.cache[ck] = e
+	get("rotated", 2)
+}

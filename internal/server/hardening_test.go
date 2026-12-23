@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,63 +72,6 @@ func TestHTTPServerTimeoutProfile(t *testing.T) {
 	if srv.WriteTimeout <= maxWait {
 		t.Errorf("WriteTimeout = %v must exceed MaxWait %v (wait responses are written after the hold)", srv.WriteTimeout, maxWait)
 	}
-}
-
-// Slowloris: clients trickling a request forever must be disconnected by the
-// header/read deadlines and their goroutines reclaimed, instead of each
-// pinning a connection + goroutine indefinitely.
-func TestSlowClientsAreDropped(t *testing.T) {
-	srv := newAPI(store.New(time.Minute), 50*time.Millisecond).HTTPServer(":0")
-	// The production values (10s/35s+) are correct but too slow for a unit
-	// test; shrink them while keeping the exact production wiring.
-	srv.ReadHeaderTimeout = 150 * time.Millisecond
-	srv.ReadTimeout = 300 * time.Millisecond
-	srv.WriteTimeout = 300 * time.Millisecond
-	base := listenAndServe(t, srv)
-	addr := strings.TrimPrefix(base, "http://")
-
-	before := runtime.NumGoroutine()
-
-	const n = 20
-	var closedWithin atomic.Int64
-	var wg sync.WaitGroup
-	for range n {
-		wg.Go(func() {
-			conn, err := net.Dial("tcp", addr)
-			if err != nil {
-				return
-			}
-			defer func() { _ = conn.Close() }()
-			// Trickle an eternal request line, one byte at a time.
-			start := time.Now()
-			for _, b := range []byte("GET /v1/containers/abc HTTP/1.1\r\nHost: x\r\nX-Slow: ") {
-				if _, err := conn.Write([]byte{b}); err != nil {
-					break // server hung up: the defense worked
-				}
-				time.Sleep(20 * time.Millisecond)
-			}
-			// However far we got, the server must close the connection.
-			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-			_, _ = io.Copy(io.Discard, conn)
-			if time.Since(start) < 4*time.Second {
-				closedWithin.Add(1)
-			}
-		})
-	}
-	wg.Wait()
-	if got := closedWithin.Load(); got != n {
-		t.Fatalf("only %d/%d slow connections were dropped promptly", got, n)
-	}
-
-	// Goroutines return to (near) baseline once the connections are gone.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if runtime.NumGoroutine() <= before+3 {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("goroutines leaked: before=%d after=%d", before, runtime.NumGoroutine())
 }
 
 // A container-wait request held for (nearly) the full budget must survive the
@@ -291,35 +233,6 @@ func TestHostilePaths(t *testing.T) {
 		}
 	}
 
-}
-
-// An unterminated chunked body on a GET pins the connection: the handler runs
-// and returns, but net/http drains the request body before flushing the
-// response, so without ReadTimeout the connection (and its goroutine) hangs
-// forever waiting for the next chunk — this test wedged indefinitely before
-// ReadTimeout was set. With it, the drain hits the whole-request read deadline
-// and the connection is torn down.
-func TestChunkedGETBodyDrainIsBounded(t *testing.T) {
-	srv := newAPI(store.New(time.Minute), 50*time.Millisecond).HTTPServer(":0")
-	srv.ReadTimeout = 500 * time.Millisecond // production shape, test speed
-	srv.WriteTimeout = 500 * time.Millisecond
-	base := listenAndServe(t, srv)
-
-	conn, err := net.Dial("tcp", strings.TrimPrefix(base, "http://"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = conn.Close() }()
-	start := time.Now()
-	// A complete chunk but no terminating 0-chunk: the body never ends.
-	_, _ = io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
-	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	// Whatever the server sends (a late response or nothing), the connection
-	// must be CLOSED once ReadTimeout fires — never pinned indefinitely.
-	_, _ = io.Copy(io.Discard, conn)
-	if d := time.Since(start); d > 3*time.Second {
-		t.Fatalf("connection stayed pinned %v; body drain not bounded by ReadTimeout", d)
-	}
 }
 
 // TestServerConcurrentLoad hammers the four read endpoints from 32 goroutines

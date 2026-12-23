@@ -25,13 +25,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// MetadataResolver enriches pods with related-object metadata: the full
-// owner chain, the pod's namespace metadata and node metadata.
-//
-// Resolve's second result is how many ownerReferences its per-pod ceiling
-// refused to describe (owners.MaxOwners); it rides the served document as
-// kubemeta.Pod.OwnersOmitted so a truncated chain cannot read as a complete
-// one.
+// MetadataResolver enriches pods with related-object metadata. Resolve's second
+// result is how many ownerReferences its per-pod ceiling refused
+// (owners.MaxOwners), served as kubemeta.Pod.OwnersOmitted.
 type MetadataResolver interface {
 	Resolve(namespace string, refs []metav1.OwnerReference) ([]kubemeta.Owner, int)
 	Namespace(name string) *kubemeta.ObjectMeta
@@ -45,16 +41,9 @@ type Config struct {
 	// Monitors serves ServiceMonitor-derived targets (nil = disabled).
 	Monitors *servicemonitors.Index
 	Resolver MetadataResolver
-	// OwnerGeneration is the change token of the owner and namespace informer
-	// caches Resolver reads (owners.Changes.Generation). It cannot come from
-	// Resolver itself: a Resolver holds no state to notice a change in, and the
-	// informers that do are registered before it exists.
-	//
-	// nil DISABLES the node-targets ETag memo's token path, falling back to the
-	// wall clock — deliberately, because an unwired source is indistinguishable
-	// from one that never changes, and trusting its constant zero would serve a
-	// frozen target list. Wire it or accept the slower path; do not let it
-	// default to something that looks valid.
+	// OwnerGeneration is the change token of the informer caches Resolver reads
+	// (owners.Changes.Generation). nil makes the node-targets ETag memo fall back
+	// to the wall clock (see targetsValidity).
 	OwnerGeneration func() uint64
 	// MaxWait is the default and maximum time a container lookup may block
 	// waiting for metadata to appear. Requests may shorten it with ?wait=.
@@ -65,35 +54,22 @@ type Config struct {
 	CacheTTL time.Duration
 	// Ready is closed once the informer caches have synced.
 	Ready <-chan struct{}
-	// Secrets serves monitor endpoints' bearer-token Secrets to agents
-	// (GET /v1/scrape-auth/...); nil disables the endpoint (404). Opt-in via
-	// -scrape-auth-secrets — it requires secrets RBAC and ships secret
-	// material over the cluster-internal HTTP channel.
+	// Secrets serves the Secrets monitor endpoints reference on
+	// GET /v1/scrape-auth; nil disables the endpoint (404). It requires secrets
+	// RBAC and sends secret material over the cluster-internal HTTP channel.
 	Secrets SecretReader
-	// ScrapeAuthTokens yields the bearer tokens clients may present on
-	// GET /v1/scrape-auth (`Authorization: Bearer <token>`); cmd/kubescrape
-	// wires it from -scrape-auth-token-file through bearer.Rotating. It is
-	// REQUIRED whenever Secrets is set (see Validate) and guards that route
-	// only — the rest of the API carries no secret material and stays open.
-	// It is evaluated per request and every returned token is accepted, which
-	// is what makes ROTATION a non-event: the source returns the current token
-	// plus the previous one for a grace window, so re-reading agents and the
-	// re-read service file never have to flip in lockstep. An empty token never
-	// authorizes (bearer.Authorized).
+	// ScrapeAuthTokens yields the bearer tokens accepted on GET /v1/scrape-auth,
+	// and only there. Required whenever Secrets is set (see Validate). It is
+	// evaluated per request, and during a rotation it returns the previous token
+	// too, so agents and service need not switch together.
 	ScrapeAuthTokens func() []string
-	// Log receives the handful of server-side events an agent cannot diagnose
-	// from a status code alone (a Secret read that failed for a reason other
-	// than "no such key"). nil uses slog.Default().
+	// Log receives the server-side events. nil uses slog.Default().
 	Log *slog.Logger
 }
 
-// Validate reports a configuration that must not start the process.
-//
-// The one rule: a Server that can read Secrets must know the token guarding
-// them. Without it GET /v1/scrape-auth would serve every Secret key a monitor
-// endpoint references to anything that can reach the service — a silent,
-// cluster-wide secret leak, which is exactly the failure mode a "the flag was
-// not set" default must never produce.
+// Validate reports a configuration that must not start the process: a Server
+// that can read Secrets without a token guarding them would leak every Secret
+// key a monitor endpoint references.
 func (c Config) Validate() error {
 	if c.Secrets != nil && c.ScrapeAuthTokens == nil {
 		return errors.New("-scrape-auth-secrets requires -scrape-auth-token-file: " +
@@ -102,12 +78,10 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// ErrSecretKeyNotFound reports that the Secret exists but does not carry the
-// requested key. SecretReader implementations must wrap it (%w) for that case,
-// so handleScrapeAuth can answer 404 — a client-caused miss — and reserve the
-// retryable 502 for failures that are the CLUSTER's: a forbidden read, a
-// timeout, an unreachable API server. Collapsing the two made an RBAC denial
-// indistinguishable from a typo in a monitor's secret ref.
+// ErrSecretKeyNotFound reports that the Secret exists but lacks the requested
+// key. SecretReader implementations must wrap it (%w) for that case, so
+// handleScrapeAuth answers 404 and not the retryable 502 it gives cluster
+// failures.
 var ErrSecretKeyNotFound = errors.New("key not in secret")
 
 // SecretReader resolves one Secret key's value.
@@ -117,9 +91,7 @@ type SecretReader interface {
 
 // Server serves container metadata and node scrape targets.
 type Server struct {
-	secrets SecretReader
-	// scrapeAuthTokens yields the tokens accepted on /v1/scrape-auth (see
-	// auth.go); more than one only during a rotation grace window.
+	secrets          SecretReader
 	scrapeAuthTokens func() []string
 	store            *store.Store
 	services         *services.Index
@@ -133,19 +105,9 @@ type Server struct {
 	logger           *slog.Logger
 
 	// monMu guards the monitoredServices cache: the monitor→services match is
-	// O(monitors × services) and identical across the per-node target requests,
-	// so it is rebuilt only when the monitors or the Services actually change
-	// (monGen/svcGen, the two indexes' change tokens). monBuilds counts
-	// rebuilds for tests.
-	//
-	// It used to be rebuilt once per cacheTTL, which made ONE knob select both
-	// the HTTP cache lifetime and this memo's: -metadata-cache-ttl=0 — an
-	// operator disabling client caching for freshness — rebuilt the whole cross
-	// product per REQUEST (measured 77 ms / 129 MB / 197k allocations at 50
-	// monitors × 2,000 Services, plus 50 separate services.Index RLocks per
-	// request contending with the informer's writes). The generations also
-	// remove the up-to-TTL lag before a newly created ServiceMonitor or Service
-	// produced targets: the memo is now exact rather than merely recent.
+	// O(monitors × services) and the same for every node's request, so it is
+	// rebuilt only when an index's change token (monGen/svcGen) advances. It must
+	// not depend on cacheTTL, which may be 0. monBuilds counts rebuilds for tests.
 	monMu     sync.Mutex
 	monCache  map[string][]monitorEndpoint
 	monGen    uint64
@@ -154,13 +116,7 @@ type Server struct {
 	monBuilds atomic.Int64
 
 	// pmMu guards the PodMonitor snapshot, held on the monitor index's change
-	// token for the same reason monCache is: the list is identical across every
-	// node and every request until a monitor changes, and allPodMonitors was
-	// hoisted out of the per-pod loop but not out of the per-REQUEST path — so
-	// a 200-PodMonitor cluster re-sorted 200 pointers and minted 200 name
-	// strings and 200 namespace slices on every agent's poll (measured 15,576 B
-	// and 204 allocations per request at 200 monitors, for an answer that is a
-	// pure function of the index contents). pmBuilds counts snapshots for tests.
+	// token like monCache. pmBuilds counts snapshots for tests.
 	pmMu     sync.Mutex
 	pmCache  []podMonitorRef
 	pmGen    uint64
@@ -168,56 +124,29 @@ type Server struct {
 	pmBuilds atomic.Int64
 
 	// targetsMu guards the per-node ETag memo (see nodeTargetsNotModified).
-	// targetBuilds counts full derivations of a node's target list, for tests:
-	// it is the thing the memo exists to avoid.
+	// targetBuilds counts full derivations, for tests.
 	targetsMu    sync.Mutex
 	targetsETags map[string]nodeTargetsETag
 	targetBuilds atomic.Int64
 
-	// svcSelectorEvals counts Service selector evaluations on the targets path,
-	// for tests: it is the term that used to be O(pods × services), and the
-	// property worth pinning is its SHAPE, which nothing else can see. A
-	// wall-clock or allocation assertion would pass at any fixture size the
-	// scan happens to be cheap at. Accumulated per request and added once, so
-	// the count costs one atomic per derivation rather than one per pod.
+	// svcSelectorEvals counts Service selector evaluations on the targets path, so
+	// tests can pin that they do not grow as pods × services.
 	svcSelectorEvals atomic.Int64
 
-	// warnRefs throttles the per-ref scrape-auth failure log, warnShadowed the
-	// per-pair shadowed-monitor one and warnCollide the per-CONFIGURATION
-	// colliding-identity one (the job, the port and the set of colliding
-	// declarations — see collisionWarnKey; the pod and its IP are deliberately
-	// not part of the key). All three are concurrency-safe on their own, so
-	// they need no mutex here, and like every keyed table here they are asked
-	// through allowKeyed.
+	// The keyed warning tables, all asked through allowKeyed. Each condition has
+	// its own: a shared one would let the first condition to fire suppress
+	// another for the same key.
 	//
-	// Every warnRefs key is ALLOWLIST-derived — the ref has already been
-	// matched against AuthSecretRefs, so it names a secret some indexed monitor
-	// asked for, bounded in count by the operators' monitors and in length by
-	// servicemonitors' own field ceiling. A ref the allowlist REFUSED must not
-	// reach this table: those segments are the caller's, so they bound
-	// nothing. See warnAuthDenied.
-	warnRefs     *logdedupe.Table
-	warnShadowed *logdedupe.Table
-	warnCollide  *logdedupe.Table
-	// warnRelabelCapped is the per-monitor merged-relabel-chain ceiling. Its
-	// OWN table, never warnShadowed's: both fire on the merge path, but a gate
-	// shared between two independent conditions lets the first suppress the
-	// second — and these two are exactly the pair that would coincide, since a
-	// pile-up of monitors on one URL produces both.
+	// warnRefs keys must be refs the AuthSecretRefs allowlist has accepted, which
+	// bounds them. A refused ref goes to warnAuthDenied.
+	warnRefs          *logdedupe.Table
+	warnShadowed      *logdedupe.Table
+	warnCollide       *logdedupe.Table
 	warnRelabelCapped *logdedupe.Table
-	// warnContribCapped is the per-monitor contributor-list ceiling, for the
-	// same reason and by the same rule: it is the THIRD condition the merge
-	// path can report, it fires on monitor pile-ups exactly as the other two
-	// do, and one gate for three conditions would report whichever arrived
-	// first and hide the rest.
 	warnContribCapped *logdedupe.Table
 
-	// The scrape-auth refusals that are properties of THIS PROCESS rather than
-	// of a ref, plus the two "cannot happen" reports. Keyless throttles: there
-	// is one condition per holder, so a keyed table would be keyed by
-	// something that grows with the fleet (the peer) or with hostile input
-	// (the path segment) while the answer is always the same line. The zero
-	// value is ready, so New leaves them alone.
+	// Keyless throttles, one condition each: a key would grow with the fleet or
+	// with hostile input. The zero value is ready.
 	warnAuthOff        logdedupe.Throttle
 	warnAuthNoMonitors logdedupe.Throttle
 	warnAuthToken      logdedupe.Throttle
@@ -226,45 +155,22 @@ type Server struct {
 	warnSelfForwarded  logdedupe.Throttle
 	warnSelfPeer       logdedupe.Throttle
 	warnEncode         logdedupe.Throttle
-	warnPodCapped      *logdedupe.Table
-	warnUnresolved     *logdedupe.Table
-	// warnViewTrimmed is the swap arms' Service-view refusal, keyed by the
-	// Service (reportViewsTrimmed). Its own table for warnRelabelCapped's
-	// reason: it co-occurs with the per-pod ceiling, whose table is keyed by
-	// workload, and one gate for both would hide whichever came second.
+	// Keyed tables again, so New must create them.
+	warnPodCapped   *logdedupe.Table
+	warnUnresolved  *logdedupe.Table
 	warnViewTrimmed *logdedupe.Table
-	// warnAuthDenied is the allowlist MISS, and it gets its own table rather
-	// than sharing warnRefs: a ref the allowlist refused is by definition one
-	// no monitor named, i.e. three path segments the CALLER chose, unbounded
-	// in length and in count. warnRefs is bounded and saturation SUPPRESSES,
-	// so keying misses into it let a caller holding the scrape-auth token mint
-	// 1024 refusals and stop the RBAC-failure and non-UTF-8 warnings — whose
-	// keys come from the allowlist, and which are the two an operator has to
-	// act on — from ever naming a new ref again. Separated, the only thing a
-	// mint can drown out is the report of further mints, whose rate is on
-	// kubescrape_scrape_auth_failures_total{reason="not_allowed"} regardless;
-	// two genuinely broken refs still get a line each, which is the
-	// granularity the miss was given for.
+	// warnAuthDenied is the allowlist miss. Its keys are path segments the caller
+	// chose, unbounded in number, and a full table suppresses: in warnRefs a
+	// caller holding the token could silence the RBAC and non-UTF-8 warnings.
 	warnAuthDenied *logdedupe.Table
 
-	// inFlight counts /v1 requests currently inside a handler. It exists for
-	// ONE line: when http.Server.Shutdown hits its budget it stops waiting and
-	// returns, leaving those handlers running — and the process exit a moment
-	// later is what cuts their connections without a response. That used to be
-	// completely silent: a parked container lookup got "Empty reply from
-	// server" and the process exited 0 with nothing logged. The number is what
-	// makes the warning actionable. Two atomics on a path that already bumps a
-	// counter vec; the health and debug routes are not wrapped and never block.
+	// inFlight counts /v1 requests inside a handler. When http.Server.Shutdown
+	// times out, the process exit cuts them without a response, and this count is
+	// what the warning about that reports.
 	inFlight atomic.Int64
 
-	// draining is closed by Drain. It releases the OTHER place a container
-	// lookup parks: waitReady, which holds the request for its whole wait
-	// budget while the initial informer sync is outstanding. The store's waiter
-	// is the one everybody thinks of, but a SIGTERM before the caches sync
-	// never reaches it — and that is the case most correlated with an
-	// API-server outage, i.e. exactly when a rollout is likeliest to be killed
-	// mid-startup. readyParked is how many requests are sitting there, for the
-	// count Drain reports.
+	// draining is closed by Drain and releases the lookups parked in waitReady,
+	// which the store's own drain cannot reach. readyParked counts them.
 	drainOnce   sync.Once
 	draining    chan struct{}
 	readyParked atomic.Int64
@@ -298,38 +204,21 @@ func New(cfg Config) *Server {
 	}
 }
 
-// Drain releases every request parked waiting for metadata and refuses the
-// later ones, returning how many were released. Idempotent; safe to call from
-// any goroutine.
+// Drain releases every request parked waiting for metadata and refuses later
+// ones, returning how many it released. It covers both parking spots: the store's
+// per-ID waiter (Store.Drain) and the wait for the initial informer sync
+// (waitReady), the only one in use if a SIGTERM arrives before the caches sync.
 //
-// It covers BOTH parking spots a container lookup has, which is the whole
-// point: the store's per-ID waiter (Store.Drain) and this Server's wait for the
-// initial informer sync (waitReady). The second one is easy to forget and is
-// the one that bites on the worst path — a SIGTERM arriving before the caches
-// sync leaves no store waiters at all, because no request has got that far, so
-// draining only the store would still leave every lookup parked for its full
-// wait budget and cut without a response when the process exits.
+// It must run before http.Server.Shutdown, which waits for these handlers and at
+// its deadline returns without answering them.
 //
-// It must run BEFORE http.Server.Shutdown: Shutdown WAITS for these handlers
-// and, at its deadline, returns without closing anything, so a request left
-// parked is cut by the process exit rather than answered.
-//
-// Idempotent means the COUNT too, not just the close: a second call reports 0.
-// The whole body is inside the guard because the number is a log line's — the
-// caller logs "released blocked container lookups" when it is nonzero — and a
-// readyParked read left outside would let a second Drain re-report parks the
-// first call had already released and re-log the loss they represent. The
-// store's half returns 0 on its own second call; this keeps the two halves
-// answering the same way.
+// Idempotent, count included: a second call returns 0, so the caller does not log
+// the same release twice.
 func (s *Server) Drain() int {
 	released := 0
 	s.drainOnce.Do(func() {
-		// Read the readiness parks BEFORE the close: they wake the instant the
-		// channel closes and decrement on their way out, so a count taken
-		// afterwards shrinks while it is being read. A request parking in that
-		// same instant is missed instead — neither direction is worth a lock on
-		// the request path. The store's half IS exact, being taken under its
-		// write lock.
+		// Read before the close: woken parks decrement on their way out. A request
+		// parking at this instant may be missed, which only affects a log line.
 		released = int(s.readyParked.Load())
 		close(s.draining)
 		if s.store != nil {
@@ -349,19 +238,9 @@ func (s *Server) log() *slog.Logger {
 
 // allowKeyed asks one of this package's per-key warning tables whether key may
 // log now, logging the table's one-time saturation notice on the call that
-// filled it. table names the warning ("scrape-auth", "conflicting-monitor"),
-// noun what a suppressed key IS ("refs", "pairs", "monitors") — the one word
-// that tells the reader what the notice truncated — and limit is the table's
-// cap; attrs ride on the notice after it. Every keyed site goes through here,
-// so the notice reads the same way wherever it fires: the eight copies it
-// replaced had drifted in wording and in the name of the count attribute.
-//
-// The saturation POLICY — suppress further keys, never clear the table — lives
-// in internal/logdedupe, along with the reason. This package once had its own
-// copy that cleared when full, which at cap+1 distinct keys re-fills, overflows
-// and clears on every cycle: the flood the throttle exists to prevent,
-// re-armed, and silently. The caller logs the warning itself; this only
-// decides (logdedupe's contract).
+// filled it. table names the warning, noun what a suppressed key is, and limit
+// is the table's cap; attrs follow on the notice. The caller logs the warning
+// itself.
 func (s *Server) allowKeyed(t *logdedupe.Table, key, table, noun string, limit int, attrs ...any) bool {
 	allow, saturated := t.Allow(key)
 	if saturated {
@@ -383,8 +262,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/nodes/{node}/metadata", s.counted("/v1/nodes/metadata", s.handleNodeMetadata))
 	mux.HandleFunc("GET /v1/explain/{namespace}/{name}", s.counted("/v1/explain", s.handleExplain))
 	mux.HandleFunc("GET /v1/scrape-auth/{namespace}/{name}/{key}", s.counted("/v1/scrape-auth", s.handleScrapeAuth))
-	// The debug homepage (forms for the parameterised routes above), plus a
-	// root redirect so a bare port-forward lands somewhere useful.
 	mux.HandleFunc("GET /debug", s.handleDebugHome)
 	mux.HandleFunc("GET /debug/{$}", s.handleDebugHome)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -394,11 +271,10 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
-	// /readyz reports the INITIAL sync and nothing after it, on purpose: see
-	// the latch comment in cmd/kubescrape's run. An API server that goes away
-	// later must not flip this to 503 — that would delete the Service's
-	// endpoints and cut every agent off a cache that is still serving useful
-	// data. kubescrape_apiserver_reachable is where that condition is reported.
+	// /readyz reports the initial sync only. An API server that goes away later
+	// must not flip it to 503: that would remove the Service's endpoints and cut
+	// every agent off a cache that still serves useful data.
+	// kubescrape_apiserver_reachable reports that condition.
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !s.isReady() {
 			http.Error(w, errNotSynced.Error(), http.StatusServiceUnavailable)
@@ -410,131 +286,38 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// maxHeaderBytes bounds the WIRE size of a request head. Over it net/http writes
-// its own 431 and never reaches a handler, and the same limit covers the request
-// LINE as well as the header block.
+// maxHeaderBytes bounds the wire size of a request head, request line included.
+// net/http answers 431 itself above it, before any handler runs, so
+// kubescrape_http_requests_total cannot show those refusals.
 //
-// It is not the ADMISSION, and the gap is wider than net/http's documented slop.
-// Server.initialReadLimitSize adds 4 KiB, which puts a head arriving on a FRESH
-// connection at 12288 bytes admitted and 12289 refused. On a REUSED one the
-// limit is set on the connReader, which counts bytes taken from the SOCKET, and
-// a fill issued while the PREVIOUS request's head was being parsed can already
-// have pulled up to a whole 4 KiB bufio buffer of this head in — bytes that
-// limit never sees. Measured against this package's own listener: behind a
-// 34-byte prelude the same server admits 16350 and refuses 16351, tracking
-// 12288 + 4096 - len(prelude) byte for byte. So the real admission is ~16 KB,
-// and that is the wire term everything below is stated against
-// (internal/server/waitercost_test.go's maxAdmittedHead re-derives the number
-// from a live listener rather than from this arithmetic).
+// The real admission is about 16 KB: net/http adds 4 KiB, and on a reused
+// connection up to another 4 KiB may already sit in its read buffer.
 //
-// 8 KiB is the bound nginx and Apache have shipped for years, and the fattest
-// thing this API legitimately carries is a ServiceAccount JWT of about 1 KB on
-// the one authenticated route.
-//
-// That refusal is INVISIBLE to kubescrape_http_requests_total, and there is no
-// way to make it otherwise: net/http writes the 431 from its own connection
-// loop, before the handler chain this process installs exists for that request.
-// An operator looking for evidence of it reads the client's side, or the ingress
-// in front. (Refusing a second, WIDTH-based half here and counting THAT was
-// tried and removed: it made the metric look like the refusal signal while
-// carrying only whichever half a hostile sender did not use.)
-//
-// It is a wire bound and NOT a cost bound, and nothing here pretends otherwise
-// any more. What a parked request COSTS is bounded by releaseParkedHead
-// instead — see store.WaiterCostBytes for why the cost has to be bounded at
-// all — and the reason it cannot be bounded by counting anything on the parsed
-// request is worth writing down, because two separate attempts at counting
-// header fields failed at it:
-//
-// net/http's parse expands a head by 20 to 30 times, and most of that expansion
-// is INVISIBLE to any arithmetic over the request it hands the handler. Measured
-// as retained heap per parsed request (internal/server, go1.26, amd64):
-//
-//	head on the wire                            r.Header holds   retained
-//	2242 distinct 4-byte lines (12 KiB)         2242 keys         239 KB
-//	one key repeated 1024x (4 KiB!)             1 key             124 KB
-//	Transfer-Encoding + a 12 KiB Trailer list   0 keys            217 KB
-//	Transfer-Encoding + 1000 `Trailer: a` lines 0 keys             23 KB
-//
-// The bottom two are the shape a field count cannot see AT ALL: net/http deletes
-// Host, Transfer-Encoding and Trailer from r.Header (request.go's readRequest,
-// transfer.go's parseTransferEncoding and fixTrailer) and expands the trailer
-// LIST into r.Trailer, so a two-line header block leaves len(r.Header) == 0
-// while the request retains a fifth of a megabyte. And the retention is not only
-// the entries: net/textproto pre-sizes the header map and its value-string block
-// from a peek at the upcoming LINE count (readMIMEHeader/upcomingHeaderKeys, up
-// to 1000 lines), and that capacity survives every one of those deletions —
-// which is how a request with nothing left to price still retains 23 KB.
-//
-// So there is no arithmetic over r.Header, r.Trailer and the URL that bounds
-// this. What bounds it is not HOLDING it.
+// This bounds the wire, not the memory. Parsing expands a head 20-30 times, and
+// no arithmetic over the request can price that: net/http deletes Host,
+// Transfer-Encoding and Trailer from r.Header while still retaining what they
+// expanded to. releaseParkedHead bounds the cost of a parked request instead, by
+// not holding the head.
 const maxHeaderBytes = 8 << 10
 
 // releaseParkedHead drops the sender-chosen parse products before a handler
-// PARKS, so that what a parked request costs is a property of this process
-// rather than of the request — which is what makes store.DefaultMaxWaiters, a
-// COUNT, a memory bound. wildcards names the route's path wildcards, whose
-// matched values are one of those products (see below).
+// parks, so a parked request costs a bounded amount and the store's waiter cap, a
+// count, bounds memory (store.WaiterCostBytes). wildcards names the route's path
+// wildcards.
 //
-// Measured on the shapes tabulated at maxHeaderBytes, as retained heap per
-// parsed request: 239 KB, 124 KB, 217 KB and 23 KB before, 1.3-2.2 KB after.
+// Every field cut from the request line must be cloned, not resliced: net/http
+// reads the line as one string, and even a three-byte r.Method pins all of it.
+// One copy survives on the connection (net/http's lastMethod) and is within the
+// budget.
 //
-// The HEADER block was only half of it, and the half that is easy to see. The
-// other half is the REQUEST LINE, and every copy of it is retained by something
-// that looks harmless:
+// If-None-Match is kept whole, because dropping it would silently turn every
+// agent's 304 into a full document. It is the only part of a parked request the
+// sender still sizes, bounded by maxHeaderBytes.
 //
-//   - net/textproto reads the line as ONE string, and r.Method, r.RequestURI,
-//     r.Proto, r.URL.RawPath and r.URL.RawQuery are all SLICES of it — a Go
-//     string slice keeps its whole backing array alive, so a three-byte
-//     r.Method pins the whole 16 KB.
-//   - url.Parse's setPath UNESCAPES the path into a second copy whenever it
-//     contains a %-escape (and ServeMux's multi-wildcard match pathUnescapes it
-//     into a third, r.matches, reachable only through SetPathValue).
-//   - kubemeta.NormalizeContainerID returns what follows the LAST colon, which
-//     is again a slice: a well-formed 64-hex id parked as the store's waiter
-//     key can pin the whole path it was cut out of (handleContainer clones it
-//     for that reason).
-//
-// So `GET /v1/containers/<12167 x A>%41:<64hex>?wait=9s` — inside the byte
-// bound, a valid id, indistinguishable from an agent's poll to any count —
-// parked at 63 KB against 30 KB for that poll, i.e. 98% of the 64 KiB
-// store.WaiterCostBytes budgets for it. Bounding the URI text (parkedURIBytes,
-// COPIED, since a truncation that merely reslices pins exactly what it was
-// truncating) takes the same request to 46 KB on the same listener, and the
-// request's OWN retention — measured without the connection, through the real
-// mux — from 37.8 KB to 1.9 KB.
-//
-// 46 rather than 30 because ONE copy of the line survives everything this
-// function can do: `c.lastMethod = req.Method` (net/http server.go) parks a
-// slice of the line on the CONNECTION, which outlives the request and is
-// unexported. That residue is bounded by the admission, and it does not ADD to
-// the validator below — the two share the one ~16 KB head — so the worst
-// admissible parked lookup is an ordinary poll plus one wire, whichever term
-// the sender spends it on: 30 KB + 16 KB = 47 KB, against the 64 KiB
-// store.WaiterCostBytes budgets.
-//
-// ONE thing is deliberately kept in full: the If-None-Match validator, because
-// the response this handler will eventually write is a conditional one
-// (writeCachedBody) and dropping it would silently turn every agent's 304 into
-// a full document — a bandwidth regression with no error anywhere, which is why
-// TestIfNoneMatchMultipleETags (an existing conditional-GET test on this very
-// route) is what fails if this line goes. It is one string, allocated at its
-// own length by net/textproto and bounded by the byte bound above, and it is
-// therefore the ONLY term of a parked request that the sender still sizes —
-// which is exactly the property waitercost_test.go's fuzz target measures.
-//
-// Safety: net/http does not read req.Header after a handler starts. It populates
-// response.wants10KeepAlive/wantsClose ahead of the call for exactly that reason
-// (server.go, "so we're not reading from req.Header after their Handler starts",
-// issue 14940), and the only later touch of either map is body.Close() merging
-// REAL trailers into r.Trailer, which assigns straight through a nil map
-// (transfer.go's mergeSetHeader). Header.Get on a nil map returns "" rather than
-// panicking, so a handler reached through some future path that reads a header
-// after parking degrades to "absent", never to a crash. The same holds for the
-// line: net/http reads neither r.URL nor r.RequestURI after the handler returns
-// (finishRequest and shouldReuseConnection go by the response), and the fields
-// are left POPULATED — truncated, never nil — so a logging middleware still
-// prints a recognisable request.
+// Safe because net/http does not read these fields once a handler has started,
+// its one later write (body.Close merging trailers) accepts a nil r.Trailer, and
+// Header.Get on a nil map returns "". The URL stays populated, only
+// truncated, so logging middleware still prints a recognisable request.
 func releaseParkedHead(r *http.Request, wildcards ...string) {
 	if match := r.Header.Get("If-None-Match"); match != "" {
 		r.Header = http.Header{"If-None-Match": []string{match}}
@@ -543,16 +326,13 @@ func releaseParkedHead(r *http.Request, wildcards ...string) {
 	}
 	r.Trailer = nil
 
-	// The request line. Clone even the tiny fields: their size is not the
-	// point, their BACKING ARRAY is.
 	r.Method = strings.Clone(r.Method)
 	r.Proto = strings.Clone(r.Proto)
 	r.Host = clipParked(r.Host)
 	r.RequestURI = clipParked(r.RequestURI)
 	if r.URL != nil {
-		// A fresh URL rather than an edit in place: r.URL may be shared with a
-		// shallow copy of this request (http.Request.WithContext), and User is
-		// dropped whole — nothing downstream reads it.
+		// A fresh URL, not an edit in place: a shallow copy of this request
+		// (http.Request.WithContext) may share r.URL.
 		r.URL = &url.URL{
 			Scheme:   strings.Clone(r.URL.Scheme),
 			Opaque:   clipParked(r.URL.Opaque),
@@ -563,10 +343,8 @@ func releaseParkedHead(r *http.Request, wildcards ...string) {
 			Fragment: clipParked(r.URL.Fragment),
 		}
 	}
-	// ServeMux's matched wildcard values: an unescaped copy of the path, held in
-	// an unexported field whose only door is SetPathValue. The guard keeps a
-	// handler reached without a pattern (a direct call in a test) from
-	// allocating r.otherValues to store the emptiness.
+	// ServeMux keeps an unescaped copy of the path in an unexported field that only
+	// SetPathValue reaches. The guard avoids an allocation when no pattern matched.
 	for _, name := range wildcards {
 		if r.PathValue(name) != "" {
 			r.SetPathValue(name, "")
@@ -574,37 +352,21 @@ func releaseParkedHead(r *http.Request, wildcards ...string) {
 	}
 }
 
-// parkedURIBytes bounds the URI text a parked request keeps for diagnostics.
-// An agent's poll is ~90 bytes of URI ("/v1/containers/<64hex>?wait=5s"), so
-// nothing this API issues is truncated at all; the bound exists for the ~16 KB
-// a head is admitted at.
+// parkedURIBytes bounds the URI text a parked request keeps for diagnostics; an
+// agent's poll is about 90 bytes.
 const parkedURIBytes = 256
 
-// clipParked returns a COPY of s, truncated to parkedURIBytes. The copy is the
-// point: s is typically a slice of the request line, and reslicing it — which
-// is what any truncation that returns s[:n] does — keeps the whole line alive,
-// truncating the value while retaining every byte of the cost.
+// clipParked returns a copy of s, truncated to parkedURIBytes; see
+// releaseParkedHead for why it must copy.
 func clipParked(s string) string {
 	return strings.Clone(s[:min(len(s), parkedURIBytes)])
 }
 
-// HTTPServer wraps s.Handler() in an http.Server with hardened timeouts. The
-// metadata service fronts a whole DaemonSet fleet, so a single slow, buggy or
-// hostile client must never pin connections and goroutines indefinitely:
+// HTTPServer wraps s.Handler() in an http.Server with hardened timeouts, so a
+// slow or hostile client cannot pin connections and goroutines indefinitely.
 //
-//   - ReadHeaderTimeout kills Slowloris-style header trickling.
-//   - IdleTimeout reaps parked keep-alive connections.
-//   - ReadTimeout and WriteTimeout bound trickled request bodies (which the
-//     handlers never read, but net/http drains before connection reuse) and
-//     stuck response writes. Both MUST exceed MaxWait: the container endpoint
-//     legitimately holds a request for up to MaxWait, WriteTimeout's clock
-//     starts when the request headers are read, and a ReadTimeout shorter
-//     than the handler's runtime cancels the request context (net/http's
-//     background read hits the whole-request read deadline mid-handler),
-//     which would abort legitimate waits early. Hence MaxWait + slack, never
-//     a fixed constant.
-//   - MaxHeaderBytes bounds the wire size of a head; releaseParkedHead is what
-//     makes a parked request's COST bounded rather than only its count.
+// ReadTimeout and WriteTimeout must exceed MaxWait: both clocks run while a
+// container lookup blocks, and either expiring would abort a legitimate wait.
 func (s *Server) HTTPServer(addr string) *http.Server {
 	const slack = 30 * time.Second
 	return &http.Server{
@@ -618,8 +380,8 @@ func (s *Server) HTTPServer(addr string) *http.Server {
 	}
 }
 
-// counted wraps a handler with the per-pattern request counter and the
-// in-flight gauge shutdown reports from.
+// counted wraps a handler with the per-pattern request counter and the in-flight
+// count.
 func (s *Server) counted(pattern string, h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		s.inFlight.Add(1)
@@ -630,9 +392,8 @@ func (s *Server) counted(pattern string, h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// InFlight reports how many /v1 requests are inside a handler right now. Read
-// by the shutdown path to say how many were still running when the budget ran
-// out — and so will be cut, without a response, by the process exit.
+// InFlight reports how many /v1 requests are inside a handler right now, for the
+// shutdown path.
 func (s *Server) InFlight() int64 { return s.inFlight.Load() }
 
 type statusRecorder struct {
@@ -645,11 +406,9 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
-// Enrich fills in owner-chain and namespace metadata on a pod document: the
-// ONE enrichment every served pod gets, used by the HTTP handlers and by the
-// service's own self-attribute lookup (cmd/kubescrape selfResolver), so an
-// enrichment step added here reaches both. Package-level rather than a method
-// because that caller holds a MetadataResolver, not a Server.
+// Enrich fills in owner-chain and namespace metadata on a pod document. It is
+// package-level because cmd/kubescrape's selfResolver holds only a
+// MetadataResolver.
 func Enrich(r MetadataResolver, pod *kubemeta.Pod, refs []metav1.OwnerReference) {
 	pod.Owners, pod.OwnersOmitted = r.Resolve(pod.Namespace, refs)
 	pod.NamespaceMetadata = r.Namespace(pod.Namespace)
@@ -660,56 +419,35 @@ func (s *Server) enrich(pod *kubemeta.Pod, refs []metav1.OwnerReference) {
 	Enrich(s.resolver, pod, refs)
 }
 
-// enrichCache memoises ONE request's related-object resolutions.
+// enrichCache memoises one request's related-object resolutions: a node's pods
+// share a handful of owner chains and namespaces, and each resolution copies
+// metadata maps.
 //
-// A node's pods are not a random sample of the cluster: they are a handful of
-// workloads' replicas in one or two namespaces, so the same owner chain and the
-// same namespace are resolved over and over. Each resolution is a lister Get
-// plus kubemeta.CopyMeta — two map clones and the annotation denylist filter —
-// per owner in the chain, and the chain is followed (ReplicaSet → Deployment),
-// so a 110-pod node owned by 8 ReplicaSets under one Deployment performed 110
-// namespace resolutions where 1 suffices and 110 chain resolutions where 8 do.
+// Per request, never longer: the resolvers read live informer caches, and a
+// memo that outlived the request would hide label edits.
 //
-// PER REQUEST, never per process: the resolvers read live informer caches, and
-// a memo that outlived the request would stop a label edit on a Deployment or a
-// namespace from ever reaching the documents this route serves.
-//
-// The resolved values are SHARED by every pod that keys to them. Nothing
-// mutates them — Enrich and enrichCached are the only writers of Pod.Owners
-// and Pod.NamespaceMetadata in the process, and both are read-only from there on
-// (marshalled and discarded) — which is the same treat-as-immutable contract
-// the store's records and the Service snapshots are served under.
+// The resolved values are shared by every pod with the same key and must be
+// treated as immutable.
 type enrichCache struct {
-	// owners is keyed by the resolution's full input: the namespace and every
-	// owner reference. Keying on the pod's controller UID alone would be
-	// smaller and wrong — Resolve takes the WHOLE ref list and reads each ref's
-	// name and kind, and it cross-checks the UID against the cached object, so
-	// two refs agreeing on UID but not on name are two different answers.
+	// owners is keyed by the namespace and every owner reference. The controller
+	// UID alone would be wrong: Resolve reads each ref's name and kind too.
 	owners map[string]resolvedOwners
-	// namespaces caches the pod's namespace metadata. A nil value is a real
-	// answer (the namespace is not in the informer cache), so presence is read
-	// from the lookup's second result, never from the value.
+	// namespaces caches the pod's namespace metadata. nil is a real answer (not
+	// in the informer cache), so test presence with the lookup's second result.
 	namespaces map[string]*kubemeta.ObjectMeta
-	// key is the owner key's scratch buffer, reused across pods: a map read
-	// through map[string(key)] does not copy, so only a genuinely new chain
-	// allocates.
+	// key is the owner key's scratch buffer, reused across pods.
 	key []byte
 }
 
-// resolvedOwners is one memoised Resolve answer: the chain and how many
-// entries owners.MaxOwners refused. The count is memoised WITH the chain
-// rather than recomputed, because it is a pure function of the same input and
-// the two must never disagree — a served chain of MaxOwners entries reporting
-// ownersOmitted: 0 is exactly the "truncated reads as complete" failure the
-// field exists to prevent.
+// resolvedOwners is one memoised Resolve answer: the chain and how many entries
+// owners.MaxOwners refused.
 type resolvedOwners struct {
 	owners  []kubemeta.Owner
 	omitted int
 }
 
-// enrichCached is Enrich through a request-scoped memo (see enrichCache): the
-// same two resolutions, each answered from the memo when this request already
-// asked it. A step added to Enrich must be added here too.
+// enrichCached is Enrich through a request-scoped memo. A step added to Enrich
+// must be added here too.
 func (s *Server) enrichCached(c *enrichCache, pod *kubemeta.Pod, refs []metav1.OwnerReference) {
 	c.key = appendOwnerKey(c.key[:0], pod.Namespace, refs)
 	if r, ok := c.owners[string(c.key)]; ok {
@@ -734,12 +472,8 @@ func (s *Server) enrichCached(c *enrichCache, pod *kubemeta.Pod, refs []metav1.O
 	}
 }
 
-// appendOwnerKey renders (namespace, owner refs) into dst.
-//
-// NUL-separated, because it is the one byte none of these fields can contain: a
-// namespace and an owner name are DNS labels, a kind and an apiVersion are Go
-// identifiers and a group/version pair, and a UID is hex with dashes. The
-// controller flag rides as a byte because Resolve copies it onto the answer.
+// appendOwnerKey renders (namespace, owner refs) into dst, NUL-separated: none of
+// these fields can contain that byte.
 func appendOwnerKey(dst []byte, namespace string, refs []metav1.OwnerReference) []byte {
 	dst = append(dst, namespace...)
 	for i := range refs {
@@ -770,22 +504,13 @@ func (s *Server) isReady() bool {
 	}
 }
 
-// requireReady gates a handler on the initial informer sync, reporting whether
-// the caller may proceed; false means the retryable JSON 503 was already
-// written. retryAfter, when non-empty, rides as a Retry-After header on that
-// 503 (handleScrapeAuth sends "1"; the other routes historically send none).
+// requireReady gates a handler on the initial informer sync; false means the
+// retryable 503 was already written. retryAfter, when non-empty, rides as its
+// Retry-After header.
 //
-// ONE policy for every instant (non-blocking) gate, because the copies drifted
-// once: handleScrapeAuth skipped the gate entirely and answered a definitive
-// 403 ("secret is not referenced by any monitor endpoint") during the sync
-// window — its allowlist comes from a LIVE servicemonitors.Index that exists
-// but is merely EMPTY until the informers sync, so the assertion could not yet
-// be made, and a startup race read as a monitor misconfiguration. Every other
-// handler was returning the retryable 503 this helper now owns.
-//
-// handleContainer is the deliberate exception, not a fifth copy: it spends its
-// per-request wait budget on readiness first (waitReady) rather than failing
-// fast, because its caller legitimately blocks for metadata to appear.
+// Every non-blocking route needs it: before the sync the indexes are empty, and
+// answering from them would turn a startup race into a definitive 403 or 404.
+// handleContainer uses waitReady instead.
 func (s *Server) requireReady(w http.ResponseWriter, retryAfter string) bool {
 	if s.isReady() {
 		return true
@@ -798,25 +523,12 @@ func (s *Server) requireReady(w http.ResponseWriter, retryAfter string) bool {
 }
 
 // waitReady spends a container lookup's wait budget on the initial informer
-// sync, returning nil once the caches are synced.
+// sync, returning nil once the caches are synced. Drain releases it with
+// errDraining.
 //
-// It is the SECOND place such a request parks (the store's per-ID waiter is the
-// first), and it is drained the same way: Drain closes s.draining and every
-// parked request answers errDraining — a retryable 503 — instead of holding the
-// handler until the process exits and cuts it without a status.
-//
-// It is also CAPPED the same way, and by the same counter: a park here costs
-// exactly what a waiter in the store costs, on the same unauthenticated route,
-// so it draws a slot from the store's blocked-lookup budget (Store.TryPark) and
-// answers store.ErrTooManyWaiters — a retryable 503 + Retry-After, counted on
-// kubescrape_container_lookups_shed_total — when the budget is spent. Before
-// that, this spot was uncapped while the OTHER one carried the flag's promise:
-// 1200 concurrent lookups all parked here at a cap of 4, 71 MB of them, with
-// the blocked-lookup gauge reading 0. And this is the startup window, when a
-// whole agent fleet is likeliest to be asking at once.
-//
-// …and it carries GetContainer's other guard too: a lookup that CANNOT block
-// does not pay for the park. See the ctx check below.
+// A park here costs as much as a waiter in the store, on the same
+// unauthenticated route, so it takes a slot from the same cap (Store.TryPark) and
+// returns store.ErrTooManyWaiters when that is spent.
 func (s *Server) waitReady(ctx context.Context) error {
 	select {
 	case <-s.ready:
@@ -824,43 +536,19 @@ func (s *Server) waitReady(ctx context.Context) error {
 	default:
 	}
 	if ctx.Err() != nil {
-		// A lookup that cannot block must not pay for the parking protocol —
-		// store.GetContainer's guard, on the spot that is reached FIRST. Both
-		// TryPark and Unpark take the store's EXCLUSIVE lock, which during the
-		// initial sync is the lock the pod informer needs once per pod to fill
-		// the very caches this request is waiting for, and the park below could
-		// never wait on anything for a ctx that is already done.
-		//
-		// The shape is not hypothetical: the agent's cadvisor batcher and two
-		// ingest-enricher paths poll this route with `?wait=0`, and -cadvisor is
-		// on by default. Without this, every one of those on every node spends
-		// two exclusive acquisitions during the restart window, can be REFUSED
-		// by a cap it declined to use — taking a slot from the blocking lookups
-		// the cap exists to protect — and moves
-		// kubescrape_container_lookups_shed_total, which is the abuse signal a
-		// rolling update must not page like.
-		//
-		// errNotSynced, not a miss: this pod's caches genuinely are not filled,
-		// so the honest answer is the retryable 503 the ctx.Done() arm below
-		// returns. (That arm and s.draining could both be ready at once there,
-		// with select picking arbitrarily; this makes the wait=0 case one
-		// answer rather than a coin flip.)
+		// A lookup that cannot block (agents poll with ?wait=0) must not park:
+		// TryPark and Unpark take the store's exclusive lock, which the pod
+		// informer needs to fill these caches, and would use up a slot meant for
+		// blocking lookups or count as shed.
 		return errNotSynced
 	}
-	// As in handleContainer: slog evaluates arguments eagerly, so the clock
-	// read below is behind the level check. Nothing here fires in steady state
-	// — this whole function returns at the first select once the caches are
-	// synced — so these lines exist for exactly the window an operator is
-	// staring at, the startup one, and cost nothing after it.
+	// slog evaluates arguments eagerly, so the clock read below is behind the
+	// level check.
 	debug := s.log().Enabled(ctx, slog.LevelDebug)
 	if s.store != nil {
 		if !s.store.TryPark() {
-			// Counted on kubescrape_container_lookups_shed_total together with
-			// the store's own refusals, deliberately: same cap, same route. The
-			// counter cannot say WHICH of the two spots bound, and this is the
-			// spot that only exists during the initial sync — which is the
-			// difference between "we are being abused" and "a fleet restarted
-			// against a service that is still filling its caches".
+			// Counted with the store's own refusals; this line tells a fleet
+			// restarting against a filling cache from abuse.
 			if debug {
 				s.log().Debug("container lookup shed while waiting for the initial informer sync",
 					"blockedLookups", s.store.BlockedLookups())
@@ -875,17 +563,12 @@ func (s *Server) waitReady(ctx context.Context) error {
 	if debug {
 		parkedAt = time.Now()
 		defer func() {
-			// ONE line per park, on the way out, carrying the outcome: two
-			// lines (enter and leave) would double the volume of the only
-			// window this fires in, and the outcome is the half that answers
-			// "why did the agent's first poll return nothing?".
 			s.log().Debug("container lookup left the readiness park",
 				"elapsed", time.Since(parkedAt).Round(time.Millisecond),
 				"outcome", s.readyParkOutcome(), "blockedLookups", s.blockedLookups())
 		}()
 	}
-	// Re-check: the caches may have synced while the slot was being taken, and
-	// a request that can be served must not spend a wait budget on the select.
+	// The caches may have synced while the slot was being taken.
 	select {
 	case <-s.ready:
 		return nil
@@ -895,9 +578,7 @@ func (s *Server) waitReady(ctx context.Context) error {
 	case <-s.ready:
 		return nil
 	case <-s.draining:
-		// Both may be closed: a drain that arrives just as the caches sync must
-		// still serve the request, so readiness wins the race explicitly rather
-		// than by select's coin flip.
+		// Both may be closed; readiness must win, not select's random choice.
 		if s.isReady() {
 			return nil
 		}
@@ -907,10 +588,7 @@ func (s *Server) waitReady(ctx context.Context) error {
 	}
 }
 
-// readyParkOutcome names why a readiness park ended, read at the deferred log
-// line rather than threaded through the select arms: the three arms are a
-// closed set and the state they select on is exactly what these two checks
-// read, so a fourth arm cannot silently acquire a wrong label.
+// readyParkOutcome names why a readiness park ended.
 func (s *Server) readyParkOutcome() string {
 	if s.isReady() {
 		return "synced"
@@ -931,10 +609,8 @@ func (s *Server) blockedLookups() int {
 	return s.store.BlockedLookups()
 }
 
-// The two refusals waitReady can produce. Both are retryable 503s, and they say
-// different things to whoever is holding the request: errNotSynced means this
-// pod is still filling its caches (wait), errDraining means this pod is going
-// away (retry — the next pod behind the Service can answer at once).
+// The two refusals waitReady itself produces, both retryable 503s: this pod is
+// still filling its caches, or it is going away and another replica can answer.
 var (
 	errNotSynced = errors.New("informer caches not synced")
 	errDraining  = errors.New("server is shutting down")

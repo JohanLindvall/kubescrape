@@ -27,8 +27,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// GVRs whose metadata the resolver consumes. Main wires one metadata
-// informer per entry of AllGVRs.
+// GVRs whose metadata the resolver consumes.
 var (
 	ReplicaSetGVR  = appsv1.SchemeGroupVersion.WithResource("replicasets")
 	DeploymentGVR  = appsv1.SchemeGroupVersion.WithResource("deployments")
@@ -41,8 +40,8 @@ var (
 )
 
 // ownerKindRow is one owner-reference kind the resolver can enrich. Matching
-// is by group and kind, deliberately ignoring the reference's version: a
-// v1beta1 ReplicaSet is still cached by the same metadata informer.
+// ignores the reference's version: a v1beta1 ReplicaSet is cached by the same
+// metadata informer.
 type ownerKindRow struct {
 	group string
 	kind  string
@@ -52,28 +51,11 @@ type ownerKindRow struct {
 	follow bool
 }
 
-// ownerKinds is the ONE table behind ownerRow (which decides both the cache a
-// reference is read from and whether its own owners are followed) and the owner
-// half of AllGVRs — those used to be parallel structures a new kind had to be
-// added to separately. Adding an owner kind is one row here, plus BOTH shipped
-// ClusterRoles — deploy/kubernetes.yaml and charts/kubescrape/templates/service.yaml
-// — and internal/agent/attrs's kindTable, whose test cross-checks AllGVRs.
-//
-// Both ClusterRoles, because main wires one metadata informer per AllGVRs entry
-// and a missing rule 403-loops its initial LIST: that informer's HasSynced never
-// flips, WaitForCacheSync never returns, and /readyz answers 503 for the
-// process' life — exactly the failure the missing podmonitors rule once caused.
-// This comment named only deploy/kubernetes.yaml, which is the copy hack/e2e.sh
-// exercises; the chart's is the one every Helm install runs, and nothing read
-// either (manifestcheck extracts flags and skips RBAC; chartcheck's goldens are
-// regenerated from the chart itself). auditfix_test.go now cross-checks both,
-// in the shape internal/agent/attrs's kindTable check already had.
-//
-// StatefulSets and DaemonSets own their pods DIRECTLY (no intermediate
-// object), so their rows exist for their labels/annotations, not for a chain
-// to follow; without them the pods of every StatefulSet and DaemonSet in the
-// cluster carried a bare owner reference while Deployment pods carried the
-// workload's labels and annotations.
+// ownerKinds is every owner kind the resolver enriches. A new row also needs a
+// rule in BOTH ClusterRoles (deploy/kubernetes.yaml and
+// charts/kubescrape/templates/service.yaml) and an entry in
+// internal/agent/attrs's kindTable: without the rule that informer's LIST gets
+// a 403 forever, caches never sync and /readyz stays 503.
 var ownerKinds = []ownerKindRow{
 	{appsv1.GroupName, "ReplicaSet", ReplicaSetGVR, true},
 	{appsv1.GroupName, "Deployment", DeploymentGVR, false},
@@ -84,9 +66,8 @@ var ownerKinds = []ownerKindRow{
 }
 
 // AllGVRs lists every resource main wires a metadata informer for: the owner
-// kinds in ownerKinds order, then Namespace and Node (cached for their
-// metadata, never matched as owners). The order is part of the surface —
-// keep it stable.
+// kinds, then Namespace and Node (never matched as owners). Keep the order
+// stable.
 var AllGVRs = func() []schema.GroupVersionResource {
 	out := make([]schema.GroupVersionResource, 0, len(ownerKinds)+2)
 	for _, k := range ownerKinds {
@@ -102,107 +83,56 @@ type getFunc func(gvr schema.GroupVersionResource, namespace, name string) *meta
 // Resolver resolves pod owner chains and namespace metadata.
 type Resolver struct {
 	get getFunc
-	// warnDedupe and debugDedupe throttle the per-object failure log. nil is
-	// legal (the failure is still counted) so a Resolver built with a
-	// hand-written get — the tests' shape — needs no wiring; NewFromListers
-	// always sets both.
-	//
-	// TWO tables, not one, because the two levels are independent conditions
-	// competing for one bounded resource: not_found is ordinary and can be
-	// plentiful (every pod whose owner is tombstoned), so a shared table would
-	// let ordinary chatter saturate it and SUPPRESS the RBAC-shaped warning
-	// that is the whole reason this reporting exists. Saturation suppresses and
-	// never clears (logdedupe's rule), which is exactly what makes starving one
-	// condition with another permanent.
+	// warnDedupe and debugDedupe throttle the per-object failure log; nil means
+	// count without logging. Two tables, because a full table suppresses new
+	// keys: ordinary not_found chatter must not silence the RBAC-shaped
+	// warnings.
 	warnDedupe  *logdedupe.Table
 	debugDedupe *logdedupe.Table
-	// capThrottle throttles the MaxOwners line. Keyless on purpose — see
-	// ownersCapWarnEvery.
+	// capThrottle throttles the MaxOwners line; see ownersCapWarnEvery.
 	capThrottle logdedupe.Throttle
-	// log is the failure logger, nil meaning slog.Default(). There is no
-	// constructor parameter for it: this package is wired once, from main, at a
-	// point where the process logger is already the default.
+	// log is the failure logger; nil means slog.Default().
 	log *slog.Logger
 }
 
-// resolveWarnEvery bounds how often ONE object may log a failed metadata read.
-// Every one of these conditions is a STATE, not an event — a ClusterRole
-// missing a rule stays missing, an unsynced informer stays unsynced — and the
-// noticing code runs once per owner reference per pod per request, on a route
-// every agent in the fleet polls each scrape cycle. The counter carries the
-// rate; the line only has to name the object often enough to be found.
+// resolveWarnEvery bounds how often one object may log a failed metadata read.
+// The conditions are states, re-noticed per reference per request; the counter
+// carries the rate.
 const resolveWarnEvery = 5 * time.Minute
 
-// maxResolveWarnKeys bounds the throttle table. Keys are (kind, reason,
-// object), so a cluster whose owner informer is entirely empty would otherwise
-// mint one per workload.
+// maxResolveWarnKeys bounds each throttle table; keys are (kind, reason,
+// object), so an empty owner informer would mint one per workload.
 const maxResolveWarnKeys = 512
 
-// MaxOwners bounds how many entries ONE pod's resolved owner chain may carry.
+// MaxOwners bounds how many entries one pod's resolved owner chain may carry.
+// Kubernetes does not bound ownerReferences, and every resolved owner adds its
+// labels and annotations to a pod document that is re-marshalled on each agent
+// poll: a tenant pointing pods at 100 fat ReplicaSets makes ~25 MB per pod.
 //
-// Kubernetes bounds neither the ownerReferences count nor what each owner may
-// annotate, and Resolve attaches every WATCHED owner's labels and annotations
-// (non-controller references included — only `follow` is restricted). The pod
-// object's own ~1.5 MiB ceiling permits thousands of references, and the owner
-// objects can be SHARED by every pod on the node: a tenant with edit rights in
-// one namespace creates N fat ReplicaSets and points every pod's
-// ownerReferences at all of them, and each pod document — which
-// /v1/nodes/{node}/targets carries once per scrapeable pod, re-derived and
-// re-marshalled on every agent poll — grows by N annotation sets. At N=100 with
-// a 200 KiB annotation apiece that measured ~25 MB per pod document, in the
-// singleton the chart requests 128Mi for with no memory limit. Beside this,
-// kubemeta's MaxAnnotationBytes bounds what ONE of those objects contributes;
-// together they make a pod document a constant this service chose.
-//
-// 8, against a legitimate case of ONE. A pod has one controller reference, and
-// the chain this resolver appends to it is at most one deep (ReplicaSet ->
-// Deployment, Job -> CronJob), so the honest maximum for a Kubernetes-managed
-// pod is 2. Extra NON-controller references exist — some operators add one for
-// garbage collection — but a handful is the whole of it, so 8 is 4x the
-// realistic worst case and costs nothing real; anything past it is a shape
-// Kubernetes itself never produces.
-//
-// The refusal is DIAGNOSABLE, not silent: the refused references are counted
-// (kubescrape_owner_resolve_failures_total{reason="owners_capped"}), reported
-// once per resolution in a throttled Warn, and named on the served document by
-// kubemeta.Pod.OwnersOmitted — a pod whose chain is short must not read as a
-// pod that has no owners.
+// A Kubernetes-managed pod needs 2 (its controller and that controller's
+// parent); the rest is room for garbage-collection references. Refusals are
+// counted (reason="owners_capped"), logged, and served as
+// kubemeta.Pod.OwnersOmitted.
 const MaxOwners = 8
 
-// ownersCapWarnEvery throttles the cap's log line. It is KEYLESS
-// (logdedupe.Throttle, not the keyed tables above) for a reason the two tables'
-// own comment gives: the condition is a tenant's object shape, so a keyed
-// throttle would mint one entry per pod name and SATURATE the warn table,
-// permanently suppressing the RBAC-shaped warning that is the whole reason
-// that table exists. One line per interval names the namespace, the first
-// reference and the counts; the counter carries the rate.
+// ownersCapWarnEvery throttles the cap's log line. The throttle is keyless: a
+// tenant controls how many pods trip the cap, so keyed entries would fill
+// warnDedupe and suppress the RBAC-shaped warnings.
 const ownersCapWarnEvery = 5 * time.Minute
 
-// Changes is the change token for the owner and namespace metadata this
-// package resolves through. Unlike the pod store and the two indexes, a
-// Resolver owns no state to notice a change in — it reads informer caches at
-// request time — so the token has to be fed from the informers themselves:
-// whoever registers them calls Bump on every event, and whoever holds a derived
-// answer compares Generation.
+// Changes is the change token for the owner and namespace metadata a Resolver
+// reads from informer caches. Whoever registers the informers calls Bump on
+// every event; whoever holds a derived answer compares Generation. Bump AFTER
+// the informer has applied the event, and load Generation BEFORE reading what
+// it describes, or a stale answer is kept.
 //
-// NODE metadata is deliberately NOT fed into it (cmd/kubescrape's
-// ownerTokenFor), although NodeGVR is in AllGVRs: the one consumer is the
-// node-targets memo, no targets derivation reads Node metadata, and Node churn
-// would otherwise lapse every node's memo for nothing. A future consumer that
-// derives from Resolver.Node needs its own token, or that exclusion lifted.
+// Node events are deliberately not fed into it (cmd/kubescrape's
+// ownerTokenFor): no targets derivation reads Node metadata. A consumer that
+// derives from Resolver.Node needs its own token.
 //
-// It is a separate type rather than a field on Resolver because the informers
-// are registered before the Resolver that reads their listers exists, and the
-// counter has to be in hand at registration time. A nil *Changes reports
-// generation 0 and accepts Bump, so a Resolver built any other way (the tests'
-// shape) needs no wiring — but note what generation 0 MEANS to a caller: an
-// unwired source that never appears to change. internal/server therefore
-// refuses to use the token path at all unless every source is wired, rather
-// than quietly trusting a constant.
-//
-// The ordering rules are the pod store's, for the same reasons: Bump AFTER the
-// informer has applied the event, and load Generation BEFORE reading what it
-// describes.
+// A nil *Changes accepts Bump and always reports 0, which looks like a source
+// that never changes; callers must check that every source is wired before
+// trusting the token.
 type Changes struct{ gen atomic.Uint64 }
 
 // Bump records that owner or namespace metadata changed.
@@ -230,8 +160,7 @@ func NewFromListers(listers map[schema.GroupVersionResource]cache.GenericLister)
 	r.get = func(gvr schema.GroupVersionResource, namespace, name string) *metav1.PartialObjectMetadata {
 		lister := listers[gvr]
 		if lister == nil {
-			// The kind is in AllGVRs but main started no informer for it: a
-			// wiring bug that silently strips every pod of that owner's labels.
+			// A wiring bug: main started no informer for this kind.
 			r.report(gvr, namespace, name, reasonNoInformer, nil)
 			return nil
 		}
@@ -243,10 +172,9 @@ func NewFromListers(listers map[schema.GroupVersionResource]cache.GenericLister)
 			obj, err = lister.ByNamespace(namespace).Get(name)
 		}
 		if err != nil {
-			// NotFound is the ONE ordinary outcome here (a deleted owner under
-			// a pod tombstone, a cache still filling), so it is counted and
-			// logged at Debug; anything else is a broken cache — the shape a
-			// revoked RBAC rule takes — and warns.
+			// NotFound is ordinary (a deleted owner under a pod tombstone, a
+			// cache still filling). Anything else is a broken cache, such as a
+			// revoked RBAC rule.
 			if apierrors.IsNotFound(err) {
 				r.report(gvr, namespace, name, reasonNotFound, nil)
 			} else {
@@ -256,8 +184,7 @@ func NewFromListers(listers map[schema.GroupVersionResource]cache.GenericLister)
 		}
 		m, ok := obj.(*metav1.PartialObjectMetadata)
 		if !ok {
-			// The informer was built for a different type than the metadata
-			// informer this package assumes; also a wiring bug.
+			// A wiring bug: the informer was built for another type.
 			r.report(gvr, namespace, name, reasonWrongType, nil)
 			return nil
 		}
@@ -266,10 +193,8 @@ func NewFromListers(listers map[schema.GroupVersionResource]cache.GenericLister)
 	return r
 }
 
-// The reason label values of kubescrape_owner_resolve_failures_total. They are
-// spelled once here because obs's help text enumerates them for the
-// operator, and a value that exists in only one of the two places is a
-// dashboard filter that matches nothing.
+// The reason label values of kubescrape_owner_resolve_failures_total. obs's
+// help text enumerates them; keep the two in step.
 const (
 	reasonNotFound      = "not_found"
 	reasonListerError   = "lister_error"
@@ -281,27 +206,15 @@ const (
 )
 
 // report counts one failed metadata read and names the object in a throttled
-// log line.
-//
-// The three wiring/RBAC reasons WARN — nobody meant those to happen, and each
-// degrades attribution for every pod under that owner — while the ordinary
-// ones stay at Debug: not_found is expected at a low rate on any cluster, and
-// an operator who wants the per-object detail is already reading an incident.
-//
-// The kind label comes from the GVR, never from the reference, so the metric's
-// cardinality is bounded by AllGVRs however exotic a pod's ownerReferences are.
-// (The two reference-level reasons, decided before any cache is read —
-// owners_capped and bad_api_version — take knownKind's bound instead: an
-// ownerKinds kind or "unknown".)
+// log line: Warn for the wiring and RBAC reasons, Debug for the ordinary ones.
+// The kind label comes from the GVR, never from the reference, so its
+// cardinality is bounded by AllGVRs.
 func (r *Resolver) report(gvr schema.GroupVersionResource, namespace, name, reason string, err error) {
 	r.reportObj(gvrKind(gvr), namespace, name, reason, err)
 }
 
-// reportObj is report with the kind already resolved, for the one caller whose
-// failure happens BEFORE a GVR exists (an ownerReference whose apiVersion does
-// not parse). That caller passes knownKind(ref.Kind), so the label stays bounded
-// — by ownerKinds plus "unknown" rather than by AllGVRs — and owners_capped,
-// counted in Resolve without reaching here, takes the same bound.
+// reportObj is report for a failure that happens before a GVR exists. kind must
+// come from knownKind, to keep the metric label bounded.
 func (r *Resolver) reportObj(kind, namespace, name, reason string, err error) {
 	obs.OwnerResolveFailures.WithLabelValues(kind, reason).Inc()
 
@@ -310,11 +223,8 @@ func (r *Resolver) reportObj(kind, namespace, name, reason string, err error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	// The level check comes BEFORE the throttle, and before the args below are
-	// built, for two reasons that both bite in production. slog evaluates its
-	// arguments eagerly, so the note string would be concatenated on every
-	// not_found at Info; and a throttle slot spent on a line the handler then
-	// drops is a slot the next distinct object cannot have.
+	// Check the level before the throttle: a line the handler drops must not
+	// take a dedupe slot, nor build the args below.
 	if !warn && !log.Enabled(context.Background(), slog.LevelDebug) {
 		return
 	}
@@ -330,9 +240,6 @@ func (r *Resolver) reportObj(kind, namespace, name, reason string, err error) {
 		return
 	}
 	if saturated {
-		// Named, because the two tables saturate independently and an operator
-		// reading this needs to know which half of the reporting has gone
-		// quiet.
 		table := "debug"
 		if warn {
 			table = "warn"
@@ -343,9 +250,6 @@ func (r *Resolver) reportObj(kind, namespace, name, reason string, err error) {
 	if !allow {
 		return
 	}
-	// The object is named by kind/namespace/name rather than by a formatted
-	// ref so the fields stay greppable; namespace is empty for Namespace and
-	// Node, which is the honest rendering of a cluster-scoped object.
 	args := []any{"kind", kind, "reason", reason, "namespace", namespace, "name", name,
 		"note", "the pod is still served, with the bare owner reference and no owner labels or annotations; " +
 			"service.name and the workload labels derived from it are degraded until this resolves. Further " +
@@ -360,9 +264,8 @@ func (r *Resolver) reportObj(kind, namespace, name, reason string, err error) {
 	log.Debug("an owner's cached metadata was not available", args...)
 }
 
-// gvrKind names the Kind behind a watched resource, for the metric's `kind`
-// label. Unknown resources cannot reach it (get is only ever called with an
-// AllGVRs entry), but a fallback beats an empty label if one ever does.
+// gvrKind names the Kind behind a watched resource, for the metric's kind
+// label.
 func gvrKind(gvr schema.GroupVersionResource) string {
 	for i := range ownerKinds {
 		if ownerKinds[i].gvr == gvr {
@@ -380,88 +283,55 @@ func gvrKind(gvr schema.GroupVersionResource) string {
 
 // Resolve returns the owner chain for an object in namespace with the given
 // direct owner references, and how many entries MaxOwners refused. Direct
-// owners always appear; for ReplicaSets and Jobs their own owners (Deployments,
-// CronJobs) are appended when known. Owners of kinds with a cached metadata
-// informer (ReplicaSets, Deployments, StatefulSets, DaemonSets, Jobs, CronJobs)
-// carry their labels and annotations.
+// owners always appear; ReplicaSets and Jobs are followed to their own owners.
+// Owners of watched kinds carry their labels and annotations.
 //
-// The chain is capped at MaxOwners entries, in the references' own order — the
-// API object's, so the answer is the same for every request describing the pod
-// and the served document's ETag does not churn. The second return value is
-// what the caller puts on kubemeta.Pod.OwnersOmitted so a truncated chain
-// cannot read as a complete one.
+// The chain keeps the references' own order, so the served ETag is stable. The
+// caller must put the second value on kubemeta.Pod.OwnersOmitted, so that a
+// truncated chain does not read as a complete one.
 //
-// Once the cap is reached the walk SHORT-CIRCUITS: a further reference is
-// deduplicated against the chain already SERVED (so a pod naming one of its
-// served owners again costs nothing) and is counted, but only as
-// reason="owners_capped" — no lister read, no resolve-failure reason of its own,
-// and no recursion into its parents. That is deliberate and it is what the cap
-// is FOR: the legitimate maximum is two references (one controller plus the one
-// parent this resolver follows), so a pod past the bound is already
-// pathological, and the refused tail must not grow any state either — it is
-// NOT added to the dedup set, and its count is tallied per kind and bumped once
-// per kind after the walk. Recording every refused UID made the cap bound the
-// served chain but not the WORK: a pod with N distinct references cost O(N) map
-// growth plus N counter-key allocations on every resolution, on unauthenticated
-// per-request routes and in every node-targets derivation (measured: 15,000
-// refs, 15,058 allocations; now a constant). The price is that a refused tail
-// REPEATING a UID counts each repeat, so omitted, OwnersOmitted and the counter
-// are an UPPER bound on the distinct owners refused — exact for any tail that
-// does not repeat itself. Read the counter accordingly — a burst of
-// owners_capped is one pod's shape, and it SUBSTITUTES for whatever
-// not_found/lister_error those references would otherwise have reported rather
-// than adding to it.
+// Past the cap a reference is only counted, as owners_capped: no lister read,
+// no other failure reason, and no growth of the dedup set, so the work stays
+// bounded however many references a tenant writes. A refused UID that repeats
+// is therefore counted each time, making omitted an upper bound.
 func (r *Resolver) Resolve(namespace string, refs []metav1.OwnerReference) ([]kubemeta.Owner, int) {
 	if len(refs) == 0 {
 		return nil, 0
 	}
 	capacity := min(len(refs)+1, MaxOwners)
 	out := make([]kubemeta.Owner, 0, capacity)
-	// Only SERVED owners are ever inserted, so the set is bounded by the chain.
+	// Only served owners are inserted, so the set is bounded by the chain.
 	seen := make(map[string]struct{}, capacity)
 	omitted := 0
-	// capped tallies refused references by knownKind — at most one entry per
-	// watched kind plus "unknown", so a slice beats a map.
+	// capped tallies refused references by knownKind.
 	var capped []kindCount
-	// top marks one of the pod's OWN references: only those have their parents
-	// followed (a row's follow flag), so the chain is at most one level deeper.
+	// top marks one of the pod's own references; only those have their parents
+	// followed.
 	var add func(ref metav1.OwnerReference, top bool)
 	add = func(ref metav1.OwnerReference, top bool) {
 		if _, ok := seen[string(ref.UID)]; ok {
 			return
 		}
 		if len(out) >= MaxOwners {
-			// Counted per REFUSED reference (the kind label is knownKind's, so
-			// a hostile CRD kind cannot mint a label value) but bumped once per
-			// kind after the walk, and logged once per resolution below: a pod
-			// naming thousands of owners must not cost thousands of counter
-			// lookups or log lines, and must not spend the keyed throttle
-			// tables that the RBAC-shaped warnings depend on.
+			// Counted and logged after the walk: thousands of references must
+			// not cost thousands of counter lookups or log lines.
 			capped = tally(capped, knownKind(ref.Kind))
 			omitted++
 			return
 		}
 		seen[string(ref.UID)] = struct{}{}
 		owner := servedRefOf(ref).owner()
-		// The row is resolved ONCE per reference, through the one reporting
-		// lookup: it names the cache to read and whether to follow the parents.
 		if row := r.ownerRow(ref); row != nil {
 			gvr := row.gvr
-			// The cache is keyed by namespace+name; cross-check the UID so a
-			// deleted-and-recreated owner with the same name (new UID) does
-			// not lend its labels/annotations/parents to the old reference
-			// (reachable while a pod tombstone outlives its owner).
+			// The cache is keyed by namespace+name. Check the UID so that an
+			// owner recreated under the same name does not lend its metadata to
+			// the old reference.
 			m := r.get(gvr, namespace, ref.Name)
 			if m != nil && ref.UID != "" && ref.UID != m.UID {
-				// The read SUCCEEDED and was refused, which is a different
-				// story from a miss (r.get has already counted those): this pod
-				// loses its owner's labels because the owner was recreated
-				// under its old name. Counting it here is what tells the two
-				// apart when a chain silently loses its metadata.
 				r.report(gvr, namespace, ref.Name, reasonUIDMismatch, nil)
 			} else if m != nil {
-				// CopyOwnerMeta, not CopyMeta: an owner's LABELS are bounded too
-				// (nothing selects on them, and they ride every pod naming it).
+				// CopyOwnerMeta, not CopyMeta: an owner's labels need bounding
+				// too, since they ride on every pod naming it.
 				owner.Labels, owner.Annotations = kubemeta.CopyOwnerMeta(m.Labels, m.Annotations)
 				r.countAnnotationsOmitted(gvrKind(gvr), owner.Annotations)
 				if kubemeta.LabelsOmitted(owner.Annotations) {
@@ -490,13 +360,12 @@ func (r *Resolver) Resolve(namespace string, refs []metav1.OwnerReference) ([]ku
 	return out, omitted
 }
 
-// kindCount is one kind's tally of references the MaxOwners cap refused.
+// kindCount is the number of refused references of one kind.
 type kindCount struct {
 	kind string
 	n    int
 }
 
-// tally adds one refusal of kind to counts.
 func tally(counts []kindCount, kind string) []kindCount {
 	for i := range counts {
 		if counts[i].kind == kind {
@@ -507,17 +376,8 @@ func tally(counts []kindCount, kind string) []kindCount {
 	return append(counts, kindCount{kind: kind, n: 1})
 }
 
-// reportOwnersCapped names the MaxOwners refusal once per resolution, through
-// the KEYLESS throttle: the condition is one tenant's object shape and the
-// useful information is one line, while a keyed throttle would mint an entry
-// per pod and saturate the table the RBAC warnings share (see
-// ownersCapWarnEvery).
-//
-// The line names the FIRST reference rather than the refused ones: the refused
-// ones are the tail of a list nobody wrote by hand, and the first is the
-// controller — the object an operator can actually go and look at. Nothing
-// tenant-controlled is logged unclipped: a reference name is a DNS subdomain,
-// bounded by the API server at 253 bytes.
+// reportOwnersCapped logs one MaxOwners refusal, naming the first reference:
+// usually the controller, the object an operator can look up.
 func (r *Resolver) reportOwnersCapped(namespace string, refs []metav1.OwnerReference, served, omitted int) {
 	if !r.capThrottle.Allow(ownersCapWarnEvery) {
 		return
@@ -535,10 +395,9 @@ func (r *Resolver) reportOwnersCapped(namespace string, refs []metav1.OwnerRefer
 			ownersCapWarnEvery.String())
 }
 
-// countAnnotationsOmitted counts an object whose annotations kubemeta's budget
-// refused part of. It is here, and in the two sibling doors (the pod
-// conversion's caller and the Service index), because pkg/kubemeta cannot
-// import internal/obs and only the caller knows the object's KIND.
+// countAnnotationsOmitted counts an object whose annotations were cut by
+// kubemeta's budget. pkg/kubemeta cannot count it: it must not import
+// internal/obs.
 func (r *Resolver) countAnnotationsOmitted(kind string, annotations map[string]string) {
 	if kubemeta.AnnotationsOmitted(annotations) {
 		obs.MetadataAnnotationsOmitted.WithLabelValues(kind).Inc()
@@ -570,10 +429,8 @@ func (r *Resolver) clusterScoped(gvr schema.GroupVersionResource, name string) *
 }
 
 // ownerKind resolves an owner reference against ownerKinds. A nil row with a
-// nil error is the ordinary "kind the service does not watch"; a non-nil error
-// is an apiVersion that does not parse, which the caller reports because such a
-// reference can never match a watched kind and so silently costs its pod the
-// owner's metadata.
+// nil error is a kind the service does not watch; an error is an apiVersion
+// that does not parse.
 func ownerKind(ref metav1.OwnerReference) (*ownerKindRow, error) {
 	gv, err := schema.ParseGroupVersion(ref.APIVersion)
 	if err != nil {
@@ -587,31 +444,20 @@ func ownerKind(ref metav1.OwnerReference) (*ownerKindRow, error) {
 	return nil, nil
 }
 
-// ownerRow resolves an owner reference to its ownerKinds row — the resource
-// whose metadata informer caches it, and whether its own owners belong in the
-// chain (ReplicaSet -> Deployment, Job -> CronJob) — or nil for a kind the
-// service does not watch. It is the reporting face of ownerKind: an apiVersion
-// that does not parse is counted as bad_api_version here, and Resolve calls it
-// exactly once per reference, so one malformed reference is one count.
+// ownerRow is ownerKind with an unparseable apiVersion counted as
+// bad_api_version. Call it once per reference, or one is counted twice.
 func (r *Resolver) ownerRow(ref metav1.OwnerReference) *ownerKindRow {
 	k, err := ownerKind(ref)
 	if err != nil {
-		// The kind label is knownKind's, not the reference's: ownerReferences
-		// name arbitrary CRD kinds, and a hostile or merely creative one must
-		// not mint an unbounded label value on a metric.
 		r.reportObj(knownKind(ref.Kind), "", ref.Name, reasonBadAPIVersion, err)
 		return nil
 	}
 	return k
 }
 
-// servedRef is the projection of an owner reference that Resolve SERVES: the
-// scalar fields of a kubemeta.Owner, with Controller dereferenced. It is the ONE
-// statement of that list — Resolve builds every served Owner from it, and
-// SameServedRefs compares through it — so the owner change token cannot drift
-// from what a response shows. APIVersion is in it for two reasons, not one: it
-// is served verbatim, and it decides ownerRow's match, i.e. whether a reference
-// is enriched at all and whether its parents are followed.
+// servedRef holds the fields of an owner reference that Resolve serves. Resolve
+// builds from it and SameServedRefs compares through it, so the change token
+// cannot drift from the response. APIVersion also decides ownerRow's match.
 type servedRef struct {
 	apiVersion, kind, name, uid string
 	controller                  bool
@@ -639,26 +485,18 @@ func (s servedRef) owner() kubemeta.Owner {
 	}
 }
 
-// SameServedRefs reports whether two owner-reference lists are identical on
-// exactly the fields Resolve serves (servedRef), in ORDER — the emitted chain
-// is in the references' own order, so reordering them reorders the response
-// and its ETag. BlockOwnerDeletion is deliberately not compared: nothing serves
-// it, so a garbage-collector rewrite of it must not invalidate the node-targets
-// memos. Controller is dereferenced rather than pointer-compared, since informer
-// deliveries do not share the *bool.
-//
-// It is what cmd/kubescrape's owner change handler compares a cached owner's
-// references with, because Resolve FOLLOWS those references to append a pod's
-// grandparent: a change here is a change in every dependent pod's chain.
+// SameServedRefs reports whether two owner-reference lists are identical, in
+// order, on the fields Resolve serves. A difference changes the chain of every
+// dependent pod. BlockOwnerDeletion is not compared: it is not served, and the
+// garbage collector rewriting it must not invalidate the node-targets memos.
 func SameServedRefs(a, b []metav1.OwnerReference) bool {
 	return slices.EqualFunc(a, b, func(x, y metav1.OwnerReference) bool {
 		return servedRefOf(x) == servedRefOf(y)
 	})
 }
 
-// knownKind bounds a reference-supplied Kind to the set this package watches,
-// so the metric's cardinality stays a property of ownerKinds rather than of
-// whatever CRDs a cluster installs.
+// knownKind maps a reference's Kind to a watched kind or "unknown", so that CRD
+// kinds cannot mint metric label values.
 func knownKind(kind string) string {
 	for i := range ownerKinds {
 		if ownerKinds[i].kind == kind {

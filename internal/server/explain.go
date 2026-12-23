@@ -2,40 +2,14 @@
 
 package server
 
-// GET /v1/explain/{namespace}/{name}: why is this pod (not) scraped?
+// GET /v1/explain/{namespace}/{name}: why is this pod (not) scraped? It walks
+// the same decision chain as nodeTargets for one pod and reports every verdict.
 //
-// The single most common operational question this service answers badly from
-// its normal responses — a pod missing from a target list looks the same
-// whether the annotation is absent, the port entry resolves to nothing, the
-// pod is terminating, or a Service selector misses. This handler walks the
-// SAME decision chain nodeTargets walks, one pod at a time, and reports every
-// verdict along the way. Diagnostic and read-only as far as the TARGET
-// DERIVATION goes: it moves none of that derivation's decision counters and
-// emits none of its warnings (reporting a monitor auth conflict from here would
-// double-count what the targets path already reports), and it is deliberately
-// per-pod and unindexed — the cost is one enrichment and a handful of matches.
-//
-// What it does NOT suppress is the owner and namespace ENRICHMENT it shares
-// with /v1/pods: that resolves through owners.Resolver exactly as that route
-// does, so an owner that fails to resolve counts
-// kubescrape_owner_resolve_failures_total (owners_capped included) and an
-// oversized annotation set kubescrape_metadata_annotations_omitted_total, once
-// per request, and the resolver may log its own throttled Warn. Those report
-// real object state rather than a decision this handler makes, and /v1/pods
-// moves them the same way; a counter-free enrichment path would buy nothing.
-// Like every route it also moves kubescrape_http_requests_total. And it answers
-// 200 only once the caches have synced — before that, requireReady's 503.
-//
-// Two of the three decision signals on this derivation are suppressed simply by
-// not being CALLED from here (reportInstanceCollision, hence
-// obs.TargetIdentityCollisions; the auth-conflict warn and
-// obs.MonitorTargetShadowed). The third lives INSIDE targetDedup.add, so it
-// takes a flag — d.diagnostic below — which suppresses the counter while still
-// filling d.capped, because the refusals themselves are exactly what this
-// document has to report (doc.CappedTargets and the per-entry notes). Without
-// it a browser form or a dashboard polling this endpoint added a second,
-// human-driven source to a rate operators read as "endpoints refused per scrape
-// cycle" — on the very pods the counter's help text sends them here to inspect.
+// It must not move the target derivation's decision counters or emit its
+// warnings: polling it would inflate the rates operators read as refusals per
+// scrape cycle. So it does not call the reporting functions, and it sets
+// targetDedup.diagnostic. The owner and namespace enrichment it shares with
+// /v1/pods does move its own counters.
 
 import (
 	"net/http"
@@ -47,32 +21,21 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// explainDoc is the response shape. Fields are omitted when they do not
-// apply, so the document reads top-down as the decision chain: found →
-// scrapeable → pod annotations → services → monitors → final targets.
+// explainDoc is the response shape, in the order of the decision chain. Fields
+// that do not apply are omitted.
 type explainDoc struct {
 	Namespace string `json:"namespace"`
 	Pod       string `json:"pod"`
 	Found     bool   `json:"found"`
-	// Hint carries the one next step when the walk ends early (pod not
-	// found, not scrapeable, nothing annotated).
+	// Hint carries the one next step when the walk ends early.
 	Hint string `json:"hint,omitempty"`
 
-	// AnnotationsOmitted is the pod's own kubescrape.io/annotations-omitted
-	// note, present only when kubemeta's annotation ceilings refused part of
-	// its annotations. Lifted onto the head of the document because it is the
-	// answer to a question this endpoint would otherwise answer wrongly: an
-	// oversized prometheus.io/* annotation is refused at the SOURCE, so
-	// podAnnotated reads false and every field below describes a pod nobody
-	// annotated. The note names the keys and the ceiling. It is bounded at the
-	// source (kubemeta.maxOmittedNamedBytes) and clipped again here like every
-	// other echoed value.
+	// AnnotationsOmitted is the pod's kubescrape.io/annotations-omitted note. An
+	// oversized prometheus.io/* annotation is refused at the source, so without
+	// this the document would describe a pod nobody annotated.
 	AnnotationsOmitted string `json:"annotationsOmitted,omitempty"`
-	// OwnersOmitted mirrors kubemeta.Pod.OwnersOmitted: how many
-	// ownerReferences owners.MaxOwners refused to describe. It does not change
-	// what is scraped, but it changes attribution (service.name and the
-	// workload labels come off the chain), so a reader diagnosing a pod's
-	// identity has to be able to see that the chain is short.
+	// OwnersOmitted mirrors kubemeta.Pod.OwnersOmitted: a truncated owner chain
+	// changes attribution (service.name, workload labels).
 	OwnersOmitted int `json:"ownersOmitted,omitempty"`
 
 	Scrapeable       bool                  `json:"scrapeable,omitempty"`
@@ -88,57 +51,31 @@ type explainDoc struct {
 	PodMonitors      []explainMonitor      `json:"podMonitors,omitempty"`
 	Targets          []explainTarget       `json:"targets"`
 
-	// The ...NotShown counters below are the ONE way a truncated list is told
-	// from a complete one: every list this document materialises is bounded
-	// (see the explainBudget block), and a reader who cannot tell "there are
-	// three" from "the first three of two thousand" is worse off than one
-	// given nothing. NotShown is their sum, for a reader who only skims the
-	// head — the shape CappedTargets already has.
+	// The ...NotShown counters tell a truncated list from a complete one: every
+	// list here is bounded (see the maxExplain constants). NotShown is their sum.
 	NotShown              int `json:"notShown,omitempty"`
 	PortEntriesNotShown   int `json:"portEntriesNotShown,omitempty"`
 	DeclaredPortsNotShown int `json:"declaredPortsNotShown,omitempty"`
 	ServicesNotShown      int `json:"servicesNotShown,omitempty"`
 	PodMonitorsNotShown   int `json:"podMonitorsNotShown,omitempty"`
 
-	// MergeCeilings reports, ONCE PER URL, the merge ceilings the endpoints
-	// folding into that URL hit — and how many endpoints each one bound. The
-	// wording used to be appended to every refused endpoint's note, which is
-	// ~370 bytes per endpoint on exactly the input the ceilings exist for: the
-	// change that bounded the SERVED document measurably enlarged this one.
-	// Bounded by construction — an entry exists only for a URL that HOLDS a
-	// target, and targets are capped at scrape.MaxPortsPerPod.
+	// MergeCeilings reports, once per URL, the merge ceilings hit there and how
+	// many endpoints each one bound.
 	MergeCeilings []explainMergeCeiling `json:"mergeCeilings,omitempty"`
-	// CappedTargets counts the targets the per-pod ceilings refused for this
-	// pod — scrape.MaxPortsPerPod on the count and scrape.MaxTargetBytesPerPod
-	// on the bytes, the same refusals kubescrape_scrape_targets_capped_total
-	// counts on the served path, whose help text sends the operator HERE. Zero (and
-	// absent) on the overwhelming majority of pods. The individual refusals
-	// are named where they were made — portEntries, services[].portEntries,
-	// services[].serviceMonitors[].note, podMonitors[].note — because the
-	// count alone cannot say WHICH endpoint went unscraped; this field exists
-	// so a reader who only skims the head of the document still learns that
-	// the target list below is short by design rather than by misconfiguration.
+	// CappedTargets counts the targets the per-pod ceilings refused, as
+	// kubescrape_scrape_targets_capped_total does on the served path. The notes
+	// on the individual entries name which ones.
 	CappedTargets int `json:"cappedTargets,omitempty"`
-	// CappedTargetsBySize is how many of CappedTargets the BYTE ceiling
-	// (scrape.MaxTargetBytesPerPod) refused rather than the count one. The two
-	// have different remedies and the byte one binds at a target count that
-	// looks perfectly ordinary — a pod serving two targets and reporting
-	// cappedTargets: 14 reads as a bug in this document unless it also says
-	// which ceiling bound. The per-entry notes carry the full wording,
-	// including this pod's measured document size; this field is for the
-	// reader who only skims the head.
+	// CappedTargetsBySize is how many of CappedTargets the byte ceiling
+	// (scrape.MaxTargetBytesPerPod) refused. It can bind at an ordinary target
+	// count and has a different remedy.
 	CappedTargetsBySize int `json:"cappedTargetsBySize,omitempty"`
-	// PodDocumentBytes is the pod document's measured size — the quantity the
-	// byte ceiling charges once per target. Reported only when that ceiling
-	// actually bound, since it is a derivation detail everywhere else.
+	// PodDocumentBytes is what the byte ceiling charges once per target; reported
+	// only when that ceiling bound.
 	PodDocumentBytes int `json:"podDocumentBytes,omitempty"`
-	// ServiceViewsTrimmed counts the targets whose Service view the byte
-	// ceiling reduced to the Service's name, namespace and UID: a target that
-	// took on a Service view by merging with another door's declaration of the
-	// same URL, where the view's labels would have spent more than the pod's
-	// budget allows (targetDedup.boundSwapView). Those targets ARE served and
-	// still carry k8s.service.name and k8s.service.uid; only the labels and
-	// annotations are left off. targets[].serviceViewTrimmed marks which.
+	// ServiceViewsTrimmed counts the served targets whose Service view the byte
+	// ceiling reduced to name, namespace and UID (targetDedup.boundSwapView);
+	// targets[].serviceViewTrimmed marks which.
 	ServiceViewsTrimmed int `json:"serviceViewsTrimmed,omitempty"`
 }
 
@@ -155,21 +92,18 @@ type explainService struct {
 	MonitorsNotShown    int `json:"serviceMonitorsNotShown,omitempty"`
 }
 
-// explainMergeCeiling is one URL's merge-ceiling summary: how many monitor
-// endpoints folding into that URL had something refused by each ceiling.
+// explainMergeCeiling is how many monitor endpoints folding into one URL had
+// something refused by each ceiling.
 type explainMergeCeiling struct {
 	URL                string `json:"url"`
 	RelabelCapped      int    `json:"relabelCapped,omitempty"`
 	ContributorsCapped int    `json:"contributorsCapped,omitempty"`
-	// Note carries the ceiling wordings themselves, ONCE for this URL. It is
-	// where the explanation lives now: the endpoint entries below it may be
-	// truncated (they are bounded, and the ceiling binds precisely when there
-	// are more of them than the document lists), so an explanation that only
-	// existed on a per-endpoint note could vanish exactly when it is needed.
+	// Note carries the ceiling wordings. They must not live only on the endpoint
+	// entries, which are truncated when a ceiling is likeliest to bind.
 	Note string `json:"note,omitempty"`
 }
 
-// explainMonitor is one monitor ENDPOINT's verdict against this pod.
+// explainMonitor is one monitor endpoint's verdict against this pod.
 type explainMonitor struct {
 	Monitor  string `json:"monitor"`
 	Resolved bool   `json:"resolved"`
@@ -183,85 +117,47 @@ type explainTarget struct {
 	Source   string   `json:"source"`
 	Monitor  string   `json:"monitor,omitempty"`
 	Monitors []string `json:"monitors,omitempty"`
-	// CollidesWith lists the OTHER served targets of this pod that export the
-	// same series identity as this one — same host:port, different path or
-	// scheme, which the exported (job, instance) cannot tell apart
-	// (scrape.InstanceCollisions). Absent on the overwhelming majority of
-	// targets, which collide with nothing. The endpoint's whole purpose is
-	// "why is this pod (not) scraped, and what does it produce?", and a pod
-	// whose two targets overwrite each other's `up` was answered with a list
-	// of two targets and no hint that they collapse.
-	CollidesWith []string `json:"collidesWith,omitempty"`
-	// ServiceViewTrimmed marks a served target whose Service view the byte
-	// ceiling reduced to its identity (see explainDoc.ServiceViewsTrimmed).
-	ServiceViewTrimmed bool `json:"serviceViewTrimmed,omitempty"`
+	// CollidesWith lists this pod's other served targets that export the same
+	// series identity: same host:port, different path or scheme, which the
+	// exported (job, instance) cannot tell apart (scrape.InstanceCollisions).
+	CollidesWith       []string `json:"collidesWith,omitempty"`
+	ServiceViewTrimmed bool     `json:"serviceViewTrimmed,omitempty"`
 }
 
-// What one /v1/explain document may MATERIALISE. The derivation below is not
-// bounded by any of these — every door is still walked, every target still
-// derived, so the parity with nodeTargets holds — only what is written into
-// the response is.
+// What one /v1/explain document may materialise. These bound only the response:
+// every door is still walked and every target still derived, so parity with
+// nodeTargets holds.
 //
-// This route is unauthenticated by design and per POD, so it is not the fleet
-// multiplier the node-targets document is; but "smaller" is not "bounded", and
-// every list here is grown by input a namespace tenant supplies: a monitor
-// endpoint each, a matching Service each, an entry of a `prometheus.io/port`
-// annotation each. Measured through the real handler before these bounds, with
-// the served document beside it: 2,000 colliding ServiceMonitors gave a 2,777
-// byte targets document and a 750,369 byte explanation; 200 label-matching
-// Services of 50 ports each gave a 29 byte targets document (nothing is
-// annotated, so nothing is scraped) and a 1,169,615 byte explanation; a
-// 20,000-entry port annotation gave 2,099,738 bytes of per-entry verdicts. Any
-// pod in the cluster can issue that ~100-byte GET in a loop.
+// The route is unauthenticated and every list here grows with input a namespace
+// tenant supplies (monitor endpoints, matching Services, port annotation
+// entries), so an unbounded document would let any pod request megabytes with a
+// tiny GET. Everything refused is counted into the ...NotShown fields.
 //
-// The caps are ceilings on the pathological, not budgets for the normal: a
-// real pod is behind one or two Services with a handful of ports, and the
-// SERVED ceiling above all of this is scrape.MaxPortsPerPod = 16 targets.
-// Everything refused is COUNTED into the ...NotShown fields, never dropped
-// silently — the question this endpoint exists to answer ("which of my
-// monitors stopped contributing?") is answered wrong by a short list that
-// looks complete.
-//
-// A truncation moves no counter and writes no log line, deliberately and for
-// two different reasons. The counter: this handler moves none of the target
-// derivation's decision counters (the package comment above says why, and
-// which enrichment counters it does share with /v1/pods;
-// targetDedup.diagnostic exists to keep it that way), and the pathologies that
-// reach these bounds are already counted where they are DERIVED —
-// kubescrape_monitor_contributors_capped_total,
-// kubescrape_scrape_targets_capped_total, kubescrape_monitor_fields_ignored_total.
-// The log: the trigger is an unauthenticated request, so a line per truncation
-// is an amplifier of exactly the kind being closed. The report is the document
-// itself, which is the one channel whose volume the CALLER pays for.
+// A truncation moves no counter and logs nothing: the caller controls the rate,
+// so a line per truncation would be an amplifier.
 const (
-	// Per DOC / per LIST, in pairs: the doc bound is what holds however the
-	// entries are distributed, the list bound is what keeps one Service (or
-	// one monitor pile-up) from consuming all of it.
+	// In pairs: the per-doc bound holds however entries are distributed, and the
+	// per-list bound keeps one Service or monitor pile-up from using all of it.
 	maxExplainServices          = 16 // doc; a Service is one list
 	maxExplainPortEntriesPerDoc = 96
 	maxExplainPortEntries       = 32 // per portEntries list
 	maxExplainDeclaredPorts     = 64 // doc; declaredPorts is one list
 	maxExplainMonitorsPerDoc    = 64
 	maxExplainMonitors          = 32 // per serviceMonitors/podMonitors list
-	// maxExplainValueBytes bounds one echoed ANNOTATION value. The annotation
-	// is the pod's own and is served whole elsewhere, but it is echoed here
-	// per request on an unauthenticated route, and 512 bytes is far past any
-	// real prometheus.io/port list.
+	// maxExplainValueBytes bounds one echoed annotation value.
 	maxExplainValueBytes = 512
 )
 
-// explainBudget bounds one KIND of repeated entry across the document: perList
-// keeps one Service (or one monitor) from consuming the whole allowance, and
-// perDoc bounds the document however the entries are distributed.
+// explainBudget bounds one kind of repeated entry, per list and across the
+// document.
 type explainBudget struct {
 	perList, perDoc int
 	used, hidden    int
 }
 
-// room reports whether one more entry may be listed, given how many the
-// current list already holds, and charges the document budget when it says
-// yes. A `false` is the CALLER's to count into its own ...NotShown field —
-// through hide, so the document total stays honest.
+// room reports whether the current list, holding inList entries, may take one
+// more, and charges the document budget if so. On false the caller must count
+// the entry into its ...NotShown field and through hide.
 func (b *explainBudget) room(inList int) bool {
 	if inList >= b.perList || b.used >= b.perDoc {
 		return false
@@ -273,9 +169,8 @@ func (b *explainBudget) room(inList int) bool {
 // hide records n entries this budget refused.
 func (b *explainBudget) hide(n int) { b.hidden += n }
 
-// clipList keeps the prefix of v the budget allows, returning what it refused.
-// It is the same decision as room for a list that is already built (the port
-// verdicts, which internal/scrape produces whole).
+// clipList keeps the prefix of v the budget allows, returning how many entries
+// it refused: room for a list that is already built.
 func clipList[T any](b *explainBudget, v []T) ([]T, int) {
 	room := max(min(b.perList, b.perDoc-b.used), 0)
 	if len(v) <= room {
@@ -287,36 +182,26 @@ func clipList[T any](b *explainBudget, v []T) ([]T, int) {
 	return v[:room], len(v) - room
 }
 
-// clipValue bounds an echoed annotation value (see maxExplainValueBytes), on a
-// rune boundary: the document is JSON, and a bare byte cut put an invalid
-// string into it.
+// clipValue bounds an echoed annotation value.
 func clipValue(v string) string { return clip.Marked(v, maxExplainValueBytes, "…(truncated)") }
 
-// mergeCeilingRef is what EVERY endpoint a merge ceiling bound carries in its
-// own note — the first one on a URL included — in place of the ceiling's
-// wording. The full wordings live in internal/scrape (the one spelling), run
-// to ~370 bytes each, and were appended to every refused endpoint — so a
-// pile-up of colliding monitors, the exact input the ceilings exist for, paid
-// for the explanation once per endpoint. The wording is now written once per
-// (URL, ceiling), into that URL's mergeCeilings[].note, with the counts beside
-// it.
+// mergeCeilingRef is what every endpoint a merge ceiling bound carries in its
+// note, in place of the ceiling's long wording: repeating that per endpoint
+// would grow the document with the pile-up the ceiling refuses.
 const mergeCeilingRef = "; a merge ceiling bound it — see mergeCeilings for this URL"
 
-// ceilingLeadIn is the subject the scrape wordings are suffixes to; see note.
+// ceilingLeadIn is the subject the scrape package's ceiling wordings follow.
 const ceilingLeadIn = "each endpoint counted here merged into the target for this URL"
 
-// explainCeilings collects the per-URL merge-ceiling summary: the counts, and
-// the ceiling wordings emitted ONCE for the URL rather than once per endpoint.
+// explainCeilings collects the per-URL merge-ceiling summary.
 type explainCeilings struct {
 	byURL map[string]*explainMergeCeiling
 	order []string
 }
 
-// note records what rep refused into the URL's mergeCeilings entry — each
-// ceiling's wording written there once per (URL, ceiling), every hit counted —
-// and returns the suffix for THIS endpoint's note: mergeCeilingRef for every
-// endpoint a ceiling bound, "" when nothing was refused. The endpoint's note
-// never carries the wording itself, not even the first time.
+// note counts what rep refused into the URL's mergeCeilings entry, writing each
+// ceiling's wording there once, and returns the suffix for this endpoint's note
+// ("" when nothing was refused).
 func (c *explainCeilings) note(url string, rep scrape.MergeReport) string {
 	if !rep.RelabelCapped && !rep.ContributorsCapped {
 		return ""
@@ -330,11 +215,6 @@ func (c *explainCeilings) note(url string, rep scrape.MergeReport) string {
 		c.byURL[url] = e
 		c.order = append(c.order, url)
 	}
-	// The wordings are scrape's, verbatim and unrepeated: they are SUFFIXES
-	// written to follow a merge note, and "each endpoint counted here merged
-	// …; its metricRelabelings are only PARTLY applied — …" is that same
-	// sentence with the subject moved to the document level. A second spelling
-	// here is the drift internal/scrape/explain.go exists to prevent.
 	if rep.RelabelCapped && e.RelabelCapped == 0 {
 		e.Note += scrape.MergedRelabelCeilingNote()
 	}
@@ -350,8 +230,7 @@ func (c *explainCeilings) note(url string, rep scrape.MergeReport) string {
 	return mergeCeilingRef
 }
 
-// list renders the summary in first-encounter order, so the document is stable
-// across map iteration like every other part of it.
+// list renders the summary in first-encounter order, so the document is stable.
 func (c *explainCeilings) list() []explainMergeCeiling {
 	if len(c.order) == 0 {
 		return nil
@@ -370,17 +249,14 @@ func (s *Server) handleExplain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	doc, _ := s.explainPod(r.PathValue("namespace"), r.PathValue("name"))
-	// 200 even for a miss: the explanation IS the resource this endpoint
-	// serves, and `curl -f` hiding the body on a 404 would defeat its purpose.
+	// 200 even for a miss: the explanation is the resource, and `curl -f` would
+	// hide the body of a 404.
 	s.writeJSON(w, http.StatusOK, doc)
 }
 
-// explainPod builds the document, returning the ScrapeTargets it derived
-// alongside it. The targets are returned — not merely summarised into the
-// document — so explain_parity_test.go can compare them field for field against
-// the ones nodeTargets serves: the document exposes the URL, source and monitor
-// list, while a fold divergence first shows up in the merged relabel chain and
-// cadence, which are not on the document at all.
+// explainPod builds the document and also returns the targets it derived, so the
+// parity test can compare fields the document does not carry (relabel chain,
+// cadence) with what nodeTargets serves.
 func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.ScrapeTarget) {
 	doc := explainDoc{
 		Namespace:       namespace,
@@ -400,19 +276,10 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	doc.NotScrapeableWhy = scrape.ScrapeableReasons(pod)
 	doc.Scrapeable = len(doc.NotScrapeableWhy) == 0
 	doc.PodAnnotated = scrape.OptedIn(pod.Annotations)
-	// Echoed, so clipped: an annotation is the pod's own bytes and it is
-	// served whole elsewhere, but this route is unauthenticated and re-renders
-	// it per request.
 	doc.ScrapeAnnotation = clipValue(pod.Annotations[scrape.AnnotationScrape])
 	doc.PortAnnotation = clipValue(pod.Annotations[scrape.AnnotationPort])
-	// What the pod's document is NOT carrying, and why. Without these two the
-	// endpoint answers "why is this pod not scraped?" with a description of a
-	// pod whose annotations it silently never saw.
 	doc.AnnotationsOmitted = clipValue(pod.Annotations[kubemeta.OmittedAnnotation])
 	doc.OwnersOmitted = pod.OwnersOmitted
-	// One budget per KIND of list; see the explainBudget block. The doors
-	// below are walked in full whatever these say — only the document is
-	// bounded.
 	portBudget := explainBudget{perList: maxExplainPortEntries, perDoc: maxExplainPortEntriesPerDoc}
 	declaredBudget := explainBudget{perList: maxExplainDeclaredPorts, perDoc: maxExplainDeclaredPorts}
 	svcBudget := explainBudget{perList: maxExplainServices, perDoc: maxExplainServices}
@@ -422,30 +289,21 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	doc.DeclaredPorts, doc.DeclaredPortsNotShown = clipList(&declaredBudget, scrape.DeclaredPorts(pod))
 	doc.PortEntries, doc.PortAnnotated = scrape.ExplainPodPorts(pod)
 
-	// The same request-scoped snapshots nodeTargets takes.
 	monitored := s.monitoredServices()
 	svcs := s.services.InNamespaces([]string{pod.Namespace})
 	matched := matchingServices(svcs[pod.Namespace], pod.Labels, nil)
 	podMonitors := podMonitorsFor(pod, s.allPodMonitors(), nil)
 
-	// Targets, through the same sweep as the node response (podSweep) — minus its
-	// decision counters and warnings (see the package comment above). Read-only:
-	// the ceiling's refusals still fill d.capped, which the document reports
-	// below, but obs.ScrapeTargetsCapped belongs to the served derivation (see
-	// targetDedup.diagnostic and the package comment).
+	// The same sweep as the node response; diagnostic keeps it from moving
+	// obs.ScrapeTargetsCapped.
 	var targets []kubemeta.ScrapeTarget
 	sweep := podSweep{d: targetDedup{diagnostic: true}}
 	d := &sweep.d
-	// Whether ANY matched Service opts this pod in, accumulated as the
-	// derivation runs. The hint below must not read this back off doc.Services:
-	// that list is clipped to svcBudget, so a pod whose only annotated Service
-	// sorts 17th would be told, flatly, that nothing opts it into scraping —
-	// the false negative the ...NotShown counters exist to prevent, in the one
-	// field an operator reads first.
+	// Accumulated here because doc.Services is clipped: reading it back would
+	// claim "nothing opts this pod in" when the annotated Service was not listed.
 	svcOptIn := false
-	// The Service being walked: listed (or counted as not shown) once its last
-	// step is in. Whether it is LISTED changes nothing about the derivation — a
-	// Service that opts the pod in contributes its targets either way.
+	// The Service being walked, listed or counted as not shown after its last
+	// step. Its targets are derived either way.
 	var es explainService
 	var show, open bool
 	endService := func() {
@@ -463,20 +321,11 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	sweep.run(&targets, &pod, matched, monitored, podMonitors, func(st sweepStep) {
 		switch st.kind {
 		case sweepPodDoor:
-			// The COUNT ceiling cannot bind here — podPorts pre-caps at
-			// MaxPortsPerPod and this door adds first, at d.base — but the BYTE
-			// one can, from this pod's SECOND target onwards: only the FIRST is
-			// unconditional (see targetDedup.add), so a pod carrying a large
-			// document and a multi-entry port annotation has entries 2..N refused
-			// at this very door. podbytesbomb_test.go's
-			// TestFatPodAnnotationCannotMultiplyIntoTheNodeTargetsDocument is the
-			// case that reaches it, and without these notes it would answer "why
-			// is my 16th port not scraped?" with `ports: [n]` and no note at all —
-			// the "it is" inversion the ceiling notes exist to prevent.
+			// The byte ceiling can refuse this door's targets from the second one
+			// on (targetDedup.add).
 			noteCapped(doc.PortEntries, st.refused, d.podBytes)
-			// Clipped AFTER the verdicts are written, never before: the ceiling's
-			// refusals land on the TAIL of the list, so clipping first would hide
-			// exactly the entries the notes exist for.
+			// Clip after the notes are written: the ceiling refuses the tail of the
+			// list, so clipping first would hide it from the notes.
 			doc.PortEntries, doc.PortEntriesNotShown = clipList(&portBudget, doc.PortEntries)
 		case sweepServiceDoor:
 			endService()
@@ -491,8 +340,7 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 				es.PortEntries, es.PortEntriesNotShown = clipList(&portBudget, es.PortEntries)
 			}
 		case sweepServiceMonitor:
-			// The endpoint is offered, merged and counted whatever the budget
-			// says — only the VERDICT may be left out.
+			// Already offered and counted; only the verdict may be left out.
 			em := explainMonitorEndpoint(d, &ceilings, &pod, st)
 			if show && monBudget.room(len(es.Monitors)) {
 				es.Monitors = append(es.Monitors, em)
@@ -512,9 +360,8 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	endService()
 	svcBudget.hide(doc.ServicesNotShown)
 	monBudget.hide(doc.PodMonitorsNotShown)
-	// The same collision set the targets path warns about, read off the same
-	// dedup rather than recomputed here: explain must not be able to describe a
-	// target list the server does not serve.
+	// Read off the same dedup, so that this cannot describe a target list the
+	// server does not serve.
 	collidesWith := map[string][]string{}
 	for _, c := range d.collisions() {
 		for _, ct := range c.Targets {
@@ -534,8 +381,6 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	}
 	doc.ServiceViewsTrimmed = len(d.trimmed)
 
-	// The accumulator's own count, which is what the served path reports as
-	// kubescrape_scrape_targets_capped_total for this pod.
 	doc.CappedTargets = d.capped
 	doc.CappedTargetsBySize = d.cappedBySize
 	if d.cappedBySize > 0 {
@@ -545,22 +390,16 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	doc.NotShown = portBudget.hidden + declaredBudget.hidden + svcBudget.hidden + monBudget.hidden
 
 	if len(doc.Targets) == 0 && doc.Hint == "" {
-		// svcOptIn was accumulated over EVERY selector-matching Service (see
-		// its declaration) and podMonitors is the unclipped match set, for the
-		// same reason: only a Service that is scrape-annotated or selected by a
-		// ServiceMonitor is an opt-in, so a pod whose sole matches are
-		// unannotated Services still gets the "nothing opts this pod in" hint
-		// rather than a phantom opt-in — and a pod whose opt-in was clipped out
-		// of the document must not get that hint at all.
+		// svcOptIn and podMonitors both cover the unclipped matches, so an opt-in
+		// that was clipped out of the document is not reported as missing.
 		switch {
 		case !doc.Scrapeable:
 			doc.Hint = "pod is not scrapeable; see notScrapeableWhy"
 		case !doc.PodAnnotated && !svcOptIn && len(podMonitors) == 0:
 			doc.Hint = "nothing opts this pod into scraping: no prometheus.io/scrape=\"true\" pod annotation, no scrape-annotated or monitor-selected Service selecting it, and no PodMonitor matching it"
 		default:
-			// A monitor may be the ONLY opt-in (an unannotated pod behind a
-			// monitor-selected Service), and then the answer is in the
-			// monitor's endpoint note, not in any door's port entries.
+			// A monitor may be the only opt-in, and then the answer is in its
+			// endpoint's note.
 			doc.Hint = "an opt-in exists but no port resolved; see portEntries / services[].portEntries for the " +
 				"annotation doors' entry-by-entry verdicts and services[].serviceMonitors[].note / podMonitors[].note " +
 				"for the monitor endpoints'"
@@ -569,32 +408,21 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	return doc, targets
 }
 
-// noteCapped rewrites the verdicts of the ports one door produced and the
-// accumulator REFUSED. internal/scrape resolves each entry
-// against its own door and cannot see the ceiling — it binds across every door
-// at once — so a verdict that survived its own door may still describe a
-// target the server does not serve, which is not a caveat but the inversion
-// /v1/explain exists to prevent ("why is my 17th port not scraped?" answered
-// with "it is"). The refused port loses its `ports`, exactly as the
-// pod-annotation door's own capped verdicts do, and the note REPLACES whatever
-// caveat the door wrote: on the Service door that caveat was "the target is
-// still served, but if nothing listens there the scrape will fail", i.e. an
-// affirmative false statement plus a wild-goose chase.
+// noteCapped rewrites the verdicts of ports one door resolved and the
+// accumulator refused. internal/scrape cannot see the per-pod ceilings, so its
+// verdict would claim the port is served. The port is removed and the note
+// replaces the door's own caveat, which would be false.
 //
-// Keyed by pod port because that is what both sides agree on: every door
-// dedupes by resolved pod port, so at most one verdict of a door can claim any
-// given port, and a refused target carries it (kubemeta.ScrapeTarget.Port).
+// Keyed by pod port: a door dedupes by it, so at most one of its verdicts
+// claims any given port.
 func noteCapped(verdicts []scrape.PortVerdict, refused []portRefusal, podBytes int) {
 	if len(refused) == 0 {
 		return
 	}
 	for i := range verdicts {
 		v := &verdicts[i]
-		// One list per CEILING, because one entry can resolve to several ports
-		// and a door can hit both ceilings in one pass (the count one on the
-		// port that fills the sixteenth slot, the byte one on every port after
-		// the budget is spent). Merging them into one wording would name a
-		// remedy that is wrong for half the ports it lists.
+		// One list per ceiling: an entry with several ports can hit both, and their
+		// remedies differ.
 		var overCount, overBytes []string
 		kept := v.Ports[:0]
 		for _, p := range v.Ports {
@@ -634,9 +462,7 @@ func noteCapped(verdicts []scrape.PortVerdict, refused []portRefusal, podBytes i
 }
 
 // explainMonitorEndpoint words one monitor step of the sweep, for both monitor
-// kinds. The counters and the conflict warning are the served path's (see the
-// package comment), and are left out by not calling reportMerge /
-// unresolvedReports.
+// kinds.
 func explainMonitorEndpoint(d *targetDedup, ceilings *explainCeilings, pod *kubemeta.Pod, st sweepStep) explainMonitor {
 	em := explainMonitor{Monitor: st.monitor}
 	o := st.offer
@@ -650,8 +476,6 @@ func explainMonitorEndpoint(d *targetDedup, ceilings *explainCeilings, pod *kube
 	}
 	em.Resolved, em.URL = true, o.url
 	if o.repeat {
-		// Resolved, and honoured — through the earlier Service. Reporting it as
-		// a fresh merge would be reporting a second fold that does not happen.
 		em.Note = "already folded in through an earlier Service selecting this pod; each monitor endpoint is honoured once per URL, so this repeat changes nothing"
 		return em
 	}
@@ -659,27 +483,13 @@ func explainMonitorEndpoint(d *targetDedup, ceilings *explainCeilings, pod *kube
 	return em
 }
 
-// explainOfferNote is the note for a RESOLVED monitor endpoint that was
-// offered (not a repeat), for both monitor kinds.
+// explainOfferNote is the note for a resolved monitor endpoint that was not a
+// repeat.
 func explainOfferNote(d *targetDedup, ceilings *explainCeilings, o endpointOffer) string {
 	if o.merged {
-		// The adopted/conflict verdicts are the counter's and the warning's,
-		// which this endpoint does not move: the targets path reports the
-		// conflict once, and reporting it from here would double-count it. The
-		// two ceilings move nothing here either, for the same reason — but they
-		// ARE part of the explanation, since nothing else can tell an operator
-		// that half their chain stopped being honoured, or that the monitor
-		// they are looking at merged without being listed.
-		//
-		// The ceiling wording is emitted ONCE PER URL (see explainCeilings):
-		// appending ~370 bytes to every refused endpoint made the document grow
-		// with the pile-up the ceiling exists to refuse.
 		return "merged into the target already held for this URL" + ceilings.note(o.url, o.rep)
 	}
-	// Resolved and offered, and possibly REFUSED: the endpoint resolves to a
-	// URL (which is what Resolved reports, exactly as it does on the merged
-	// arm) but the pod is at the ceiling and it is not scraped. An empty note
-	// there made a refused endpoint byte-identical to a served one — the
-	// inversion this endpoint exists to prevent. Empty when it was accepted.
+	// A refused endpoint resolved to a URL but is not scraped, so it needs a
+	// note; empty when it was accepted.
 	return o.refused.note("this endpoint", d.podBytes)
 }

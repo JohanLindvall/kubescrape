@@ -38,9 +38,9 @@ type journal interface {
 // sdSource reads the systemd journal through libsystemd.
 type sdSource struct {
 	j journal
-	// skipCursor, when set, is the resume cursor whose entry (already exported,
-	// or older than the first start) must be skipped once — but only if it is still present (it may have been
-	// rotated away, in which case the first entry is genuinely new).
+	// skipCursor, when set, names the entry to resume after. It is skipped once,
+	// if it is still present: when it was rotated away, the first entry read is
+	// new.
 	skipCursor string
 }
 
@@ -67,55 +67,46 @@ func openJournal(cfg Config, from position) (source, position, error) {
 	return newSource(j, cfg, from)
 }
 
-// newSource positions j at from, fixing a new starting position when from is
+// newSource positions j at from, or at a new starting position when from is
 // zero, and closes it on failure.
 func newSource(j journal, cfg Config, from position) (source, position, error) {
-	if from == (position{}) {
-		// Before the unit matches, so this sees entries of every unit.
-		var err error
-		if from, err = firstPosition(j); err != nil {
-			_ = j.Close()
-			return nil, position{}, err
-		}
-	}
-
-	// Matches on the same field are OR'd by systemd, so multiple units become a
-	// disjunction automatically.
-	for _, unit := range cfg.Units {
-		if err := j.AddMatch("_SYSTEMD_UNIT=" + unit); err != nil {
-			_ = j.Close()
-			return nil, position{}, fmt.Errorf("adding unit match %q: %w", unit, err)
-		}
-	}
-
-	s := &sdSource{j: j}
-	if from.cursor != "" {
-		if err := j.SeekCursor(from.cursor); err != nil {
-			_ = j.Close()
-			return nil, position{}, fmt.Errorf("seeking cursor: %w", err)
-		}
-		s.skipCursor = from.cursor
-	} else if err := j.SeekRealtimeUsec(from.since); err != nil {
+	start, err := seekStart(j, cfg.Units, from)
+	if err != nil {
 		_ = j.Close()
-		return nil, position{}, fmt.Errorf("seeking start time: %w", err)
+		return nil, position{}, err
 	}
-	return s, from, nil
+	return &sdSource{j: j, skipCursor: start.cursor}, start, nil
 }
 
-// firstPosition returns the position after everything already in the journal.
+func seekStart(j journal, units []string, from position) (position, error) {
+	// Matches on the same field are OR'd by systemd, so multiple units become a
+	// disjunction automatically.
+	for _, unit := range units {
+		if err := j.AddMatch("_SYSTEMD_UNIT=" + unit); err != nil {
+			return position{}, fmt.Errorf("adding unit match %q: %w", unit, err)
+		}
+	}
+	if from == (position{}) {
+		return firstPosition(j)
+	}
+	if from.cursor != "" {
+		if err := j.SeekCursor(from.cursor); err != nil {
+			return position{}, fmt.Errorf("seeking cursor: %w", err)
+		}
+	} else if err := j.SeekRealtimeUsec(from.since); err != nil {
+		return position{}, fmt.Errorf("seeking start time: %w", err)
+	}
+	return from, nil
+}
+
+// firstPosition moves j behind the newest matching entry and returns that
+// position.
 //
-// It is the newest entry of ANY unit, so it exists whether or not the wanted
-// units have logged. Reading must not simply start from the tail when nothing
-// matches: with no entry to step back to, libsystemd 252 goes on to the newest
-// match, past the start of the unit's first burst, and 255 never leaves the
-// tail. A cursor to an entry the matches exclude resumes at the next match.
-//
-// An empty journal has no entry to name, so the position is the time. The
-// clock is read before the journal is found empty, so nothing written later is
-// stamped earlier, unless the clock is set back before the first export and
-// the agent then restarts. The time, not "from the head", because a journal
-// that is merely not mounted also looks empty: once it is mounted, its backlog
-// must stay unread.
+// With no match it is the head: libsystemd does not read on correctly from a
+// tail it could not step back from. A restart then resumes from the time, not
+// from the head, because a journal that is merely not mounted looks empty too
+// and its backlog must stay unread. The time is taken before the search, so that
+// no later entry is stamped earlier.
 func firstPosition(j journal) (position, error) {
 	now := uint64(time.Now().UnixMicro())
 	if err := j.SeekTail(); err != nil {
@@ -126,6 +117,9 @@ func firstPosition(j journal) (position, error) {
 		return position{}, fmt.Errorf("finding the newest entry: %w", err)
 	}
 	if n == 0 {
+		if err := j.SeekHead(); err != nil {
+			return position{}, fmt.Errorf("seeking head: %w", err)
+		}
 		return position{since: now}, nil
 	}
 	cursor, err := j.GetCursor()

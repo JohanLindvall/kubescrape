@@ -24,11 +24,13 @@ named journald scope. Truncate oversized bodies on a rune boundary, mark their
 original length, and count truncation. Report invalid UTF-8 (in the message
 or the syslog identifier) and missing timestamps as entry defects.
 
-Resume with SeekCursor and skip its entry once. A first start takes the newest
-entry of any unit, found with SeekTail plus Previous before the unit matches are
-added, and resumes from that cursor; on an empty journal it takes the time and
-uses SeekRealtimeUsec. Never read from a tail that Previous could not step back
-from: libsystemd then skips entries. Persist the starting position as soon as
+Resume with SeekCursor and skip its entry once. A first start applies the unit
+matches, then resumes behind the newest match, found with SeekTail plus
+Previous. With no match it reads from the head and saves the time, from which a
+restart resumes with SeekRealtimeUsec. Never read from a tail that Previous could
+not step back from: libsystemd then skips entries. Never anchor on an entry the
+matches exclude: files with unrelated sequence numbers are ordered by the clock,
+so a newer stamp there hides new matches. Persist the starting position as soon as
 the journal is open, and commit the cursor after successful export, both
 through the unified positions store. The fake in `position_test.go` reproduces
 the seeks as measured on libsystemd 252 and 255. A hard kill may replay the

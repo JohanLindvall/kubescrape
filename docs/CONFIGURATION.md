@@ -1285,9 +1285,13 @@ fsyncs that whole shared file: a hard kill re-reads up to ten seconds of
 entries (duplicates, never loss). A first start skips the existing backlog and
 saves where it started before anything is exported, so entries written while the
 agent restarts are delivered even from a unit that had been quiet. That position
-is the journal's newest entry of any unit or, on an empty journal, the time (if
-the clock is then set back and the agent restarts before its first export,
-entries stamped before that time are skipped). Without `-positions-file`, every
+is the newest entry of the configured units or, if they have none yet, the time.
+Two gaps remain. If the units had no entry yet, the clock is then set back, and
+the agent restarts before its first export, entries stamped before the first
+start are skipped. And journal files that share neither a sequence nor a boot
+(after a corrupted file was replaced, or copied from another machine) are ordered
+by their time stamps: while the newest entry read is stamped ahead of the clock,
+new entries in another such file are skipped until the clock passes it. Without `-positions-file`, every
 start begins at the journal tail. The reader says which it is at startup
 (`start=tail`, `start=cursor` or `start=time`), because
 "everything already in the journal is never exported" is correct behaviour that

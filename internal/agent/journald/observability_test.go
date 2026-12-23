@@ -294,13 +294,11 @@ func TestPerUnitDebugCostsNothingAtInfo(t *testing.T) {
 	}
 }
 
-// TestCursorWriteFailureWarnsOnceAndRecovers. The positions file is the SAME
-// store the tailer writes, and the tailer throttles its failure; the journal
-// cursor used to warn on every retry (every cursorPersistEvery, and on every
-// batch before the first cursor ever landed) with no end marker. A read-only
+// TestPositionWriteFailureWarnsOnceAndRecovers. The positions file is the SAME
+// store the tailer writes, and is throttled like it. A read-only
 // mount or a full disk persists, so the useful information is the first line,
 // a periodic reminder and the line that says it is over.
-func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
+func TestPositionWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root writes into a read-only directory anyway")
 	}
@@ -310,7 +308,7 @@ func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	}
 	pos := mustOpenPositions(t, filepath.Join(dir, "positions.json"))
 	r := New(Config{Positions: pos, Exporter: &captureExporter{}})
-	r.cursorPersistEvery = 0 // every commit is a write attempt
+	r.positionPersistEvery = 0 // every commit is a write attempt
 	now := time.Unix(1_700_000_000, 0)
 	r.now = func() time.Time { return now }
 	logs := captureLog(r, slog.LevelInfo)
@@ -337,7 +335,7 @@ func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	const failed, recovered = "writing journal cursor to positions file", "journal cursor write recovered"
+	const failed, recovered = "writing journal position to positions file", "journal position write recovered"
 	count := func(msg string, want int, when string) {
 		t.Helper()
 		if got := strings.Count(logs.String(), msg); got != want {
@@ -350,7 +348,7 @@ func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 		commit()
 	}
 	count(failed, 1, "six failed writes inside a minute")
-	now = now.Add(cursorWarnEvery)
+	now = now.Add(positionWarnEvery)
 	commit()
 	count(failed, 2, "a failed write once the interval elapsed")
 	count(recovered, 0, "still failing")

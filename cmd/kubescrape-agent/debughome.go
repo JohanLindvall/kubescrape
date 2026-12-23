@@ -2,11 +2,8 @@
 
 package main
 
-// The /debug homepage: one place that links every debug surface this agent
-// serves, so an operator port-forwarding to -listen discovers what exists
-// instead of memorizing paths from the docs. Entries are appended exactly
-// where the handlers are registered (debugMux), so the page cannot
-// list an endpoint this process does not serve.
+// The /debug homepage. debugMux appends an entry where it registers each handler, so
+// the page cannot list an endpoint this process does not serve.
 
 import (
 	"fmt"
@@ -15,15 +12,14 @@ import (
 	"strings"
 )
 
-// debugLink is one homepage entry.
 type debugLink struct {
 	href  string
 	title string
 	desc  string
 }
 
-// debugHome renders the index. notes carry the surfaces that live on OTHER
-// ports (metrics, pprof) and cannot be linked relative to this one.
+// debugHome renders the index. notes carry the surfaces on other ports, which
+// cannot be linked relative to this one.
 func debugHome(links []debugLink, notes []string) http.HandlerFunc {
 	var b strings.Builder
 	b.WriteString(`<!doctype html>

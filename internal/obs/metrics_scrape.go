@@ -8,12 +8,8 @@ var (
 		"Scrapes by pipeline and outcome.", "pipeline", "outcome")
 	ScrapeDuration = Registry.HistogramVec("kubescrape_scrape_duration_seconds",
 		"Scrape duration by pipeline.", durationBuckets, "pipeline")
-	// The breakdown of kubescrape_scrapes_total{outcome="error"}. A separate
-	// family rather than more `outcome` values on that one, because the two
-	// answer different questions and are read at different times: the outcome
-	// label is the up/down ratio a dashboard plots, this is what an operator
-	// looks at once the ratio is already wrong. Their sums agree by
-	// construction (both move from the same place, once per scrape).
+	// Its sum equals kubescrape_scrapes_total{outcome="error"}: both move once per
+	// scrape, from the same place.
 	ScrapeFailures = Registry.CounterVec("kubescrape_scrape_failures_total",
 		"Failed scrapes by pipeline and CAUSE — the number to look at first when targets are up=0, because the "+
 			"reasons take different remedies and several are not the target's fault at all. The target could not "+
@@ -38,12 +34,8 @@ var (
 			"reason where nothing is wrong with the target, and kubescrape_export_requests_total is the family to "+
 			"read) and other (anything unclassified; a rate on it means this list needs a new value).",
 		"pipeline", "reason")
-	// A gauge rather than a counter because the question is "how many are there
-	// NOW", and ABSENT rather than 0 when target scraping is off: it is only
-	// ever Set by a cycle that fetched the list, so a published 0 always means
-	// "the scraper asked and this node has no targets" and never "-metrics is
-	// false". The empty target list is the most common first-run failure and it
-	// moves no other metric at all.
+	// Set only by a cycle that fetched the list, so 0 never means "-metrics is
+	// off".
 	ScrapeTargets = Registry.Gauge("kubescrape_scrape_targets",
 		"Scrape targets the metadata service returned for THIS node on the last successful fetch, after the "+
 			"transforms file's targets: hook. Absent when annotation and monitor scraping is off (-metrics "+
@@ -54,13 +46,6 @@ var (
 			"is the per-target view behind this number.")
 	ScrapeSamples = Registry.CounterVec("kubescrape_scrape_samples_total",
 		"Samples parsed by pipeline (before filtering).", "pipeline")
-	// The counterpart to that "before filtering". Filtering happens between
-	// the parse and the conversion, so a keep rule that matches nothing — or a
-	// ServiceMonitor metricRelabeling that drops everything — empties a
-	// pipeline while kubescrape_scrapes_total reports success and
-	// kubescrape_scrape_samples_total keeps climbing. Nothing moved when that
-	// happened; scraped minus dropped is now the number that reaches the
-	// collector.
 	ScrapeSamplesDropped = Registry.CounterVec("kubescrape_scrape_samples_dropped_total",
 		"Parsed samples that never became data points, by pipeline and by what discarded them. filter (the "+
 			"config's metrics keep/drop rules) and relabel (a monitor's metricRelabelings) discard a sample "+
@@ -91,13 +76,6 @@ var (
 			"— a pod that ended between the kubelet building the summary and the lookup landing — while a "+
 			"sustained or fleet-wide rate means the metadata service is not answering, and the ephemeral-storage "+
 			"series it exists for are arriving unattributable.", "level")
-	// The cadvisor pipeline's counterpart to SummaryUnresolved. It did not
-	// exist, and metabudget.go's own comment names the consequence: with the
-	// allowance intact (the ordinary case) a cadvisor scrape shedding
-	// attribution moved NOTHING — the rows still export, still carry their
-	// label identity, and still look healthy on kubescrape_scrapes_total, so an
-	// operator whose cadvisor series had lost every workload label had no
-	// number to point at.
 	CadvisorUnresolved = Registry.CounterVec("kubescrape_cadvisor_unresolved_total",
 		"cadvisor RESOURCES built without a metadata-service answer, by the level of the object: `container` "+
 			"(the row named a container id the store does not know) and `pod` (a pod-level row whose namespace "+
@@ -129,12 +107,6 @@ var (
 		"Unparseable or refused exemplars by pipeline - refused meaning a label set over OpenMetrics' 128 code points of names plus values, which no Prometheus-compatible backend keeps, or one with an empty or repeated label name. The protobuf exposition's exemplars count here too, and a protobuf-only target moves this only through those refusals: it serves no text exemplar suffix to be unparseable. NO data was lost: the samples carrying them were exported without the exemplar, which is why this is separate from kubescrape_scrape_malformed_total. Only ever nonzero where exemplar scraping is enabled.", "pipeline")
 	ScrapeCollisions = Registry.Counter("kubescrape_scrape_name_collisions_total",
 		"Data points dropped because their family name was already claimed by a metric of another shape in the same batch (a target redeclaring a family's TYPE mid-exposition).")
-	// The attributable half of the collision above, for the one case the
-	// protobuf exposition makes reachable without any TYPE redeclaration: a
-	// HISTOGRAM family whose metrics carry different REPRESENTATIONS. One name
-	// carries one OTLP type, so the family resolves to native and the other
-	// representation's data is dropped here rather than silently in the
-	// batcher's type guard.
 	ScrapeHistogramMixed = Registry.CounterVec("kubescrape_scrape_histogram_mixed_total",
 		"Protobuf histogram metrics dropped because their family resolved to another representation, by pipeline and by the representation that lost: classic = per-bucket rows, nhcb = custom-bucket native (schema -53, whose bounds this client_model cannot read at all).", "pipeline", "dropped")
 )

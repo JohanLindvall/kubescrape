@@ -80,17 +80,8 @@ var (
 			"rules run in full on every record of such a resource, which is also why neither can move at all "+
 			"unless a logMetrics section is configured. The listeners are unauthenticated; a nonzero rate is a "+
 			"sender worth finding.", "reason")
-	// IngestRejected counts pushes refused for exceeding one of the receiver's
-	// THREE admission bounds: the concurrently-processed count, the raw payload
-	// bytes both transports may buffer while reading and decoding, and the
-	// estimated DECODED structure those bytes inflate into. They are retryable
-	// and the sender still holds the payload, but a persistently non-zero rate
-	// means the node cannot keep up with what is being pushed at it.
-	//
-	// The help enumerates all three because it is the only description the
-	// series has, and the three take DIFFERENT operator responses — the one
-	// knob an operator reaches for first (-ingest-max-in-flight) does nothing
-	// at all for the other two.
+	// IngestRejected's help must name every admission bound: each has a different
+	// remedy, and -ingest-max-in-flight affects only one of them.
 	IngestRejected = Registry.CounterVec("kubescrape_ingest_rejected_total",
 		"Pushed OTLP requests refused because a receiver admission bound was reached (retryable: 429 / "+
 			"ResourceExhausted — the payload is intact and the sender owns the retry), by the bound that "+

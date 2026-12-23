@@ -2,31 +2,10 @@
 
 // Package config holds the primitives every YAML config section needs.
 //
-// The agent's config decodes through sigs.k8s.io/yaml, i.e. encoding/json,
-// which accepts only a raw nanosecond integer for a time.Duration — so
-// `wait: 10s` fails to decode, and with UnmarshalStrict that rejects the WHOLE
-// file. Every duration in this repo's config is therefore a STRING parsed by
-// hand after decoding, and by the time there were eight of those parsers they
-// no longer agreed: some rejected a negative value, some accepted it and let a
-// later bound check produce a different error, one accepted it outright, and
-// two shared an error format string but not a policy.
-//
-// Duration below is the one implementation. The policy it fixes:
-//
-//   - "" takes the default the caller passes (the section is optional).
-//   - a NEGATIVE value is always an error, naming the field and the value.
-//     There is no duration in this repo where a negative is meaningful, and
-//     "accept it and let the feature misbehave" was never a decision anyone
-//     made — it was the absence of a check.
-//   - an explicit "0" is legal by default and means what the caller documents
-//     it to mean (usually "off"). Callers for which zero is NOT a legal value
-//     say so with Positive, which folds the follow-up bound check — and its
-//     explanation — into the same error.
-//
-// Not in scope: internal/promdur, which parses prometheus-operator's `y/w/d`
-// CRD syntax for the monitor merge and the scraper. That is a different input
-// LANGUAGE (Go durations have no unit above the hour), not a different reading
-// of the same one.
+// Config durations are strings parsed after decoding: sigs.k8s.io/yaml accepts
+// only integer nanoseconds for a time.Duration, and rejects the whole file on
+// `wait: 10s`. Duration is the one parser for them. (internal/promdur parses a
+// different language, prometheus-operator's `y/w/d`.)
 package config
 
 import (
@@ -39,18 +18,14 @@ type durOpts struct {
 	why      string
 }
 
-// DurationOption tunes how one field is read.
 type DurationOption func(*durOpts)
 
-// ZeroDisables states that an explicit "0" is legal for this field and turns
-// the feature off. It is the DEFAULT reading and changes nothing; it exists so
-// that a call site can say which of the two readings it wants instead of
-// leaving it to whoever reads the code next.
+// ZeroDisables states that an explicit "0" turns the feature off. It is the
+// default, spelled out for the reader of a call site.
 func ZeroDisables() DurationOption { return func(o *durOpts) { o.positive = false } }
 
-// Positive requires a value strictly greater than zero. why explains what a
-// zero would do (it lands in the error message, because a -check-config
-// failure has to point at a line and say why, not just name a feature).
+// Positive requires a value strictly greater than zero. why says what a zero would
+// do, and lands in the error message.
 func Positive(why string) DurationOption {
 	return func(o *durOpts) {
 		o.positive = true
@@ -58,11 +33,11 @@ func Positive(why string) DurationOption {
 	}
 }
 
-// Duration parses an optional Go-duration config string.
+// Duration parses an optional Go-duration config string, taking def for "". A
+// negative value is always an error, and an explicit "0" is legal unless Positive.
 //
-// field is the config path as an operator spells it ("tailSampling.decisionWait",
-// "logs.sources[].ignoreOlder") — every error names it AND the offending value,
-// so a rejected config points at a line.
+// field is the config path as an operator spells it ("tailSampling.decisionWait"),
+// which every error names.
 func Duration(field, value string, def time.Duration, opts ...DurationOption) (time.Duration, error) {
 	var o durOpts
 	for _, opt := range opts {
@@ -87,9 +62,7 @@ func Duration(field, value string, def time.Duration, opts ...DurationOption) (t
 	return d, nil
 }
 
-// quoted renders the offending value: the operator's own spelling when there
-// was one, and the default's otherwise (a negative DEFAULT is a programming
-// error, and printing "" would hide it).
+// quoted renders the operator's own spelling, or the default when there was none.
 func quoted(value string, d time.Duration) string {
 	if value != "" {
 		return value

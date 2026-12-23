@@ -2,16 +2,9 @@
 
 package main
 
-// The metadata service's half of the self-metadata feature
-// (internal/selfmeta): the service's own self-metrics are exported under a
-// resource it builds unaided (service.name=kubescrape + hostname), which says
-// nothing about the pod they came from.
-//
-// Unlike the agent it needs no HTTP call — every pod in the cluster is already
-// in its store, including its own. It only needs its own identity, and that
-// takes no downward-API env var either: the pod name is the hostname, and the
-// namespace comes from $POD_NAMESPACE or the ServiceAccount projection this
-// process already mounts for its in-cluster credentials.
+// Self-metadata (internal/selfmeta) for the metadata service: its own pod comes
+// from its own store, named by the hostname and $POD_NAMESPACE or the
+// ServiceAccount projection.
 
 import (
 	"context"
@@ -29,23 +22,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// selfResolver looks the service's own pod up in its own store, enriching it
-// with the owner chain and namespace metadata exactly as the HTTP handlers do
-// (server.Enrich).
-// It fails until the pod informer has delivered this pod (the lookup retries),
-// and keeps failing — harmlessly, leaving the bare identity in place — when
-// the process is not a pod whose name is its hostname.
+// selfResolver looks the service's own pod up in its own store and enriches it as
+// the HTTP handlers do. It keeps failing, harmlessly, when the process is not a
+// pod whose name is its hostname.
 func selfResolver(st *store.Store, resolver server.MetadataResolver) func(context.Context) (*kubemeta.Pod, error) {
 	return func(context.Context) (*kubemeta.Pod, error) {
-		// Every failure branch counts, not just the store miss. The two
-		// pre-lookup errors are reachable in ordinary use — `go run
-		// ./cmd/kubescrape` against a kubeconfig finds neither $POD_NAMESPACE
-		// nor the ServiceAccount projection, and so does an
-		// automountServiceAccountToken:false overlay — and leaving them
-		// uncounted meant kubescrape_self_metadata_lookups_total carried NO
-		// series at all on a process failing to resolve every minute, so the
-		// drill-down from kubescrape_self_metadata_resolved=0 dead-ended and
-		// "still starting" could not be told from "will never resolve".
+		// Every failure branch counts, or a process that can never resolve (run
+		// off-cluster, or without a ServiceAccount token) shows no
+		// kubescrape_self_metadata_lookups_total series to explain why.
 		ns := selfmeta.Namespace()
 		if ns == "" {
 			obs.SelfMetadataLookups.WithLabelValues(obs.SelfLookupError).Inc()
@@ -68,14 +52,11 @@ func selfResolver(st *store.Store, resolver server.MetadataResolver) func(contex
 	}
 }
 
-// selfBuild applies the built-in k8s attribute mapping. The service has no
-// resourceAttributes config (that is the agent's surface), so this is the
-// defaults plus the derived Mimir identity — and it is applied fill-if-absent,
-// so service.name stays "kubescrape" and service.instance.id stays the
-// hostname.
+// selfBuild applies the built-in k8s attribute mapping and the derived Mimir
+// identity. The caller applies it fill-if-absent, so service.name and
+// service.instance.id keep their values.
 func selfBuild(res pcommon.Resource, pod *kubemeta.Pod) {
-	// pod is nil until the store has this process's own pod (and forever if it
-	// never does): the build must still run, and must not dereference it.
+	// pod is nil until the store has this process's own pod, possibly forever.
 	if pod != nil {
 		attrs.Pod(res, *pod)
 	}

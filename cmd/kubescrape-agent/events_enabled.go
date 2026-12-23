@@ -4,9 +4,8 @@
 
 package main
 
-// The real Kubernetes-events pipeline. This file is the ONLY thing in the
-// agent that names internal/agent/events and internal/leader, and through them
-// k8s.io/client-go — which is the whole point of the tag (see buildtags.go).
+// Only this file may name internal/agent/events and internal/leader: they link
+// k8s.io/client-go, which the tag exists to leave out (see buildtags.go).
 
 import (
 	"context"
@@ -21,18 +20,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// eventsBuilt reports that this build contains the Kubernetes events reader.
 const eventsBuilt = true
 
-// validateEventsFlags checks the -events-* surface that can be judged without
-// a cluster. Its counterpart in the stub has nothing to check, exactly as the
-// azure pair does: -events-start describes a pipeline a tag-less binary
-// refuses to start at all.
+// validateEventsFlags checks the -events-* flags that can be judged without a
+// cluster.
 func validateEventsFlags() error { return events.ValidateStartMode(*eventsStart) }
 
-// startEvents starts the cluster-singleton Kubernetes events reader under a
-// leader election, so exactly one replica watches (N watchers would emit N
-// copies of every event).
+// startEvents starts the Kubernetes events reader under a leader election: N
+// watchers would emit N copies of every event.
 func (p *pipelines) startEvents(ctx context.Context) error {
 	if !*eventsOn {
 		return nil
@@ -53,11 +48,8 @@ func (p *pipelines) startEvents(ctx context.Context) error {
 	if ns == "" {
 		return errors.New("events: no namespace for the lease and position ConfigMap; set -events-lease-namespace or $POD_NAMESPACE (downward API)")
 	}
-	// ONE renew deadline for the election AND the reader's stop budget: the
-	// reader's final flush and position write must finish inside the window
-	// the election gives leader work to stop in (events.Config.StopBudget), so
-	// the budget is derived from the deadline rather than left to a second
-	// default that merely agrees with it today.
+	// One renew deadline for both: the reader's final flush and position write must
+	// finish inside the window the election gives leader work to stop in.
 	renew := leader.DefaultRenewDeadline
 	reader := events.New(events.Config{
 		Client:          client,
@@ -70,19 +62,15 @@ func (p *pipelines) startEvents(ctx context.Context) error {
 		StopBudget:      renew / 2,
 		Meta:            p.meta,
 		Chain:           p.logChain(),
-		// The INGEST attribute pipeline (there is no events-specific one),
-		// like -azure-diagnostics. So resourceAttributes.pipelines.ingest
-		// governs every event resource, and a pipelines.logs override (of
-		// service.name, say) does NOT reach the events about that pod, whose
-		// logs it does govern — with the default builders the two agree, so
-		// it only matters once an operator sets per-pipeline overrides.
+		// The ingest attribute pipeline: a pipelines.logs override does not
+		// reach the events about a pod.
 		Attrs:    p.attrBuilders.Ingest,
 		Exporter: p.out,
 		Logger:   p.log,
 	})
 	p.spawn(func() {
-		// The election goroutine must be inside the WaitGroup: ReleaseOnCancel
-		// only hands the lease back if Run returns before the process exits.
+		// In the WaitGroup: ReleaseOnCancel hands the lease back only if Run returns
+		// before the process exits.
 		err := leader.Run(ctx, leader.Config{
 			Client:        client,
 			Namespace:     ns,

@@ -2,24 +2,9 @@
 
 package cli
 
-// Reading THIS CONTAINER'S OWN cgroup memory limit: the one reader behind
-// SetMemoryLimit (memlimit.go) and internal/agent/tailbuffer's maxSpans sizing.
-//
-// An ANCESTOR cgroup's limit is not read, and that is memlimit.go's
-// no-MemTotal-fallback rule rather than a second one. This code walked from
-// the leaf up to the mount taking the minimum, which reads a node-scale number
-// under another name: with --enforce-node-allocatable=pods (the kubelet
-// default) kubepods.slice carries a memory limit of the node's whole
-// allocatable memory, and --cgroups-per-qos puts one on the QoS slice below it
-// — so an uncapped container inherited ~0.9 x the NODE's RAM as its heap goal
-// and memlimit.go's file comment described a behaviour the code did not have.
-// A pod-level limit is no better a number to derive from: the kubelet only
-// sets one when EVERY container in the pod is capped (in which case this
-// container's own cgroup already carries the tighter answer), and it is shared
-// with the siblings, so a fraction of it is not a ceiling this process owns
-// either. Reading only the container's own cgroup is also what keeps this in
-// step with tailbuffer's maxSpans sizing, which reads the container's
-// memory.max and nothing above it.
+// Reads this container's own cgroup memory limit, never an ancestor's: the
+// kubelet puts the node's allocatable memory on kubepods.slice, so an uncapped
+// container would take a node-scale number for its own.
 
 import (
 	"bufio"
@@ -30,48 +15,23 @@ import (
 	"strings"
 )
 
-// cgroupRoot is the mount point the limit is read under; a var so the test can
-// point it at a fixture tree.
+// cgroupRoot is the cgroup mount point; the paths here are vars for tests.
 var cgroupRoot = "/sys/fs/cgroup"
 
-// procCgroup is this process's cgroup membership file; a var for the same
-// reason.
+// procCgroup is this process's cgroup membership file.
 var procCgroup = "/proc/self/cgroup"
 
-// procMountinfo is this process's mount table; a var for the same reason.
+// procMountinfo is this process's mount table.
 var procMountinfo = "/proc/self/mountinfo"
 
-// CgroupMemoryLimit reports THIS CONTAINER'S OWN memory limit and the file it
-// was read from, or ok=false when the workload is uncapped or the limit cannot
-// be read. It never reads an ancestor's — see this file's comment for why a
-// pod-slice or kubepods.slice limit is the wrong number to hand the Go runtime.
+// CgroupMemoryLimit reports this container's own memory limit and the file it was
+// read from, or ok=false when the workload is uncapped or the limit cannot be
+// read. SetMemoryLimit and tailbuffer's maxSpans sizing must share it, so that
+// they agree on how much memory this pod has.
 //
-// It is the ONE reader behind both SetMemoryLimit and
-// internal/agent/tailbuffer's maxSpans sizing, so that the claim in
-// memlimit.go's file comment — that the Go soft limit and the span buffer
-// cannot disagree about how much memory this pod has — is held by one
-// implementation rather than by two that happen to read the same path.
-// tailbuffer's own reader looked at the mount root alone, so under
-// cgroupns=host it saw no limit at all and sized the span buffer against the
-// NODE's RAM; it calls this now.
-//
-// The container's own cgroup is named by /proc/self/cgroup, which covers both
-// layouts: inside a cgroup namespace the path is "/" and the file is the mount
-// point's own, and with cgroupns=host — still a supported kubelet
-// configuration, and what any systemd scope on a plain host looks like — it is
-// the full path several levels down, whose file is still the container's.
-//
-// The mount ROOT is a fallback for one layout that would otherwise read
-// nothing: cgroup v1 in Kubernetes and Docker bind-mounts the container's own
-// cgroup directory at /sys/fs/cgroup/memory while /proc/self/cgroup keeps
-// naming the host path, which does not exist inside the container. That
-// fallback cannot smuggle a node-scale number back in: a genuine host root has
-// no memory.max at all (cgroup v2 does not give the root cgroup controller
-// files) and spells v1's limit as the unlimited sentinel, both of which
-// readCgroupBytes reports as no limit.
-//
-// A caller that wants a fallback to the host's MemTotal has to add it itself:
-// this package deliberately has none (see memlimit.go's file comment).
+// The cgroup is the one /proc/self/cgroup names. The mount root is a fallback for
+// cgroup v1 containers, where that names a host path absent from the container. It
+// cannot yield a node-scale number: a real host root has no limit.
 func CgroupMemoryLimit() (int64, string, bool) {
 	v2, v1 := cgroupPaths()
 	for _, p := range limitFiles(cgroupRoot, v2, "memory.max") {
@@ -79,7 +39,6 @@ func CgroupMemoryLimit() (int64, string, bool) {
 			return v, p, true
 		}
 	}
-	// cgroup v1 puts the controller in its own subtree.
 	if v1 != "" {
 		for _, p := range limitFiles(filepath.Join(cgroupRoot, "memory"), v1, "memory.limit_in_bytes") {
 			if v, ok := readCgroupBytes(p); ok {
@@ -91,9 +50,8 @@ func CgroupMemoryLimit() (int64, string, bool) {
 }
 
 // limitFiles lists the files that may hold this container's own limit, most
-// specific first: the cgroup /proc/self/cgroup names, then the mount root
-// itself. A rel that would leave base is dropped entirely, so a malformed
-// /proc/self/cgroup can never read a file outside the cgroup mount.
+// specific first. A rel that would leave base is dropped, so a malformed
+// /proc/self/cgroup cannot read outside the cgroup mount.
 func limitFiles(base, rel, name string) []string {
 	base = filepath.Clean(base)
 	out := make([]string, 0, 2)
@@ -103,14 +61,11 @@ func limitFiles(base, rel, name string) []string {
 	return append(out, filepath.Join(base, name))
 }
 
-// cgroupMountShadowed reports whether a cgroup filesystem mounted at
-// cgroupRoot (or at its v1 memory controller directory) is rooted ABOVE this
-// process's cgroup namespace — mountinfo's root field then starts with "/..".
-// That is the shape of the node's /sys/fs/cgroup bind-mounted over the
-// container's own: the mount shows the node's hierarchy, /proc/self/cgroup
-// names "/" relative to the namespace, and the container's own directory is
-// unreachable by any path this package can form. The last matching entry wins,
-// because a later mount at the same point is the one that shadows the earlier.
+// cgroupMountShadowed reports whether the cgroup filesystem at cgroupRoot (or its
+// v1 memory directory) is rooted above this process's cgroup namespace, which
+// mountinfo shows as a root starting with "/..". That is the node's /sys/fs/cgroup
+// mounted over the container's own, which is then unreachable. The last entry for
+// a mount point wins: it shadows the earlier ones.
 func cgroupMountShadowed() (mountRoot string, shadowed bool) {
 	b, err := os.ReadFile(procMountinfo)
 	if err != nil {
@@ -161,10 +116,8 @@ func unescapeMountinfo(s string) string {
 	return out.String()
 }
 
-// cgroupPaths reads /proc/self/cgroup and returns this process's path in the
-// v2 hierarchy and in the v1 memory controller. Either may be empty; "/" is
-// the normal answer inside a cgroup namespace and is what makes the walk above
-// degenerate to reading the mount point itself.
+// cgroupPaths returns this process's path in the v2 hierarchy and in the v1 memory
+// controller; v1 may be empty. "/" is normal inside a cgroup namespace.
 func cgroupPaths() (v2, v1 string) {
 	f, err := os.Open(procCgroup)
 	if err != nil {
@@ -191,9 +144,8 @@ func cgroupPaths() (v2, v1 string) {
 	return v2, v1
 }
 
-// readCgroupBytes reads one cgroup limit file. "max" and the sentinel v1 uses
-// for unlimited (a number near the int64 maximum) report not-ok: neither is a
-// limit anything can be planned against.
+// readCgroupBytes reads one cgroup limit file. "max" and v1's unlimited sentinel
+// (near the int64 maximum) report not-ok.
 func readCgroupBytes(path string) (int64, bool) {
 	b, err := os.ReadFile(path)
 	if err != nil {

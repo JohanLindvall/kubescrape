@@ -41,12 +41,7 @@ import (
 )
 
 func main() {
-	// The process logger cannot exist until -log-level is parsed, and a refusal
-	// can precede it (an unknown level). Without this that one line — the one
-	// that says why the pod will not start — went out through slog's stdlib
-	// default, which is not logfmt. Replaced by the leveled logger a few
-	// statements into run(). A flag-PARSE error never reaches it: flag.Parse
-	// prints its own message and usage and exits 2 itself.
+	// Until run() has parsed -log-level, an error must still come out as logfmt.
 	slog.SetDefault(slog.New(cli.NewLogfmtHandler(os.Stderr, slog.LevelInfo)))
 	if err := run(); err != nil {
 		slog.Error("kubescrape failed", "error", err)
@@ -54,32 +49,21 @@ func main() {
 	}
 }
 
-// selfExportConfig is the self-metrics exporter's configuration, assembled
-// from the -otlp-* flags in ONE place — the agent's baseExportConfig, for this
-// binary's surface. Both run() (which builds the exporter from it) and
-// validateConfig (which judges it without building anything) call it, so a
-// -check-config cannot accept a transport a real start then refuses with
-// "creating OTLP exporter": the dry run returns before run() reaches the
-// constructor, and a check that assembled its own copy of the Config could
-// drift from the one the constructor receives.
+// selfExportConfig is the self-metrics exporter's configuration. run() and
+// validateConfig share it, so -check-config cannot accept a transport a real start
+// then refuses.
 func selfExportConfig() otlpexport.Config {
 	cfg := otlpexport.ConfigFromFlags(otlpFlags)
 	cfg.Headers = otlpHeaders.m
 	return cfg
 }
 
-// serviceSelfResource is this process's own OTLP resource identity, carried by
-// its self-metrics export and its final export alike (the agent's twin is
-// agentSelfResource).
+// serviceSelfResource is this process's own OTLP resource identity, used by the
+// periodic and the final self-metrics export alike.
 //
-// It ends with attrs.Identity for the same reason the agent's does: Identity is
-// the sole producer of service.namespace, which is half the Prometheus job, and
-// the ONLY other call is inside the self-metadata stamp — which builds a FRESH
-// resource from the resolved pod, so with the lookup slow (or permanently
-// impossible: an overridden spec.hostname, hostNetwork) the job stayed the
-// unqualified `kubescrape` while the agent under the identical flags reported
-// `<namespace>/kubescrape-agent`. Identity returns early on the keys already
-// set here, so the hostname keeps naming the instance.
+// It must call attrs.Identity: only that produces service.namespace, half of the
+// Prometheus job, and the self-metadata stamp that also calls it may come late or
+// never.
 func serviceSelfResource() pcommon.Resource {
 	res := pcommon.NewResource()
 	a := res.Attributes()
@@ -88,10 +72,8 @@ func serviceSelfResource() pcommon.Resource {
 	if host, err := os.Hostname(); err == nil {
 		a.PutStr("service.instance.id", host)
 	}
-	// Known without any lookup, and set here rather than left to the
-	// self-metadata stamp: attrs.Identity derives service.namespace from
-	// it, and that is half the Prometheus job. Learning it later would
-	// rename the job of already-running cumulative series mid-flight.
+	// Set here, not left to the self-metadata stamp: learning it later would
+	// rename the job of running cumulative series mid-flight.
 	if ns := selfmeta.Namespace(); ns != "" {
 		a.PutStr("k8s.namespace.name", ns)
 	}
@@ -99,27 +81,15 @@ func serviceSelfResource() pcommon.Resource {
 	return res
 }
 
-// newMetadataStore builds the store with the operator's blocked-lookup cap
-// applied. A function rather than an inline call in run() so the wiring is
-// testable: the cap only exists as a knob if the flag reaches the shed decision,
-// and before -max-blocked-lookups the cap had no production caller at all.
+// newMetadataStore builds the store with the operator's blocked-lookup cap.
+// A function so a test can pin that the flag reaches the shed decision.
 func newMetadataStore(ttl time.Duration, maxWaiters int) *store.Store {
 	return store.New(ttl, store.WithMaxWaiters(maxWaiters))
 }
 
-// checkWaiterCap validates -max-blocked-lookups and reports the one thing an
-// operator cannot see from the number itself: what it costs.
-//
-// A cap of 0 or less sheds EVERY blocking lookup, which turns the ~1s gap
-// between a container starting and the kubelet posting its ID into a 503 on the
-// first log line of every container on every node. Nothing else in the process
-// would name that as the cause, so it is refused rather than served.
-//
-// Above the budget is NOT an error — an operator who has given the pod the
-// memory is entitled to spend it, and a cluster big enough to need a bigger cap
-// has outgrown the 128Mi the default was derived against anyway. But the
-// arithmetic is the whole point of the number, so a cap whose saturation exceeds
-// that budget says so once, with the multiplication already done.
+// checkWaiterCap validates -max-blocked-lookups. Below 1 every blocking lookup is
+// shed, a 503 on the first log line of every new container, so it is refused.
+// Above the memory budget is allowed, with a WARN giving the arithmetic.
 func checkWaiterCap(n int, log *slog.Logger) error {
 	if n < 1 {
 		return fmt.Errorf("-max-blocked-lookups %d: must be at least 1 (every blocking container lookup would be shed; "+
@@ -137,48 +107,31 @@ func checkWaiterCap(n int, log *slog.Logger) error {
 func run() error {
 	flag.Parse()
 
-	// stop cancels ctx WITHOUT releasing the signal handler: the normal path
-	// calls it to join the exporting goroutines before the final export, and a
-	// SIGTERM landing after that must still be absorbed, not act on Go's
-	// default (cli.ShutdownContext).
+	// stop cancels ctx without releasing the signal handler, so a SIGTERM during
+	// the final export is still absorbed (cli.ShutdownContext).
 	ctx, stop, releaseSignals := cli.ShutdownContext()
-	defer releaseSignals() // registered FIRST, so it runs LAST
+	defer releaseSignals() // registered first, so it runs last
 	defer stop()
 
-	// The process logger, and every other logger in the process routed into it:
-	// client-go's klog, and grpc-go's grpclog (this binary dials a collector
-	// for its self-metrics, and grpc's default logger writes its connection
-	// failures to stderr in its own format).
 	log, err := cli.SetupLogging(*logLevel)
 	if err != nil {
 		return err
 	}
-	// First line of every run: without a build identity a panic trace, a
-	// metric anomaly or a half-finished rollout cannot be tied to a commit.
 	log.Info("kubescrape starting", "version", obs.BuildVersion(), "built", obs.BuildTime())
-	// Bound the Go heap goal by this container's memory limit, before anything
-	// large is allocated. A no-op for THIS binary as shipped — the chart gives
-	// the metadata service no memory limit on purpose — but the call is
-	// unconditional so a cluster that has measured its own footprint and set
-	// one gets the insurance without also having to discover an env var.
+	// Before anything large is allocated. The chart sets no memory limit on this
+	// binary, so this acts only for an operator who added one.
 	cli.SetMemoryLimit(log)
 
-	// Every refusal this process makes before it acquires anything, and the
-	// warnings beside them (validate.go). -check-config runs exactly this call
-	// and nothing else, so a dry run cannot accept a command line the rollout
-	// then refuses.
+	// Every refusal made before anything is acquired. -check-config runs exactly
+	// this call, so a dry run cannot accept what the rollout refuses.
 	if err := validateConfig(log); err != nil {
 		return err
 	}
 
 	cfg, err := kubecfg.KubeConfig(*kubeconfig)
 	if *checkConfig {
-		// The dry run ends here, before the first client exists. A kubeconfig
-		// it cannot resolve is NOT a verdict on the configuration — the
-		// pre-flight is a local binary (docs/FIRST-RUN.md), where in-cluster
-		// credentials are absent by definition — so the destination is named
-		// as unresolved and the check still passes. The environment is the
-		// real start's to judge, the same line the token file is on.
+		// A kubeconfig the dry run cannot resolve is not a verdict on the
+		// configuration: off-cluster it is expected, so the check still passes.
 		host := "(unresolved)"
 		if err != nil {
 			log.Warn("no API server could be resolved here, so the dry run cannot say whether this deployment will reach one",
@@ -188,8 +141,6 @@ func run() error {
 			host = cfg.Host
 		}
 		logStartupSummary(log, host)
-		// The verdict, on its own line: everything above it is a description,
-		// and a dry run's exit status is not visible in a CI log's scrollback.
 		log.Info("config is valid")
 		return nil
 	}
@@ -197,8 +148,7 @@ func run() error {
 		return fmt.Errorf("building kubernetes client config: %w", err)
 	}
 	cfg.UserAgent = "kubescrape"
-	// The informers are watch-driven; the higher limits only matter for the
-	// initial (paginated) list and for relists after watch gaps.
+	// These limits matter only for the initial list and relists after watch gaps.
 	cfg.QPS = 50
 	cfg.Burst = 100
 
@@ -206,11 +156,6 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("creating kubernetes client: %w", err)
 	}
-	// The effective configuration, emitted once the API server it will talk to
-	// is resolved (that destination comes from the environment or a kubeconfig,
-	// so it is the one nobody can read off the command line). Everything below
-	// this line acquires something; everything above it is what an operator
-	// needs to see when what follows fails.
 	logStartupSummary(log, cfg.Host)
 	metaClient, err := metadata.NewForConfig(cfg)
 	if err != nil {
@@ -221,29 +166,18 @@ func run() error {
 	obs.RegisterStoreStats(st.Stats)
 	obs.RegisterWaiterStats(st.BlockedLookups, st.ShedLookups, st.DrainedLookups)
 
-	// Full objects (spec+status are both read), minus what nothing reads:
-	// trimPod drops managedFields from everything and, for PODS ONLY, the bulk
-	// of the spec that never reaches kubemeta.Pod. Service specs are left
-	// intact — services.Index reads them.
 	factory := informers.NewSharedInformerFactoryWithOptions(client, *resync,
 		informers.WithTransform(trimPod))
 	svcIndex := services.NewIndex()
-	// The two index guards that keep the served data correct while a Delete is
-	// missed, and the pod-IP recycle race. Both are decided under a write lock
-	// on the informer goroutine, where nothing may log — see
-	// obs.RegisterStoreAnomalies for what each one means.
+	// Anomalies decided under a write lock on the informer goroutine, where
+	// nothing may log, so they are counted instead.
 	obs.RegisterStoreAnomalies(st.NameReuses, svcIndex.NameReuses, st.ContestedPodIPs)
-	// The informers' last-event clock, registered before any of them is wired
-	// so every slot the wiring adds is in the export from its first event.
 	obs.RegisterInformerFreshness(freshness.snapshot)
 	synced, err := registerCoreInformers(factory, st, svcIndex)
 	if err != nil {
 		return err
 	}
 
-	// Metadata-only informers (PartialObjectMetadata) for owner-chain and
-	// namespace enrichment: labels/annotations/ownerRefs only, no specs
-	// cached.
 	metaFactory := metadatainformer.NewSharedInformerFactory(metaClient, *resync)
 	ownerChanges := &owners.Changes{}
 	listers, ownerSynced, err := registerOwnerInformers(metaFactory, ownerChanges)
@@ -277,67 +211,35 @@ func run() error {
 			return fmt.Errorf("creating OTLP exporter: %w", err)
 		}
 		defer func() {
-			// Swallowed until now: a failing Close is the last thing this
-			// process can say about its connection to the collector, at exactly
-			// the moment an operator is reading the log to find out what the
-			// shutdown lost.
 			if err := exporter.Close(); err != nil {
 				log.Warn("closing the OTLP exporter", "error", err)
 			}
 		}()
 	}
-	// The self-metrics goroutine joins this group; run waits for its final
-	// export before returning, so it finishes before the deferred
-	// exporter.Close fires (mirrors the agent).
+	// run waits for this group's final exports before the deferred exporter.Close.
 	var wg sync.WaitGroup
-	// One DEADLINE for the whole shutdown sequence, rather than a fixed budget
-	// per step (cli.Shutdown). The steps below are
-	// each individually reasonable and their SUM was not: 10s draining the HTTP
-	// server, then up to metrics.FinalExportTimeout inside the producers' join
-	// for Registry.Run's own shutdown export, then another 10s for the final
-	// export — 30s before the deferred stopPprof/stopMetrics spend
-	// obs.ListenerShutdownTimeout (5s) each.
-	// This Deployment sets no terminationGracePeriodSeconds (unlike the agent's
-	// manifests, which set 60), so it runs on Kubernetes' 30s DEFAULT and was
-	// SIGKILLed mid-sequence against an unreachable collector, losing the very
-	// exports the budgets exist to fit inside it. Sharing a deadline means a
-	// slow step spends what the later ones would have had, and nothing overruns.
-	//
-	// It begins on the signal path only: on an early return nothing is racing a
-	// termination grace, and each step gets its full budget.
+	// One shared deadline, not a budget per step: fixed budgets sum past the 30s
+	// default termination grace this Deployment runs on, and the kubelet would kill
+	// the final exports. It begins only on the signal path; an early return races
+	// no grace period.
 	shutdown := cli.NewShutdown(shutdownTotal, log)
 	stepBudget := func() time.Duration { return shutdown.Budget(shutdownStep) }
-	// Registered AFTER exporter.Close (LIFO): an early `return err` below must
-	// stop and drain the started goroutines BEFORE the exporter is closed under
-	// them. The normal path's inline join sets joined, which makes this a TRUE
-	// no-op there (joinOnEarlyReturn says why "it would find nothing to join"
-	// was not enough) — and it is bounded by the same deadline, or a join that
-	// gave up on the signal path would simply block here instead, spending the
-	// budget twice.
+	// Registered after exporter.Close (LIFO): an early return must stop and drain
+	// the goroutines before the exporter is closed under them.
 	joined := false
 	defer func() { joinOnEarlyReturn(joined, stop, &wg, stepBudget) }()
 	var selfRes pcommon.Resource
-	// selfOut is the exporter plus this pod's own Kubernetes attributes,
-	// filled in where the identity below left a key unset. Used by BOTH the
-	// periodic run and the final export — the last data point of a series must
-	// not carry a different resource than the rest. It stays nil while
-	// self-metrics are off, so a future use outside that guard fails loudly
-	// rather than exporting through a nil client.
+	// selfOut adds this pod's own Kubernetes attributes to the exporter. The
+	// periodic run and the final export must both use it, or a series' last point
+	// carries a different resource. It stays nil while self-metrics are off.
 	var selfOut selfmeta.Exporter
 	if *selfMetricsIntv > 0 {
 		selfRes = serviceSelfResource()
 		selfOut = exporter
 		if *selfAttrs {
-			// This process's own pod, out of its own store — no HTTP hop, no
-			// downward API. The first lookup waits for the POD cache to sync:
-			// the informers only start below, so a lookup made now misses the
-			// empty store by construction, and did — a Warn, an error-outcome
-			// lookup and a recovery line on every clean start. The pod gate
-			// alone, not readiness as a whole: the lookup reads nothing else
-			// that must be complete (an owner or namespace cache still filling
-			// costs one refresh of partial chain, not a miss), and a monitor
-			// informer stuck on RBAC must not hold the attributes back. The
-			// slow refresh past that picks up relabelling.
+			// Wait for the pod cache: the informers start below, so an immediate
+			// lookup always misses. The pod gate alone, because a monitor informer
+			// stuck on RBAC must not hold the attributes back.
 			selfPod := selfmeta.StartPodAfter(ctx, selfResolver(st, resolver), selfmeta.DefaultRefresh,
 				gatesSynced(ctx, synced, podGate), log)
 			obs.RegisterSelfMetadata(func() bool { return selfPod() != nil })
@@ -353,60 +255,32 @@ func run() error {
 	metaFactory.Start(ctx.Done())
 	go st.Run(ctx)
 
-	// The only ACTIVE check that the API server is still there. Everything else
-	// in this process is watch-driven, and a watch that keeps failing retriably
-	// reports nothing at all, so the passive signals cannot be relied on for a
-	// connection that has gone away (apiserver.go carries the mechanism).
+	// The only active check on the API server; see apiserver.go.
 	if startAPIServerWatchdog(ctx, apiserverProbe(metaClient), *apiserverProbeInterval, log) != nil {
 		log.Info("api server probe started", "interval", *apiserverProbeInterval)
 	}
 
-	// Readiness LATCHES here, and that is deliberate — do not "fix" it by
-	// re-evaluating the informers' health per request.
-	//
-	// /readyz gates the Deployment's Service endpoints. Flipping it to 503
-	// when the API server later becomes unreachable would DELETE those
-	// endpoints and cut the whole agent fleet off a cache that is still
-	// serving useful data: pods do not vanish because the API server did, and
-	// a slightly stale answer beats no answer for every consumer here (log
-	// attribution, scrape targets, ingest enrichment). Availability is the
-	// right trade here.
-	//
-	// What was missing is the OTHER half: making the staleness visible without
-	// also withdrawing the service. That is kubescrape_apiserver_reachable (the
-	// watchdog above), and it is where the alert belongs — a gauge can say
-	// "stale" without also saying "go away".
-	//
-	// The WAIT is what says which cache is holding it: client-go's
-	// WaitForCacheSync takes bare funcs and can only ever report "not synced",
-	// which for the failure this actually has (one resource 403-looping on a
-	// missing RBAC rule) is the half of the message nobody can act on.
+	// Readiness latches, deliberately: do not re-evaluate the informers' health.
+	// A 503 when the API server is unreachable would remove the Service endpoints
+	// and cut every agent off a cache that is still useful. Staleness is
+	// kubescrape_apiserver_reachable's to report.
 	ready := make(chan struct{})
-	// One gauge per cache, so a replica stuck here is visible to an alert and
-	// not only to whoever can curl its /readyz — which, for a Deployment that
-	// never becomes ready and therefore has no Service endpoints, is nobody.
 	obs.RegisterReadiness(gateStates(synced))
 	go waitForCaches(ctx, synced, st, log, ready)
 
-	// HTTPServer sets the full hardened timeout set (ReadHeaderTimeout,
-	// Read/WriteTimeout > MaxWait, IdleTimeout); see its doc comment.
 	var secretReader server.SecretReader
 	var scrapeAuthTokens func() []string
 	if *scrapeAuthOn {
-		// Read the token BEFORE anything starts serving: an unauthenticated
-		// /v1/scrape-auth is a cluster-wide secret leak, so a missing or empty
-		// token file is a startup failure, never a warning. After startup the
-		// file is re-read periodically and a rotated token keeps its
-		// predecessor valid for a grace window (see newScrapeAuthTokens).
+		// Read the token before serving: an unauthenticated /v1/scrape-auth is a
+		// cluster-wide secret leak, so a missing or empty token file must fail
+		// startup.
 		rt, err := newScrapeAuthTokens(*scrapeAuthTokenFile, log)
 		if err != nil {
 			return err
 		}
 		scrapeAuthTokens = rt.Tokens
-		// Detection runs on a CLOCK, not only on request traffic — see
-		// bearer.Rotating.Run, which owns that decision now. It was a goroutine
-		// here and nowhere else, and the receiver that did not copy it (the
-		// trace tier's authenticated hop) accepted a revoked token indefinitely.
+		// Detects rotation on a clock: checking only on requests would leave a
+		// revoked token accepted indefinitely.
 		wg.Go(func() {
 			rt.Run(ctx)
 		})
@@ -431,48 +305,27 @@ func run() error {
 	}
 	api := server.New(serverCfg)
 
-	// WHO MAY READ THIS PORT, stated deliberately rather than left to be
-	// inferred from the absence of a gate. The agent's -listen port carries a
-	// bearer/local gate (cmd/kubescrape-agent/debugauth.go) because /debug/otlp
-	// streams the node's telemetry BODIES — every tenant's log lines. Nothing
-	// on this port is of that class, and the difference is worth writing down:
+	// Who may read this port. The /v1 metadata routes are unauthenticated by
+	// design: they return pod, owner and namespace metadata, and no log line, metric
+	// sample or credential (kubemeta.FilterAnnotations drops the annotations that
+	// embed an applied spec). /v1/explain is the same metadata as a narrative.
+	// /v1/scrape-auth returns Secret material and is the one authenticated route.
+	// /debug is a static page of forms, and /healthz and /readyz stay open for the
+	// kubelet.
 	//
-	//   - the /v1 metadata routes are UNAUTHENTICATED BY DESIGN. Every agent in
-	//     the cluster polls them on a cycle, they return pod/owner/namespace
-	//     metadata the Kubernetes API already serves to anything holding a read
-	//     token, and they carry no log line, no metric sample and no credential
-	//     — kubemeta.FilterAnnotations drops the deploy-tool annotations that
-	//     would smuggle an applied spec through. /v1/explain is in that set: it
-	//     explains a scrape decision about a pod, which is the same metadata in
-	//     narrative form, and an operator debugging a rollout must be able to
-	//     curl it.
-	//   - /v1/scrape-auth is the ONE exception and the one authenticated route
-	//     (-scrape-auth-token-file, checked before the AuthSecretRefs
-	//     allowlist), because it hands back resolved Secret material.
-	//   - /debug here is a STATIC page of forms that navigate to the /v1 routes
-	//     above; it holds no data of its own, which is what
-	//     TestMetadataServiceServesNoDataBearingDebugSurface pins.
-	//   - /healthz and /readyz stay open so the kubelet's probes and a rolling
-	//     update work at all.
-	//
-	// Adding a route here that serves telemetry BODIES — a tap, a dump, a live
-	// stream — would need the agent's gate, not this comment.
+	// A route here that serves telemetry bodies would need the agent's gate
+	// (cmd/kubescrape-agent/debugauth.go).
 	srv := api.HTTPServer(*listen)
 
-	// With the OTLP self-metrics push disabled (-self-metrics-interval=0) the
-	// kubescrape_* metrics ride the /metrics scrape instead — the service then
-	// needs no OTLP endpoint at all.
+	// With the OTLP self-metrics push off, kubescrape_* rides /metrics instead.
 	stopMetrics, err := obs.ServeMetrics(*metricsListen, *selfMetricsIntv <= 0, log)
 	if err != nil {
-		// Fatal, like the ingest listener: with the OTLP push off this port is
-		// the only path every kubescrape_* metric has.
+		// Fatal: with the OTLP push off this is the only path for kubescrape_*.
 		return err
 	}
 	defer stopMetrics()
 	stopPprof, err := obs.ServePprof(*pprofListen, log)
 	if err != nil {
-		// An operator who asked for a profiling port and did not get one should
-		// not have to find that out in the log.
 		return err
 	}
 	defer stopPprof()
@@ -482,60 +335,38 @@ func run() error {
 		log.Info("metadata api listening", "addr", *listen)
 		errCh <- srv.ListenAndServe()
 	}()
-	// UNCONDITIONAL, because the release must not be tied to one of the two
-	// arms below. A container lookup parks with no deadline but its own
-	// -wait-timeout and nothing else can wake it: the request contexts are not
-	// derived from ctx (no BaseContext), so stop() cannot reach a parked
-	// handler, and the process EXITING is what cuts it — "Empty reply from
-	// server", no status, nothing counted. The ctx.Done arm below drains
-	// through shutdownHTTP, which is the ordering that matters (before
-	// srv.Shutdown); this defer is the backstop for the ListenAndServe-error
-	// arm, which drains nothing at all. Draining twice is a no-op — the second
-	// call finds both parking spots empty — so the two do not conflict.
+	// Unconditional, for the ListenAndServe-error arm: request contexts are not
+	// derived from ctx, so nothing else wakes a parked lookup before the exit cuts
+	// it. A second drain is a no-op.
 	defer api.Drain()
 
 	var runErr error
 	select {
 	case err := <-errCh:
 		runErr = fmt.Errorf("http server: %w", err)
-		// Here rather than only in the deferred backstop: the deferred one runs
-		// after the remaining shutdown steps have spent their budgets, and a
-		// parked lookup wants its 503 now. The listener is gone, so nothing
-		// will ever answer one.
+		// Not left to the deferred drain, which runs only after the remaining
+		// shutdown steps have spent their budgets.
 		if n := api.Drain(); n > 0 {
 			log.Info("released blocked container lookups so they can be answered", "lookups", n)
 		}
 	case <-ctx.Done():
 		shutdown.Begin()
-		// WithoutCancel(ctx) rather than a bare Background: ctx is already
-		// cancelled, but its VALUES must survive into every shutdown step (the
-		// repo-wide rule — otlpexport's ownership marker rides on a context).
-		// api.Drain, not st.Drain: a container lookup parks in TWO places and
-		// both have to be released (the server's wait for the initial sync is
-		// the one a SIGTERM during startup hits, when the store has no waiters
-		// at all).
+		// WithoutCancel keeps ctx's values, which every shutdown step needs.
+		// api.Drain, not st.Drain: a lookup also parks on the initial sync, before
+		// the store has any waiters.
 		runErr = shutdownHTTP(context.WithoutCancel(ctx), srv, api.Drain, api.InFlight, stepBudget(), log)
 	}
-	// Cancel ctx (a no-op on the signal path) and wait for the exporting
-	// goroutines' final flushes before the deferred exporter.Close fires.
-	// BOUNDED: Registry.Run's shutdown branch opens its own FinalExportTimeout
-	// that this process cannot shorten, so an unreachable collector would
-	// otherwise spend it in full and leave nothing for the export below.
-	// Missing the deadline costs nothing that is not already lost — the
-	// goroutines' own exports are what is being waited for.
+	// Wait for the exporting goroutines' final flushes before exporter.Close.
+	// Bounded: Registry.Run's own final export could otherwise spend the whole
+	// budget and leave nothing for the export below.
 	stop()
 	if !cli.WaitFor(&wg, stepBudget()) {
 		log.Warn("exporting goroutines did not stop within the shutdown budget; continuing with the final export")
 	}
-	// Joined, whichever way the wait above ended: a goroutine that outlived it
-	// will not be caught by a second wait on a budget that is now smaller.
 	joined = true
 	if *selfMetricsIntv > 0 {
-		// Registry.Run's own final export raced the final flushes inside
-		// wg.Wait (the events drain, the last batches); counters they bumped
-		// would otherwise die unexported. One more export now that all are done.
-		// Bounded here, by us: ctx is cancelled by this point, and a dead
-		// collector must not hold the process past its termination grace.
+		// Registry.Run's own final export raced the other goroutines' last flushes;
+		// export again so the counters they bumped are not lost.
 		fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stepBudget())
 		obs.Registry.FinalExport(fctx, selfOut, selfRes, log)
 		cancel()

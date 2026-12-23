@@ -1,37 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-// Package cli holds the small startup helpers both binaries' mains share: the
-// process logger built from -log-level, the comma-separated list splitter
-// behind several flags, the GOMEMLIMIT derivation, the signal-driven process
-// lifetime (ShutdownContext), the listen-address check (CheckListeners) and
-// the readiness-gate watch (WatchGates). Each existed once per
-// main, byte-identical in behavior, with only the function names drifting —
-// the shape that eventually drifts for real.
+// Package cli holds the startup helpers both binaries' mains share.
 //
-// The kubeconfig precedence builder — whose two copies had already drifted in
-// name (buildConfig vs kubeConfig) — is the one that moved OUT, into the
-// kubecfg subpackage: it is the only one of these that costs an import of
-// k8s.io/client-go, and this package is imported by an agent built without the
-// `events` tag, whose entire purpose is not to link that.
+// It must not import k8s.io/client-go: an agent built without the `events` tag
+// exists to avoid linking it. That is why kubecfg is a subpackage.
 //
 // # The log format is logfmt, and it is not selectable
 //
-// There used to be a -log-format flag (text or json). It is gone: one format
-// means every consumer — a person with grep, a Loki pipeline, an alert's
-// annotation — parses the same bytes, and it means the format's CORRECTNESS is
-// a property this package can hold rather than a per-deployment coin flip. See
-// logging.go for what "correct" was measured against (this repo ships a logfmt
-// PARSER, so the guarantee is a round-trip test, not an assertion).
+// One format, so that every consumer parses the same bytes; see logging.go.
 //
 // # The key vocabulary
 //
-// A logfmt line is only greppable if the same concept is spelled the same way
-// everywhere: `error=` must find every failure, `path=` every file. New log
-// calls take a key from this list wherever one fits, and add to the list rather
-// than inventing a synonym beside an entry. lowercase single words where
-// possible, lowerCamelCase for multiword — never snake_case, never a key with a
-// space, '=' or a quote in it (logging.go sanitizes those, but a sanitized key
-// is a key nobody will grep for).
+// The same concept is spelled the same way everywhere, so that `error=` finds
+// every failure. New log calls take a key from this list where one fits, and add to
+// the list rather than invent a synonym. Keys are lowercase, lowerCamelCase for
+// multiword, with no space, '=' or quote.
 //
 // Identity and objects:
 //
@@ -91,10 +74,8 @@
 //	hash         a content hash (transform program, ETag material)
 //	tokenFile    the PATH of a credential file — never the credential
 //
-// Reserved — slog writes these itself and does not dedupe an attribute
-// against them, so a second pair would shadow the record's own field for
-// whichever consumer keeps that one (TestNoLogCallUsesASlogReservedKey fails
-// the build on a call that uses one):
+// Reserved: slog writes these itself and does not dedupe an attribute against
+// them (enforced by TestNoLogCallUsesASlogReservedKey):
 //
 //	time level msg
 //

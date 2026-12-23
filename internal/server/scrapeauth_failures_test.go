@@ -2,11 +2,8 @@
 
 package server
 
-// GET /v1/scrape-auth is the only route that hard-fails on EXTERNAL state (an
-// API-server read this process does not control), and every cause used to
-// answer 404. These pin the classification: what the CLIENT got wrong is a
-// 404, what the CLUSTER got wrong is a retryable 502, and a value that cannot
-// survive JSON is refused rather than silently mangled.
+// A client's mistake is a 404, a cluster failure a retryable 502, and a value
+// that cannot survive JSON is refused rather than mangled.
 
 import (
 	"context"
@@ -29,7 +26,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// erroringSecrets returns a fixed outcome for every read.
 type erroringSecrets struct {
 	value string
 	err   error
@@ -68,7 +64,6 @@ func secretsServer(t *testing.T, sec SecretReader) *httptest.Server {
 	return srv
 }
 
-// authGet issues an authenticated GET and returns the whole response.
 func authGet(t *testing.T, url string) *http.Response {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -94,15 +89,11 @@ func TestScrapeAuthClassifiesReadFailures(t *testing.T) {
 		err  error
 		want int
 	}{
-		// The client named a key that does not exist: its 404.
 		{"missing key", fmt.Errorf("%w: %q", ErrSecretKeyNotFound, "token"), http.StatusNotFound},
-		// The Secret itself is gone: also the client's 404.
 		{"missing secret", apierrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, "tok"), http.StatusNotFound},
-		// RBAC was never granted. This is the likeliest real failure — the
-		// grant is added by hand — and the one that must NOT read as
-		// "no such secret", nor land in metadata_requests_total's not_found.
+		// RBAC not granted, the likeliest failure, since the grant is added by
+		// hand. It must not read as "no such secret" or count as not_found.
 		{"forbidden", forbidden, http.StatusBadGateway},
-		// The API server could not be reached at all.
 		{"timeout", apierrors.NewTimeoutError("etcd", 1), http.StatusBadGateway},
 		{"opaque", errors.New("connection refused"), http.StatusBadGateway},
 	} {
@@ -112,9 +103,7 @@ func TestScrapeAuthClassifiesReadFailures(t *testing.T) {
 			if res.StatusCode != tc.want {
 				t.Fatalf("status = %d, want %d", res.StatusCode, tc.want)
 			}
-			// A cluster-caused failure must advertise itself as retryable, or
-			// a conformant client treats the response as final and gives up on
-			// a credential that will exist a minute from now.
+			// Without Retry-After a client may treat the failure as final.
 			ra := res.Header.Get("Retry-After")
 			if tc.want == http.StatusBadGateway && ra == "" {
 				t.Error("retryable failure carries no Retry-After")
@@ -126,10 +115,8 @@ func TestScrapeAuthClassifiesReadFailures(t *testing.T) {
 	}
 }
 
-// Every exit of this handler must be uncacheable: a 404 is one of the statuses
-// a cache may store and heuristically freshen, and a stored "secret not found"
-// outlives the RBAC fix or the created key that resolved it — visible only as
-// a permanently failing scrape.
+// Every response must be uncacheable: a cache may store a 404, which would then
+// outlive the fix that resolved it.
 func TestScrapeAuthNeverCacheable(t *testing.T) {
 	keyMissing := fmt.Errorf("%w: %q", ErrSecretKeyNotFound, "token")
 	for _, tc := range []struct {
@@ -156,10 +143,8 @@ func TestScrapeAuthNeverCacheable(t *testing.T) {
 	}
 }
 
-// encoding/json replaces invalid UTF-8 with U+FFFD and reports no error, so a
-// credential built from raw bytes would reach the agent CORRUPTED behind a
-// 200. Refuse it instead: a loud failure beats a credential that is wrong in a
-// way only the far end can see.
+// encoding/json silently replaces invalid UTF-8, so the agent would get a
+// corrupted credential behind a 200.
 func TestScrapeAuthRefusesNonUTF8Values(t *testing.T) {
 	srv := secretsServer(t, erroringSecrets{value: string([]byte{0x01, 0xff, 0xfe, 0x41, 0x80})})
 	res := authGet(t, srv.URL+"/v1/scrape-auth/monitoring/tok/token")
@@ -168,8 +153,6 @@ func TestScrapeAuthRefusesNonUTF8Values(t *testing.T) {
 	}
 }
 
-// The Secret shapes that must keep working unchanged: ordinary credentials,
-// including the high-bit-free base64 and PEM material real monitors use.
 func TestScrapeAuthServesValidValues(t *testing.T) {
 	const token = "eyJhbGciOi.J9-token_value"
 	srv := secretsServer(t, erroringSecrets{value: token})
@@ -184,7 +167,6 @@ func TestScrapeAuthServesValidValues(t *testing.T) {
 	}
 }
 
-// countingHandler counts emitted records.
 type countingHandler struct {
 	mu sync.Mutex
 	n  int
@@ -205,14 +187,9 @@ func (h *countingHandler) count() int {
 	return h.n
 }
 
-// The scrape-auth failure log is throttled because an RBAC grant that was never
-// added is a STEADY state: every agent on every node re-asks each cycle.
-//
-// The bound must not turn into a storm. Clearing the table when it fills looks
-// bounded ("re-warns once per refill") and is not: at cap+1 distinct refs it
-// re-fills, overflows and clears on every cycle, so all of them print every
-// cycle forever — worse than the unbounded map. The agent's twin had already
-// established that and written it down; this side had the clearing version.
+// A missing RBAC grant is a steady state that every agent re-asks about each
+// cycle, so the warning is throttled. A full table must suppress, not clear:
+// clearing re-warns every ref on every cycle.
 func TestScrapeAuthWarnDoesNotStormAtTheCap(t *testing.T) {
 	h := &countingHandler{}
 	s := New(Config{Log: slog.New(h)})
@@ -225,19 +202,16 @@ func TestScrapeAuthWarnDoesNotStormAtTheCap(t *testing.T) {
 			}
 		}
 	}
-	// At most one line per distinct ref plus the single saturation notice. A
-	// clearing table emits (cap+1) x 4.
+	// At most one line per distinct ref, plus the saturation notice.
 	if got, max := h.count(), maxScrapeAuthWarnRefs+1; got > max {
 		t.Errorf("logged %d lines for %d distinct refs over 4 cycles (max %d); the table is re-warning every cycle",
 			got, maxScrapeAuthWarnRefs+1, max)
 	}
-	// And it must not have gone silent either.
 	if h.count() == 0 {
 		t.Error("no warning was logged at all")
 	}
 }
 
-// One ref logs once per window, not once per request.
 func TestScrapeAuthWarnThrottlesPerRef(t *testing.T) {
 	h := &countingHandler{}
 	s := New(Config{Log: slog.New(h)})
@@ -249,7 +223,6 @@ func TestScrapeAuthWarnThrottlesPerRef(t *testing.T) {
 	if h.count() != 1 {
 		t.Errorf("logged %d times for one ref, want 1", h.count())
 	}
-	// A DIFFERENT ref is not masked by the first.
 	if s.allowKeyed(s.warnRefs, "ns/other/key", "scrape-auth", "refs", maxScrapeAuthWarnRefs) {
 		s.log().Warn("x")
 	}
@@ -258,11 +231,8 @@ func TestScrapeAuthWarnThrottlesPerRef(t *testing.T) {
 	}
 }
 
-// Every keyed warning table announces its saturation through allowKeyed, so the
-// notice reads the same way wherever it fires — which table, what a suppressed
-// key IS, and the cap under one attribute name — and exactly once. The eight
-// hand-written copies it replaced disagreed on the wording and spelled the
-// count "refs", "pairs" or "keys" for the same quantity.
+// Every keyed table announces saturation through allowKeyed: once, naming the
+// table, what a key is and the cap under one attribute name.
 func TestKeyedWarningSaturationNoticeIsUniform(t *testing.T) {
 	h := &recordingHandler{}
 	s := New(Config{Log: slog.New(h)})

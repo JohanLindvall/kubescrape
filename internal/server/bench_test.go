@@ -2,10 +2,9 @@
 
 package server
 
-// Benchmarks for GET /v1/nodes/{node}/targets, the one route every agent in the
-// fleet re-fetches every scrape cycle and the only one that re-serves the whole
-// node's pod set. They REPORT; the ceilings that fail a build live beside them
-// in targetsscaling_test.go.
+// Benchmarks for GET /v1/nodes/{node}/targets, which every agent re-fetches
+// each scrape cycle. They only report; the cost budgets are in
+// targetscost_test.go.
 
 import (
 	"fmt"
@@ -26,30 +25,24 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// targetsFixture builds a node's worth of annotated pods, a namespace's worth
-// of Services, and a set of cluster-wide ServiceMonitors selecting all of them
-// — the shape a kube-prometheus-stack migration produces.
+// targetsFixture builds a node of annotated pods, a namespace of Services and
+// cluster-wide ServiceMonitors selecting all of them.
 type targetsFixture struct {
 	pods     int
 	services int
 	monitors int
 	cacheTTL time.Duration
-	// ownerGen overrides the owner change token. nil means a constant, which is
-	// the truth for stubResolver; a test that needs owner metadata to change
-	// supplies its own.
+	// ownerGen overrides the owner change token; nil means a constant, which is
+	// right for stubResolver.
 	ownerGen func() uint64
-	// noOwnerGen leaves Config.OwnerGeneration nil, which DISABLES the memo's
-	// change-token path and drops it to the wall-clock fallback. For the tests
-	// that exist to guard that fallback's arithmetic — it is still the
-	// behaviour whenever a deployment has not wired every source.
+	// noOwnerGen leaves Config.OwnerGeneration nil, which drops the memo to its
+	// wall-clock fallback.
 	noOwnerGen bool
-	// sharedSelector makes EVERY Service select the pods, so one monitor
-	// reaches each pod through all of them — the shape that must dedup without
-	// being reported as a shadowed monitor.
+	// sharedSelector makes every Service select the pods, so one monitor
+	// reaches each pod through all of them.
 	sharedSelector bool
-	// otherNodeChurn has benchTargets update a pod on ANOTHER node between
-	// polls (outside the timer): ordinary cluster pod churn, which must not
-	// cost this node's memo anything.
+	// otherNodeChurn updates a pod on another node between polls, outside the
+	// timer; it must not cost this node's memo anything.
 	otherNodeChurn bool
 }
 
@@ -90,7 +83,7 @@ func (f targetsFixture) build(t testing.TB) *Server {
 	svcs := services.NewIndex()
 	for i := range f.services {
 		// One Service selects the pods; the rest are the namespace's ordinary
-		// population, which Matching used to walk once per pod.
+		// population.
 		selector := map[string]string{"app": fmt.Sprintf("other-%d", i)}
 		if i == 0 || f.sharedSelector {
 			selector = map[string]string{"app": "web"}
@@ -124,11 +117,8 @@ func (f targetsFixture) build(t testing.TB) *Server {
 	if ownerGen == nil && !f.noOwnerGen {
 		ownerGen = func() uint64 { return 0 }
 	}
-	// OwnerGeneration is wired because leaving it nil disables the ETag memo's
-	// change-token path, and a fixture that silently measures the wall-clock
-	// fallback would make every assertion about the memo describe the old
-	// design. stubResolver reads nothing that changes, so a constant is the
-	// truth here — tests that need owner metadata to CHANGE drive it themselves.
+	// Wired unless noOwnerGen: nil would silently measure the memo's wall-clock
+	// fallback.
 	return New(Config{
 		Store: st, Services: svcs, Monitors: monitors, Resolver: stubResolver{},
 		OwnerGeneration: ownerGen,
@@ -137,10 +127,7 @@ func (f targetsFixture) build(t testing.TB) *Server {
 }
 
 // benchTargets drives the route over real HTTP. advance is how far the server's
-// clock moves BETWEEN requests, which is the whole difference between the two
-// revalidation shapes below: the memo's lifetime is measured on that clock, and
-// a benchmark that leaves it still is measuring a request no conforming client
-// can send.
+// clock moves between requests, which decides whether the memo has lapsed.
 func benchTargets(b *testing.B, f targetsFixture, conditional bool, advance time.Duration) {
 	b.Helper()
 	s := f.build(b)
@@ -192,8 +179,6 @@ func benchTargets(b *testing.B, f targetsFixture, conditional bool, advance time
 		_ = resp.Body.Close()
 		n++
 	}
-	// The derivations the memo did or did not avoid, so the two shapes below
-	// report the thing that separates them and not only their durations.
 	if n > 0 {
 		b.ReportMetric(float64(s.targetBuilds.Load()-builds)/float64(n), "derivations/op")
 	}
@@ -213,46 +198,24 @@ func BenchmarkNodeTargets(b *testing.B) {
 	}
 }
 
-// The 304 is what an agent's poll actually is: metaclient caches by URL and
-// revalidates, and with a 10s TTL under a 30s scrape interval every poll after
-// the first is a conditional GET. What that 304 COSTS, though, depends entirely
-// on how much time passed since the node's list was last derived — so the two
-// sub-benchmarks are the two ends of that, and only one of them is a shape the
-// DaemonSet can produce:
-//
-//   - memo_hit freezes the clock, so every revalidation lands inside the memo's
-//     window and is answered without deriving anything. It is what a caller
-//     asking FASTER than the max-age it was given gets: a second agent during a
-//     rolling update, an operator's curl loop, a client whose cache was
-//     evicted.
-//   - agent_cadence advances the clock by one -scrape-interval per request,
-//     which is what one DaemonSet agent per node produces. The memo's lifetime
-//     is the max-age the response advertises, so a client that honours that
-//     max-age asks again exactly when — or after — the memo lapses, and the
-//     answer is derived, marshalled and hashed in full before the empty 304 is
-//     written. TestNodeTargetsMemoCannotServeAConformingClient carries the
-//     argument; this reports the bill.
-//
-// Reading only the frozen one, as this benchmark did while claiming to measure
-// an agent's poll, understates a fleet's steady-state load on the metadata
-// service by the whole derivation.
+// An agent's poll is normally a conditional GET answered 304. memo_hit freezes
+// the clock: a caller asking faster than the max-age it was given.
+// agent_cadence advances one scrape interval per request, past the TTL, as one
+// agent per node does; the change token must still answer it, so derivations/op
+// stays 0 in every arm.
 func BenchmarkNodeTargetsRevalidation(b *testing.B) {
 	f := targetsFixture{pods: 110, cacheTTL: 10 * time.Second}
 	b.Run("memo_hit", func(b *testing.B) { benchTargets(b, f, true, 0) })
 	b.Run("agent_cadence", func(b *testing.B) { benchTargets(b, f, true, 30*time.Second) })
-	// A pod on ANOTHER node changes before every poll: the store-wide token
-	// made this arm a full derivation per poll (derivations/op 1.000); the
-	// per-node one keeps it a memo hit.
+	// A pod on another node changes before every poll; the per-node change
+	// token must keep this a memo hit.
 	churn := f
 	churn.otherNodeChurn = true
 	b.Run("agent_cadence_other_node_churn", func(b *testing.B) { benchTargets(b, churn, true, 30*time.Second) })
 }
 
-// BenchmarkEntityTag measures the ETag digest directly. It runs over the FULL
-// body of every cached response including every 304 revalidation, so the digest
-// is on the hot path for the route that re-serializes every pod document on the
-// node each scrape cycle. Sizes bracket a small pod document and a node's whole
-// target list.
+// BenchmarkEntityTag measures the ETag digest, which runs over the full body of
+// every cached response, 304s included.
 func BenchmarkEntityTag(b *testing.B) {
 	for _, size := range []int{512, 8 << 10, 256 << 10} {
 		body := make([]byte, size)

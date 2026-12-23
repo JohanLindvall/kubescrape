@@ -26,8 +26,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// newAPI builds a Server (not the httptest wrapper) so tests can exercise
-// HTTPServer's timeout wiring on a real listener.
+// newAPI returns a bare Server, so tests can run HTTPServer on a real listener.
 func newAPI(st *store.Store, maxWait time.Duration) *Server {
 	return New(Config{
 		Store:    st,
@@ -38,7 +37,6 @@ func newAPI(st *store.Store, maxWait time.Duration) *Server {
 	})
 }
 
-// listenAndServe runs srv on an ephemeral port and returns its base URL.
 func listenAndServe(t *testing.T, srv *http.Server) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -54,9 +52,8 @@ func listenAndServe(t *testing.T, srv *http.Server) string {
 	return "http://" + ln.Addr().String()
 }
 
-// The production timeout profile: header trickling and idle keep-alives are
-// bounded, and the request-scoped timeouts always exceed the wait budget so
-// the container-wait endpoint cannot be cut off by them.
+// Header trickling and idle keep-alives are bounded, and the request timeouts
+// must exceed the wait budget, or they cut off a waiting lookup.
 func TestHTTPServerTimeoutProfile(t *testing.T) {
 	maxWait := 7 * time.Second
 	srv := newAPI(store.New(time.Minute), maxWait).HTTPServer(":0")
@@ -74,14 +71,13 @@ func TestHTTPServerTimeoutProfile(t *testing.T) {
 	}
 }
 
-// A container-wait request held for (nearly) the full budget must survive the
-// server timeouts and still resolve when the metadata arrives mid-wait.
+// A lookup held for nearly its whole budget must survive the server timeouts
+// and resolve.
 func TestWaitSurvivesServerTimeouts(t *testing.T) {
 	st := store.New(time.Minute)
 	maxWait := 600 * time.Millisecond
 	srv := newAPI(st, maxWait).HTTPServer(":0")
-	// Tighten the slack: keep timeouts > maxWait (the invariant) but small
-	// enough that a violation would fail the test quickly.
+	// Timeouts stay above maxWait but small, so a violation fails quickly.
 	srv.ReadTimeout = maxWait + 400*time.Millisecond
 	srv.WriteTimeout = maxWait + 400*time.Millisecond
 	base := listenAndServe(t, srv)
@@ -111,8 +107,7 @@ func TestWaitSurvivesServerTimeouts(t *testing.T) {
 	}
 }
 
-// Hostile container IDs: kilobytes-long path segments are rejected up front
-// (400), never registered as waiter keys, and never allocate wait budget.
+// Overlong container IDs are refused up front, never registered as waiter keys.
 func TestContainerIDTooLong(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := testServer(t, st, closedChan())
@@ -132,14 +127,14 @@ func TestContainerIDTooLong(t *testing.T) {
 	}
 }
 
-// Waiter overflow surfaces as a retryable 503 (with Retry-After), never 404.
+// Waiter overflow is a retryable 503 with Retry-After, never a 404.
 func TestContainerWaiterOverflow503(t *testing.T) {
 	st := store.New(time.Minute, store.WithMaxWaiters(2))
 	srv := httptest.NewServer(newAPI(st, 10*time.Second).Handler())
 	defer srv.Close()
 
-	// Fill the cap with two lookups parked directly on the store (an HTTP
-	// filler would race the polls below for slots); released at test end.
+	// Fill the cap directly on the store: an HTTP filler would compete with the
+	// requests below for slots.
 	pctx, pcancel := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	for i := range 2 {
@@ -152,18 +147,9 @@ func TestContainerWaiterOverflow503(t *testing.T) {
 		wg.Wait()
 	}()
 
-	// Wait for BOTH fillers to be parked before issuing a single request, and
-	// wait on the store's own count rather than on a request's status.
-	//
-	// Polling the route to find out was the defect: a poll that arrives while
-	// only ONE filler is parked takes the second slot itself, so the filler
-	// that has not run yet is SHED and its goroutine exits — after which the
-	// cap can never be reached again and every later poll 404s until the
-	// deadline. (The same interleaving also 404s for the milder reason: a
-	// ?wait=50ms budget can expire before the handler reaches the cap check at
-	// all, since GetContainer answers an already-expired context without
-	// consulting it.) Both are scheduling races, so the test passed alone and
-	// failed inside a loaded `go test -race ./...`.
+	// Wait on the store's count, not by polling the route: a poll arriving
+	// early takes a slot itself, the late filler is shed, and the cap is never
+	// reached.
 	deadline := time.Now().Add(10 * time.Second)
 	for st.BlockedLookups() < 2 {
 		if time.Now().After(deadline) {
@@ -172,7 +158,7 @@ func TestContainerWaiterOverflow503(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// At the cap the lookup is shed immediately, whatever it asked to wait.
+	// At the cap a lookup is shed at once, whatever it asked to wait.
 	resp, err := http.Get(srv.URL + "/v1/containers/overflow1?wait=50ms")
 	if err != nil {
 		t.Fatal(err)
@@ -188,10 +174,9 @@ func TestContainerWaiterOverflow503(t *testing.T) {
 	}
 }
 
-// Hostile paths must produce clean 4xx/404s, never hangs or panics: invalid
-// UTF-8 in pod names, NUL bytes, huge query strings, and a chunked body
-// trickled on a GET (the handlers never read bodies; net/http's post-handler
-// drain is bounded by ReadTimeout).
+// Hostile paths and a chunked GET body must produce clean errors, never a hang
+// or panic. The handlers never read bodies; ReadTimeout bounds net/http's
+// drain.
 func TestHostilePaths(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
@@ -235,10 +220,8 @@ func TestHostilePaths(t *testing.T) {
 
 }
 
-// TestServerConcurrentLoad hammers the four read endpoints from 32 goroutines
-// while pods churn underneath, through the real HTTP stack. Correctness under
-// load: every 200 container response names the container's own pod, targets
-// responses always parse, and only expected statuses appear. Run under -race.
+// Under pod churn, every 200 must name the container's own pod and every
+// targets response must parse.
 func TestServerConcurrentLoad(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := testServer(t, st, closedChan())
@@ -273,7 +256,6 @@ func TestServerConcurrentLoad(t *testing.T) {
 
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
-	// Writer: churn upserts/deletes.
 	wg.Go(func() {
 		rv := 2
 		for {

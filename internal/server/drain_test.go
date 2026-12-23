@@ -15,15 +15,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// A container lookup parked on the store's waiter when shutdown begins must
-// receive an ANSWER — a retryable 503 with Retry-After — not a connection cut
-// at the TCP level.
-//
-// Observed before the drain existed: with -wait-timeout=30s, a parked
-// GET /v1/containers/<unknown>?wait=30s got "Empty reply from server" (no
-// status, no body). srv.Shutdown gave up WAITING for the handler at its budget
-// and returned — it closes no active connection — and the process exit that
-// followed took the socket down; the process exited 0 with nothing logged.
+// A lookup parked in the store when shutdown begins must get a retryable 503
+// with Retry-After: Shutdown gives up on it at its budget, and the process exit
+// then cuts the connection without a status.
 func TestParkedLookupIsAnsweredWhenTheStoreDrains(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := httptest.NewServer(newAPI(st, 30*time.Second).Handler())
@@ -37,8 +31,8 @@ func TestParkedLookupIsAnsweredWhenTheStoreDrains(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		// A wait budget far longer than the test: only the drain can end this
-		// request in time, so a pass cannot come from the budget expiring.
+		// A wait far longer than the test, so only the drain can end the
+		// request.
 		resp, err := http.Get(srv.URL + "/v1/containers/neverappears?wait=30s")
 		if err != nil {
 			done <- result{err: err}
@@ -49,8 +43,6 @@ func TestParkedLookupIsAnsweredWhenTheStoreDrains(t *testing.T) {
 		done <- result{code: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After"), body: string(b)}
 	}()
 
-	// Wait until the handler is actually parked in the store, so the drain
-	// under test is the thing that releases it.
 	deadline := time.Now().Add(5 * time.Second)
 	for st.BlockedLookups() == 0 {
 		if time.Now().After(deadline) {
@@ -77,12 +69,9 @@ func TestParkedLookupIsAnsweredWhenTheStoreDrains(t *testing.T) {
 	}
 }
 
-// The OTHER parking spot, and the one that is easy to forget: waitReady holds
-// a container lookup for its whole wait budget while the INITIAL sync is
-// outstanding. A SIGTERM there is the case most correlated with an API-server
-// outage — the informers cannot sync, so no request ever reaches the store's
-// waiter and draining only the store would leave every lookup parked until the
-// process exit cut it without a status.
+// waitReady also parks lookups while the initial sync is outstanding. Draining
+// only the store would leave them cut without a status, most likely during an
+// API-server outage.
 func TestDrainAnswersLookupsParkedOnTheInitialSync(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st) // resolvable, so only the readiness gate can be parking this
@@ -144,7 +133,6 @@ func TestDrainAnswersLookupsParkedOnTheInitialSync(t *testing.T) {
 		t.Fatal("the lookup parked on the readiness gate was never answered")
 	}
 
-	// A later arrival is refused at once rather than parked for its budget.
 	start := time.Now()
 	resp, err := http.Get(srv.URL + "/v1/containers/cafe01?wait=30s")
 	if err != nil {
@@ -159,9 +147,7 @@ func TestDrainAnswersLookupsParkedOnTheInitialSync(t *testing.T) {
 	}
 }
 
-// Drain covers BOTH parking spots through one call — which is what main wires
-// into the shutdown path, so the store half must not be reachable only via
-// store.Drain.
+// main calls only this Drain, so it must cover the store's waiters too.
 func TestServerDrainReleasesTheStoreWaiterToo(t *testing.T) {
 	st := store.New(time.Minute)
 	api := newAPI(st, 30*time.Second) // Ready is already closed
@@ -191,7 +177,6 @@ func TestServerDrainReleasesTheStoreWaiterToo(t *testing.T) {
 	if released := api.Drain(); released != 1 {
 		t.Errorf("Drain released %d, want the store's one waiter", released)
 	}
-	// Idempotent: a second call must not double-count or panic on the channel.
 	if released := api.Drain(); released != 0 {
 		t.Errorf("second Drain released %d, want 0", released)
 	}
@@ -206,9 +191,7 @@ func TestServerDrainReleasesTheStoreWaiterToo(t *testing.T) {
 	}
 }
 
-// The drain bounds WAITING, not answering: a request whose container is
-// already indexed is still served normally while the server finishes its
-// in-flight work.
+// A lookup that needs no waiting is still served while the server drains.
 func TestDrainStillServesKnownContainers(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)

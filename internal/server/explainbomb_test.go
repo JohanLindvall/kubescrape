@@ -19,31 +19,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// maxExplainBytes is the size THIS document is asserted to stay under. It is
-// not a bound in the code — the bounds are on ENTRIES, and this is the
-// arithmetic they imply, asserted end to end because "a bound on entries is
-// not a bound on bytes" is the lesson every one of these findings has been.
-// Generous by ~3x over what the fixtures below actually produce, so an added
-// field does not fail it and a lost bound cannot pass it.
+// maxExplainBytes is not a bound in the code, which bounds entries; it checks
+// the size those bounds imply. It leaves ~3x headroom, so an added field passes
+// and a lost bound does not.
 const maxExplainBytes = 64 << 10
 
-// THE ATTACK, and it needs no credential: /v1/explain is unauthenticated by
-// design (it hands out no secret material and an operator debugging a pod that
-// is not being scraped must be able to ask), it walks the same accumulator the
-// node-targets document is built from, and it is re-derived and re-marshalled
-// per request — writeJSON, no ETag, no cache. Every list it materialises is
-// grown by input a namespace tenant supplies.
-//
-// Measured through the real handler, before the bounds, with the SERVED
-// document beside it:
-//
-//	2,000 colliding ServiceMonitors  targets     2,777 B   explain   750,369 B
-//	200 matching Services x 50 ports targets        29 B   explain 1,169,615 B
-//	a 20,000-entry prometheus.io/port                       explain 2,099,738 B
-//
-// The middle row is the one that says this is explain's own defect rather than
-// a leak from the targets path: NOTHING there is annotated, so the server
-// serves no target at all and still renders 1.1 MB per request.
+// /v1/explain is unauthenticated by design and derived per request without a
+// cache, and tenants control the length of every list in it. So each list must
+// be bounded, including where the server serves no target at all.
 func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 	t.Run("colliding monitors", func(t *testing.T) {
 		const monitors = 2000
@@ -58,10 +41,8 @@ func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 			t.Fatalf("services = %+v", doc.Services)
 		}
 		es := doc.Services[0]
-		// Every endpoint is accounted for: the ones listed, plus the ones the
-		// bound refused, add up to the ones that exist. A short list that
-		// looks complete is the failure mode a cap introduces, and it is
-		// worse than the flood it fixes.
+		// Listed plus not shown must equal what exists: a short list must not
+		// look complete.
 		if got := len(es.Monitors) + es.MonitorsNotShown; got != monitors {
 			t.Errorf("%d listed + %d notShown = %d monitor endpoints, want %d",
 				len(es.Monitors), es.MonitorsNotShown, got, monitors)
@@ -69,10 +50,7 @@ func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 		if len(es.Monitors) != maxExplainMonitors {
 			t.Errorf("listed %d monitor endpoints, want the ceiling %d", len(es.Monitors), maxExplainMonitors)
 		}
-		// And the ceiling that refused the ATTRIBUTION still has to be
-		// explained — that is the whole question ("which of my monitors
-		// stopped contributing?"), and it is now answered ONCE per URL
-		// instead of once per refused endpoint.
+		// The ceiling is explained once per URL, not per refused endpoint.
 		if len(doc.MergeCeilings) != 1 {
 			t.Fatalf("mergeCeilings = %+v, want one entry for the one URL", doc.MergeCeilings)
 		}
@@ -83,9 +61,6 @@ func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 		if !strings.Contains(mc.Note, "per-target ceiling of") || !strings.Contains(mc.Note, "contributors") {
 			t.Errorf("the per-URL ceiling note does not name the ceiling: %q", mc.Note)
 		}
-		// ONCE. The ~370-byte wording used to be appended to every refused
-		// endpoint, so the fix that bounded the served document enlarged this
-		// one on exactly the input the bound exists for.
 		if n := strings.Count(body, "per-target ceiling of"); n != 1 {
 			t.Errorf("the contributor-ceiling wording appears %d times, want exactly 1", n)
 		}
@@ -123,8 +98,7 @@ func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 			t.Errorf("%d listed + %d notShown = %d services, want %d",
 				len(doc.Services), doc.ServicesNotShown, got, svcCount)
 		}
-		// The port verdicts are bounded per list AND across the document, so
-		// sixteen listed Services cannot carry 800 verdicts between them.
+		// Port verdicts are bounded across the document as well as per list.
 		listed := 0
 		for _, es := range doc.Services {
 			listed += len(es.PortEntries)
@@ -139,12 +113,8 @@ func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 	})
 
 	t.Run("port annotation", func(t *testing.T) {
-		// Sized to sit just under kubemeta.MaxAnnotationValueBytes: past that
-		// the annotation is refused at the SOURCE (and named in the pod's own
-		// kubescrape.io/annotations-omitted), so the derivation never sees it
-		// and this bound would be exercised by nothing. 1365 entries of
-		// "9000," is 8189 bytes — still 85x maxExplainPortEntries, which is
-		// what this test is about.
+		// Just under kubemeta.MaxAnnotationValueBytes: a longer annotation is
+		// refused at the source and would never reach this bound.
 		const entries = 1365
 		list := make([]string, 0, entries)
 		for i := range entries {
@@ -175,16 +145,15 @@ func TestExplainDocumentIsBoundedUnderTenantSuppliedInput(t *testing.T) {
 			t.Errorf("%d listed + %d notShown = %d port verdicts, want %d",
 				len(doc.PortEntries), doc.PortEntriesNotShown, got, entries)
 		}
-		// The annotation itself is echoed, and echoing a megabyte of it per
-		// unauthenticated request is the same defect one field over.
+		// The echoed annotation value must be clipped too.
 		if len(doc.PortAnnotation) > maxExplainValueBytes+len("…(truncated)") {
 			t.Errorf("the echoed port annotation is %d bytes; it must be clipped", len(doc.PortAnnotation))
 		}
 	})
 }
 
-// assertExplainBounded is the shared half: the document stays within its size,
-// and it SAYS it is short rather than looking complete.
+// assertExplainBounded checks that the document stays within its size and says
+// that it is short.
 func assertExplainBounded(t *testing.T, body string, doc explainDoc) {
 	t.Helper()
 	if len(body) > maxExplainBytes {

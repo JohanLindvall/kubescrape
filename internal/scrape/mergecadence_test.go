@@ -2,13 +2,9 @@
 
 package scrape
 
-// mergeCadence short-circuits when both sides spell the interval identically,
-// because promDuration is a regexp and re-deriving "these two equal strings are
-// equal durations" was 48.6% of every object a colliding-monitor derivation
-// allocated. A short-circuit on a merge is only safe if it is EQUIVALENT, so
-// this drives the equal case through every spelling that reaches it — including
-// the ones promDuration cannot parse, where the long path also keeps the
-// holder's.
+// mergeCadence short-circuits when both intervals are spelled identically. That
+// must be equivalent to parsing them, including for spellings promDuration
+// cannot parse, where the holder's are kept.
 
 import (
 	"testing"
@@ -29,9 +25,7 @@ func TestMergeCadenceEqualIntervalsKeepTheHolder(t *testing.T) {
 		{"operator syntax", "1d12h", "", "", false, "1d12h", ""},
 		{"holder has a timeout", "30s", "10s", "20s", false, "30s", "10s"},
 		{"only the endpoint has a timeout", "30s", "", "20s", false, "30s", ""},
-		// Unparseable and equal: promDuration fails on BOTH sides, so the long
-		// path returns false too. The short-circuit must not turn an
-		// unparseable pair into an adoption.
+		// Unparseable and equal must not become an adoption.
 		{"unparseable", "banana", "", "5s", false, "banana", ""},
 		{"empty unit", "30", "", "", false, "30", ""},
 		{"zero", "0s", "", "", false, "0s", ""},
@@ -50,10 +44,8 @@ func TestMergeCadenceEqualIntervalsKeepTheHolder(t *testing.T) {
 	}
 }
 
-// …and a DIFFERENT spelling of the same duration still goes the long way, which
-// is what makes the short-circuit a fast path rather than a semantic change:
-// "1m" and "60s" are equal durations spelled differently, and equal durations
-// keep the holder's — through the parse, not through the string compare.
+// Equal durations spelled differently ("1m" and "60s") are compared by parsing,
+// and keep the holder's.
 func TestMergeCadenceDifferentSpellingsStillCompare(t *testing.T) {
 	held := kubemeta.ScrapeTarget{Interval: "1m", ScrapeTimeout: "10s"}
 	ep := servicemonitors.Endpoint{Interval: "60s", ScrapeTimeout: "20s"}
@@ -63,7 +55,7 @@ func TestMergeCadenceDifferentSpellingsStillCompare(t *testing.T) {
 	if held.Interval != "1m" || held.ScrapeTimeout != "10s" {
 		t.Errorf("holder became %q/%q", held.Interval, held.ScrapeTimeout)
 	}
-	// And a genuinely finer one still wins, with its own timeout.
+	// A finer interval wins, with its own timeout.
 	finer := servicemonitors.Endpoint{Interval: "15s", ScrapeTimeout: "5s"}
 	if !mergeCadence(&held, &finer) {
 		t.Fatal("15s is finer than 1m and must be adopted")

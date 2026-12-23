@@ -13,29 +13,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// The park measurement is a DIFFERENCE between two heap readings, so anything
-// else in the process that frees memory between them is subtracted from it.
-// That is not hypothetical: FuzzParkedLookupRetainsNothingButItsValidator
-// measures one case straight after the previous case's teardown, and at HEAD it
-// read 338, 368 and 427 B per request against a 512 B floor in 3 of 36
-// whole-package runs (three concurrent processes, an ordinary CI shape) — a red
-// build with no product change, on a target whose upper bound was perfectly
-// happy. In the instrumented run both heap readings had SETTLED in every
-// failing case, so the settle loop was never the mechanism; the released memory
-// was.
-//
-// So the floor is corroborated: a low reading is re-taken over a fresh baseline
-// and a fresh batch, and only a reading that REPEATS low is a failure. This is
-// the half that proves the retry is real — the churn frees 4 MB inside the
-// first attempt's window, which is what the previous case's unwinding did on a
-// smaller scale, and the measurement has to survive it.
+// The park measurement is a difference between two heap readings, so memory
+// freed elsewhere in the process is subtracted from it. A low reading is
+// therefore retaken over a fresh baseline, and only a repeated one fails. The
+// churn here frees 4 MB inside the first attempt's window.
 func TestAParkMeasurementSurvivesAOneOffHeapReleaseInsideItsWindow(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("memory measurement is meaningless under -race")
 	}
-	// Live at the baseline, unreachable a moment later. 4 MB is two orders of
-	// magnitude over the ~85 KB of signal 64 parked requests produce, so the
-	// first attempt's delta is deeply negative rather than marginally so.
+	// 4 MB is far more than 64 parked requests retain, so the first attempt's
+	// delta is deeply negative.
 	ballast := make([][]byte, 4096)
 	for i := range ballast {
 		ballast[i] = make([]byte, 1024)
@@ -43,7 +30,7 @@ func TestAParkMeasurementSurvivesAOneOffHeapReleaseInsideItsWindow(t *testing.T)
 	fired := false
 	heapChurn = func() {
 		if fired {
-			return // a ONE-OFF, which is what this noise is
+			return
 		}
 		fired = true
 		ballast = nil
@@ -62,19 +49,15 @@ func TestAParkMeasurementSurvivesAOneOffHeapReleaseInsideItsWindow(t *testing.T)
 	}
 }
 
-// …and the retry must not have turned the floor into a formality. A measurement
-// that has genuinely stopped measuring reads low on EVERY attempt — that is
-// exactly what distinguishes it from noise — so a release repeated per attempt
-// must still fail. Without this, "retry until it passes" would be
-// indistinguishable from the fix, and the floor is the only LOWER bound in this
-// file: every other assertion here passes when the measurement collapses.
+// A measurement that has stopped measuring reads low on every attempt and must
+// still fail: the floor is the only lower bound here, and every other assertion
+// passes when the measurement collapses.
 func TestARepeatedlyLowParkMeasurementStillFails(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("memory measurement is meaningless under -race")
 	}
-	// One ballast per attempt, ALL live when the first baseline is taken and
-	// each freed inside its own attempt's window: that is what makes the low
-	// reading repeat.
+	// One ballast per attempt, all live at the first baseline and each freed
+	// inside its own attempt's window.
 	ballasts := make([][][]byte, measureAttempts)
 	for i := range ballasts {
 		ballasts[i] = make([][]byte, 4096)
@@ -106,21 +89,15 @@ func TestARepeatedlyLowParkMeasurementStillFails(t *testing.T) {
 	}
 }
 
-// parkableHead is the seed corpus's ordinary agent poll, as a raw head.
 var parkableHead = "GET /v1/containers/" + strings.Repeat("ab", 32) + "?wait=600s HTTP/1.1\r\nHost: h\r\n" +
 	ordinaryPollHeaders + "\r\n"
 
-// runRecorded runs fn against a T that RECORDS a fatal instead of failing the
-// test, and returns the message (empty when fn did not fail).
+// runRecorded runs fn against a T that records a fatal and returns its message,
+// empty if fn did not fail. A subtest cannot do this, because its failure also
+// fails the parent.
 //
-// A subtest cannot express "this must fail": common.Fail walks up to the
-// parent, so t.Run's false return arrives with the parent already failed. The
-// narrow measureT interface is what makes the substitution possible, and
-// *testing.T satisfies it, so the real path is unchanged.
-//
-// It runs fn in its own goroutine because a fatal is a runtime.Goexit, and it
-// runs the registered cleanups afterwards — those are what release the parked
-// handlers, which would otherwise sit in the process for the rest of the run.
+// fn gets its own goroutine because a fatal is a runtime.Goexit. The cleanups
+// run afterwards, since they release the parked handlers.
 func runRecorded(fn func(measureT)) string {
 	rec := &recordingT{}
 	var wg sync.WaitGroup
@@ -134,7 +111,6 @@ func runRecorded(fn func(measureT)) string {
 	return rec.failure
 }
 
-// measureT is what retainedWhileParked needs from a *testing.T.
 type measureT interface {
 	Helper()
 	Cleanup(func())

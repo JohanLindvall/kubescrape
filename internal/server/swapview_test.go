@@ -26,10 +26,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// fatServiceLabels is ~600 KB of Service labels: 63-byte values (the API
-// server's per-value maximum), bounded in COUNT by nothing but the object's
-// size limit — which is why no filter can refuse them and why they are the
-// part of a Service view no per-field ceiling reaches.
+// fatServiceLabels is ~600 KB of Service labels. Only the object's size limits
+// their count, so they are the part of a Service view no other ceiling bounds.
 func fatServiceLabels() map[string]string {
 	labels := map[string]string{"team": "obs"}
 	for i := range 6500 {
@@ -38,7 +36,6 @@ func fatServiceLabels() map[string]string {
 	return labels
 }
 
-// swapViewPod is one pod on node1 declaring sixteen container ports.
 func swapViewPod(annotations map[string]string) *corev1.Pod {
 	ports := make([]corev1.ContainerPort, 0, scrape.MaxPortsPerPod)
 	for i := range scrape.MaxPortsPerPod {
@@ -54,8 +51,7 @@ func swapViewPod(annotations map[string]string) *corev1.Pod {
 	}
 }
 
-// swapViewService is the fat Service in front of that pod, one Service port
-// per container port.
+// swapViewService is the fat Service, with one port per container port.
 func swapViewService(annotations map[string]string) *corev1.Service {
 	ports := make([]corev1.ServicePort, 0, scrape.MaxPortsPerPod)
 	for i := range scrape.MaxPortsPerPod {
@@ -72,19 +68,10 @@ func swapViewService(annotations map[string]string) *corev1.Service {
 	}
 }
 
-// The per-pod byte budget refuses on the NEW-URL arm, and the two SWAP arms of
-// targetDedup.add — a monitor target upgrading an annotation target, and a
-// holder keeping its URL while taking on the displaced target's Service view —
-// only charged. That is right for configuration (refusing a monitor's relabel
-// or auth declaration would change what is exported to bound a response), and
-// wrong for the Service VIEW, which is tenant-sized attribution: its labels are
-// bounded by nothing but the object's size, so one fat Service in front of a
-// 16-port pod rode sixteen swaps into the response — measured 9.7 MB against
-// the 256 KiB budget, where the new-URL arm would have held the same view to
-// one target.
-//
-// Both arms, both shapes. The targets are all still served and all still name
-// their Service; only the labels past the budget are left off.
+// Swapping a target on a held URL may bring in a Service view whose size a
+// tenant controls. Its configuration is only charged, but a view past the
+// budget is trimmed to its identity, on both swap arms. Every target is still
+// served and still names its Service.
 func TestAFatServiceViewCannotRideTheSwapArmsPastTheByteBudget(t *testing.T) {
 	endpoints := make([]any, 0, scrape.MaxPortsPerPod)
 	portList := make([]string, 0, scrape.MaxPortsPerPod)
@@ -100,17 +87,16 @@ func TestAFatServiceViewCannotRideTheSwapArmsPastTheByteBudget(t *testing.T) {
 		eps    []any
 	}{
 		{
-			// Holder-keeps: the pod door takes all sixteen URLs first; the
-			// scrape-annotated Service offers the same sixteen and loses the
-			// URL but donates its view.
+			// The pod door takes all sixteen URLs; the annotated Service loses
+			// them but donates its view.
 			name:   "holder keeps the url",
 			pod:    swapViewPod(map[string]string{scrape.AnnotationScrape: "true"}),
 			svc:    swapViewService(map[string]string{scrape.AnnotationScrape: "true"}),
 			source: "pod",
 		},
 		{
-			// Upgrade: an unannotated Service, and a ServiceMonitor whose
-			// sixteen endpoints resolve to the pod annotation's sixteen URLs.
+			// The ServiceMonitor's endpoints resolve to the pod annotation's
+			// sixteen URLs and upgrade them.
 			name: "monitor upgrades the annotation target",
 			pod: swapViewPod(map[string]string{
 				scrape.AnnotationScrape: "true", scrape.AnnotationPort: strings.Join(portList, ","),
@@ -154,14 +140,13 @@ func TestAFatServiceViewCannotRideTheSwapArmsPastTheByteBudget(t *testing.T) {
 			view := scrape.ServiceViewBytes(&kubemeta.Service{
 				Name: "web", Namespace: "default", UID: "svc-uid", Labels: tc.svc.Labels,
 			})
-			// The budget, plus the ONE full view the pod's unconditional first
-			// target keeps (it is exempt from every byte refusal).
+			// The budget plus the one full view of the unconditional first
+			// target.
 			if want := scrape.MaxTargetBytesPerPod + view; len(body) > want {
 				t.Errorf("node targets document is %d bytes for ONE pod: the budget is %d plus one %d-byte Service "+
 					"view for the unconditional first target (%d) — the swap arms carried the view past it",
 					len(body), scrape.MaxTargetBytesPerPod, view, want)
 			}
-			// Nothing is unscraped, and nothing loses its Service's identity.
 			if len(out.Targets) != scrape.MaxPortsPerPod {
 				t.Fatalf("served %d targets, want all %d: bounding a view must never refuse a target",
 					len(out.Targets), scrape.MaxPortsPerPod)
@@ -183,12 +168,11 @@ func TestAFatServiceViewCannotRideTheSwapArmsPastTheByteBudget(t *testing.T) {
 				t.Errorf("%d targets carry the full Service view, want exactly the pod's first", full)
 			}
 
-			// Said where an operator looks: one warning naming the Service...
+			// One warning naming the Service...
 			lines := h.matching("did not fit the pod's scrape-target byte budget")
 			if len(lines) != 1 || !strings.Contains(lines[0], "service=web") {
 				t.Errorf("want one warning naming the Service, got %v", lines)
 			}
-			// ...and /v1/explain, per target.
 			var doc explainDoc
 			if err := json.Unmarshal(getBody(t, srv.URL+"/v1/explain/default/web-0"), &doc); err != nil {
 				t.Fatal(err)
@@ -207,11 +191,8 @@ func TestAFatServiceViewCannotRideTheSwapArmsPastTheByteBudget(t *testing.T) {
 	}
 }
 
-// A target refused a view is ONE refusal however many swaps re-offer it: an
-// annotated Service donates its view to the pod door's target (trimmed), and a
-// ServiceMonitor on the same Service then upgrades that target, bringing the
-// view again (trimmed again). Counting refusals rather than targets reported
-// two trimmed views for one target.
+// A target whose view is refused by two successive swaps counts as one trimmed
+// view.
 func TestAServiceViewRefusedTwiceOnOneTargetIsCountedOnce(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(swapViewPod(map[string]string{scrape.AnnotationScrape: "true"}))
@@ -248,9 +229,8 @@ func TestAServiceViewRefusedTwiceOnOneTargetIsCountedOnce(t *testing.T) {
 	}
 }
 
-// swapViewNamedService is a Service called name in front of swapViewPod, one
-// Service port per container port, annotated to scrape the Service ports in
-// scrapePorts (none: not scrape-annotated).
+// swapViewNamedService is a Service in front of swapViewPod, with one port per
+// container port, annotated to scrape scrapePorts (none: not annotated).
 func swapViewNamedService(name string, labels map[string]string, scrapePorts ...int) *corev1.Service {
 	svc := swapViewService(nil)
 	svc.Name, svc.UID, svc.Labels = name, types.UID(name+"-uid"), labels
@@ -266,8 +246,8 @@ func swapViewNamedService(name string, labels map[string]string, scrapePorts ...
 	return svc
 }
 
-// servicePorts is the Service ports 8000+from ..= 8000+to, which target the
-// container ports 9000+from ..= 9000+to.
+// servicePorts lists Service ports 8000+from to 8000+to, which target container
+// ports 9000+from to 9000+to.
 func servicePorts(from, to int) []int {
 	out := make([]int, 0, to-from+1)
 	for i := from; i <= to; i++ {
@@ -276,15 +256,9 @@ func servicePorts(from, to int) []int {
 	return out
 }
 
-// The trimmed-view warning names the Services whose views are trimmed on the
-// SERVED targets, each with its own count. The pod used to remember only the
-// FIRST Service refused, and untrimming a URL (a later swap replacing the
-// view) never re-derived it: fat Service a trimmed on 9001-9007, a monitor on
-// thin Service b then upgrading those seven targets to b's full view, and fat
-// Service c trimmed on 9008-9015 warned "service=a" — a Service trimmed on no
-// target — while c, the one actually trimmed, went unnamed and its own
-// throttle key unspent. And two Services both still trimmed were one line
-// naming the first with the other's targets added to its count.
+// The warning must name the Services whose views are trimmed on the served
+// targets, each with its own count. A later swap can replace a trimmed view, so
+// remembering the first Service refused would name the wrong one.
 func TestTheTrimmedViewWarningNamesTheServicesStillTrimmed(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -341,7 +315,7 @@ func TestTheTrimmedViewWarningNamesTheServicesStillTrimmed(t *testing.T) {
 			})
 			targets, _ := s.nodeTargets("node1")
 
-			// What is actually served: the identity-only views per Service.
+			// The identity-only views actually served, per Service.
 			served := map[string]int{}
 			for _, tg := range targets {
 				if tg.Service != nil && len(tg.Service.Labels) == 0 && tg.Service.Name != "b" {
@@ -378,7 +352,6 @@ func TestTheTrimmedViewWarningNamesTheServicesStillTrimmed(t *testing.T) {
 				}
 			}
 
-			// And explain agrees with what is served.
 			doc, _ := s.explainPod("default", "web-0")
 			total := 0
 			for _, n := range tc.want {

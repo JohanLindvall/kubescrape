@@ -20,30 +20,13 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// /v1/self hands a caller an IDENTITY based on the address its connection came
-// from, and a wrong answer is not an error the caller can see: it is an agent
-// stamping another pod's k8s.pod.name, uid, namespace and service.instance.id
-// onto everything it exports about itself, with a 200 and nothing counted
-// anywhere.
-//
-// The guarantee the route is documented with — a hop gets a 404 rather than
-// someone else's identity — held for the hops that motivated it (hostNetwork,
-// SNAT, off-cluster), all of which resolve to no live pod at all. It did NOT
-// hold for the ordinary in-cluster shape: an egress gateway or proxy POD has a
-// perfectly good pod IP, so re-originating the request handed the caller the
-// PROXY's document, cached private, max-age.
-//
-// A hop that sets a forwarding header is a hop saying so, and that is refused
-// now. The header is still never read for an ADDRESS — see the sibling test
-// below, which is the property it must not cost.
+// /v1/self identifies the caller by its connection's address, so a proxy pod
+// re-originating the request would silently give the caller the proxy's
+// identity. A connection that carries a forwarding header is refused. The
+// header is never read for an address.
 
-// selfHopCases is one case per forwarding header, and the VALUES are
-// deliberately varied with an empty one in the set: the doc says the PRESENCE
-// is the whole effect, and Header.Get — which cannot tell an absent header from
-// a present-and-empty one — is what that used to be implemented with. Via is
-// RFC 9110 §7.6.3's REQUIRED forwarding header, so a spec-following proxy that
-// adds nothing else reaches this too; it used to be answered 200 with its own
-// pod's identity.
+// One case per forwarding header, including an empty value: presence is the
+// whole signal, and Header.Get cannot tell an empty header from an absent one.
 var selfHopCases = []struct{ header, value string }{
 	{"X-Forwarded-For", "10.0.0.5"},
 	{"Forwarded", "for=10.0.0.5"},
@@ -86,8 +69,7 @@ func TestSelfRefusesAConnectionAHopDeclares(t *testing.T) {
 			if body := w.Body.String(); !strings.Contains(body, header) {
 				t.Errorf("the refusal does not name the header that caused it: %q", body)
 			}
-			// A refusal is never cached: the next request from this address may
-			// be a direct one.
+			// The next request from this address may be a direct one.
 			if cc := w.Header().Get("Cache-Control"); !strings.Contains(cc, "no-store") {
 				t.Errorf("Cache-Control = %q on the refusal, want no-store", cc)
 			}
@@ -95,10 +77,8 @@ func TestSelfRefusesAConnectionAHopDeclares(t *testing.T) {
 	}
 }
 
-// The refusal must not become a way to be told about SOMEBODY ELSE. The header
-// is evidence that the connection is a hop's; it is never an address to look
-// up, so a caller naming another pod in it gets the same 404 whether or not the
-// pod it named exists.
+// The header must never be used as an address to look up, whether or not the
+// pod it names exists.
 func TestSelfNeverResolvesTheForwardedForAddress(t *testing.T) {
 	st := store.New(time.Minute)
 	addNamedPod(st, "victim", "uid-victim", "10.0.0.5")
@@ -120,14 +100,10 @@ func TestSelfNeverResolvesTheForwardedForAddress(t *testing.T) {
 	}
 }
 
-// The honest limit, pinned so it is not rediscovered as a bug and not read out
-// of the doc as a stronger promise than it is: a hop that re-originates a
-// request WITHOUT declaring itself is indistinguishable from the caller, and
-// this route answers with the hop's own pod. Nothing in an HTTP request can
-// separate the two — the connection is the only evidence there is — so the
-// deployments that consume /v1/self must reach the service directly, which is
-// what the shipped agent does (metaclient sets Proxy: nil, pinned by
-// pkg/metaclient's TestClientNeverUsesAnEnvironmentProxy).
+// An accepted limit: a hop that does not declare itself cannot be told from the
+// caller, so it is answered with the hop's own pod. Consumers of /v1/self must
+// reach the service directly, as the agent does (metaclient sets Proxy: nil,
+// pinned by pkg/metaclient's TestClientNeverUsesAnEnvironmentProxy).
 func TestASilentReOriginatingHopIsAnsweredWithTheHopsOwnIdentity(t *testing.T) {
 	st := store.New(time.Minute)
 	addNamedPod(st, "egress-proxy", "uid-proxy", "10.0.0.9")
@@ -153,7 +129,6 @@ func TestASilentReOriginatingHopIsAnsweredWithTheHopsOwnIdentity(t *testing.T) {
 	}
 }
 
-// addNamedPod adds a running, non-hostNetwork pod owning ip.
 func addNamedPod(st *store.Store, name, uid, ip string) {
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -164,10 +139,7 @@ func addNamedPod(st *store.Store, name, uid, ip string) {
 	})
 }
 
-// The table above must cover every forwarding header /v1/self refuses on — a
-// name added to peerip's list with no case here is a refusal nothing exercises
-// through this route. (That each name is in net/http's canonical form is
-// peerip's own test.)
+// Every header in peerip's list needs a case above.
 func TestForwardingHeadersAreExercisedBySelfHopCases(t *testing.T) {
 	covered := map[string]bool{}
 	for _, tc := range selfHopCases {

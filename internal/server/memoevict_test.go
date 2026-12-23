@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-// seedNodeTargetsMemo writes memo entries for nodes the store holds no pods on,
-// each tagged `"seeded"` and last built or revalidated age before now. valid
-// is the entry's change token, derived from the node's CURRENT one by adjust.
+// seedNodeTargetsMemo writes entries tagged `"seeded"` for nodes without pods,
+// last used age before now. adjust derives each entry's change token from the
+// node's current one.
 func seedNodeTargetsMemo(s *Server, now time.Time, age time.Duration, names []string, adjust func(*targetsValidity)) {
 	s.targetsMu.Lock()
 	defer s.targetsMu.Unlock()
@@ -44,16 +44,9 @@ func (s *Server) memoHolds(node string) (nodeTargetsETag, bool) {
 	return e, ok
 }
 
-// At its cap the memo must spend a rebuild only where one is OWED. The sweep
-// used to drop every entry older than the TTL as "useless: they can only
-// produce a rebuild" — true of the wall-clock design, false once the change
-// token was added, which answers 304 for an entry of ANY age while its token
-// matches. builtAt moves only when a node revalidates or rebuilds, so with a
-// 10s TTL and 30s agent polls nearly every LIVE entry is past the TTL at any
-// instant, and one insert at the cap evicted the whole fleet's valid memos
-// while the departed nodes' dead entries it was meant to reclaim went with
-// them. The provably unusable go first now; the least-recently-used rule is
-// only the fallback for a cluster with nothing unusable to reclaim.
+// At its cap the memo must evict provably unusable entries first. Age alone
+// proves nothing, because an entry of any age answers 304 while its change
+// token matches; the least recently used go only when nothing is unusable.
 func TestNodeTargetsMemoSweepAtTheCapEvictsTheUnusableFirst(t *testing.T) {
 	const ttl, idle = 10 * time.Second, time.Minute
 
@@ -68,10 +61,9 @@ func TestNodeTargetsMemoSweepAtTheCapEvictsTheUnusableFirst(t *testing.T) {
 
 		live := memoNames("live", maxNodeTargetETags-2)
 		seedNodeTargetsMemo(s, now, idle, live, nil)
-		// An owner change landed after this entry was built.
 		seedNodeTargetsMemo(s, now, idle, []string{"dead-owners"}, func(v *targetsValidity) { v.owners-- })
-		// This node's pods changed after its entry was built (a node that
-		// left the cluster is exactly this: removing its pods moved its token).
+		// This node's pods changed after the build, as when a node leaves the
+		// cluster.
 		seedNodeTargetsMemo(s, now, idle, []string{"dead-pods"}, func(v *targetsValidity) { v.pods-- })
 		if got := s.memoisedNodes(); got != maxNodeTargetETags {
 			t.Fatalf("seeded %d entries, want the cap %d", got, maxNodeTargetETags)
@@ -91,8 +83,8 @@ func TestNodeTargetsMemoSweepAtTheCapEvictsTheUnusableFirst(t *testing.T) {
 				"%d entries whose token still matches were evicted for being older than the TTL",
 				got, want, want-got)
 		}
-		// And the entry kept is genuinely usable, however old: its next
-		// revalidation is a 304 without a derivation.
+		// A kept entry is usable however old: it answers 304 without a
+		// derivation.
 		builds := s.targetBuilds.Load()
 		if status, _ := conditionalGet(t, srv.URL+"/v1/nodes/"+live[0]+"/targets", `"seeded"`); status != http.StatusNotModified {
 			t.Errorf("revalidating a kept entry last used %s ago (TTL %s) answered %d, want 304", idle, ttl, status)
@@ -108,8 +100,8 @@ func TestNodeTargetsMemoSweepAtTheCapEvictsTheUnusableFirst(t *testing.T) {
 		s.now = func() time.Time { return now }
 		srv := httptest.NewServer(s.Handler())
 		t.Cleanup(srv.Close)
-		// Nothing is provably stale, and every entry is idle past the TTL:
-		// the least-recently-used fallback must still make room.
+		// Nothing is provably stale, so the least-recently-used fallback must
+		// make room.
 		seedNodeTargetsMemo(s, now, idle, memoNames("live", maxNodeTargetETags), nil)
 		getETag(t, srv.URL+"/v1/nodes/node1/targets", "")
 		if _, ok := s.memoHolds("node1"); !ok {
@@ -126,8 +118,8 @@ func TestNodeTargetsMemoSweepAtTheCapEvictsTheUnusableFirst(t *testing.T) {
 		seedNodeTargetsMemo(s, now, idle, memoNames("live", maxNodeTargetETags-1), nil)
 		seedNodeTargetsMemo(s, now, idle, []string{"node1"}, nil)
 
-		// An unconditional GET rebuilds node1 and re-memoises it. Replacing a
-		// held key does not grow the map, so nothing may be evicted for it.
+		// Replacing a held key does not grow the map, so nothing may be evicted
+		// for it.
 		etag := getETag(t, srv.URL+"/v1/nodes/node1/targets", "")
 		if e, ok := s.memoHolds("node1"); !ok || e.etag != etag {
 			t.Fatalf("node1's entry after the rebuild = %+v (held %v), want the new tag %s", e, ok, etag)

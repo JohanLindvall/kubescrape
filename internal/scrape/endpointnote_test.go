@@ -11,15 +11,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/servicemonitors"
 )
 
-// On a pod that is not scrapeable, monitorEndpoint and podMonitorEndpoint
-// return before they look at the port — so reaching the endpoint note there
-// says nothing about whether the endpoint would resolve. The note used to
-// answer "this endpoint resolves, but the pod itself is excluded" for EVERY
-// endpoint on such a pod, a broken one included: an endpoint naming a port that
-// does not exist was described as working, while the same document said a
-// pod-annotation entry with the same mistake resolves to nothing. The pod-level
-// reason is only the answer for an endpoint that WOULD resolve; a broken one
-// keeps its port wording on any pod.
+// "The pod is excluded" is the answer only for an endpoint that would otherwise
+// resolve; a broken one keeps its port wording on any pod.
 func TestMonitorEndpointNoteOnAnExcludedPodStillBlamesABrokenPort(t *testing.T) {
 	excluded := basePod()
 	excluded.PodIP = "" // Pending: not scrapeable, and not because of any port
@@ -69,7 +62,6 @@ func TestMonitorEndpointNoteOnAnExcludedPodStillBlamesABrokenPort(t *testing.T) 
 		}
 	}
 
-	// On a scrapeable pod nothing changes: a broken endpoint is the port.
 	if note := MonitorEndpointNote(basePod(), svc, servicemonitors.Endpoint{Port: "nosuchport"}); !strings.Contains(note, "resolves to no pod port") ||
 		strings.Contains(note, "excluded") {
 		t.Errorf("scrapeable pod, broken ServiceMonitor endpoint: %q", note)

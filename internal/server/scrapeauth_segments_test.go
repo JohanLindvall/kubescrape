@@ -2,12 +2,10 @@
 
 package server
 
-// The /v1/scrape-auth allowlist is a flat "namespace/name/key" join checked
-// against three separately-chosen URL path segments. Go's ServeMux unescapes
-// %2F INSIDE a single wildcard segment, so those three segments can be re-cut
-// by a caller unless both ends refuse the ambiguity: servicemonitors'
-// secretRef.ref declines to mint an entry carrying a separator (its own test),
-// and the handler declines to match one.
+// The allowlist is a flat "namespace/name/key" join, and ServeMux unescapes %2F
+// inside a path segment, so a caller could re-cut the segments to match another
+// entry. servicemonitors' secretRef.ref refuses to mint an entry with a
+// separator, and the handler refuses to match one.
 
 import (
 	"context"
@@ -24,14 +22,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// recordingSecrets is the pluggable SecretReader the allowlist protects. The
-// SHIPPED reader goes through client-go, which rejects "tenant/victim" as an
-// invalid namespace before sending anything — but Secrets is an exported
-// interface on Config, that guarantee lives in a downstream library, and a
-// reader over a lister keyed by "ns/name" (the obvious optimisation for a
-// per-scrape-cycle path) would perform the real cross-namespace read. So the
-// assertion is on the ARGUMENTS this handler passes, not on what some reader
-// happens to do with them.
+// recordingSecrets records the arguments the handler passes. client-go would
+// reject "tenant/victim", but Secrets is an exported interface, and another
+// reader could perform the cross-namespace read.
 type recordingSecrets struct {
 	mu    sync.Mutex
 	calls [][3]string
@@ -51,11 +44,9 @@ func (r *recordingSecrets) seen() [][3]string {
 }
 
 func TestScrapeAuthRefusesReCutPathSegments(t *testing.T) {
-	// A monitor whose namespace itself contains the separator is how the
-	// allowlist entry "tenant/victim/creds/token" comes to exist at all in this
-	// test; in a cluster it would come from a bearerTokenSecret named
-	// "victim/creds" in namespace "tenant", which is a string the CRD does not
-	// validate and any tenant can write.
+	// A namespace with a separator is how this test gets the ambiguous entry
+	// into the allowlist. In a cluster a tenant could try the same with a
+	// bearerTokenSecret named "victim/creds", which the CRD does not validate.
 	monitors := servicemonitors.NewIndex()
 	if err := monitors.Upsert(&unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "tenant/victim", "name": "sm"},
@@ -86,10 +77,8 @@ func TestScrapeAuthRefusesReCutPathSegments(t *testing.T) {
 	}).Handler())
 	t.Cleanup(srv.Close)
 
-	// The namespace segment carries the escaped separator, so the three
-	// segments the CALLER chose ("tenant%2Fvictim", "creds", "token") join to
-	// the same allowlist key as the three the MONITOR named — while the
-	// arguments reaching the reader are a different secret entirely.
+	// The caller's segments join to the monitor's allowlist key but name a
+	// different Secret.
 	status, body := get(t, srv.URL+"/v1/scrape-auth/tenant%2Fvictim/creds/token",
 		"Bearer "+testScrapeToken)
 	if status != http.StatusBadRequest {
@@ -99,8 +88,7 @@ func TestScrapeAuthRefusesReCutPathSegments(t *testing.T) {
 		t.Errorf("the reader was asked for %v; a re-cut path must never reach it", calls)
 	}
 
-	// The other two segments are validated the same way, and so are the path
-	// traversal names the same validation refuses.
+	// The other segments, and path traversal names, are refused too.
 	for _, path := range []string{
 		"/v1/scrape-auth/tenant/cre%2Fds/token",
 		"/v1/scrape-auth/tenant/creds/to%2Fken",
@@ -116,8 +104,6 @@ func TestScrapeAuthRefusesReCutPathSegments(t *testing.T) {
 		t.Errorf("the reader was asked for %v", calls)
 	}
 
-	// An ordinary ref still resolves — the validation must not refuse the
-	// legitimate shape.
 	if err := monitors.Upsert(&unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "monitoring", "name": "ok"},
 		"spec": map[string]any{

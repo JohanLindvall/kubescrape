@@ -2,9 +2,6 @@
 
 package server
 
-// Tests for the bearer-token authentication guarding GET /v1/scrape-auth —
-// the only route that serves Secret material (auth.go).
-
 import (
 	"context"
 	"net/http"
@@ -21,16 +18,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// stubSecrets serves one fixed Secret value.
 type stubSecrets struct{ value string }
 
 func (s stubSecrets) Get(_ context.Context, _, _, _ string) (string, error) { return s.value, nil }
 
 const testScrapeToken = "s3cr3t-shared-token"
 
-// staticTokens is a fixed scrape-auth accept set: the one token, or no token
-// source at all for "" (a Server built without a configured token, which
-// Validate refuses and authorizedForScrapeAuth fails closed on).
+// staticTokens is a fixed accept set; "" means no token source, which Validate
+// refuses and authorizedForScrapeAuth must fail closed on.
 func staticTokens(tok string) func() []string {
 	if tok == "" {
 		return nil
@@ -38,8 +33,8 @@ func staticTokens(tok string) func() []string {
 	return func() []string { return []string{tok} }
 }
 
-// scrapeAuthServer builds a server with -scrape-auth-secrets enabled, one
-// monitor referencing monitoring/tok/token, and the given expected token.
+// scrapeAuthServer has -scrape-auth-secrets enabled and one monitor referencing
+// monitoring/tok/token.
 func scrapeAuthServer(t *testing.T, token string) *httptest.Server {
 	t.Helper()
 	monitors := servicemonitors.NewIndex()
@@ -69,8 +64,6 @@ func scrapeAuthServer(t *testing.T, token string) *httptest.Server {
 	return srv
 }
 
-// get issues a GET with an optional Authorization header and returns the
-// status and body.
 func get(t *testing.T, url, authorization string) (int, string) {
 	t.Helper()
 	req, err := http.NewRequest(http.MethodGet, url, nil)
@@ -90,9 +83,8 @@ func get(t *testing.T, url, authorization string) (int, string) {
 	return resp.StatusCode, string(buf[:n])
 }
 
-// Enabling -scrape-auth-secrets without a token file must STOP the process:
-// an unauthenticated /v1/scrape-auth hands every Secret key a monitor names to
-// anything that can reach the service.
+// An unauthenticated /v1/scrape-auth would hand every Secret key a monitor
+// names to anything that can reach the service, so startup must fail.
 func TestScrapeAuthSecretsRequireToken(t *testing.T) {
 	if err := (Config{Secrets: stubSecrets{}}).Validate(); err == nil {
 		t.Fatal("secrets enabled without a token must be a startup error")
@@ -107,8 +99,8 @@ func TestScrapeAuthSecretsRequireToken(t *testing.T) {
 	}
 }
 
-// The wire contract: `Authorization: Bearer <token>`. Anything else is a 401,
-// and the response never carries the secret.
+// Anything but `Authorization: Bearer <token>` is a 401 that never carries the
+// secret.
 func TestScrapeAuthRequiresBearerToken(t *testing.T) {
 	srv := scrapeAuthServer(t, testScrapeToken)
 	url := srv.URL + "/v1/scrape-auth/monitoring/tok/token"
@@ -131,8 +123,8 @@ func TestScrapeAuthRequiresBearerToken(t *testing.T) {
 		}
 	}
 
-	// The correct token gets the secret; the scheme is case-insensitive
-	// (RFC 9110) and surrounding whitespace is tolerated.
+	// The scheme is case-insensitive (RFC 9110) and surrounding whitespace is
+	// tolerated.
 	for _, header := range []string{
 		"Bearer " + testScrapeToken,
 		"bearer " + testScrapeToken,
@@ -148,8 +140,7 @@ func TestScrapeAuthRequiresBearerToken(t *testing.T) {
 	}
 }
 
-// A Server built with Secrets but no token (an embedder bypassing Validate)
-// must serve nothing rather than everything.
+// An embedder that skips Validate must serve nothing, not everything.
 func TestScrapeAuthWithoutConfiguredTokenDeniesAll(t *testing.T) {
 	srv := scrapeAuthServer(t, "")
 	for _, header := range []string{"", "Bearer ", "Bearer anything"} {
@@ -159,36 +150,31 @@ func TestScrapeAuthWithoutConfiguredTokenDeniesAll(t *testing.T) {
 	}
 }
 
-// Authentication happens BEFORE the monitor-reference check, so an
-// unauthenticated client cannot probe which secrets monitors reference
-// (403 = referenced, 404 = not) — and a service without -scrape-auth-secrets
-// keeps answering 404, which is what agents already distinguish.
+// Authentication comes before the allowlist check, so an unauthenticated client
+// cannot probe which secrets monitors reference. With the feature disabled the
+// route stays a 404, which agents rely on.
 func TestScrapeAuthOrderingAndDisabled(t *testing.T) {
 	srv := scrapeAuthServer(t, testScrapeToken)
-	// Unreferenced secret, no token: indistinguishable from a referenced one.
+	// Unreferenced, no token: indistinguishable from a referenced one.
 	if code, _ := get(t, srv.URL+"/v1/scrape-auth/other/nope/key", ""); code != http.StatusUnauthorized {
 		t.Fatalf("unreferenced secret without token: status %d, want 401", code)
 	}
-	// With the token, the allowlist applies as before.
 	if code, _ := get(t, srv.URL+"/v1/scrape-auth/other/nope/key", "Bearer "+testScrapeToken); code != http.StatusForbidden {
 		t.Fatalf("unreferenced secret with token: status %d, want 403", code)
 	}
 
-	// Feature disabled entirely (Secrets nil): still a 404, not a 401.
 	plain := testServer(t, store.New(time.Minute), closedChan())
 	if code, _ := get(t, plain.URL+"/v1/scrape-auth/monitoring/tok/token", ""); code != http.StatusNotFound {
 		t.Fatalf("disabled endpoint: status %d, want 404", code)
 	}
 }
 
-// The other v1 routes stay OPEN: agents depend on them and they carry no
-// secret material. A token requirement leaking onto them would break every
-// agent's metadata lookups.
+// The other v1 routes must stay open: agents depend on them and they carry no
+// secret material.
 func TestOnlyScrapeAuthIsAuthenticated(t *testing.T) {
 	st := store.New(time.Minute)
 	addPod(st)
 	srv := scrapeAuthServer(t, testScrapeToken)
-	// Rebuild with a populated store so the metadata routes have data.
 	srv.Close()
 	monitors := servicemonitors.NewIndex()
 	srv = httptest.NewServer(New(Config{
@@ -214,15 +200,10 @@ func TestOnlyScrapeAuthIsAuthenticated(t *testing.T) {
 	}
 }
 
-// The token comparison must be constant time: the endpoint is reachable from
-// every pod in the cluster, so a byte-at-a-time compare is a remotely timeable
-// oracle for the shared token. Pinned by source inspection — a timing test
-// would be flaky, and the property is a property of the code.
-//
-// The comparison itself now lives in internal/bearer, shared with the trace
-// tier's internal listener (which had a byte-identical copy). This test follows
-// it there: auth.go must delegate rather than open-code a compare, and the
-// shared routine must still be the constant-time one.
+// Any pod can reach the endpoint, so a compare that is not constant-time would
+// be a timing oracle for the token. Checked in the source, since a timing test
+// would be flaky: auth.go must delegate to internal/bearer, which must use the
+// constant-time compare.
 func TestScrapeAuthUsesConstantTimeCompare(t *testing.T) {
 	src, err := os.ReadFile("auth.go")
 	if err != nil {
@@ -246,9 +227,8 @@ func TestScrapeAuthUsesConstantTimeCompare(t *testing.T) {
 	}
 }
 
-// During a rotation grace window BOTH the current and previous token
-// authorize; anything else still fails. This is what lets the token file
-// rotate without agents and the service flipping in lockstep.
+// During the grace window both tokens authorize, so agents and the service need
+// not rotate in lockstep.
 func TestScrapeAuthAcceptsRotationSet(t *testing.T) {
 	tokens := []string{"new-token", "old-token"}
 	s := New(Config{

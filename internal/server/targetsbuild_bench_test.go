@@ -2,22 +2,10 @@
 
 package server
 
-// The SERVER-SIDE cost of GET /v1/nodes/{node}/targets, measured without the
-// HTTP transport.
-//
-// BenchmarkNodeTargets beside this drives the route over a real httptest
-// server, which is the right instrument for "what does an agent's poll cost
-// end to end" and the WRONG one for "did the derivation get cheaper": on a
-// loaded machine the loopback syscalls are ~9% of samples and ±15-30% of the
-// wall clock, which is more noise than any derivation change is likely to be
-// signal. These call the three stages the handler actually spends its time in
-// — derive, marshal, hash — directly, and separately, so a change can be
-// attributed to one of them.
-//
-// The store is deliberately FLEET-SIZED rather than node-sized: a cluster's
-// pods all live in the one singleton's store, and PodsOnNode has to find one
-// node's slice of them. A fixture holding only the profiled node's pods cannot
-// see a term that scales with the cluster.
+// These measure the derive, marshal and hash stages of the targets route
+// without HTTP, whose noise would hide a change in the derivation. The store is
+// fleet-sized, because PodsOnNode must find one node's pods in it and a
+// node-sized fixture would hide a cost that scales with the cluster.
 
 import (
 	"encoding/json"
@@ -36,9 +24,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// fleetFixture spreads podsPerNode × nodes pods over the store, in namespaces
-// namespaces, with one opt-in Service per namespace among otherServices
-// ordinary ones.
+// fleetFixture spreads the pods over nodes and namespaces, with one opt-in
+// Service per namespace among otherServices ordinary ones.
 type fleetFixture struct {
 	nodes         int
 	podsPerNode   int
@@ -129,10 +116,8 @@ var (
 	etagSink  string
 )
 
-// The three stages, separately and then together, over a fleet-sized store.
-// "build" is nodeTargets (PodsOnNode, the Services snapshot, per-pod owner and
-// namespace enrichment, target derivation and the order); "marshal" is the
-// json.Marshal the handler runs on the result; "hash" is the ETag digest.
+// build is nodeTargets, marshal the json.Marshal of its result, hash the ETag
+// digest.
 func BenchmarkNodeTargetsBuild(b *testing.B) {
 	for _, f := range []fleetFixture{
 		{nodes: 200, podsPerNode: 25, namespaces: 20, otherServices: 20},
@@ -142,8 +127,7 @@ func BenchmarkNodeTargetsBuild(b *testing.B) {
 		name := fmt.Sprintf("%dnodes_%dpods_%dns_%dsvc", f.nodes, f.podsPerNode, f.namespaces, f.otherServices)
 		s := f.build(b)
 		node := fmt.Sprintf("node-%d", f.nodes/2)
-		// Prove the fixture is actually producing targets: a benchmark over an
-		// empty list would report a beautiful number for nothing.
+		// An empty list would benchmark nothing.
 		if got, _ := s.nodeTargets(node); len(got) == 0 {
 			b.Fatalf("%s: fixture produced no targets", name)
 		}

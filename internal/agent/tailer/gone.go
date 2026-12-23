@@ -12,8 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// goneDrain is one vanished file drained this sweep, with the progress before
-// the drain for chargeGoneStall.
+// goneDrain is one vanished file drained this sweep, with its progress before the
+// drain.
 type goneDrain struct {
 	path            string
 	f               *file
@@ -21,11 +21,11 @@ type goneDrain struct {
 	committedBefore int64
 }
 
-// settleGone exports what this sweep's gone drains read and releases each file
-// that has settled or stalled for good.
+// settleGone exports what this sweep's gone drains read and releases each file that
+// has settled or stalled for good.
 //
-// One flush for all files, never one per file: during a collector outage each
-// flush blocks the only sweep goroutine for a full retry cycle.
+// One flush for all files: in an outage each flush blocks the sweep goroutine for a
+// full retry cycle.
 func (t *Tailer) settleGone(ctx context.Context) {
 	if len(t.goneDrains) == 0 {
 		return
@@ -42,11 +42,9 @@ func (t *Tailer) settleGone(ctx context.Context) {
 	t.goneDrains = t.goneDrains[:0]
 }
 
-// countNeverOpened counts a file deleted before its first open as lost, though
-// it may have been empty. drainGone has counted unresolved files, and a file
-// without an inode is a quarantined non-gzip file.
-//
-// Called on release, so it counts once and never for a path that came back.
+// countNeverOpened counts a file deleted before its first open as lost, though it may
+// have been empty. drainGone counts unresolved files; a file without an inode is a
+// quarantined non-gzip file. Call it on release only, so that it counts once.
 func (t *Tailer) countNeverOpened(f *file) {
 	if f.opened || !f.resolved || f.excluded || f.inode == 0 {
 		return
@@ -56,14 +54,11 @@ func (t *Tailer) countNeverOpened(f *file) {
 		"path", f.path, "inode", f.inode, "committed", f.committed)
 }
 
-// drainGone reads what the vanished file still holds into the batch. The fd
-// stays open until the offsets commit: it is the only handle to the inode, and
-// a failed export must re-read from it.
+// drainGone reads what the vanished file still holds into the batch. The fd stays
+// open until the offsets commit, for a failed export to re-read.
 func (t *Tailer) drainGone(ctx context.Context, f *file) {
-	// Per cycle: an error from an earlier drain must not charge this one.
 	f.drainErred = false
-	// Within goneGrace the path may come back and resurrect the file with its
-	// pipeline intact. goneDrained is unset, so nothing settles.
+	// The path may come back and resurrect the file with its pipeline intact.
 	now := time.Now()
 	if f.goneSince.IsZero() {
 		f.goneSince = now
@@ -72,9 +67,7 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		return
 	}
 	if !f.resolved {
-		// Nothing was read, and a gone file never resolves: the content is
-		// lost. Counted once, although drainGone runs every sweep until
-		// release.
+		// A gone file never resolves, so its content is lost.
 		f.goneDrained = true
 		if f.unresolvedLost {
 			return
@@ -83,8 +76,8 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		obs.LogUnresolvedLost.Inc()
 		t.log.Warn("file deleted before its metadata resolved; content lost",
 			"path", f.path, "id", f.containerID)
-		// Restored segments can no longer be attributed, and settledGone would
-		// wait for them forever.
+		// Restored segments can no longer be attributed, and settledGone would wait
+		// for them forever.
 		for len(f.segments) > 0 {
 			obs.LogPrefixLost.Inc()
 			f.retire(f.segments[0])
@@ -92,18 +85,14 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		return
 	}
 	if f.excluded {
-		// Feeding restored segments would ship the backlog the exclusion
-		// refuses. Not counted as a loss: it is the workload's choice.
 		t.dropExcludedBacklog(f)
 		f.goneDrained = true
 		return
 	}
-	// Segments are older than the inode's remainder, so they go first. readFile
-	// no longer runs for this file, and release would close them.
+	// Segments are older than the inode's remainder, so they go first.
 	t.feedSegments(ctx, f)
 	if len(f.segments) > 0 && !f.segmentsFed {
 		// Draining now would feed newer lines ahead of the segments' remainder.
-		// The next sweep retries.
 		return
 	}
 	var drained bool
@@ -113,17 +102,14 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		drained = t.drainFile(ctx, f)
 	}
 	if !drained {
-		// goneEnd must not be stamped from a boundary short of the inode's end,
-		// or the file would settle with its remainder unread
-		// (TestGoneFileMidDrainExportFailureDoesNotSettle). pending is not fed
-		// either: the rest of its line is still to come. The next sweep
-		// continues.
+		// goneEnd must not be stamped short of the inode's end, or the file would
+		// settle with its remainder unread. pending is not fed either: the rest of its
+		// line is still to come.
 		return
 	}
 	t.feedRemaining(ctx, f)
-	// The fed boundary, not readPos: bytes never fed never commit, and would
-	// pin the file forever. max, because a failed export rewinds and must not
-	// lower the end.
+	// fedEnd, not readPos: bytes never fed never commit. max, because a failed export
+	// rewinds and must not lower the end.
 	f.goneEnd = max(f.goneEnd, f.fedEnd())
 	f.goneDrained = true
 }
@@ -135,13 +121,12 @@ func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 		// A rate-limit pause may have left whole lines here.
 		t.consume(ctx, f, true)
 	}
-	// What is left is one unterminated line, now known to be whole. It ends at
-	// the real EOF: counting a terminator would put its offset past the file's
-	// end, which later reads as a truncation.
+	// One unterminated line is left, now known to be whole. It ends at the real EOF:
+	// counting a terminator would put its offset past the file's end, which later
+	// reads as a truncation.
 	switch {
 	case f.discarding:
-		// The end of an oversized dropped line is not a record. skipEnd lets
-		// the commit frontier cross it.
+		// The end of an oversized dropped line is not a record.
 		f.discarding = false
 		f.skipEnd = f.readPos
 	case len(f.pending) > 0:
@@ -152,10 +137,9 @@ func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 	t.stopPipeline(ctx, f)
 }
 
-// chargeGoneStall reports whether to give up on a vanished file whose drain
-// keeps failing. If the readable end regresses for good (a failing disk, a
-// corrupt archive prefix), commits can never reach goneEnd, and the fd and
-// checkpoint entry would be pinned forever.
+// chargeGoneStall reports whether to give up on a vanished file whose drain keeps
+// failing: commits could never reach goneEnd, and the fd and checkpoint entry would
+// be pinned forever.
 //
 // Only a cycle that ended in a read error without commit progress is charged. A
 // rewind resets the clock: there the export failed, not the drain.
@@ -188,12 +172,9 @@ func (t *Tailer) settledGone(f *file) bool {
 	return f.committed >= f.goneEnd && len(f.pending) == 0
 }
 
-// resurrect withdraws a gone verdict for a path that is alive again. The gone
-// fields are cleared together: a stale goneEnd would block settling or report a
-// false loss at the next deletion, and a stale stall clock would give up at its
-// first error.
-//
-// The bytes are not handled here: rotation detection owns the live path again.
+// resurrect withdraws a gone verdict for a path that is alive again. Clear the gone
+// fields together: a stale goneEnd would block settling or report a false loss at the
+// next deletion, and a stale stall clock would give up at its first error.
 func (f *file) resurrect() {
 	f.gone = false
 	f.goneEnd = 0
@@ -202,9 +183,8 @@ func (f *file) resurrect() {
 	f.goneSince = time.Time{}
 }
 
-// release closes the file's handles and watches. The inode is unreachable
-// afterwards, so nothing read from it may still be uncommitted unless it was
-// given up on.
+// release closes the file's handles and watches. The inode is unreachable afterwards,
+// so everything read from it must be committed or given up on.
 func (t *Tailer) release(f *file) {
 	if f.compressed {
 		t.closeArchive(f)
@@ -212,6 +192,6 @@ func (t *Tailer) release(f *file) {
 		_ = f.f.Close()
 		f.f = nil
 	}
-	f.closeSegments() // the file is going: its rotated inodes' fds go with it
+	f.closeSegments()
 	t.unwatchTarget(f)
 }

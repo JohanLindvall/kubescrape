@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-// Package logscrub redacts sensitive values from log bodies before export:
-// a curated set of built-in patterns (tokens, credentials, keys) plus
-// user-defined regexes, applied in the tailer, journald and OTLP-ingest log
-// paths. Redaction happens on the agent so secrets never leave the node.
+// Package logscrub redacts sensitive values from log bodies before export, with
+// curated built-in patterns and user-defined regexes.
 //
-// Per-line cost discipline: every built-in pattern carries a cheap prefilter,
-// so the no-match hot path is a scan or two and zero allocations. A prefilter
-// must admit everything its regex can match (narrower means a secret ships
-// unredacted) and as little else as possible — running the regex is the
-// expensive part, and a pattern admitted on a bare keyword cost 100 ms on a
-// 1 MiB record. Most are literal scans; secret-kv's checks the assignment
-// SHAPE (see secretKVCandidate); a user rule gets a Contains gate when its
-// regex proves a literal prefix (see New). A scrubbed line allocates (it must
-// — the body changes).
+// Every built-in has a prefilter, so an unmatched line costs a scan or two and no
+// allocations. A prefilter must admit everything its regex can match, or a secret
+// ships unredacted, and little else, since the regex is the expensive part.
 package logscrub
 
 import (
@@ -28,17 +20,11 @@ import (
 
 // Config is the agent config's logScrubbing section.
 type Config struct {
-	// Builtin enables named built-in patterns. The special name "defaults"
-	// enables the low-false-positive set (bearer, basic-auth, secret-kv,
-	// aws-key, private-key, url-userinfo) — see defaultSet, which is the
-	// authoritative list. "email" and "credit-card" are opt-in by name — they
-	// redact legitimate content too often to be defaults.
-	//
-	// Keep this enumeration in step with defaultSet. It, the README and
-	// CONFIGURATION-LOGS.md all said "five" long after url-userinfo made it six, so
-	// an operator who spelled the list out instead of writing `defaults` — the
-	// natural thing to do for a reviewable compliance control — silently lost
-	// DSN password redaction. TestDefaultSetIsDocumented pins it now.
+	// Builtin enables named built-in patterns. "defaults" enables the
+	// low-false-positive set (bearer, basic-auth, secret-kv, aws-key,
+	// private-key, url-userinfo). "email" and "credit-card" are opt-in by
+	// name, since they often redact legitimate content.
+	// TestDefaultSetIsDocumented keeps this list in step with defaultSet.
 	Builtin []string `json:"builtin,omitempty"`
 	// Rules are additional user patterns, applied after the built-ins.
 	Rules []Rule `json:"rules,omitempty"`
@@ -46,7 +32,7 @@ type Config struct {
 
 // Rule is one user-defined redaction.
 type Rule struct {
-	// Name labels the pattern in the drop metric.
+	// Name labels the pattern in obs.LogScrubbed.
 	Name string `json:"name"`
 	// Regexp is the pattern; the WHOLE match is replaced.
 	Regexp string `json:"regexp"`
@@ -57,7 +43,6 @@ type Rule struct {
 
 const redacted = "[REDACTED]"
 
-// pattern is one compiled redaction with its prefilter.
 type pattern struct {
 	name string
 	re   *regexp.Regexp
@@ -66,9 +51,8 @@ type pattern struct {
 	prefilter func(string) bool
 }
 
-// builtins is the catalog. Every pattern replaces the whole match unless it
-// captures a prefix group to keep (the kv patterns keep the key and the
-// separator so the log line stays readable).
+// builtins is the catalog. A pattern keeps what its groups capture (the key and
+// separator, for the kv patterns) so the line stays readable.
 var builtins = map[string]pattern{
 	"bearer": {
 		name:      "bearer",
@@ -90,36 +74,11 @@ var builtins = map[string]pattern{
 	},
 	"url-userinfo": {
 		name: "url-userinfo",
-		// scheme://user:PASSWORD@host — the credential is the password half.
-		// Connection strings reach logs through dial-failure messages and
-		// config dumps, where no key=value shape exists for secret-kv to match.
-		// The password charset excludes the same delimiters secret-kv's does
-		// (quotes, comma, semicolon, closing brackets) plus '/'. Bounding it
-		// by whitespace and '@' alone let it walk THROUGH a JSON value's
-		// closing quote, past intervening fields, to any later '@' — so
-		// `{"dsn":"redis://cache:6379","user":"admin@corp.com"}` lost its port,
-		// its `user` field and its well-formedness, with no credential present
-		// anywhere. Scrubbing runs BEFORE logAttributes, enrich, logMetrics
-		// and the rules, so a corrupted line silently kills every field
-		// extraction downstream of it — the very mistake secret-kv's value
-		// charset records fixing.
-		//
-		// The user half is `*`, not `+`: `redis://:hunter2@host` is the
-		// standard Redis/Sentinel spelling and was the one credential form
-		// this pattern MISSED.
-		//
-		// '@' is deliberately NOT excluded from the PASSWORD class, even though
-		// it terminates it. The class is greedy, so leaving '@' in runs the
-		// match to the LAST '@' inside the token and a password containing one
-		// — `svc:p@ss@db-1`, an everyday DSN — is removed WHOLE. Excluding it
-		// stopped at the FIRST '@' and emitted `svc:[REDACTED]@ss@db-1`: a line
-		// that claims a redaction and still carries most of the credential.
-		// What bounds the match is the DELIMITER set above, not '@', so this
-		// widens nothing that matters: every line the excluding form matched
-		// still matches, over the same span or a longer one, and the only line
-		// newly matched is one whose password is itself an '@'.
-		// TestURLUserinfoDoesNotEatSurroundingContent is the corpus that keeps
-		// the delimiters honest.
+		// scheme://user:PASSWORD@host. The user half may be empty, as in
+		// `redis://:hunter2@host`.
+		// The password class excludes delimiters so a match cannot run through a
+		// JSON value's closing quote to a later '@'. It does not exclude '@': the
+		// match must reach the LAST one, or `svc:p@ss@db-1` ships its tail.
 		re:   regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]*:)[^\s"'&,;}\])/]+(@)`),
 		repl: "${1}" + redacted + "${2}",
 		prefilter: func(s string) bool {
@@ -132,14 +91,9 @@ var builtins = map[string]pattern{
 		prefilter: func(s string) bool { return strings.Contains(s, "AKIA") || strings.Contains(s, "ASIA") },
 		repl:      redacted,
 	},
-	// LIMITATION: scrubbing runs per log RECORD. For the line-at-a-time
-	// producers (tailer, journald) a multi-line PEM key logged across
-	// physical lines only has its "-----BEGIN … PRIVATE KEY-----" line
-	// redacted; the base64 body lines are separate records that lack the
-	// "PRIVATE KEY" telltale and pass through. The whole key is redacted only
-	// when it arrives in ONE record (a JSON-embedded key, or the OTLP-ingest
-	// path). This is documented in AGENTS.md and the config docs; apps should
-	// not log raw private keys.
+	// Accepted residual: scrubbing is per record, so a PEM key logged across
+	// several lines (tailer, journald) only loses its BEGIN line. The base64
+	// lines pass through; the whole key goes only when it is in one record.
 	"private-key": {
 		name:      "private-key",
 		re:        regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)`),
@@ -160,7 +114,6 @@ var builtins = map[string]pattern{
 	},
 }
 
-// defaultSet is the low-false-positive selection "defaults" expands to.
 var defaultSet = []string{"bearer", "basic-auth", "secret-kv", "aws-key", "private-key", "url-userinfo"}
 
 // Scrubber applies the configured redactions.
@@ -170,8 +123,8 @@ type Scrubber struct {
 	secretKeys bool
 }
 
-// New compiles the config. Unknown built-in names and invalid regexes fail
-// fast — a scrubber that silently skips a pattern is a compliance bug.
+// New compiles the config, failing on an unknown built-in or invalid regex:
+// silently skipping a pattern would leak what it was meant to catch.
 func New(cfg Config) (*Scrubber, error) {
 	var s Scrubber
 	seen := map[string]bool{}
@@ -223,14 +176,8 @@ func New(cfg Config) (*Scrubber, error) {
 			repl = redacted
 		}
 		p := pattern{name: name, re: re, repl: repl}
-		// User rules get the same never-narrower gate discipline as the
-		// built-ins wherever the engine can prove one: LiteralPrefix is a
-		// literal every match must BEGIN with (complete or not), so a line not
-		// containing it cannot match anywhere and a Contains scan is a sound
-		// superset gate — here guaranteed by the regexp package's contract
-		// rather than by hand-matched construction. A rule whose pattern
-		// yields no literal (a case fold, a leading class or alternation) runs
-		// ungated, paying the full regex per record as before.
+		// Every match must begin with LiteralPrefix, so Contains admits all of
+		// them. Without a literal the regex runs on every record.
 		if lit, _ := re.LiteralPrefix(); lit != "" {
 			p.prefilter = func(s string) bool { return strings.Contains(s, lit) }
 		}
@@ -242,20 +189,15 @@ func New(cfg Config) (*Scrubber, error) {
 	return &s, nil
 }
 
-// Scrub redacts body. The unchanged fast path performs no allocation. Each
-// pattern that redacted something counts once into obs.LogScrubbed — a
-// per-RECORD tally, so a producer that can hand the SAME record here twice
-// must use ScrubUncounted for the repeat.
+// Scrub redacts body, without allocating when nothing matches. Each pattern that
+// redacted something counts once per RECORD in obs.LogScrubbed, so a producer
+// that hands the same record here twice must use ScrubUncounted for the repeat.
 func (s *Scrubber) Scrub(body string) string {
 	return s.scrub(body, true)
 }
 
-// ScrubUncounted is Scrub for a record an earlier pass already scrubbed and
-// counted: the same redaction, with obs.LogScrubbed left alone. It is
-// logenrich.ApplyUncounted's sibling and exists for the same reason — a
-// producer that rebuilds a failed batch from source (the tailer re-reads a
-// rewound file) would otherwise count one redaction once per ATTEMPT, 6 for 3
-// delivered records across a single rewind.
+// ScrubUncounted is Scrub without the counters, for a record an earlier pass
+// already counted.
 func (s *Scrubber) ScrubUncounted(body string) string {
 	return s.scrub(body, false)
 }

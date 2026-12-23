@@ -100,8 +100,7 @@ func ValidateSources(sources []Source) ([]Source, error) {
 				return nil, fmt.Errorf("source %d (%q): invalid glob %q", i, s.Name, g)
 			}
 		}
-		// A malformed pattern reads as a silent no-match at runtime, so an
-		// allowlist typo would collect nothing.
+		// A malformed pattern is a silent no-match at runtime.
 		for _, g := range slices.Concat(s.Namespaces, s.ExcludeNamespaces) {
 			if err := config.Glob(g); err != nil {
 				return nil, fmt.Errorf("source %d (%q): invalid namespace pattern %q: %w", i, s.Name, g, err)
@@ -110,8 +109,6 @@ func ValidateSources(sources []Source) ([]Source, error) {
 		if _, err := parseIgnoreOlder(s.IgnoreOlder); err != nil {
 			return nil, fmt.Errorf("source %d (%q): %w", i, s.Name, err)
 		}
-		// Refused rather than ignored: configs are never partially applied in
-		// silence.
 		if len(s.PathAttributes) > 0 && s.Containerd {
 			return nil, fmt.Errorf("source %d (%q): pathAttributes is not supported on containerd sources", i, s.Name)
 		}
@@ -130,7 +127,6 @@ func parseIgnoreOlder(v string) (time.Duration, error) {
 	return config.Duration("ignoreOlder", v, 0, config.ZeroDisables())
 }
 
-// compiledSource is a Source with its per-source options resolved.
 type compiledSource struct {
 	name       string
 	include    []string
@@ -148,12 +144,9 @@ type compiledSource struct {
 	excludeNamespaces []string
 	selector          map[string]string
 	// startingUp reports that THIS source has produced no listing yet, so
-	// -logs-unknown-files governs the files it discovers. Per source: one stuck
-	// on a failing glob must not have a healthy source's new files skipped to
-	// their end as history.
-	//
-	// Raised by the initial scan and not here, so the zero value is the
-	// fail-safe one: read the file whole.
+	// -logs-unknown-files governs the files it discovers. Per source: one stuck on
+	// a failing glob must not have a healthy source's new files skipped as history.
+	// The zero value is the fail-safe one: read the file whole.
 	startingUp bool
 }
 
@@ -164,13 +157,11 @@ type compiledPathAttr struct {
 	maps []pathAttrMapping
 }
 
-// pathAttrMapping is one attribute the rule produces, in deterministic order.
 type pathAttrMapping struct {
 	key   string
 	group int
 }
 
-// apply stamps the rule's captures onto the attribute map.
 func (c *compiledPathAttr) apply(path string, a pcommon.Map) {
 	m := c.re.FindStringSubmatch(path)
 	if m == nil {
@@ -184,7 +175,7 @@ func (c *compiledPathAttr) apply(path string, a pcommon.Map) {
 }
 
 // compilePathAttributes resolves each rule's group references at startup, so a
-// typo'd group name fails there rather than as a silently absent attribute.
+// typo'd group name fails there rather than as a missing attribute.
 func compilePathAttributes(rules []PathAttribute) ([]compiledPathAttr, error) {
 	if len(rules) == 0 {
 		return nil, nil
@@ -219,8 +210,7 @@ func compilePathAttributes(rules []PathAttribute) ([]compiledPathAttr, error) {
 	return out, nil
 }
 
-// subexpIndex resolves a capture-group reference: a name, or a 1-based group
-// number spelled as a string.
+// subexpIndex resolves a capture-group reference: a name, or a 1-based number.
 func subexpIndex(re *regexp.Regexp, ref string) (int, error) {
 	if n, err := strconv.Atoi(ref); err == nil {
 		if n < 1 || n > re.NumSubexp() {
@@ -234,10 +224,9 @@ func subexpIndex(re *regexp.Regexp, ref string) (int, error) {
 	return 0, fmt.Errorf("no capture group named %q", ref)
 }
 
-// deniesNamespace is the DENY half of the source's namespace selection. It wins
-// over allowsNamespace and is kept apart because claimPath treats them
-// differently: a deny claims the file so no later source tails it, an allowlist
-// miss leaves it for one.
+// deniesNamespace is the DENY half of the namespace selection; it wins over
+// allowsNamespace. Separate, because claimPath claims a denied file but leaves an
+// allowlist miss for a later source.
 func (s *compiledSource) deniesNamespace(ns string) bool {
 	for _, pat := range s.excludeNamespaces {
 		if ok, _ := path.Match(pat, ns); ok {
@@ -260,10 +249,9 @@ func (s *compiledSource) allowsNamespace(ns string) bool {
 	return false
 }
 
-// wantLabels reports whether a pod's labels satisfy the source's selector.
-// Kubernetes semantics: the key must be PRESENT and equal, so an empty selector
-// value does not match a pod lacking the label.
-// The metadata service's services.selects applies the same rule; keep them equal.
+// wantLabels reports whether a pod's labels satisfy the source's selector. The key
+// must be PRESENT and equal, as in Kubernetes. Keep equal to the metadata service's
+// services.selects.
 func (s *compiledSource) wantLabels(lbls map[string]string) bool {
 	for k, v := range s.selector {
 		got, ok := lbls[k]
@@ -290,7 +278,7 @@ func compileSources(sources []Source, dir string, defaultMultiline bool) []*comp
 		if s.Multiline != nil {
 			ml = *s.Multiline
 		}
-		// Validated by ValidateSources, so errors cannot happen here.
+		// ValidateSources has refused bad values.
 		ignoreOlder, _ := parseIgnoreOlder(s.IgnoreOlder)
 		pathAttrs, _ := compilePathAttributes(s.PathAttributes)
 		out = append(out, &compiledSource{
@@ -313,8 +301,7 @@ func compileSources(sources []Source, dir string, defaultMultiline bool) []*comp
 	return out
 }
 
-// excluded reports whether path hits one of the source's exclude globs. Includes
-// are not re-checked: glob's output already satisfies them.
+// excluded reports whether path hits one of the source's exclude globs.
 func (s *compiledSource) excluded(path string) bool {
 	for _, g := range s.exclude {
 		if ok, _ := doublestar.PathMatch(g, path); ok {
@@ -331,10 +318,9 @@ func (s *compiledSource) glob() ([]string, bool) {
 	var out []string
 	ok := true
 	for _, g := range s.include {
-		// FilepathGlob reports a missing base as a successful EMPTY result, even
-		// with WithFailOnIOErrors, which would mark every file gone. Stat the base
-		// rather than set WithFailOnPatternNotExist: that also fails for a
-		// wildcard-free include whose file is merely absent.
+		// FilepathGlob reports a missing base as a successful EMPTY result, which would
+		// mark every file gone. Stat it rather than set WithFailOnPatternNotExist, which
+		// also fails for a wildcard-free include whose file is merely absent.
 		if base, fixed := includeBase(g); fixed {
 			if _, serr := os.Stat(base); serr != nil {
 				ok = false
@@ -343,8 +329,8 @@ func (s *compiledSource) glob() ([]string, bool) {
 		}
 		m, err := doublestar.FilepathGlob(g, doublestar.WithFailOnIOErrors())
 		if err != nil {
-			// WithFailOnIOErrors aborts the WHOLE walk on one unreadable
-			// subdirectory. Re-glob without it to still collect what is readable.
+			// WithFailOnIOErrors aborts the WHOLE walk on one unreadable subdirectory.
+			// Re-glob without it to still collect what is readable.
 			ok = false
 			if partial, perr := doublestar.FilepathGlob(g); perr == nil {
 				out = append(out, partial...)

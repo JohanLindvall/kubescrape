@@ -2,27 +2,18 @@
 
 package logscrub
 
-// The zero-allocation prefilter primitives the built-in patterns gate their
-// regexes with, and asciiFold — the REGEX side of the ASCII-only case folding
-// these scans implement, kept beside them because the two must agree exactly:
-// a prefilter narrower than its regex ships a secret unredacted.
+// Prefilter primitives, and asciiFold, the regex side of the same ASCII-only
+// folding. The two must agree: a prefilter narrower than its regex ships a secret
+// unredacted.
 
 import (
 	"regexp"
 	"strings"
 )
 
-// asciiFold renders a literal keyword as a regex matching exactly its ASCII
-// case variants ("key" -> "[Kk][Ee][Yy]").
-//
-// The built-in patterns use this instead of (?i) because Go's (?i) folds via
-// unicode.SimpleFold: `(?i)password` also matches `paſsword` (U+017F LATIN
-// SMALL LETTER LONG S) and `(?i)token` matches `toKen` (U+212A KELVIN SIGN).
-// The literal prefilters that gate those regexes fold ASCII only, so such a
-// line was rejected by the prefilter, the pattern was skipped entirely, and
-// the secret shipped unredacted — a security control quietly narrower than the
-// regex it advertises. Constraining the regex to ASCII case makes the two
-// exactly equal, which is what the prefilter optimisation requires to be safe.
+// asciiFold renders a literal keyword as a regex matching exactly its ASCII case
+// variants ("key" -> "[Kk][Ee][Yy]"). Not (?i), which also folds U+017F to s and
+// U+212A to k: the ASCII-only prefilters would reject such a line.
 func asciiFold(word string) string {
 	var b strings.Builder
 	for i := 0; i < len(word); i++ {
@@ -48,35 +39,16 @@ func asciiFold(word string) string {
 func containsFold(sub string) func(string) bool {
 	lower := strings.ToLower(sub)
 	return func(s string) bool {
-		// A TRUE ASCII case-insensitive scan, matching the ASCII-only case
-		// classes the guarded regexes use (see asciiFold): the prefilter must
-		// be neither narrower NOR wider than its regex. The original
-		// three-casing (lower/UPPER/Title) check let a mixed-case keyword
-		// (`bEaReR`, `pAsSwOrD`) skip redaction — a real secret-leak gap.
-		// Zero-alloc.
 		return asciiIndexFold(s, lower) >= 0
 	}
 }
 
-// asciiIndexFold returns the index of the first ASCII-case-insensitive
-// occurrence of lowerSub (which must already be lowercase) in s, or -1. It
-// allocates nothing.
+// asciiIndexFold returns the index of the first ASCII-case-insensitive occurrence
+// of lowerSub (already lowercase) in s, or -1.
 //
-// The candidate positions come from strings.IndexByte on the needle's first
-// byte in BOTH cases, not from walking every offset: IndexByte is the
-// architecture's vectorised scan (tens of bytes per cycle) where the walk was
-// a fold and a compare per byte. This function was 46% of the whole no-match
-// scrub path — the two literal prefilters "bearer" and "basic" run it on every
-// exported record on the tailer's single sweep goroutine — and an ordinary log
-// line contains almost no 'b' or 'B' to verify.
-//
-// The two cursors are what keep it LINEAR. A search that restarts both scans
-// after every rejected candidate is quadratic on a line that is dense in one
-// case and holds the other only near the end (a megabyte of 'b' followed by
-// one 'B'), which is exactly the shape a hostile record takes — see
-// BenchmarkScrubHostileLongLine for why that matters here. Each cursor instead
-// resumes where its own previous IndexByte stopped, so each case is scanned
-// across the line at most once in total.
+// It searches both cases of the first byte with the vectorised IndexByte. Each
+// cursor resumes where it stopped, which keeps the scan linear: restarting both
+// is quadratic on a hostile line dense in one case.
 func asciiIndexFold(s, lowerSub string) int {
 	n := len(lowerSub)
 	if n == 0 {
@@ -114,8 +86,6 @@ func asciiIndexFold(s, lowerSub string) int {
 	}
 }
 
-// indexByteFrom is strings.IndexByte from an absolute offset, returning an
-// absolute index.
 func indexByteFrom(s string, c byte, from int) int {
 	if from >= len(s) {
 		return -1
@@ -148,8 +118,6 @@ func digitRun(n int) func(string) bool {
 	}
 }
 
-// upperASCII is lowerASCII's inverse: asciiIndexFold's second cursor, and
-// kvStart's raw-byte gate.
 func upperASCII(c byte) byte {
 	if 'a' <= c && c <= 'z' {
 		c -= 'a' - 'A'
@@ -164,8 +132,8 @@ func lowerASCII(c byte) byte {
 	return c
 }
 
-// hasPrefixFold reports whether s starts with the (already lowercase) word,
-// ASCII-case-insensitively — the same folding asciiFold gives the regexes.
+// hasPrefixFold reports whether s starts with the already lowercase word, ignoring
+// ASCII case.
 func hasPrefixFold(s, lowerWord string) bool {
 	if len(s) < len(lowerWord) {
 		return false

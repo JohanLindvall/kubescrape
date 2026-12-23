@@ -4,8 +4,10 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"runtime"
@@ -909,23 +911,31 @@ func parkAndMeasure(t *testing.T, n int, shape hostileShape) (perWaiter int) {
 	// FIELD against maxHeaderBytes and refuses the many-line shapes 1.26
 	// admitted; the shapes stay, sized for the release the budget was derived
 	// on, and a release that refuses one skips it by name rather than failing a
-	// budget nothing exceeded. Probed early, after two seconds with nothing
-	// parked, so a refused shape does not cost the whole deadline.
+	// budget nothing exceeded. Probed early, once nothing has parked for a
+	// moment, so a refused shape does not cost the whole deadline. An early probe
+	// is only ever a hint to look: the verdict is the 431 itself, and the bytes
+	// read are KEPT, so a probe that ran before a slow server answered costs the
+	// next one nothing.
+	var answered []byte
 	firstConnSays := func() string {
 		// The prelude's own 200 comes first on every connection; what matters
 		// is whatever follows it, which is empty when the lookup parked and a
 		// status line when it did not.
-		_ = conns[0].SetReadDeadline(time.Now().Add(time.Second))
-		br := bufio.NewReader(conns[0])
-		if resp, err := http.ReadResponse(br, nil); err == nil {
-			_ = resp.Body.Close()
+		_ = conns[0].SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+		more, _ := io.ReadAll(conns[0]) // to EOF (a refusal closes) or the deadline
+		answered = append(answered, more...)
+		br := bufio.NewReader(bytes.NewReader(answered))
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil {
+			return ""
 		}
-		var probe [256]byte
-		m, _ := br.Read(probe[:])
-		return string(probe[:m])
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		rest, _ := io.ReadAll(br)
+		return string(rest[:min(len(rest), 256)])
 	}
 	deadline := time.Now().Add(30 * time.Second)
-	probeAt := time.Now().Add(2 * time.Second)
+	probeAt := time.Now().Add(100 * time.Millisecond)
 	probed := ""
 	for st.BlockedLookups() < n {
 		now := time.Now()

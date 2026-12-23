@@ -166,6 +166,8 @@ var defaultSet = []string{"bearer", "basic-auth", "secret-kv", "aws-key", "priva
 // Scrubber applies the configured redactions.
 type Scrubber struct {
 	patterns []pattern
+	// secretKeys is set when secret-kv is enabled; RedactKeyed needs it.
+	secretKeys bool
 }
 
 // New compiles the config. Unknown built-in names and invalid regexes fail
@@ -183,6 +185,7 @@ func New(cfg Config) (*Scrubber, error) {
 		}
 		seen[name] = true
 		s.patterns = append(s.patterns, p)
+		s.secretKeys = s.secretKeys || name == "secret-kv"
 		return nil
 	}
 	for _, name := range cfg.Builtin {
@@ -255,6 +258,17 @@ func (s *Scrubber) Scrub(body string) string {
 // delivered records across a single rewind.
 func (s *Scrubber) ScrubUncounted(body string) string {
 	return s.scrub(body, false)
+}
+
+// RedactKeyed returns what replaces a structured field's whole value when
+// secret-kv is enabled and key names a secret, and counts one redaction.
+// Call it only for a value that is present and not empty.
+func (s *Scrubber) RedactKeyed(key string) (string, bool) {
+	if !s.secretKeys || !isSecretKey(key) {
+		return "", false
+	}
+	obs.LogScrubbed.WithLabelValues("secret-kv").Inc()
+	return redacted, true
 }
 
 func (s *Scrubber) scrub(body string, count bool) string {

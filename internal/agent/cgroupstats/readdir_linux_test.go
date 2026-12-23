@@ -11,28 +11,18 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// LINUX-TAGGED, because it asserts a property only readdir_linux.go has. The
-// !linux fallback IS os.ReadDir — deliberately, so this package's parsing tests
-// still run on a developer's machine — and measured against that body this
-// budget is exceeded eightfold (2,532 allocations against 430), so an untagged
-// copy would fail the one build it exists to keep working.
+// Linux-tagged because only readdir_linux.go has this property: the fallback IS
+// os.ReadDir and would exceed the budget.
 //
-// The whole point of the raw listing: a cgroup directory holds ~45 control
-// files and one or two children, and the walk wants only the children.
-//
-// os.ReadDir materialised a DirEntry and a name string for EVERY entry, so a
-// pass over a 200-container node allocated 21,950 objects and 1.44 MiB — 98% of
-// it for files discarded on the next line, and the largest allocation source in
-// a pipeline whose per-second sweep allocates nothing at all. This is the
-// enforcement of the fix; the budget scales with DIRECTORIES so a fixture with
-// fatter cgroups cannot quietly re-admit the per-file cost.
+// A cgroup directory holds ~45 control files and one or two children, and the walk
+// wants only the children, so listing must not allocate per control file. The
+// budget scales with DIRECTORIES so fatter cgroups cannot re-admit that cost.
 func TestDiscoveryDoesNotAllocatePerControlFile(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
 	}
 	const containers = 20
-	// A cgroup directory's real file count, which is what makes the ratio
-	// between "per directory" and "per entry" decidable.
+	// A cgroup directory's real file count.
 	const filesPerDir = 45
 	root := newRoot(t)
 	var dirs []string
@@ -60,10 +50,9 @@ func TestDiscoveryDoesNotAllocatePerControlFile(t *testing.T) {
 	if len(found) != containers {
 		t.Fatalf("discovered %d containers, want %d", len(found), containers)
 	}
-	// Every directory costs a slice and a name per SUBDIRECTORY, plus the path
-	// joins and the result entry; nothing costs anything per control file. Ten
-	// per directory is generous for that and still an order of magnitude below
-	// the ~2.3 per ENTRY that listing the files costs.
+	// Every directory costs a slice and a name per SUBDIRECTORY, the path joins and
+	// the result entry. Ten per directory is generous for that, and an order of
+	// magnitude below what listing the files costs.
 	budget := float64(10 * len(dirs))
 	if got > budget {
 		t.Errorf("a discovery pass over %d directories holding %d control files each allocates %.0f objects, over the %.0f budget: "+

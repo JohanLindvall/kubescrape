@@ -26,8 +26,8 @@ type series struct {
 
 func (s *series) reset() { ClearExemplars(s.ex) }
 
-// harness is a whole aggregator in twenty lines: it renders one counter per
-// series so the store's steps can be driven and observed on their own.
+// harness is a minimal aggregator: it renders one counter per series so the
+// store's steps can be driven and observed on their own.
 type harness struct {
 	store    *Store[*series]
 	now      time.Time
@@ -106,9 +106,9 @@ func (h *harness) export(t *testing.T) {
 	}
 }
 
-// The gate the whole package exists for: a series may be evicted only once a
-// DELIVERED export carried its current values. An export interval longer than
-// staleAfter, or an export that failed, must not destroy observations unseen.
+// A series may be evicted only once a DELIVERED export carried its current
+// values: an export interval longer than staleAfter, or a failed export, must not
+// destroy observations unseen.
 func TestEvictionWaitsForDelivery(t *testing.T) {
 	h := newHarness(10, time.Minute)
 	h.observe("a")
@@ -126,8 +126,8 @@ func TestEvictionWaitsForDelivery(t *testing.T) {
 		t.Fatalf("series = %d, want 1", n)
 	}
 
-	// That export WAS delivered, so the same series may now age out — and an
-	// all-evicted cycle sends nothing at all.
+	// That export WAS delivered, so the same series may now age out, and an
+	// all-evicted cycle sends nothing.
 	before := len(h.exported)
 	h.now = h.now.Add(10 * time.Minute)
 	h.export(t)
@@ -144,8 +144,8 @@ type errFail struct{}
 func (errFail) Error() string { return "collector down" }
 
 // observeDuringSend is the harness' exporter with one observation landing
-// DURING the send: after Render has marked the series Rendered and before the
-// delivery mark runs — the window an ingest goroutine hits on every export.
+// during the send: after Render marked the series Rendered, before the delivery
+// mark runs.
 type observeDuringSend struct {
 	h   *harness
 	key string
@@ -156,13 +156,9 @@ func (o *observeDuringSend) ExportMetrics(ctx context.Context, md pmetric.Metric
 	return o.h.ExportMetrics(ctx, md)
 }
 
-// The delivery mark promotes only what the delivered payload CARRIED. A series
-// observed while that payload was in flight is back in Observed, holds a value
-// no collector has seen, and must stay ineligible for eviction until a later
-// export delivers it — or an export interval longer than staleAfter, which is
-// legal, evicts the one increment nobody exported. Nothing else pins it: the
-// overlapping-exports test ends Rendered either way, and the eviction-gate test
-// covers only a FAILED send.
+// The delivery mark promotes only what the delivered payload carried. A series
+// observed while that payload was in flight holds a value no collector has seen,
+// so it must stay ineligible for eviction until a later export delivers it.
 func TestDeliveryMarkLeavesSeriesObservedDuringTheSendUndelivered(t *testing.T) {
 	h := newHarness(10, time.Minute)
 	h.observe("a")
@@ -184,12 +180,8 @@ func TestDeliveryMarkLeavesSeriesObservedDuringTheSendUndelivered(t *testing.T) 
 	}
 }
 
-// The delivery mark acts on what the delivered payload CARRIED and on nothing
-// else. A series ADMITTED while the payload was in flight was in no payload at
-// all, so its exemplar is evidence nobody has seen: clearing it with the rest
-// dropped it unseen. The mark used to take every live series' pointer in a
-// whole-map pass of its own, which is what reached it; it walks the render's own
-// list now.
+// A series ADMITTED while the payload was in flight was in no payload, so the
+// delivery mark must not clear its exemplar: nobody has seen it.
 func TestDeliveryMarkLeavesSeriesAdmittedDuringTheSendAlone(t *testing.T) {
 	h := newHarness(10, time.Minute)
 	h.observe("a")
@@ -208,16 +200,15 @@ func TestDeliveryMarkLeavesSeriesAdmittedDuringTheSendAlone(t *testing.T) {
 	for i := 0; i < dps.Len(); i++ {
 		exemplars = append(exemplars, dps.At(i).Exemplars().Len())
 	}
-	// "a"'s exemplar was delivered by the first payload and cleared; "b"'s was
-	// recorded during that send and delivered by none, so it must still be here.
+	// "a"'s exemplar was delivered and cleared; "b"'s was recorded during that
+	// send, so it must still be here.
 	if exemplars[0]+exemplars[1] != 1 {
 		t.Fatalf("exemplars per point = %v, want exactly one (the series admitted during the first send kept its evidence)", exemplars)
 	}
 }
 
-// The list the delivery mark walks belongs to ONE export. Kept past it, it would
-// grow by a whole render per interval and pin series eviction had already
-// dropped — after a FAILED send too, which never reaches the mark at all.
+// The list the delivery mark walks belongs to ONE export. Kept past it, after a
+// failed send too, it would grow by a render per interval and pin evicted series.
 func TestRenderedListDoesNotOutliveItsExport(t *testing.T) {
 	h := newHarness(10, time.Minute)
 	listed := func() int {
@@ -246,8 +237,7 @@ func TestRenderedListDoesNotOutliveItsExport(t *testing.T) {
 	}
 }
 
-// Zero staleAfter disables eviction outright: the branch a negative value used
-// to reach by being clamped (see ParseStaleAfter).
+// Zero staleAfter disables eviction outright.
 func TestZeroStaleAfterDisablesEviction(t *testing.T) {
 	h := newHarness(10, 0)
 	h.observe("a")
@@ -331,7 +321,7 @@ func exemplarCount(md pmetric.Metrics) int {
 }
 
 // Run makes a final export after its context is cancelled, on a detached
-// context: the last window's observations are as real as any other.
+// context, so the last window's observations are not lost.
 func TestRunFinalExportIsDetached(t *testing.T) {
 	h := newHarness(10, 0)
 	h.observe("a")
@@ -352,10 +342,9 @@ func TestRunFinalExportIsDetached(t *testing.T) {
 	}
 }
 
-// ClampStart bounds the STAMP, never Meta.Start: a series admitted between an
-// export's clock read and the render's lock hold renders start == ts on that
-// first export (the OTLP "cumulative began now" spelling) and its true start
-// from the next export on, whose ts lies past it.
+// ClampStart bounds the rendered stamp, never Meta.Start: a series admitted
+// between an export's clock read and the render's lock hold renders start == ts
+// once, and its true start from the next export on.
 func TestClampStart(t *testing.T) {
 	ts := pcommon.Timestamp(1_000)
 	for _, tc := range []struct{ start, want pcommon.Timestamp }{
@@ -381,9 +370,8 @@ func TestParseStaleAfter(t *testing.T) {
 		{value: "0", want: 0},  // eviction disabled, explicitly
 		{value: "0s", want: 0}, // the same thing, spelled the other way
 		{value: "quarter hour", want: def, wantErr: []string{"traceMetrics.staleAfter", "quarter hour"}},
-		// The drift: this used to be clamped to 0 in one of the two callers,
-		// which is the DISABLE branch — the cardinality cap back as a one-way
-		// latch, reached through the field that exists to prevent it.
+		// Clamping to 0 would disable eviction and make the cardinality cap a
+		// one-way latch.
 		{value: "-15m", want: def, wantErr: []string{"traceMetrics.staleAfter", "-15m", "negative", `"0"`}},
 	} {
 		t.Run(tc.value, func(t *testing.T) {
@@ -401,9 +389,8 @@ func TestParseStaleAfter(t *testing.T) {
 					}
 				}
 			}
-			// Even on an error the DEFAULT comes back, never 0: a constructor
-			// falls back to it and keeps aggregating, and falling back to
-			// "eviction disabled" is exactly the bug.
+			// Even on an error the DEFAULT comes back, never 0, which would disable
+			// eviction.
 			if got != tc.want {
 				t.Errorf("ParseStaleAfter(%q) = %v, want %v", tc.value, got, tc.want)
 			}
@@ -429,17 +416,16 @@ func TestBuiltinsConfigure(t *testing.T) {
 	if b.Configure("x", nil, nil) != nil {
 		t.Error("Configure(nil) should stay nil")
 	}
-	// A nil set applies the empty and repeat rules alone (servicegraph's
-	// configured names, which are prefixed before they can meet a built-in).
+	// A nil set applies the empty and repeat rules alone, as servicegraph
+	// relies on.
 	var none Builtins
 	if got := none.Configure("x", []string{"a", "", "a", "b"}, nil); strings.Join(got, ",") != "a,b" {
 		t.Errorf("nil Builtins Configure = %q, want [a b]", got)
 	}
 }
 
-// A constructor's trace of what it dropped is exactly DimensionWarnings' list,
-// at Debug and never at Warn (configWarnings owns the Warn, or a start prints
-// each line twice) — and nothing at all when the logger is not at Debug.
+// Configure traces exactly DimensionWarnings' list, at Debug and never at Warn:
+// configWarnings owns the Warn, or a start prints each line twice.
 func TestConfigureTracesExactlyTheDimensionWarningsAtDebug(t *testing.T) {
 	b := NewBuiltins("span.name")
 	names := []string{"http.route", "", "span.name", "http.route"}
@@ -487,10 +473,9 @@ func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *recordingHandler) WithGroup(string) slog.Handler      { return h }
 
-// An empty configured name is a stray `- ` in a YAML list, and kept it renders
-// an attribute with an EMPTY KEY on every data point. servicegraph refused it
-// in a loop of its own while the shared rule kept it — the drift this package
-// exists to end — so the rule and its report are one walk, and they must agree.
+// An empty configured name (a stray `- ` in a YAML list) would render an
+// attribute with an EMPTY KEY on every data point. What is dropped and what is
+// reported must agree.
 func TestDimensionWarningsReportExactlyWhatConfigureDrops(t *testing.T) {
 	b := NewBuiltins("service.name", "span.name")
 	names := []string{"http.route", "", "span.name", "http.route", "db.system", ""}

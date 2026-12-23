@@ -2,12 +2,9 @@
 
 package cumagg
 
-// The cardinality cap, seen from the operator's side.
-//
-// A refusal happens on the caller's per-span / per-edge path, which both
-// callers assert allocation-free, so the refusal itself may only bump a
-// counter. The LINE is the export loop's — the repo's standard shape for
-// anything a hot path notices.
+// The cardinality cap, seen from the operator's side. A refusal happens on an
+// allocation-free per-span path, so it only bumps a counter; the export loop
+// writes the line.
 
 import (
 	"bytes"
@@ -30,10 +27,9 @@ func capturedLog() (*slog.Logger, func() string) {
 	return slog.New(h), buf.String
 }
 
-// A full aggregate reports NOTHING about anything new until eviction frees a
-// slot, so a service that starts after the burst is simply absent from RED
-// metrics or from the graph. The counter cannot say which aggregate, what the
-// cap is, or whether eviction is even enabled.
+// A full aggregate drops everything new until eviction frees a slot. The counter
+// cannot say which aggregate, what the cap is, or whether eviction is enabled, so
+// the line must.
 func TestCapPressureIsReportedOncePerWindow(t *testing.T) {
 	log, dump := capturedLog()
 	h := newHarness(1, 0) // cap 1, eviction disabled
@@ -74,8 +70,8 @@ func TestCapPressureIsSilentWhenNothingIsRefused(t *testing.T) {
 	}
 }
 
-// The tally is per REPORT, not cumulative: the counter carries the running
-// total, and a line saying "dropped=4" must mean four since the last line.
+// The tally is per REPORT, not cumulative: "dropped=4" means four since the last
+// line.
 func TestCapPressureTallyResetsPerReport(t *testing.T) {
 	log, _ := capturedLog()
 	h := newHarness(1, 0)
@@ -87,15 +83,9 @@ func TestCapPressureTallyResetsPerReport(t *testing.T) {
 	}
 }
 
-// The number on the line has to describe the window the line NAMES. The export
-// interval is the report CADENCE (Run calls this once per tick) and
-// capWarnEvery is the window, so most calls are suppressed — and a suppressed
-// call that drained the tally would throw its refusals away, leaving the line
-// that does print carrying one interval's worth while claiming five minutes.
-//
-// Reverse-patch check: restore the `n := st.capRefused.Swap(0)` ahead of the
-// throttle in reportCapPressure and this fails with dropped=1 (the last cycle
-// only) instead of dropped=5.
+// Run reports once per export interval but prints once per capWarnEvery. A
+// suppressed call must not drain the tally, or the next line carries only one
+// interval's refusals.
 func TestSuppressedCyclesAccumulateIntoTheLineTheyAreCountedFor(t *testing.T) {
 	log, dump := capturedLog()
 	h := newHarness(1, 0) // cap 1, eviction disabled
@@ -106,7 +96,6 @@ func TestSuppressedCyclesAccumulateIntoTheLineTheyAreCountedFor(t *testing.T) {
 	h.store.reportCapPressure(log)
 
 	// Cycles 2..6 are inside the same capWarnEvery window and emit nothing.
-	// Their refusals must survive to the next line that does.
 	for range 5 {
 		h.observe("b")
 		h.store.reportCapPressure(log)
@@ -115,9 +104,8 @@ func TestSuppressedCyclesAccumulateIntoTheLineTheyAreCountedFor(t *testing.T) {
 		t.Fatalf("suppressed cycles dropped their tally: pending=%d, want 5", n)
 	}
 
-	// The window elapses (a fresh throttle is how a test spells that without
-	// waiting capWarnEvery); the next cycle reports every refusal since the
-	// last line, not just its own.
+	// A fresh throttle stands in for the window elapsing; the next cycle reports
+	// every refusal since the last line.
 	h.store.capWarn = logdedupe.Throttle{}
 	h.store.reportCapPressure(log)
 
@@ -130,12 +118,8 @@ func TestSuppressedCyclesAccumulateIntoTheLineTheyAreCountedFor(t *testing.T) {
 	}
 }
 
-// A quiet cycle must not SPEND the throttle slot: reportCapPressure runs once
-// per export interval forever, so asking Allow when there is nothing to say
-// would silence the first cycle that really binds for a whole window.
-//
-// Reverse-patch check: drop the `capRefused.Load() == 0` guard and this fails —
-// the quiet cycle takes the slot and the refusal that follows is suppressed.
+// A quiet cycle must not SPEND the throttle slot, or the first cycle that really
+// binds is silenced for a whole window.
 func TestAQuietCycleDoesNotSpendTheThrottleSlot(t *testing.T) {
 	log, dump := capturedLog()
 	h := newHarness(1, 0)
@@ -150,17 +134,14 @@ func TestAQuietCycleDoesNotSpendTheThrottleSlot(t *testing.T) {
 	if n := strings.Count(out, "cardinality cap is refusing"); n != 1 {
 		t.Fatalf("want exactly the refusal line, got %d:\n%s", n, out)
 	}
-	// dropped=1, not dropped=0: the line the operator gets is the one about the
-	// refusal, not a vacuous line the quiet cycle spent the slot on.
+	// dropped=1, not dropped=0: the line is about the refusal.
 	if !strings.Contains(out, "dropped=1") {
 		t.Errorf("the quiet cycle logged in place of the refusal:\n%s", out)
 	}
 }
 
-// A non-positive export interval cannot reach time.NewTicker (it panics), so
-// Run substitutes a minute — and the substitution must be said: every startup
-// line prints the flag's value, so a silent fallback leaves the process
-// describing an interval it does not use.
+// Run substitutes a minute for a non-positive interval, which would panic
+// time.NewTicker. It must say so: the startup lines print the flag's value.
 func TestNonPositiveRunIntervalFallbackIsWarned(t *testing.T) {
 	for _, iv := range []time.Duration{0, -time.Second} {
 		log, dump := capturedLog()
@@ -184,10 +165,9 @@ func TestNonPositiveRunIntervalFallbackIsWarned(t *testing.T) {
 	}
 }
 
-// A constructor's staleAfter fallback is one arm for both aggregators, and its
-// line must not contradict its own error: a NEGATIVE value parses fine and is
-// refused all the same, so the line says "invalid" — "unparseable" sent the
-// reader looking for a typo. A valid value, "0" (disable) included, is silent.
+// The fallback line says "invalid", not "unparseable": a NEGATIVE value parses
+// fine and is refused all the same. A valid value, "0" (disable) included, is
+// silent.
 func TestResolveStaleAfterWarnsOnEveryRefusalAndOnlyThen(t *testing.T) {
 	for _, bad := range []string{"-15m", "quarter hour"} {
 		log, dump := capturedLog()
@@ -226,10 +206,9 @@ func (f *flakyExporter) ExportMetrics(context.Context, pmetric.Metrics) error {
 	return nil
 }
 
-// A collector outage is narrated as a RUN: one Warn when it starts, the
-// attempts inside the restatement interval at Debug, and one Info when it
-// ends carrying what it cost. It used to be a Warn on every tick for the whole
-// outage and a recovery line that could not say how long it had lasted.
+// A collector outage is narrated as a RUN: one Warn when it starts, the attempts
+// inside the restatement interval at Debug, and one Info when it ends carrying
+// what it cost.
 func TestRunNarratesAnExportOutageAsARun(t *testing.T) {
 	log, dump := capturedLog()
 	h := newHarness(10, 0)

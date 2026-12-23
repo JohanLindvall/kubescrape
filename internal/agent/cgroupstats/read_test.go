@@ -30,8 +30,7 @@ func TestReadFieldFindsTheKeyWhereverItIs(t *testing.T) {
 		t.Fatalf("usage_usec = %d, %v; want 123456", v, err)
 	}
 
-	// inactive_file sits twenty-odd fields into memory.stat; the read must walk
-	// there rather than assume a position.
+	// inactive_file sits twenty-odd fields into memory.stat.
 	fd = openTemp(t, memStat(987654321))
 	v, err = readField(fd, buf, keyInactiveFile)
 	if err != nil || v != 987654321 {
@@ -53,17 +52,12 @@ func TestReadValueReadsAWholeFileNumber(t *testing.T) {
 	}
 }
 
-// readValue carries readField's COMPLETENESS rule, and used not to: a single
-// pread is allowed to return fewer bytes than are available, and parseUint
-// happily reads a prefix — so a short read of "1048576\n" yielded 104 bytes of
-// working set, four orders of magnitude wrong and indistinguishable from a real
-// measurement. A value is accepted only once its terminator has arrived or EOF
-// has proved the file ends.
+// A single pread may return fewer bytes than are available, and parseUint reads a
+// prefix happily, so a short read of "1048576\n" could yield 104. A value is
+// accepted only once its terminator has arrived or EOF has proved the file ends.
 func TestReadValueRefusesATruncatedNumber(t *testing.T) {
 	fd := openTemp(t, "1048576\n")
-	// The buffer is what bounds the read here, exactly as it does for
-	// readField: three bytes in, "104" is a PREFIX of the number, not the
-	// number.
+	// The buffer bounds the read: in three bytes, "104" is a PREFIX of the number.
 	v, err := readValue(fd, make([]byte, 3))
 	if err == nil {
 		t.Fatalf("readValue returned %d from an unterminated prefix of 1048576", v)
@@ -78,10 +72,9 @@ func TestReadValueRefusesATruncatedNumber(t *testing.T) {
 	}
 }
 
-// A held descriptor must see fresh content on the next pread: the whole design
-// (open once, pread at offset 0 forever) rests on it. On a cgroupfs this is
-// kernfs restarting its seq_file iteration; on a regular file it is a truncate
-// and rewrite, which is what a test can arrange.
+// A held descriptor must see fresh content on the next pread: open once, pread at
+// offset 0 forever, rests on it. On a cgroupfs kernfs restarts its seq_file
+// iteration; a test can only truncate and rewrite a regular file.
 func TestPreadOnAHeldDescriptorSeesNewContent(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "cpu.stat")
@@ -100,8 +93,8 @@ func TestPreadOnAHeldDescriptorSeesNewContent(t *testing.T) {
 	if v, err := readField(fd, buf, keyUsageUsec); err != nil || v != 2000 {
 		t.Fatalf("second read: %d, %v; want 2000 from the same held fd", v, err)
 	}
-	// And shrinking is fine too — the read is bounded by what pread returns,
-	// never by what the buffer still holds from last time.
+	// Shrinking is fine too: the read is bounded by what pread returns, never by
+	// what the buffer still holds.
 	writeFile(t, p, "usage_usec 7\n")
 	if v, err := readField(fd, buf, keyUsageUsec); err != nil || v != 7 {
 		t.Fatalf("third read: %d, %v; want 7", v, err)
@@ -130,9 +123,8 @@ func TestScanFieldRequiresTheWholeKey(t *testing.T) {
 	}
 }
 
-// An unterminated final line is only readable once EOF proves it complete. A
-// chunked read that accepted "usage_usec 12" while "3456\n" was still in the
-// kernel would report a hundredth of the truth.
+// An unterminated final line is only readable once EOF proves it complete:
+// "usage_usec 12" with "3456\n" still in the kernel is a hundredth of the truth.
 func TestScanFieldRefusesAnIncompleteLineUntilEOF(t *testing.T) {
 	partial := []byte("usage_usec 12")
 	if _, ok := scanField(partial, keyUsageUsec, false); ok {
@@ -144,11 +136,8 @@ func TestScanFieldRefusesAnIncompleteLineUntilEOF(t *testing.T) {
 	}
 }
 
-// The read is BOUNDED by the buffer: a key beyond it is a clean, counted error
-// and never a wrong number. That bound is the "read only what you need from the
-// big file" property, so it is worth pinning that the margin over a real
-// memory.stat is large — inactive_file lands well inside one page, and the
-// error only exists for a file shaped nothing like one.
+// The read is BOUNDED by the buffer: a key beyond it is a counted error, never a
+// wrong number. The margin over a real memory.stat must stay large.
 func TestReadFieldIsBoundedByTheBuffer(t *testing.T) {
 	body := memStat(4242)
 	keyAt := strings.Index(body, keyInactiveFile)
@@ -205,9 +194,9 @@ func TestOpenCgroupFDsClosesOnPartialFailure(t *testing.T) {
 	if _, err := openCgroupFDs(dir); err == nil {
 		t.Fatal("expected an error when one of the three files is missing")
 	}
-	// The two that DID open must not be leaked. There is no portable way to
-	// assert that directly, so assert the shape instead: the error names the
-	// missing file, and the code path that produces it is the one that closes.
+	// The two that DID open must not be leaked. There is no portable way to assert
+	// that, so assert that the error names the missing file: the path that produces
+	// it is the one that closes.
 	_, err := openCgroupFDs(dir)
 	if err == nil || !strings.Contains(err.Error(), fileMemStat) {
 		t.Fatalf("error = %v, want it to name %s", err, fileMemStat)

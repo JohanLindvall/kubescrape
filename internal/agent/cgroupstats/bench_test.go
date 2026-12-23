@@ -12,10 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// benchSampler builds a sampler over n fabricated containers with a fixed
-// clock, discovered and resolved, ready for sample() to be called directly. The
-// clock is returned by POINTER: the sample path times each container from its
-// own previous read, so a benchmark or a budget test has to be able to move it.
+// benchSampler builds a sampler over n fabricated containers with a fixed clock,
+// discovered and resolved, ready for sample(). The clock is returned by POINTER:
+// each container is timed from its own previous read, so callers must move it.
 func benchSampler(tb testing.TB, n int) (s *Sampler, clock *time.Time, done func()) {
 	tb.Helper()
 	root := newRoot(tb)
@@ -39,15 +38,9 @@ func benchSampler(tb testing.TB, n int) (s *Sampler, clock *time.Time, done func
 	return s, &now, s.closeAll
 }
 
-// TestSampleAllocationBudget is the ENFORCEMENT of the read path's zero-alloc
-// claim; BenchmarkSample below only reports it, and a benchmark cannot fail a
-// build.
-//
-// The budget is 0 because the whole point of holding descriptors open and
-// preading into a reused buffer is that a 200-container node's 600 reads a
-// second cost the shared node agent no garbage at all. Anything that
-// reintroduces a per-read path join, an os.File, a fmt call or a strconv
-// conversion shows up here.
+// The read path must allocate nothing: a 200-container node makes 600 reads a
+// second. A per-read path join, os.File, fmt call or strconv conversion shows up
+// here.
 func TestSampleAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
@@ -65,8 +58,7 @@ func TestSampleAllocationBudget(t *testing.T) {
 	}
 }
 
-// The two readers, measured on their own, so a regression points at the file
-// rather than at the sweep.
+// The two readers on their own, so a regression points at the file.
 func TestReadIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
@@ -103,10 +95,8 @@ func TestReadIsAllocationFree(t *testing.T) {
 	}
 }
 
-// BenchmarkSample reports the per-sweep cost of the sample path; the budget
-// above is what enforces it. b.Loop rather than a b.N loop: the old form lets
-// the compiler eliminate a body whose result is unused, which is exactly the
-// failure mode for a benchmark claiming zero allocations.
+// BenchmarkSample reports the per-sweep cost; TestSampleAllocationBudget enforces
+// it.
 func BenchmarkSample(b *testing.B) {
 	s, clock, done := benchSampler(b, 100)
 	defer done()
@@ -117,8 +107,7 @@ func BenchmarkSample(b *testing.B) {
 	}
 }
 
-// BenchmarkReadField is the per-file half: three of these are one container's
-// sample.
+// BenchmarkReadField is one file's read; a container's sample is three.
 func BenchmarkReadField(b *testing.B) {
 	dir := b.TempDir()
 	makeContainer(b, dir, 123456, 1<<20, 1<<18)
@@ -136,13 +125,9 @@ func BenchmarkReadField(b *testing.B) {
 	}
 }
 
-// BenchmarkDiscover covers the periodic walk. It is not on the per-second path:
-// it runs on the discovery goroutine (discoverLoop), never on the sampler's, so
-// its cost mostly delays picking up new containers, once per
-// -cgroup-stats-discover-interval. The exception is the phases that take the
-// mutex every sweep also takes — reconcile and track — so a pathological cost
-// THERE still delays a sweep, which minElapsed then keeps from being read as
-// a burst.
+// BenchmarkDiscover covers the periodic walk, which runs on the discovery goroutine
+// (discoverLoop). A slow walk or lookup only delays new containers; a cost under the
+// mutex a sweep also takes (mainly reconcile and track) delays sampling.
 func BenchmarkDiscover(b *testing.B) {
 	s, clock, done := benchSampler(b, 100)
 	defer done()

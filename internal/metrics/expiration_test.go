@@ -9,12 +9,8 @@ import (
 	"github.com/JohanLindvall/haste/xxh3"
 )
 
-// expirationSeconds' rounding is load-bearing and was guarded by nothing:
-// replacing math.Ceil with a truncation passed the whole package. Whole seconds
-// are the storage (the clock is coarse), so a maxAge under one second has to
-// round UP — truncating to 0 does not mean "no expiry", it means idle > 0 at
-// every export a tick later, which is the "expire on every export" outcome the
-// function's own doc says it prevents.
+// Whole seconds are the storage, so a maxAge under one second has to round UP:
+// truncated to 0 it means "expire on every export", not "no expiry".
 func TestExpirationSecondsRoundsUp(t *testing.T) {
 	for _, tc := range []struct {
 		in   time.Duration
@@ -34,16 +30,9 @@ func TestExpirationSecondsRoundsUp(t *testing.T) {
 	}
 }
 
-// The consequence, end to end: `maxAge: "500ms"` is a legal rule
-// (config.Positive only refuses non-positive), and under a truncating
-// conversion its series is idle at every export. A RUNNING gauge (action: inc)
-// is then zeroed at every export, turning its running value into per-interval
-// counts — the exact outcome maxAge's own error text warns about, with nothing
-// anywhere reporting it. (A counter no longer resets when it idles, so the
-// counter case pins that the stream stays cumulative either way; the gauge case
-// is the one that still needs the rounding.) compileRule compares the same
-// stored value between rules sharing a name, so the rounding also decides a
-// conflict verdict.
+// End to end: `maxAge: "500ms"` is a legal rule. Truncated, its series would be idle
+// at every export, and a RUNNING gauge (action: inc) would be zeroed each time,
+// reporting per-interval counts. A counter stays cumulative either way.
 func TestSubSecondMaxAgeKeepsTheCounterCumulative(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

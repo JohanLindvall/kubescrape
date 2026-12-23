@@ -16,8 +16,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// TestVecConcurrentFirstUse hammers the wrapper cache's first use of ONE tuple
-// from many goroutines plus concurrent Value() reads (run under -race).
+// Hammers the wrapper cache's first use of ONE tuple from many goroutines plus
+// concurrent Value() reads (run under -race).
 func TestVecConcurrentFirstUse(t *testing.T) {
 	r := NewRegistry()
 	cv := r.CounterVec("audit_conc_total", "d", "k")
@@ -38,9 +38,8 @@ func TestVecConcurrentFirstUse(t *testing.T) {
 	}
 }
 
-// TestRegistryConcurrentExportAndObserve runs two exporters against the same
-// registry while counters/gauges/histograms are hammered (run under -race):
-// GaugeFunc evaluation happens inside Export, concurrently with observes.
+// Two exporters against one registry while counters/gauges/histograms are hammered
+// (run under -race): GaugeFunc evaluation happens inside Export.
 func TestRegistryConcurrentExportAndObserve(t *testing.T) {
 	r := NewRegistry()
 	c := r.CounterVec("audit_race_total", "d", "k")
@@ -48,8 +47,8 @@ func TestRegistryConcurrentExportAndObserve(t *testing.T) {
 	h := r.HistogramVec("audit_race_hist", "d", []float64{1, 5}, "k")
 	var n atomic.Int64
 	r.GaugeFunc("audit_race_func", "d", func() float64 { return float64(n.Load()) })
-	// A CounterFunc too: its delta state (gaugeFunc.last) is a read-modify-
-	// write that concurrent Exports race on without the per-func mutex.
+	// gaugeFunc.last is a read-modify-write that concurrent Exports race on without
+	// the per-func mutex.
 	r.CounterFunc("audit_race_cfunc_total", "d", func() float64 { return float64(n.Load()) })
 
 	resAttrs := pcommon.NewResource()
@@ -89,8 +88,7 @@ func TestRegistryConcurrentExportAndObserve(t *testing.T) {
 	}
 }
 
-// TestGaugeFuncReentrant: a GaugeFunc that itself drives registry metrics (and
-// registers nothing new) must not deadlock Export; its value is exported.
+// A GaugeFunc that itself drives registry metrics must not deadlock Export.
 func TestGaugeFuncReentrant(t *testing.T) {
 	r := NewRegistry()
 	c := r.Counter("audit_reentrant_total", "d")
@@ -121,8 +119,7 @@ func TestGaugeFuncReentrant(t *testing.T) {
 }
 
 // appendVecKey's netstring encoding must keep aliasing tuples distinct: with a plain
-// separator, ("x\x00y","z") and ("x","y\x00z") would collide. Only the
-// single-label fast path may return the raw value.
+// separator, ("x\x00y","z") and ("x","y\x00z") collide.
 func TestVecKeyMultiLabelCollisionProof(t *testing.T) {
 	r := NewRegistry()
 	v := r.CounterVec("test_veckey_total", "t", "a", "b")
@@ -147,10 +144,8 @@ func TestVecKeyMultiLabelCollisionProof(t *testing.T) {
 	}
 }
 
-// A tuple whose key outgrows the stack buffer (vecKeyBuf) takes append's heap
-// growth instead. It must still resolve to ONE cached wrapper per tuple — the
-// miss arm materialises the grown key, and the next hit must find it under the
-// same bytes.
+// A tuple whose key outgrows the stack buffer (vecKeyBuf) grows onto the heap. It
+// must still resolve to ONE cached wrapper per tuple.
 func TestLongMultiLabelTupleResolvesToOneSeries(t *testing.T) {
 	r := NewRegistry()
 	v := r.CounterVec("test_veckey_long_total", "t", "a", "b")
@@ -169,10 +164,9 @@ func TestLongMultiLabelTupleResolvesToOneSeries(t *testing.T) {
 	}
 }
 
-// Prometheus semantics: an empty label value is equivalent to the label being
-// absent (labels.set drops empty values), so a short call and a padded call
-// deliberately share one series — while values that merely CONTAIN the
-// netstring syntax stay distinct.
+// An empty label value is equivalent to the label being absent, so a short call and
+// a padded call share one series, while values that merely CONTAIN the netstring
+// syntax stay distinct.
 func TestVecKeyEmptyValueEquivalence(t *testing.T) {
 	r := NewRegistry()
 	v := r.CounterVec("test_veckey_short_total", "t", "a", "b")
@@ -291,11 +285,9 @@ func TestRegistryExport(t *testing.T) {
 	}
 }
 
-// Run exports periodically and once more on shutdown; vec labels land on
-// the data points. The shutdown export is asserted, not assumed: a bump made
-// after the periodic exports must be in the LAST payload, and that payload
-// must have gone out under the final export's own deadline (the periodic ones
-// run on the caller's deadline-less ctx), so it cannot be a stray tick.
+// Run exports periodically and once more on shutdown. A bump made after the periodic
+// exports must be in the LAST payload, sent under the final export's own deadline,
+// which the periodic ones lack, so it cannot be a stray tick.
 func TestRegistryRun(t *testing.T) {
 	r := NewRegistry()
 	cv := r.CounterVec("test_run_counter", "labeled counter", "shard")
@@ -343,8 +335,7 @@ func TestRegistryRun(t *testing.T) {
 	}
 }
 
-// failNExporter fails its first `fail` calls, then succeeds. Safe to poll
-// from the test goroutine while Run exports.
+// failNExporter fails its first `fail` calls, then succeeds.
 type failNExporter struct {
 	mu    sync.Mutex
 	fail  int
@@ -367,12 +358,10 @@ func (f *failNExporter) count() int {
 	return f.calls
 }
 
-// A failed self-metrics export cannot be COUNTED — the counter that would
-// record it rides in the payload that is not arriving — so Run's narration is
-// the only signal there is: one WARN when the outage starts (claiming the
-// throttle slot, so the next failures inside the window are Debug rather than
-// a second WARN), and one Info when it ends that says how many attempts it
-// spanned.
+// A failed self-metrics export cannot be COUNTED, because the counter rides in the
+// payload that is not arriving, so Run's narration is the only signal: one WARN when
+// the outage starts, Debug inside the throttle window, and one Info when it ends
+// that says how many attempts it spanned.
 func TestRegistryRunNarratesFailureAndRecovery(t *testing.T) {
 	r := NewRegistry()
 	r.Counter("test_run_narrate_total", "c").Inc()
@@ -413,8 +402,7 @@ func TestRegistryRunNarratesFailureAndRecovery(t *testing.T) {
 	}
 }
 
-// lockedCapExporter is a capExporter safe for polling from another goroutine
-// (Registry.Run exports concurrently with the test's checks).
+// lockedCapExporter is a capExporter safe for polling from another goroutine.
 type lockedCapExporter struct {
 	mu       sync.Mutex
 	inner    capExporter
@@ -429,7 +417,7 @@ func (c *lockedCapExporter) ExportMetrics(ctx context.Context, md pmetric.Metric
 }
 
 // lastHadDeadline reports whether the most recent export's context carried a
-// deadline — Run's shutdown export does, its periodic ones do not.
+// deadline: Run's shutdown export does, its periodic ones do not.
 func (c *lockedCapExporter) lastHadDeadline() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -449,8 +437,8 @@ func (c *lockedCapExporter) snapshot() *capExporter {
 	return cp
 }
 
-// CounterFunc values are pulled at export time and render as a cumulative
-// monotonic sum (counter semantics for counts owned by foreign atomics).
+// CounterFunc values are pulled at export time and render as a cumulative monotonic
+// sum.
 func TestRegistryCounterFunc(t *testing.T) {
 	r := NewRegistry()
 	n := 0.0
@@ -468,8 +456,8 @@ func TestRegistryCounterFunc(t *testing.T) {
 	if m.Type() != pmetric.MetricTypeSum || !m.Sum().IsMonotonic() {
 		t.Fatalf("counter-func rendered as %v (monotonic=%v), want monotonic Sum", m.Type(), m.Sum().IsMonotonic())
 	}
-	// A newly admitted counter zero-backfills two earlier points (counter
-	// birth for Prometheus); the LIVE value is the last data point.
+	// A newly admitted counter backfills two zero points; the LIVE value is the last
+	// data point.
 	last := func(e *capExporter) float64 {
 		m, ok := e.find("test_func_total")
 		if !ok {
@@ -482,10 +470,8 @@ func TestRegistryCounterFunc(t *testing.T) {
 		t.Fatalf("value = %v, want 7", got)
 	}
 
-	// fn returns a CUMULATIVE total: a second export with an unchanged total
-	// must still report 7, not 14 — pushing the total into an accumulating
-	// counter series every export inflated a one-time burst into a permanent
-	// per-interval rate.
+	// fn returns a CUMULATIVE total: a second export with an unchanged total must
+	// still report 7, not 14.
 	exp2 := &capExporter{}
 	if err := r.Export(context.Background(), exp2, pcommon.NewResource()); err != nil {
 		t.Fatal(err)
@@ -513,16 +499,9 @@ func TestRegistryCounterFunc(t *testing.T) {
 	}
 }
 
-// CounterFuncVec is GaugeFuncVec's shape with a counter's semantics: a running
-// total per label value, rendered as a cumulative monotonic Sum with per-label
-// delta bookkeeping.
-//
-// It exists because kubescrape_log_metrics_dropped_capped_by_metric was a
-// GAUGE carrying a monotonic since-start total (and spelled its label name
-// inside the metric name). A gauge does not mark the reset at a restart, so
-// rate()/increase() over it silently swallowed one — the counter it should
-// always have been could not be registered because this constructor was the
-// one shape the Registry lacked.
+// CounterFuncVec is GaugeFuncVec's shape with a counter's semantics: a running total
+// per label value, rendered as a cumulative monotonic Sum with per-label delta
+// bookkeeping.
 func TestRegistryCounterFuncVec(t *testing.T) {
 	r := NewRegistry()
 	totals := map[string]float64{}
@@ -538,8 +517,7 @@ func TestRegistryCounterFuncVec(t *testing.T) {
 		t.Fatal("exported a point before any label value had a value")
 	}
 
-	// Sum over the label, per label value: the LAST point of each stream is
-	// the live cumulative value (a fresh counter backfills two zeros first).
+	// The LAST point of each stream is the live cumulative value.
 	live := func(e *capExporter, label string) (float64, bool) {
 		m, ok := e.find("test_capped_total")
 		if !ok {
@@ -571,8 +549,7 @@ func TestRegistryCounterFuncVec(t *testing.T) {
 		t.Fatalf("requests = %v (found %v), want 4", v, ok)
 	}
 
-	// The fn returns a CUMULATIVE total per label; an unchanged one must not
-	// re-add into the accumulating series.
+	// An unchanged total must not re-add into the accumulating series.
 	exp2 := &capExporter{}
 	if err := r.Export(context.Background(), exp2, pcommon.NewResource()); err != nil {
 		t.Fatal(err)
@@ -595,9 +572,8 @@ func TestRegistryCounterFuncVec(t *testing.T) {
 		t.Fatalf("latency = %v, want 10 — per-label delta state leaked between label values", v)
 	}
 
-	// A value fn stops reporting stays on the push at its last total, and its
-	// delta state survives: when it reappears unchanged it continues rather
-	// than re-adding its whole total (the CounterFuncVec doc's claim).
+	// A value fn stops reporting stays on the push at its last total, and its delta
+	// state survives: reappearing unchanged, it must not re-add its whole total.
 	delete(totals, "latency")
 	exp4 := &capExporter{}
 	if err := r.Export(context.Background(), exp4, pcommon.NewResource()); err != nil {
@@ -616,12 +592,9 @@ func TestRegistryCounterFuncVec(t *testing.T) {
 	}
 }
 
-// GaugeFuncVec's contract is a key set that never shrinks, because the two
-// delivery modalities disagree about a label value fn stops reporting: the
-// push keeps exporting its last reading (Registry series never expire and
-// nothing unlinks the absent value), while Dump, built from fn alone, drops it.
-// This pins that answer so a data-driven caller is a deliberate choice rather
-// than a discovery — and so the doc on GaugeFuncVec cannot drift from it.
+// GaugeFuncVec's contract is a key set that never shrinks. For a label value fn stops
+// reporting, the push keeps exporting its last reading while Dump, built from fn
+// alone, drops it.
 func TestGaugeFuncVecVanishedLabelValueFreezesOnThePush(t *testing.T) {
 	r := NewRegistry()
 	vals := map[string]float64{"a": 1, "b": 2}
@@ -675,13 +648,9 @@ func TestGaugeFuncVecVanishedLabelValueFreezesOnThePush(t *testing.T) {
 	}
 }
 
-// Two registrations of one NAME must render ONE metric. The per-instance
-// Register* hooks are documented as supporting several instances (two
-// DynamicMetricSets in one process each publish the log-metrics drop family),
-// and a second series under the same name is not merely untidy: the Prometheus
-// arm renders both as const metrics with an identical name and label set,
-// Gather's duplicate check fails, and promhttp answers 500 to EVERY scrape —
-// the whole self-metrics scrape lost, in the one mode that carries them.
+// Two registrations of one NAME must render ONE metric. Per-instance Register* hooks
+// repeat names, and a second series would fail Gather's duplicate check, answering
+// 500 to EVERY self-metrics scrape.
 func TestRegistryDeduplicatesMetricNames(t *testing.T) {
 	r := NewRegistry()
 	var a, b float64
@@ -715,21 +684,19 @@ func TestRegistryDeduplicatesMetricNames(t *testing.T) {
 	if got := countNamed(exp, "dup_total"); got != 1 {
 		t.Fatalf("dup_total rendered %d times in one payload, want 1", got)
 	}
-	// Reuse AGGREGATES: the series accumulates what is observed into it, and
-	// each func keeps its own delta bookkeeping.
+	// Reuse AGGREGATES: each func keeps its own delta bookkeeping.
 	m, ok := exp.find("dup_total")
 	if !ok {
 		t.Fatal("dup_total not exported")
 	}
-	// The LAST point of the stream is the live cumulative value (a fresh
-	// counter backfills zeros ahead of it).
+	// The LAST point of the stream is the live cumulative value.
 	dps := m.Sum().DataPoints()
 	if v := dps.At(dps.Len() - 1).DoubleValue(); v != 7 {
 		t.Fatalf("dup_total = %v, want 7 (3 + 4)", v)
 	}
 
-	// Two handles on one gauge name are two writers of one series, not two
-	// series — and a labeled counter's second registration shares it too.
+	// Two handles on one gauge name are two writers of one series, and a labeled
+	// counter's second registration shares it too.
 	r.Gauge("dup_gauge", "d").Set(1)
 	r.Gauge("dup_gauge", "d").Set(2)
 	exp2 := &capExporter{}
@@ -741,10 +708,8 @@ func TestRegistryDeduplicatesMetricNames(t *testing.T) {
 	}
 }
 
-// A name re-registered with a DIFFERENT shape cannot be served: the two cannot
-// both render, and handing one call site the other's series is exactly the
-// silent mismatch the dedupe exists to prevent. Registrations are code-driven
-// and run at startup, so this is a bug to crash on.
+// A name re-registered with a DIFFERENT shape cannot be served. Registrations are
+// code-driven and run at startup, so it panics.
 func TestRegistryRefusesConflictingRedeclaration(t *testing.T) {
 	r := NewRegistry()
 	r.Counter("conflict_total", "d")
@@ -756,15 +721,10 @@ func TestRegistryRefusesConflictingRedeclaration(t *testing.T) {
 	r.Gauge("conflict_total", "d")
 }
 
-// A name registered BOTH directly and as a func is a shape conflict even when
-// kind and action agree: the two would share one series, and Dump reports a
-// func-backed series from its live fns alone, SKIPPING the db the direct
-// handle observes into — so the direct increments would ship on the OTLP push
-// (Export folds both) and silently vanish from the Prometheus scrape, the one
-// delivery-modality knob (-self-metrics-interval) silently changing the
-// values. Same-shape repeats stay legal in both forms: func+func and a direct
-// gauge pair are pinned by TestRegistryDeduplicatesMetricNames (the advertised
-// per-instance hook pattern), a direct counter pair by the control below.
+// A name registered BOTH directly and as a func is a shape conflict even when kind
+// and action agree: Dump reports a func-backed series from its fns alone, so direct
+// increments would ship on the OTLP push and vanish from the scrape. Same-shape
+// repeats stay legal in both forms.
 func TestRegistryRefusesDirectFuncMix(t *testing.T) {
 	mustPanic := func(what, name string, f func()) {
 		t.Helper()
@@ -792,8 +752,7 @@ func TestRegistryRefusesDirectFuncMix(t *testing.T) {
 		r.Gauge("mix_gauge", "d")
 	})
 
-	// The Vec forms register through the same add path and must refuse the
-	// same mix.
+	// The Vec forms must refuse the same mix.
 	r = NewRegistry()
 	r.CounterVec("mix_vec_total", "d", "l").WithLabelValues("v").Inc()
 	mustPanic("re-registering direct mix_vec_total as a CounterFuncVec", "mix_vec_total", func() {
@@ -806,8 +765,7 @@ func TestRegistryRefusesDirectFuncMix(t *testing.T) {
 		r.Gauge("mix_vec_gauge", "d")
 	})
 
-	// Control: a same-shape DIRECT repeat still shares the series without
-	// panicking.
+	// Control: a same-shape DIRECT repeat still shares the series.
 	r = NewRegistry()
 	r.Counter("repeat_total", "d").Inc()
 	c := r.Counter("repeat_total", "d")

@@ -11,16 +11,14 @@ import (
 	"testing"
 )
 
-// fuzzSeedsFile holds the exposition seed bodies, one strconv.Quote'd string
-// per line. It is SHARED with internal/agent/promscrape's FuzzConverter, which
-// reads this same file, so a seed added for a parser bug reaches the converter
-// too — the two used to carry byte-identical copies that nothing kept in step.
+// fuzzSeedsFile holds the exposition seed bodies, one strconv.Quote'd string per
+// line. It is SHARED with internal/agent/promscrape's FuzzConverter, so a seed added
+// for a parser bug reaches the converter too.
 const fuzzSeedsFile = "testdata/fuzzseeds.txt"
 
 // loadFuzzSeeds reads a seed file in fuzzseeds.txt's format (see its header).
-// internal/agent/promscrape's fuzz_test.go carries the same few lines: test
-// helpers cannot cross a package boundary without an exported test package,
-// and this one would put fixtures on a public import surface.
+// internal/agent/promscrape's fuzz_test.go repeats it: sharing would need an exported
+// test package on a public import surface.
 func loadFuzzSeeds(tb testing.TB, path string) []string {
 	tb.Helper()
 	data, err := os.ReadFile(path)
@@ -77,8 +75,8 @@ var knownGoodWant = []flatSample{
 	{"plain", "plain", RoleGauge, "a=b;", 5},
 }
 
-// parseKnownGood runs the known-good body through a pooled parser and fails
-// the test if the result deviates — the alarm for pool-state corruption.
+// parseKnownGood runs the known-good body through a pooled parser and fails the test
+// if the result deviates.
 func parseKnownGood(t *testing.T) {
 	t.Helper()
 	pp := Get(Options{MaxLineBytes: 1 << 20})
@@ -101,17 +99,16 @@ func parseKnownGood(t *testing.T) {
 	}
 }
 
-// FuzzParser feeds arbitrary bytes through the pooled parser path in every
-// mode combination. Invariants: no panics; parse of an in-memory reader never
-// errors; the malformed count stays within the physical line count; the
-// MalformedDetail breakdown never sums past the malformed total it attributes;
-// no exemplar is emitted OR counted malformed unless exemplar parsing is on
-// (OpenMetrics and Exemplars both); every emitted sample has a non-empty name
-// and non-empty label names; each byte-bounded table (TYPE, HELP/UNIT, the
-// interned names) is charged EXACTLY what it retains and stays within its
-// budget — a charge that drifts from the table either refuses families it has
-// room for or stops bounding memory, and nothing else would notice; the pool is
-// not corrupted (a known-good body still parses exactly afterwards).
+// FuzzParser feeds arbitrary bytes through the pooled parser path in every mode
+// combination. Invariants:
+//   - no panics, and parsing an in-memory reader never errors;
+//   - the malformed count stays within the physical line count, and MalformedDetail
+//     never sums past it;
+//   - no exemplar is emitted OR counted malformed unless OpenMetrics and Exemplars
+//     are both on;
+//   - every sample has a non-empty name and non-empty label names;
+//   - each byte-bounded table is charged EXACTLY what it retains, within its budget;
+//   - the pool is not corrupted: a known-good body still parses exactly afterwards.
 func FuzzParser(f *testing.F) {
 	for _, body := range loadFuzzSeeds(f, fuzzSeedsFile) {
 		for mode := range byte(8) {
@@ -173,15 +170,13 @@ func FuzzParser(f *testing.F) {
 		checkTableCharges(t, pp.p)
 		Put(pp)
 
-		// The recycled parser must be uncorrupted.
 		parseKnownGood(t)
 	})
 }
 
-// checkTableCharges asserts that every byte-bounded table is charged exactly
-// what it holds, counted off the table itself, and holds no more than its
-// budget. The name table is warm across pooled parses, so its identity holds
-// at every point, not just after a fresh parser's first parse.
+// checkTableCharges asserts that every byte-bounded table is charged exactly what it
+// holds, counted off the table itself, and stays within its budget. The name table is
+// warm across pooled parses, so this holds at every point.
 func checkTableCharges(t *testing.T, p *Parser) {
 	t.Helper()
 	if got := retainedTypeBytes(p); got != p.typeBytes || got > maxTypeBytes {

@@ -15,23 +15,16 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// chunkDwell is how long the mark spends in each chunk after the first. See the
-// ResetExemplars hook for why the pass has to be slow to be observable.
+// chunkDwell is how long the mark spends in each chunk after the first; see the
+// ResetExemplars hook.
 const chunkDwell = 20 * time.Millisecond
 
 // markHarness drives one Export and parks the delivery mark inside its FIRST
-// chunk, so the test can put a waiter on the series mutex while the mark cannot
-// make progress: the test releases it only once the waiter is PARKED on the
-// mutex (waitUntilParkedOnMutex), never after a guessed sleep.
+// chunk until the waiter is PARKED on the series mutex (waitUntilParkedOnMutex).
 //
-// What remains is the scheduler, and it is named rather than hidden. The waiter
-// is served mid-pass through sync.Mutex's starvation mode: woken by the first
-// chunk's Unlock, it finds the lock retaken, notices it has waited over a
-// millisecond, and is handed the lock directly at the next Unlock. That needs
-// the woken goroutine to RUN during one of the later chunks' dwells (see the
-// ResetExemplars hook), and the tests give it seven chances of chunkDwell each.
-// Unchunked, no scheduling can serve it before the whole pass ends, so the
-// assertion still fails deterministically when the chunking is removed.
+// The waiter is then served mid-pass through sync.Mutex's starvation mode, which
+// needs it to RUN during one of the later chunks' dwells; it gets seven chances.
+// Unchunked, no scheduling can serve it before the whole pass ends.
 type markHarness struct {
 	store   *Store[*series]
 	calls   atomic.Int64  // ResetExemplars calls, i.e. series marked so far
@@ -62,21 +55,17 @@ func newMarkHarness(maxCard int) *markHarness {
 		ResetExemplars: func(*series) {
 			n := h.calls.Add(1)
 			if n == 1 {
-				// Under the mark's own lock. Holding here until the test
-				// releases is what makes the waiter's acquisition below a
-				// consequence of the CHUNKING and not of scheduling luck.
+				// Holding the mark's own lock until the test releases makes the
+				// waiter's acquisition a consequence of the chunking, not of
+				// scheduling luck.
 				h.once.Do(func() { close(h.parked) })
 				<-h.release
 				return
 			}
-			// The first series of every LATER chunk dwells, so the pass takes
-			// milliseconds rather than microseconds. Without it the whole
-			// remainder runs inside one scheduling quantum: a woken waiter
-			// never gets to run, sync.Mutex therefore never enters the
-			// starvation mode that hands the lock over, and the test measures
-			// the scheduler instead of the chunking. The dwell is under the
-			// lock, so it widens no gap — it only gives the waiter time to
-			// wake, notice it has waited, and queue for the handoff.
+			// The first series of every LATER chunk dwells under the lock.
+			// Without it the remainder runs inside one scheduling quantum: the
+			// woken waiter never runs, sync.Mutex never enters starvation mode,
+			// and the test measures the scheduler.
 			if (n-1)%snapChunk == 0 {
 				time.Sleep(chunkDwell)
 			}
@@ -87,14 +76,9 @@ func newMarkHarness(maxCard int) *markHarness {
 
 func (h *markHarness) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// The delivery mark is the pass an export makes after the SEND, over every
-// series the render marked, and it takes the mutex Record/observe take per edge
-// and per span — the pairing store from inside its own. Held whole it was a stall nothing bounded, linear
-// in MaxCardinality, i.e. the one part of an export that kept growing after the
-// render's was chunked. So it releases the lock between chunks, and this is what
-// says so: a waiter queued while the first chunk is parked is served while
-// series are still unmarked. Unchunked, the same waiter is served only once
-// every series has been marked.
+// The delivery mark takes the mutex that ingest takes per edge and per span, so
+// it must release it between chunks: a waiter queued while the first chunk is
+// parked is served while series are still unmarked.
 func TestDeliveryMarkReleasesTheLockBetweenChunks(t *testing.T) {
 	const series = 8 * snapChunk
 	h := newMarkHarness(series + 1)
@@ -113,8 +97,7 @@ func TestDeliveryMarkReleasesTheLockBetweenChunks(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- h.store.Export(context.Background(), h, pcommon.NewResource()) }()
 
-	// The mark is now inside its first chunk, holding the mutex and going
-	// nowhere.
+	// The mark is now parked inside its first chunk, holding the mutex.
 	<-h.parked
 
 	acquired := make(chan struct{})
@@ -139,9 +122,8 @@ func TestDeliveryMarkReleasesTheLockBetweenChunks(t *testing.T) {
 	}
 }
 
-// The eviction and the pointer collection are ONE walk of the map: it is the
-// only whole-map pass a render cannot chunk (a map cannot be iterated across
-// lock releases), so doing it twice doubled that hold for nothing.
+// Eviction and pointer collection are ONE walk of the map: a whole-map pass
+// cannot be chunked, so a second one would double the lock hold.
 func TestLivePointersLockedEvictsAndReturnsTheSurvivorsInOneWalk(t *testing.T) {
 	h := newHarness(10, time.Minute)
 	h.observe("stale")
@@ -165,8 +147,7 @@ func TestLivePointersLockedEvictsAndReturnsTheSurvivorsInOneWalk(t *testing.T) {
 	}
 }
 
-// A zero StaleAfter disables eviction, and the combined walk must not lose that:
-// it still has to return every series.
+// A zero StaleAfter disables eviction; the walk still has to return every series.
 func TestLivePointersLockedWithEvictionDisabledReturnsEverything(t *testing.T) {
 	h := newHarness(10, 0)
 	h.observe("a")
@@ -182,10 +163,9 @@ func TestLivePointersLockedWithEvictionDisabledReturnsEverything(t *testing.T) {
 	}
 }
 
-// lockWaiter is the goroutine the chunking tests queue on the series mutex: it
-// takes the lock, records what the pass had done by then, and signals. A named
-// function rather than a closure so waitUntilParkedOnMutex can find it in a
-// goroutine dump.
+// lockWaiter takes the lock, records what the pass had done by then, and signals.
+// It is a named function so waitUntilParkedOnMutex can find it in a goroutine
+// dump.
 func lockWaiter(l sync.Locker, served func(), acquired chan<- struct{}) {
 	l.Lock()
 	served()
@@ -193,10 +173,9 @@ func lockWaiter(l sync.Locker, served func(), acquired chan<- struct{}) {
 	close(acquired)
 }
 
-// waitUntilParkedOnMutex returns once a lockWaiter goroutine is PARKED in
-// sync.Mutex.Lock — asleep in the runtime's semaphore queue, not still spinning
-// or not yet scheduled — which is the state the starvation handoff starts from.
-// This replaced a fixed sleep that merely hoped the waiter had got there.
+// waitUntilParkedOnMutex returns once a lockWaiter goroutine is asleep in
+// sync.Mutex.Lock, not still spinning or unscheduled: the starvation handoff
+// starts from that state.
 func waitUntilParkedOnMutex(t *testing.T) {
 	t.Helper()
 	buf := make([]byte, 1<<20)

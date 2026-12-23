@@ -10,17 +10,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// SumMetric and HistMetric append a metric's SHELL and hand back a data-point
-// slice the caller may never write into, so "do not create a metric you have
-// nothing to put in" is a contract each aggregator keeps by its own
-// arithmetic — spanmetrics by returning before it makes its three shells,
-// servicegraph by computing anyClient/anyServer across the whole snapshot
-// first. Store.Render owes the guarantee regardless of whether the next
-// aggregator built on this store remembers, because a metric with no data
-// points is legal OTLP that nothing downstream rejects.
-//
-// The optimistic caller is simulated directly: shells created before the
-// series are known, only one of which gets a point.
+// SumMetric and HistMetric append a metric's shell before the caller knows
+// whether it will get a point. Store.Render must drop the shells left empty: a
+// metric with no data points is legal OTLP that nothing downstream rejects.
 func TestRenderDropsShellsTheAggregatorLeftEmpty(t *testing.T) {
 	h := &harness{now: time.Unix(1_700_000_000, 0)}
 	h.store = NewStore(Options[*series]{
@@ -31,8 +23,7 @@ func TestRenderDropsShellsTheAggregatorLeftEmpty(t *testing.T) {
 		Now:       func() time.Time { return h.now },
 		NewSeries: func() *series { return &series{} },
 		Render: func(sm pmetric.ScopeMetrics, now time.Time) {
-			// Every shape a caller could leave behind, created before it is
-			// known whether anything will be recorded into them.
+			// Every shape a caller could leave behind.
 			populated := SumMetric(sm, "calls", "", "")
 			SumMetric(sm, "forgotten_sum", "", "")
 			HistMetric(sm, "forgotten_hist", "")
@@ -67,9 +58,9 @@ func TestRenderDropsShellsTheAggregatorLeftEmpty(t *testing.T) {
 	}
 }
 
-// A render whose shells are ALL empty must yield nothing at all, not an
-// envelope: Export short-circuits on a payload with no resources, and that is
-// what keeps a quiet interval off the wire entirely.
+// A render whose shells are ALL empty must yield no envelope: Export
+// short-circuits on a payload with no resources, which keeps a quiet interval off
+// the wire.
 func TestARenderThatFillsNoShellSendsNothing(t *testing.T) {
 	h := &harness{now: time.Unix(1_700_000_000, 0)}
 	h.store = NewStore(Options[*series]{
@@ -95,10 +86,8 @@ func TestARenderThatFillsNoShellSendsNothing(t *testing.T) {
 	}
 }
 
-// noDataPoints is what the prune turns on, so it is pinned in both directions
-// rather than trusted: a wrong answer either way is invisible in production —
-// too eager silently deletes real measurements, too lax ships the empties this
-// whole seam exists to stop.
+// noDataPoints decides the prune, and a wrong answer is invisible in production:
+// too eager deletes real measurements, too lax ships empty metrics.
 func TestNoDataPointsAnswersForEveryMetricType(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

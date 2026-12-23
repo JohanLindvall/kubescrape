@@ -7,11 +7,8 @@ import (
 	"testing"
 )
 
-// naiveStddev is the sum-of-squares form Welford replaces. It is here as the
-// CONTROL for TestWelfordBeatsNaiveOnLargeMean: the claim in welford.go's doc
-// is not "Welford is nicer", it is "the obvious form is wrong on exactly the
-// series this package samples", and a claim like that is worth demonstrating
-// rather than asserting.
+// naiveStddev is the sum-of-squares form Welford replaces, the CONTROL for
+// TestWelfordBeatsNaiveOnLargeMean.
 func naiveStddev(xs []float64) float64 {
 	var sum, sumsq float64
 	for _, x := range xs {
@@ -31,8 +28,7 @@ func fold(xs ...float64) *window {
 	return &w
 }
 
-// TestWelfordAgainstHandComputedValues proves the maths on values whose
-// population standard deviation can be written down.
+// Values whose population standard deviation can be written down.
 func TestWelfordAgainstHandComputedValues(t *testing.T) {
 	cases := []struct {
 		name string
@@ -58,8 +54,8 @@ func TestWelfordAgainstHandComputedValues(t *testing.T) {
 			mean: 5, min: 2, max: 9,
 		},
 		{
-			// One observation is a legal window (a container discovered
-			// mid-window has exactly one memory reading): zero spread, not NaN.
+			// A container discovered mid-window has exactly one memory
+			// reading: zero spread, not NaN.
 			name: "single sample",
 			in:   []float64{1.25},
 			want: 0,
@@ -91,15 +87,11 @@ func TestWelfordAgainstHandComputedValues(t *testing.T) {
 	}
 }
 
-// TestWelfordBeatsNaiveOnLargeMean is the numerical argument in welford.go made
-// executable: a large steady mean with a small variance is what a well-behaved
-// container looks like, and the sum-of-squares form loses it to cancellation.
+// A large steady mean with a small variance is what a well-behaved container looks
+// like, and the sum-of-squares form loses it to cancellation.
 func TestWelfordBeatsNaiveOnLargeMean(t *testing.T) {
-	// A container pinned near 1e9 "cores" is not realistic; the magnitude is
-	// what makes the failure reproducible in one test rather than statistically.
-	// The same effect at a realistic 2.0 cores costs precision in the last
-	// digits instead of all of them (welford.go carries the measured figures),
-	// which is much harder to write an assertion about.
+	// The magnitude makes the failure total and reproducible; at a realistic 2.0
+	// cores the same effect costs only the last digits.
 	const base = 1e9
 	xs := make([]float64, 0, 8)
 	for _, d := range []float64{-3, -2, -1, 0, 0, 1, 2, 3} {
@@ -109,11 +101,8 @@ func TestWelfordBeatsNaiveOnLargeMean(t *testing.T) {
 	// 28/8 = 3.5.
 	want := math.Sqrt(3.5)
 
-	// 1e-6 rather than machine epsilon: at 1e9 the INPUTS are only
-	// representable to ~1.2e-7, so the deviations are already quantised before
-	// either algorithm sees them. What is being measured is the gap between
-	// that irreducible floor and the naive form's error, which at this
-	// magnitude is total — it returns 0.
+	// 1e-6 rather than machine epsilon: at 1e9 the INPUTS are only representable to
+	// ~1.2e-7. The naive form's error at this magnitude is total: it returns 0.
 	got := fold(xs...).stddev()
 	if rel := math.Abs(got-want) / want; rel > 1e-6 {
 		t.Fatalf("Welford stddev = %v, want %v (relative error %g)", got, want, rel)
@@ -131,9 +120,8 @@ func TestWelfordBeatsNaiveOnLargeMean(t *testing.T) {
 	t.Logf("naive = %v vs Welford = %v (want %v)", naive, got, want)
 }
 
-// TestWelfordMatchesNaiveWhenNaiveIsSafe keeps the two honest against each
-// other on ordinary values, so the test above is measuring cancellation and not
-// a bug in one of the implementations.
+// The two agree on ordinary values, so the test above measures cancellation and not
+// a bug in one of them.
 func TestWelfordMatchesNaiveWhenNaiveIsSafe(t *testing.T) {
 	xs := []float64{0.1, 0.4, 3.2, 0.05, 1.9, 2.4, 0.0, 4.0}
 	w := fold(xs...).stddev()
@@ -154,8 +142,8 @@ func TestWindowResetEmptiesEverything(t *testing.T) {
 	}
 }
 
-// A rounding residue in m2 must never reach math.Sqrt as a negative number: a
-// NaN in one data point poisons every aggregation that touches it downstream.
+// A rounding residue in m2 must never reach math.Sqrt as a negative number: one NaN
+// point poisons every aggregation that touches it.
 func TestStddevNeverNaN(t *testing.T) {
 	var w window
 	w.n, w.m2 = 4, -1e-18

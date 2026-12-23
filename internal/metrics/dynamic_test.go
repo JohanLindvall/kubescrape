@@ -53,9 +53,8 @@ func TestValueRegexpWholeMatchAndBadCapture(t *testing.T) {
 	}
 }
 
-// TestLineKeyMultilineBody: __line__ selectors/labels and valueRegexp against a
-// body with embedded newlines; a newline-carrying label value must round-trip
-// the serialized label form into the exported attribute intact.
+// __line__ selectors/labels and valueRegexp against a body with embedded newlines; a
+// newline-carrying label value must reach the exported attribute intact.
 func TestLineKeyMultilineBody(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_800_100, 0))
 	defer testEpoch.Store(0)
@@ -110,13 +109,9 @@ func TestLineKeyMultilineBody(t *testing.T) {
 	}
 }
 
-// --- Angle 6: unsafe line-field views must not be retained -------------------
-
-// TestNoAliasRetentionAfterLineBufferReuse: linefields hands out strings that
-// may alias the log line (lightning's UnescapeString aliases its input when the
-// string has no escapes). If any such string were RETAINED by a series, a
-// caller reusing its line buffer would corrupt exported label values. Series
-// storage must copy (labels.String / resourceString) before the line dies.
+// linefields hands out strings that may alias the log line. Series storage must copy
+// them (labels.String / resourceString), or a caller reusing its line buffer
+// corrupts exported label values.
 func TestNoAliasRetentionAfterLineBufferReuse(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_000, 0))
 	defer testEpoch.Store(0)
@@ -172,17 +167,8 @@ func TestNoAliasRetentionAfterLineBufferReuse(t *testing.T) {
 	}
 }
 
-// --- Angle 7: registry concurrency -------------------------------------------
-
-// --- Angle 8: value extraction vs the counting gauge actions ------------------
-//
-// TestValueRegexpFiltersCountingActions: valueRegexp is documented as
-// "a line that does not match is skipped" — it is both an extractor AND a
-// filter. needsValue() returns false for gauge inc/dec/count, so observe used
-// to skip readValue entirely and the regexp was NEVER evaluated: every line
-// passing the selectors was counted, including lines the valueRegexp rejects.
-// Regression guard for the fix: valueRe is evaluated as a filter even for
-// counting actions.
+// valueRegexp is both an extractor AND a filter: a line that does not match is
+// skipped even for the gauge inc/dec/count actions, which need no value.
 func TestValueRegexpFiltersCountingActions(t *testing.T) {
 	setTimeForTest(time.Unix(1_701_000_000, 0))
 	defer testEpoch.Store(0)
@@ -437,9 +423,8 @@ func TestLineSelector(t *testing.T) {
 	}
 }
 
-// LoadDynamicMetrics loads a standalone config file. Production config arrives solely
-// through the unified agent config (cmd/kubescrape-agent -config); this
-// loader survives only for the strict-YAML parse/validate tests here.
+// LoadDynamicMetrics loads a standalone config file, for the strict-YAML
+// parse/validate tests here. Production config arrives through the agent config.
 func LoadDynamicMetrics(path string) ([]Dynamic, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -452,15 +437,9 @@ func LoadDynamicMetrics(path string) ([]Dynamic, error) {
 	return cfg.Metrics, nil
 }
 
-// Add is the unbound test/bench convenience over Bind: production exclusively
-// binds a resource first (Bind + BoundResource.Add, which resolves the
-// resource's derivations once per flush); the per-call Bind here would be a
-// hot-path regression outside tests.
-//
-// It goes through Bind rather than assembling the fold itself so that every
-// test written against this convenience exercises the same per-resource state
-// production does — including the identity a resourceLabels config's override
-// cancel resolves against, which Bind is the only producer of.
+// Add is the unbound test/bench convenience over Bind. Production binds a resource
+// once per flush; the per-call Bind here would be a hot-path regression. It goes
+// through Bind so these tests exercise the same per-resource state.
 func (s *DynamicMetricSet) Add(values ValueFunc, lookup func(string) string, resource pcommon.Map, line string) {
 	s.Bind(resource).Add(values, lookup, line)
 }
@@ -502,13 +481,9 @@ func TestLoadDynamicMetrics(t *testing.T) {
 	}
 }
 
-// A metric's LABEL and its VALUE must name the same attribute. The numeric
-// lookup answers false for two different things — the key is absent, and the
-// key is present but not a number — and only the first is a reason to read the
-// line's own fields. The label tier falls through on EMPTY only, so a
-// present-but-non-numeric attribute shadowed the line field for the label while
-// the value quietly came from the line: one series whose label says one thing
-// and whose observation measures another.
+// A metric's LABEL and its VALUE must name the same attribute. A numeric lookup
+// fails both when the key is absent and when it is not a number, and only absence
+// may fall through to the line's own fields, as for the label.
 func TestValueDoesNotFallThroughToTheLineWhenTheAttributeIsPresent(t *testing.T) {
 	newSet := func() *DynamicMetricSet {
 		set, err := newTestSet([]Dynamic{{Name: "m", Type: GaugeType, Value: "amount", Labels: []string{"amount"}}})
@@ -517,8 +492,7 @@ func TestValueDoesNotFallThroughToTheLineWhenTheAttributeIsPresent(t *testing.T)
 		}
 		return set
 	}
-	// Present, and not a number: ValueFunc reports it, since only the walk that
-	// resolved the value can.
+	// Present, and not a number.
 	presentValues := func(k string) (float64, bool, bool) { return 0, false, k == "amount" }
 
 	present := newSet()
@@ -532,8 +506,8 @@ func TestValueDoesNotFallThroughToTheLineWhenTheAttributeIsPresent(t *testing.T)
 		t.Fatalf("observed %d samples: the label read the attribute (n/a) and the value read the line (42)", n)
 	}
 
-	// The fallback itself must stay: with the key absent from the attributes,
-	// the line field is exactly what the label reads too.
+	// With the key absent from the attributes, the line field is what the label
+	// reads too.
 	absent := newSet()
 	absent.Add(func(string) (float64, bool, bool) { return 0, false, false },
 		func(string) string { return "" }, pcommon.NewMap(), "amount=42")
@@ -542,11 +516,8 @@ func TestValueDoesNotFallThroughToTheLineWhenTheAttributeIsPresent(t *testing.T)
 	}
 }
 
-// And it must learn that from the value walk itself. Probing the LABEL closure
-// for presence walked every attribute rank a second time, in full, on exactly
-// the lines where the first walk found nothing — a value key that lives on the
-// line, which is the common case (an attribute-backed one answers on the first
-// walk and never probes).
+// Presence must come from the value walk itself: probing the LABEL closure for it
+// would walk every attribute rank a second time on the common line-valued key.
 func TestValuePresenceCostsNoSecondWalk(t *testing.T) {
 	set, err := newTestSet([]Dynamic{{
 		Name: "m", Type: GaugeType, Value: "amount", Labels: []string{"level"},

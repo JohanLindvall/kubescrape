@@ -14,12 +14,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// checkCut asserts the properties every cut of v must have, whatever its
-// contents: Trunc and Retain agree (the key and the label are one series), the
-// result is a prefix of v within the byte bound, a non-empty value never cuts to
-// "" (that would blank a dimension and merge two series), and a valid-UTF-8
-// value cuts to valid UTF-8. The last is conditional on purpose: an invalid
-// value has no rune boundary to honour, and keeps the byte bound instead.
+// checkCut asserts the properties of every cut of v: Trunc and Retain agree (the
+// key and the label are one series), the result is a prefix within the byte bound,
+// a non-empty value never cuts to "" (that would merge two series), and a valid
+// UTF-8 value stays valid. An invalid value has no rune boundary to honour.
 func checkCut(t *testing.T, v string) string {
 	t.Helper()
 	got, kept := Trunc(v), Retain(v)
@@ -41,18 +39,14 @@ func checkCut(t *testing.T, v string) string {
 	return got
 }
 
-// The cut backs off to the start of any rune straddling the byte bound, and that
-// back-off is the whole UTF-8 guarantee of Trunc and Retain: every value they
-// cut becomes an OTLP string attribute, a protobuf field defined as UTF-8, and it
-// arrives from unauthenticated senders. Every other truncation test in the tier
-// packages uses ASCII, where a blind v[:MaxLabelBytes] is indistinguishable from
-// the right answer — so this places 2-, 3- and 4-byte runes at every offset
-// around the bound.
+// Every cut value becomes an OTLP string attribute, which protobuf defines as
+// UTF-8, and it arrives from unauthenticated senders. ASCII cannot tell a rune
+// back-off from a blind v[:MaxLabelBytes], so this places 2-, 3- and 4-byte runes
+// at every offset around the bound.
 func TestTruncCutsOnARuneBoundary(t *testing.T) {
 	for _, r := range []string{"é", "€", "😀"} {
 		for lead := range 4 {
-			// `lead` ASCII bytes, then the rune repeated past the bound: the
-			// bound lands at every offset inside the rune across the leads.
+			// The bound lands at every offset inside the rune across the leads.
 			v := strings.Repeat("a", lead) + strings.Repeat(r, MaxLabelBytes)
 			got := checkCut(t, v)
 			// The back-off is to the LAST boundary at or below the bound, never
@@ -63,16 +57,15 @@ func TestTruncCutsOnARuneBoundary(t *testing.T) {
 		}
 	}
 
-	// The one-rune case the fix was written for: a 3-byte rune whose first byte
-	// is the 256th, so a blind cut keeps a dangling lead byte.
+	// A 3-byte rune whose first byte is the 256th: a blind cut keeps a dangling
+	// lead byte.
 	v := strings.Repeat("a", MaxLabelBytes-1) + "€"
 	if got := checkCut(t, v); len(got) != MaxLabelBytes-1 {
 		t.Errorf("a 3-byte rune straddling the bound: cut to %d bytes, want %d", len(got), MaxLabelBytes-1)
 	}
 
-	// No boundary to back off to: every byte of the prefix is a continuation
-	// byte. The value is already invalid UTF-8, so the cut keeps the byte bound
-	// rather than returning "" and blanking the dimension.
+	// No boundary to back off to: the value is already invalid UTF-8, so the cut
+	// keeps the byte bound rather than returning "" and blanking the dimension.
 	cont := strings.Repeat("\x80", MaxLabelBytes+10)
 	if got := checkCut(t, cont); len(got) != MaxLabelBytes {
 		t.Errorf("an all-continuation value: cut to %d bytes, want exactly %d", len(got), MaxLabelBytes)
@@ -121,8 +114,8 @@ func valueCases() map[string]pcommon.Value {
 	return m
 }
 
-// ValueStr exists to be AsString without the allocation, and a label is only the
-// same label if it is the same BYTES — so the whole contract is equality.
+// ValueStr is AsString without the allocation; it must return the same bytes, or
+// it is a different label.
 func TestValueStrIsAsString(t *testing.T) {
 	for name, v := range valueCases() {
 		if got, want := ValueStr(v), v.AsString(); got != want {
@@ -137,10 +130,9 @@ func TestValueStrIsAsString(t *testing.T) {
 	}
 }
 
-// A key part built from the Value must be exactly the key part built from the
-// string the label is rendered from, or one attribute keys one series while
-// rendering another's label set (a duplicate series in one payload) — or two
-// attributes rendering the same label key two series.
+// A key part built from the Value must equal the one built from the rendered
+// string, or one attribute's series and label disagree: duplicate series in one
+// payload, or two series with one label set.
 func TestAppendValueKeyPartMatchesTheRenderedString(t *testing.T) {
 	for name, v := range valueCases() {
 		got := AppendValueKeyPart([]byte("prefix"), v)
@@ -149,17 +141,15 @@ func TestAppendValueKeyPartMatchesTheRenderedString(t *testing.T) {
 			t.Errorf("%s: AppendValueKeyPart = %q, AppendKeyPart(Trunc(AsString)) = %q", name, got, want)
 		}
 	}
-	// An Int and the Str spelling it renders to render ONE label, so they must
-	// be one key — the key encodes the rendering, never the type.
+	// An Int and the Str it renders to share one label, so they must share one key.
 	if a, b := AppendValueKeyPart(nil, pcommon.NewValueInt(200)), AppendValueKeyPart(nil, pcommon.NewValueStr("200")); !bytes.Equal(a, b) {
 		t.Errorf("Int 200 keys as %q and Str \"200\" as %q, but both render the label 200", a, b)
 	}
 }
 
-// The point of both: an Int dimension — every HTTP status code — no longer
-// allocates on the per-span path. AppendValueKeyPart at any magnitude (it formats
-// into a stack buffer), ValueStr for the table's range (it returns a string that
-// something may retain, so only a static one can be free).
+// An Int dimension, such as an HTTP status code, must not allocate on the
+// per-span path: AppendValueKeyPart at any magnitude (stack buffer), ValueStr
+// only within its static table's range, because its result may be retained.
 func TestIntDimensionsAreAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -182,10 +172,9 @@ func TestIntDimensionsAreAllocationFree(t *testing.T) {
 
 var sinkStr string
 
-// rendersEmpty decides the span-then-resource fallback without rendering the
-// value, and the fallback it replaced was `AsString() == ""`. So it must answer
-// exactly that, for every value type — including the empty map and slice, which
-// render "{}" and "[]" and therefore do NOT fall through.
+// rendersEmpty decides the span-then-resource fallback without rendering, so it
+// must match AsString() == "" for every type. An empty map and slice render "{}"
+// and "[]" and do NOT fall through.
 func TestRendersEmptyIsAsStringEmpty(t *testing.T) {
 	vals := map[string]pcommon.Value{
 		"empty":       pcommon.NewValueEmpty(),
@@ -207,9 +196,8 @@ func TestRendersEmptyIsAsStringEmpty(t *testing.T) {
 	}
 }
 
-// DimValue is the one spelling of the dimension precedence both aggregators
-// resolve by: the span attribute, then the resource, with a span attribute that
-// renders EMPTY treated as absent.
+// Dimension precedence: the span attribute, then the resource, with a span
+// attribute that renders EMPTY treated as absent.
 func TestDimStrPrefersTheSpanAndFallsBackOnEmpty(t *testing.T) {
 	span, res := pcommon.NewMap(), pcommon.NewMap()
 	if got := DimStr(span, res, "k"); got != "" {

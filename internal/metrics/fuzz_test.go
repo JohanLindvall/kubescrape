@@ -11,12 +11,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// fuzzMetricSet compiles a rule set that references line fields in every way
-// the DSL allows: JSON dotted paths, logfmt keys, the __line__ synthetic key,
-// value extraction (field, "1", regexp), masks, regex replaces, selectors and
-// resource labels — so fuzzed line content flows through logline's
-// KeyIndex/Fields,
-// the JSON GetPaths/unsafe-string path and the logfmt scanner.
+// fuzzMetricSet compiles rules that reference line fields in every way the DSL
+// allows, so fuzzed lines reach KeyIndex/Fields, the JSON GetPaths/unsafe-string
+// path and the logfmt scanner.
 func fuzzMetricSet(t testing.TB) *DynamicMetricSet {
 	set, err := newTestSet([]Dynamic{
 		{
@@ -49,10 +46,9 @@ type discardExporter struct{}
 
 func (discardExporter) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// FuzzLineFields runs arbitrary lines through the JSON/logfmt line-field
-// extraction and the whole observe/export pipeline. Invariants: no panics
-// (including in the unsafe read-only string views handed to the JSON scanner)
-// and a clean OTLP render of whatever series the lines produced.
+// FuzzLineFields runs arbitrary lines through line-field extraction and the whole
+// observe/export pipeline. Invariants: no panics, including in the unsafe string
+// views handed to the JSON scanner, and a clean OTLP render.
 func FuzzLineFields(f *testing.F) {
 	seeds := []string{
 		`{"level":"info","msg":"handled","http_status":200,"latency_ms":42.5,"method":"GET","path":"/api/v1/orders","a":{"b":{"c":"deep"}},"tenant":"acme","value":3}`,
@@ -95,16 +91,11 @@ func FuzzLineFields(f *testing.F) {
 	})
 }
 
-// FuzzLabelsParse checks that String/parseLabels round-trip ARBITRARY label
-// sets — keys as well as values — and that parseLabels never panics on
-// arbitrary input.
-//
-// Keys are not restricted. They used to be sanitized down to an alphabet that
-// stripped exactly the bytes escapeKey exists to escape ('=', ',', '"', '\\',
-// '\n') under a doc saying keys were not escaped "by design", which escapeKey
-// contradicts: resource keys are arbitrary pcommon map keys, and a key that
-// renders differently from the key that was hashed is two series exporting
-// byte-identical attributes. The seeds below reach every escapeKey branch.
+// FuzzLabelsParse checks that String/parseLabels round-trip ARBITRARY label sets,
+// keys as well as values, and that parseLabels never panics. Keys are not
+// restricted: resource keys are arbitrary, and one that renders differently from
+// what was hashed is two series exporting identical attributes. The seeds reach
+// every escapeKey branch.
 func FuzzLabelsParse(f *testing.F) {
 	f.Add("app", "web", "ns", "prod", "z", "1", `{a="1", b="2"}`)
 	f.Add("k", `quote " backslash \ newline`+"\n", "k2", "a,b=c", "k3", `\`, `{`)
@@ -133,9 +124,8 @@ func FuzzLabelsParse(f *testing.F) {
 			t.Fatalf("parseLabels(%q) failed: %v (labels %+v)", s, err, l)
 		}
 		want := append(labels(nil), l...)
-		// String drops empty values; set() already dropped empty keys/values.
-		// Compare as key-sorted sets (both sides sorted by key; keys are unique
-		// because set() replaces).
+		// String drops empty values; set() already dropped empty keys/values. Compare
+		// as key-sorted sets (keys are unique because set() replaces).
 		sortByKey(want)
 		sortByKey(got)
 		if len(got) != len(want) {

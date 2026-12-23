@@ -253,8 +253,10 @@ func metaLookup(ctx context.Context, obj *objectShed) (context.Context, func(), 
 	}
 	// WithTimeout takes the earlier of the two deadlines, so a scrape already
 	// close to its own still bounds the lookup.
-	lctx, cancel := context.WithTimeout(ctx, left)
+	// The clock starts before the deadline is set, so a lookup that runs into
+	// its deadline is charged at least all of left.
 	start := time.Now()
+	lctx, cancel := context.WithTimeout(ctx, left)
 	return lctx, func() {
 		b.spent.Add(int64(time.Since(start)))
 		cancel()

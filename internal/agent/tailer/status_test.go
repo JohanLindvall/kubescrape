@@ -219,7 +219,7 @@ func TestStalledIsNotRaisedForAHealthyBudgetCutReplay(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = wo.Close() })
 	f.segments[0].fd = wo
-	tl.segmentStallLimit = time.Hour // stay stalled rather than being given up on
+	tl.stallLimit = time.Hour // stay stalled rather than being given up on
 	for range 3 {
 		tl.sweep(ctx, true)
 		tl.flush(ctx)

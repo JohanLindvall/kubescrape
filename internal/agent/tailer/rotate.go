@@ -401,9 +401,7 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 //
 // Call it only once f's in-memory state is CONSISTENT — the new identity
 // adopted, `committed` reset, the old incarnation's segment appended: the
-// forced save writes exactly what it sees. reopen and ensureOpen are the two
-// callers, and they used to carry two copies of this block, one of which ran
-// BEFORE its reset and persisted the new inode paired with the old offset.
+// forced save writes exactly what it sees.
 func (t *Tailer) noteHop(f *file) {
 	if !t.checkpointing() {
 		return

@@ -327,11 +327,12 @@ type Tailer struct {
 	dirScanEvery   time.Duration // discovery pass cadence (defaultDirScanEvery)
 	resolveBudget  time.Duration // ceiling on one sweep's metadata resolutions
 	shutdownBudget time.Duration // ceiling on the final sweep+drain+flush
-	// segmentStallLimit bounds how long one segment's replay may make no
-	// progress before it is given up on (chargeStall). A duration rather than a
-	// pass count because the pass rate is the sweep rate, which ranges from the
-	// poll interval to ~20/s under event-driven load.
-	segmentStallLimit time.Duration
+	// stallLimit bounds how long a segment's replay, a vanished file's drain or
+	// an incomplete archive may make no progress before its remainder is given
+	// up on (stallSpent). A duration rather than a pass count because the pass
+	// rate is the sweep rate, which ranges from the poll interval to ~20/s under
+	// event-driven load.
+	stallLimit time.Duration
 	// drainCap bounds one drainReader call (see defaultDrainCap).
 	drainCap int64
 	// goneGrace is how long a gone verdict must hold before drainGone acts on
@@ -387,11 +388,10 @@ func (t *Tailer) scratch() []byte {
 // before it gets on with reading the files it already knows about.
 const defaultResolveBudget = 5 * time.Second
 
-// defaultSegmentStallLimit is how long a rotated segment's replay may make no
-// progress before the file gives up on it and resumes collecting. Generous: an
-// EMFILE or an EACCES from a runtime mid-rotation is worth waiting out, and the
-// alternative to waiting is losing those lines.
-const defaultSegmentStallLimit = 2 * time.Minute
+// defaultStallLimit is generous: an EMFILE or an EACCES from a runtime
+// mid-rotation, or a slow compressor, is worth waiting out, and the alternative
+// to waiting is losing those lines.
+const defaultStallLimit = 2 * time.Minute
 
 // defaultDirScanEvery is the discovery pass cadence (the dirTicker in Run): how
 // long a new file waits to be noticed when no fsnotify event reports it. Read
@@ -473,19 +473,19 @@ func New(cfg Config) *Tailer {
 		// Until a scan runs, treat the listing as good: a save before any
 		// discovery has nothing to prune anyway, and starting false would make
 		// the very first save copy the whole stored map back.
-		lastListingOK:     true,
-		sources:           sources,
-		scanDirs:          scanDirs,
-		files:             make(map[string]*file),
-		readWarn:          logdedupe.New(maxReadWarnPaths, time.Minute),
-		retryBackoff:      time.Second,
-		dirScanEvery:      defaultDirScanEvery,
-		resolveBudget:     defaultResolveBudget,
-		shutdownBudget:    logchain.ShutdownFlushBudget,
-		segmentStallLimit: defaultSegmentStallLimit,
-		drainCap:          defaultDrainCap,
-		goneGrace:         defaultGoneGrace,
-		statusEvery:       10 * time.Second,
+		lastListingOK:  true,
+		sources:        sources,
+		scanDirs:       scanDirs,
+		files:          make(map[string]*file),
+		readWarn:       logdedupe.New(maxReadWarnPaths, time.Minute),
+		retryBackoff:   time.Second,
+		dirScanEvery:   defaultDirScanEvery,
+		resolveBudget:  defaultResolveBudget,
+		shutdownBudget: logchain.ShutdownFlushBudget,
+		stallLimit:     defaultStallLimit,
+		drainCap:       defaultDrainCap,
+		goneGrace:      defaultGoneGrace,
+		statusEvery:    10 * time.Second,
 	}
 	if cfg.RateLimit > 0 {
 		t.rateLimitedCounter()

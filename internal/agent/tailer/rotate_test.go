@@ -1668,7 +1668,7 @@ func TestUnreadableSegmentEventuallyReleasesTheTailGate(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.segmentStallLimit = 10 * time.Millisecond
+	tl.stallLimit = 10 * time.Millisecond
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	f, ok := tl.files[path]
@@ -1705,8 +1705,8 @@ func TestGoneDrainStableErrorBoundarySettles(t *testing.T) {
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := newArchiveTailer(dir, exp)
-	tl.segmentStallLimit = 10 * time.Millisecond // any two charged cycles would give up
-	tl.cfg.MaxBytesPerSweep = 6                  // exactly "a-one\n" decompressed
+	tl.stallLimit = 10 * time.Millisecond // any two charged cycles would give up
+	tl.cfg.MaxBytesPerSweep = 6           // exactly "a-one\n" decompressed
 
 	path := filepath.Join(dir, "app.log.gz")
 	tl.scanDir(tl.loadCheckpoints(), true)
@@ -1763,7 +1763,7 @@ func TestGoneDrainRegressingErrorBoundaryGivesUp(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.segmentStallLimit = 10 * time.Millisecond
+	tl.stallLimit = 10 * time.Millisecond
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	path := filepath.Join(dir, logName)

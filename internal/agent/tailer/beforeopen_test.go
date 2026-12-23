@@ -16,20 +16,26 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// lossDelta reports how far the counters a file lost or rotated before its
-// first open may move have moved since the call.
-func lossDelta() func() (prefixLost, unresolvedLost, rotations float64) {
-	p, u, r := obs.LogPrefixLost.Value(), obs.LogUnresolvedLost.Value(), obs.LogRotations.Value()
-	return func() (float64, float64, float64) {
-		return obs.LogPrefixLost.Value() - p, obs.LogUnresolvedLost.Value() - u, obs.LogRotations.Value() - r
+// losses are the counters a file lost or rotated before its first open may move.
+type losses struct{ prefix, unresolved, rotations float64 }
+
+func countedLosses() losses {
+	return losses{obs.LogPrefixLost.Value(), obs.LogUnresolvedLost.Value(), obs.LogRotations.Value()}
+}
+
+// lossDelta reports how far the counters have moved since the call.
+func lossDelta() func() losses {
+	before := countedLosses()
+	return func() losses {
+		now := countedLosses()
+		return losses{now.prefix - before.prefix, now.unresolved - before.unresolved, now.rotations - before.rotations}
 	}
 }
 
-func wantLoss(t *testing.T, delta func() (float64, float64, float64), prefixLost, unresolvedLost, rotations float64) {
+func wantLoss(t *testing.T, delta func() losses, want losses) {
 	t.Helper()
-	if p, u, r := delta(); p != prefixLost || u != unresolvedLost || r != rotations {
-		t.Fatalf("prefix lost %v, unresolved lost %v, rotations %v; want %v, %v, %v",
-			p, u, r, prefixLost, unresolvedLost, rotations)
+	if got := delta(); got != want {
+		t.Fatalf("losses %+v, want %+v", got, want)
 	}
 }
 
@@ -46,14 +52,6 @@ func unblock(tl *Tailer, md MetadataSource) {
 	tl.cfg.Metadata = md
 	for _, f := range tl.files {
 		f.nextMetaTry = time.Time{}
-	}
-}
-
-func pass(ctx context.Context, tl *Tailer, n int) {
-	for range n {
-		tl.scanDir(nil, false)
-		tl.sweep(ctx, true)
-		tl.flush(ctx)
 	}
 }
 
@@ -83,7 +81,7 @@ func TestRotationsBeforeFirstOpenAreRecovered(t *testing.T) {
 	if got := exp.get(); !slices.Equal(got, []string{"first", "second", "third", "fourth"}) {
 		t.Fatalf("exported %v, want every incarnation once, in order", got)
 	}
-	wantLoss(t, delta, 0, 0, 3)
+	wantLoss(t, delta, losses{rotations: 3})
 }
 
 func TestPrunedRotationBeforeFirstOpenIsCountedOnce(t *testing.T) {
@@ -107,7 +105,7 @@ func TestPrunedRotationBeforeFirstOpenIsCountedOnce(t *testing.T) {
 	if got := exp.get(); !slices.Equal(got, []string{"second"}) {
 		t.Fatalf("exported %v, want the live file's line", got)
 	}
-	wantLoss(t, delta, 1, 0, 1)
+	wantLoss(t, delta, losses{prefix: 1, rotations: 1})
 }
 
 // An unopened file is known by its inode alone. Once a later incarnation has
@@ -151,7 +149,7 @@ func TestRotationBeforeFirstOpenWhoseInodeWasReusedIsLost(t *testing.T) {
 			if got, want := exp.get(), []string{"second", "third-a", "third-b"}; !slices.Equal(got, want) {
 				t.Fatalf("exported %v, want %v", got, want)
 			}
-			wantLoss(t, delta, 1, 0, 2)
+			wantLoss(t, delta, losses{prefix: 1, rotations: 2})
 		})
 	}
 }
@@ -177,7 +175,7 @@ func TestRotationOfAnUnopenedFileDuringARestartIsRecovered(t *testing.T) {
 	if got := exp.get(); !slices.Equal(got, []string{"first", "second"}) {
 		t.Fatalf("exported %v, want both incarnations", got)
 	}
-	wantLoss(t, delta, 0, 0, 1)
+	wantLoss(t, delta, losses{rotations: 1})
 }
 
 // The offset a file skipped as history gets is that file's size, and means
@@ -199,15 +197,7 @@ func TestHistorySkipDoesNotApplyToAReplacement(t *testing.T) {
 	if got := exp.get(); !slices.Equal(got, []string{"appended", "new-one", "new-two"}) {
 		t.Fatalf("exported %v, want all but the skipped history", got)
 	}
-	wantLoss(t, delta, 0, 0, 1)
-}
-
-func replaceArchive(t *testing.T, path string, lines ...string) {
-	t.Helper()
-	writeGzip(t, path+".new", lines...)
-	if err := os.Rename(path+".new", path); err != nil {
-		t.Fatal(err)
-	}
+	wantLoss(t, delta, losses{rotations: 1})
 }
 
 func TestArchiveReplacedBeforeFirstOpenIsCountedLost(t *testing.T) {
@@ -230,7 +220,7 @@ func TestArchiveReplacedBeforeFirstOpenIsCountedLost(t *testing.T) {
 	if got := exp.get(); !slices.Equal(got, []string{"third"}) {
 		t.Fatalf("exported %v, want the archive now at the path, whole", got)
 	}
-	wantLoss(t, delta, 2, 0, 2)
+	wantLoss(t, delta, losses{prefix: 2, rotations: 2})
 }
 
 // A quarantined non-gzip file held nothing the tailer could have delivered.
@@ -251,7 +241,7 @@ func TestReplacedNonGzipFileIsNotCountedLost(t *testing.T) {
 	if got := exp.get(); !slices.Equal(got, []string{"valid"}) {
 		t.Fatalf("exported %v, want the replacement's line", got)
 	}
-	wantLoss(t, delta, 0, 0, 0)
+	wantLoss(t, delta, losses{})
 }
 
 // Exclusion is the workload's choice: neither a rotation nor the deletion of
@@ -286,8 +276,8 @@ func TestExcludedFileRotatedBeforeFirstOpenIsNotALoss(t *testing.T) {
 	if len(tl.files) != 0 || len(exp.get()) != 0 {
 		t.Fatalf("tracked %d files, exported %v; want the excluded file released unread", len(tl.files), exp.get())
 	}
-	if p, u, _ := delta(); p != 0 || u != 0 {
-		t.Fatalf("prefix lost %v, unresolved lost %v for an excluded file, want 0", p, u)
+	if got := delta(); got.prefix != 0 || got.unresolved != 0 {
+		t.Fatalf("losses %+v for an excluded file, want none", got)
 	}
 }
 
@@ -325,7 +315,7 @@ func TestFileDeletedBeforeFirstOpenIsCountedOnce(t *testing.T) {
 			if len(tl.files) != 0 {
 				t.Fatal("the deleted file is still tracked")
 			}
-			wantLoss(t, delta, tc.prefixLost, tc.unresolvedLost, 0)
+			wantLoss(t, delta, losses{prefix: tc.prefixLost, unresolved: tc.unresolvedLost})
 		})
 	}
 }
@@ -356,7 +346,7 @@ func TestFileRotatedThenDeletedBeforeFirstOpen(t *testing.T) {
 	if len(tl.files) != 0 {
 		t.Fatal("the deleted file is still tracked")
 	}
-	wantLoss(t, delta, 1, 0, 1)
+	wantLoss(t, delta, losses{prefix: 1, rotations: 1})
 }
 
 func TestArchiveDeletedBeforeFirstOpen(t *testing.T) {
@@ -384,5 +374,5 @@ func TestArchiveDeletedBeforeFirstOpen(t *testing.T) {
 	if len(tl.files) != 0 {
 		t.Fatal("the deleted archives are still tracked")
 	}
-	wantLoss(t, delta, 1, 0, 0) // the unread archive, not the stray file
+	wantLoss(t, delta, losses{prefix: 1}) // the unread archive, not the stray file
 }

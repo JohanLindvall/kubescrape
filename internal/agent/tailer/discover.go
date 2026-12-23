@@ -529,8 +529,7 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 // each incarnation that passes meanwhile would be lost uncounted.
 //
 // The old incarnation becomes an open-ended segment, which feedSegments replays
-// or counts lost. There is deliberately no `f.committed > 0` guard: at 0,
-// nothing was ever shipped from it.
+// or counts lost. That includes one with nothing committed: all of it is owed.
 func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 	inode := inodeOf(st)
 	if f.opened || f.inode == 0 || f.inode == inode {
@@ -587,9 +586,9 @@ func (t *Tailer) initFile(f *file, st os.FileInfo) {
 		f.committed = cp.Offset
 		f.inode = cp.Inode
 		f.fp = fingerprint{Len: cp.FingerprintLen, Hash: cp.FingerprintHash}
-		// Segments belong to the incremental path only, exactly like the
-		// open-ended synthesis below: readArchive never calls feedSegments, so a
-		// segment restored onto a COMPRESSED file is owed forever — settledGone
+		// Segments belong to the incremental path only, as in
+		// noteUnopenedRotation: readArchive never calls feedSegments, so a segment
+		// restored onto a COMPRESSED file is owed forever — settledGone
 		// can never be true and saveCheckpoints rewrites the stale Pending list
 		// on every save for the life of the process. (Reachable when a path with
 		// Pending entries is later matched by a `compressed: true` source.)

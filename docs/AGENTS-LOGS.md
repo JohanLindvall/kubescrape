@@ -81,10 +81,12 @@ store causes replay. Persist discoveries and segment records promptly.
   restart through inode/fingerprint matching; count and retire missing prefixes.
   Until a file is first opened, discovery compares the inode at its path with the
   recorded one and records each replaced plain file as such a segment; a replaced
-  archive is counted lost, and an excluded file is neither.
+  archive is counted lost, and an excluded file is neither recorded nor counted.
   A lookup that fails does not prove a prefix missing: keep the segment and retry.
-  Bound retained descriptors and stall retries. Discarding pipeline rebuilds
-  clear their feed/discard state; a completed rename does not.
+  Bound retained descriptors and stall retries. The stall limit applies to each
+  unfindable segment in turn, so several can hold the live file for that long each.
+  Discarding pipeline rebuilds clear their feed/discard state; a completed rename
+  does not.
 - Idle descriptors close only when fed data has committed. A reopened file
   must be re-identified, including a rotation while its descriptor was closed.
 - Remember exported high positions when another stream clamps the watermark,

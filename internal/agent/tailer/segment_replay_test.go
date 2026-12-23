@@ -421,8 +421,8 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.cfg.BatchSize = 1                         // flush (and so rewind) inside the replay pass
-	tl.segmentStallLimit = 10 * time.Millisecond // any two charged passes would give up
+	tl.cfg.BatchSize = 1                  // flush (and so rewind) inside the replay pass
+	tl.stallLimit = 10 * time.Millisecond // any two charged passes would give up
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	// The collector is down for several passes; each one is purged by the
@@ -458,9 +458,9 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 // run on — a segment replay's (chargeStall) and a gone file's drain
 // (chargeGoneStall), whose doc promises "the same budget applies". A resetting
 // pass zeroes it, the first charging pass only arms it, and a charging pass
-// finding it at least segmentStallLimit old reports it spent.
+// finding it at least stallLimit old reports it spent.
 func TestStallClockIsOneStateMachine(t *testing.T) {
-	tl := &Tailer{segmentStallLimit: time.Minute}
+	tl := &Tailer{stallLimit: time.Minute}
 	var since time.Time
 	if _, spent := tl.stallSpent(&since, false); spent || since.IsZero() {
 		t.Fatalf("first charging pass: spent=%v armed=%v, want armed and not spent", spent, !since.IsZero())
@@ -482,9 +482,6 @@ func TestStallClockIsOneStateMachine(t *testing.T) {
 // symlink the source globs, so its permissions do not affect discovery.
 func rotatedLookup(t *testing.T) (tl *Tailer, exp *fakeExporter, targetDir, rotated string) {
 	t.Helper()
-	if os.Geteuid() == 0 {
-		t.Skip("permissions do not bind root")
-	}
 	dir, targetDir := t.TempDir(), t.TempDir()
 	live := filepath.Join(targetDir, "0.log")
 	rotated = live + ".1"
@@ -512,8 +509,12 @@ func rotatedLookup(t *testing.T) (tl *Tailer, exp *fakeExporter, targetDir, rota
 	return tl, exp, targetDir, rotated
 }
 
+// chmod skips the test as root, whom permissions do not bind.
 func chmod(t *testing.T, path string, mode os.FileMode) {
 	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
 	if err := os.Chmod(path, mode); err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +565,7 @@ func TestRotatedFileLookupFailureIsRetried(t *testing.T) {
 func TestRotatedFileLookupFailureIsBounded(t *testing.T) {
 	ctx := context.Background()
 	tl, exp, dir, _ := rotatedLookup(t)
-	tl.segmentStallLimit = 10 * time.Millisecond
+	tl.stallLimit = 10 * time.Millisecond
 	chmod(t, dir, 0o311)
 	t.Cleanup(func() { chmod(t, dir, 0o755) })
 

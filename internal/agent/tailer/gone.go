@@ -173,8 +173,8 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		// is stamped below, only by a cycle that reached the end.
 		//
 		// Not feeding pending here is deliberate too: with bytes still owed,
-		// pending is a fragment with more of its line to come, not the
-		// unterminated final line the block below exists for.
+		// pending is a fragment with more of its line to come, not an
+		// unterminated final line.
 		return
 	}
 	t.feedRemaining(ctx, f)

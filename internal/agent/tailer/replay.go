@@ -105,16 +105,14 @@ func (t *Tailer) chargeStall(f *file, sg *segment, gen int, progressBefore int64
 }
 
 // stallSpent advances one stall clock by a pass and reports whether its budget
-// (segmentStallLimit) is spent. reset is the caller's "this pass does not
+// (stallLimit) is spent. reset is the caller's "this pass does not
 // charge the stall" — progress, a rewind that purged the pipeline under the
 // pass, a clean end — and zeroes the clock. Otherwise the first charging pass
 // arms it and a later one returns how long it has been stalled, spent once that
 // reaches the limit.
 //
-// ONE state machine for both clocks — chargeStall's per-segment one and
-// chargeGoneStall's per-file one — because the gone path's doc promises "the
-// same budget applies", and two hand-written copies were the only thing
-// keeping that true. The clock is read only on a charging pass, as before.
+// Shared by chargeStall, chargeGoneStall and chargeIncomplete, so that the same
+// budget applies to all three.
 func (t *Tailer) stallSpent(since *time.Time, reset bool) (stalled time.Duration, spent bool) {
 	if reset {
 		*since = time.Time{}
@@ -126,7 +124,7 @@ func (t *Tailer) stallSpent(since *time.Time, reset bool) (stalled time.Duration
 		return 0, false
 	}
 	stalled = now.Sub(*since)
-	return stalled, stalled >= t.segmentStallLimit
+	return stalled, stalled >= t.stallLimit
 }
 
 // openSegmentSource resolves the readable handle for a segment's replay: the

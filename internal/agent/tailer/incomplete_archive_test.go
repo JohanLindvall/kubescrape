@@ -72,9 +72,9 @@ func (a *growingArchive) growTo(t *testing.T, n int) {
 // part is the size of the archive when i of n equal pieces are written.
 func (a *growingArchive) part(i, n int) int { return len(a.data) * i / n }
 
-// archiveLoss snapshots the loss counters; the result reports how far each has
-// moved since.
-func archiveLoss() func() (archive, prefix float64) {
+// archiveLoss snapshots the loss counters; the result reports how far
+// LogArchiveErrors and the others together have moved since.
+func archiveLoss() func() (archive, other float64) {
 	a, p := obs.LogArchiveErrors.Value(), obs.LogPrefixLost.Value()
 	d := obs.LogDrainErrors.WithLabelValues("archive").Value()
 	return func() (float64, float64) {
@@ -88,14 +88,6 @@ func wantArchiveLoss(t *testing.T, loss func() (float64, float64), want float64,
 	if archive, other := loss(); archive != want || other != 0 {
 		t.Fatalf("%s: LogArchiveErrors moved by %v, want %v; the other loss counters by %v, want 0",
 			when, archive, want, other)
-	}
-}
-
-func driveArchive(ctx context.Context, tl *Tailer, sweeps int) {
-	for range sweeps {
-		tl.scanDir(nil, false)
-		tl.sweep(ctx, true)
-		tl.flush(ctx)
 	}
 }
 
@@ -146,7 +138,7 @@ func TestIncompleteArchiveIsReadToItsEnd(t *testing.T) {
 			a.wantWholeLines(t, exp.get())
 
 			a.growTo(t, len(a.data))
-			driveArchive(ctx, tl, 5)
+			pass(ctx, tl, 5)
 			a.wantAllLines(t, exp.get())
 			wantArchiveLoss(t, loss, 0, "after completion")
 			if f := tl.files[a.path]; f.f != nil || f.gz != nil {
@@ -163,7 +155,7 @@ func startIncomplete(t *testing.T, exp *fakeExporter, stallLimit time.Duration) 
 	t.Helper()
 	dir := t.TempDir()
 	tl := newArchiveTailer(dir, exp)
-	tl.segmentStallLimit = stallLimit
+	tl.stallLimit = stallLimit
 	a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
 	a.growTo(t, a.part(1, 2))
 	tl.scanDir(tl.loadCheckpoints(), true)
@@ -187,12 +179,12 @@ func TestIncompleteArchiveSurvivesAFailedExport(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		a.growTo(t, a.part(i, 3))
 		setExportFailures(exp, 3)
-		driveArchive(ctx, tl, 3)
+		pass(ctx, tl, 3)
 		a.wantWholeLines(t, exp.get())
 	}
 	a.growTo(t, len(a.data))
 	setExportFailures(exp, 3)
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 0, "after completion")
 }
@@ -208,7 +200,7 @@ func TestIncompleteArchiveResumesAfterAnAgentRestart(t *testing.T) {
 	tl := newArchiveTailer(dir, exp)
 	tl.cfg.Positions = mustOpenPositions(t, store)
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 3)
+	pass(ctx, tl, 3)
 	tl.saveCheckpoints()
 	a.wantWholeLines(t, exp.get())
 
@@ -216,7 +208,7 @@ func TestIncompleteArchiveResumesAfterAnAgentRestart(t *testing.T) {
 	tl = newArchiveTailer(dir, exp)
 	tl.cfg.Positions = mustOpenPositions(t, store)
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 3)
+	pass(ctx, tl, 3)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 0, "after completion")
 }
@@ -233,13 +225,13 @@ func TestArchiveIsReadFromBeforeItsHeaderIsWritten(t *testing.T) {
 			a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
 			a.growTo(t, written)
 			tl.scanDir(tl.loadCheckpoints(), true)
-			driveArchive(ctx, tl, 3)
+			pass(ctx, tl, 3)
 
 			a.growTo(t, a.part(1, 2))
-			driveArchive(ctx, tl, 3)
+			pass(ctx, tl, 3)
 			a.wantWholeLines(t, exp.get())
 			a.growTo(t, len(a.data))
-			driveArchive(ctx, tl, 3)
+			pass(ctx, tl, 3)
 			a.wantAllLines(t, exp.get())
 			wantArchiveLoss(t, loss, 0, "after completion")
 			if got := obs.LogReadErrors.Value() - readErrors; got != 0 {
@@ -262,10 +254,10 @@ func TestHeaderlessArchiveThatTurnsOutNotToBeGzipIsReleased(t *testing.T) {
 		t.Fatal(err)
 	}
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 2)
+	pass(ctx, tl, 2)
 	writeLines(t, path, "is not gzip")
 	before := obs.LogReadErrors.Value()
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	if got := obs.LogReadErrors.Value() - before; got != 1 {
 		t.Errorf("LogReadErrors moved by %v over five sweeps, want 1", got)
 	}
@@ -274,7 +266,7 @@ func TestHeaderlessArchiveThatTurnsOutNotToBeGzipIsReleased(t *testing.T) {
 	}
 
 	writeGzip(t, path, "valid")
-	driveArchive(ctx, tl, 3)
+	pass(ctx, tl, 3)
 	if got := exp.get(); !slices.Equal(got, []string{"valid"}) {
 		t.Fatalf("exported %q, want the valid archive's line", got)
 	}
@@ -311,7 +303,7 @@ func TestShortTrailingBytesAfterAnArchive(t *testing.T) {
 			_ = fh.Close()
 			loss := archiveLoss()
 			tl.scanDir(tl.loadCheckpoints(), true)
-			driveArchive(ctx, tl, 5)
+			pass(ctx, tl, 5)
 			if got, want := exp.get(), []string{"one", "two"}; !slices.Equal(got, want) {
 				t.Fatalf("exported %q, want %q", got, want)
 			}
@@ -328,29 +320,29 @@ func TestAbandonedIncompleteArchiveIsCountedOncePerStop(t *testing.T) {
 	exp := &fakeExporter{}
 	loss := archiveLoss()
 	tl, a := startIncomplete(t, exp, time.Hour)
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	wantArchiveLoss(t, loss, 0, "before the stall limit")
 
-	tl.segmentStallLimit = 0
-	driveArchive(ctx, tl, 10)
+	tl.stallLimit = 0
+	pass(ctx, tl, 10)
 	wantArchiveLoss(t, loss, 1, "after the stall limit")
 	delivered := len(exp.get())
 
 	a.growTo(t, a.part(3, 4))
-	tl.segmentStallLimit = time.Hour
-	driveArchive(ctx, tl, 3)
+	tl.stallLimit = time.Hour
+	pass(ctx, tl, 3)
 	a.wantWholeLines(t, exp.get())
 	if len(exp.get()) <= delivered {
 		t.Fatal("growth after the loss was counted was not read")
 	}
 	wantArchiveLoss(t, loss, 1, "while growing again")
 
-	tl.segmentStallLimit = 0
-	driveArchive(ctx, tl, 10)
+	tl.stallLimit = 0
+	pass(ctx, tl, 10)
 	wantArchiveLoss(t, loss, 2, "after stopping a second time")
 
 	a.growTo(t, len(a.data))
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 2, "after completion")
 }
@@ -363,15 +355,15 @@ func TestIncompleteArchiveIsNotCountedAgainAfterAFailedExport(t *testing.T) {
 	loss := archiveLoss()
 	dir := t.TempDir()
 	tl := newArchiveTailer(dir, exp)
-	tl.segmentStallLimit = 0
+	tl.stallLimit = 0
 	a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
 	a.growTo(t, a.part(1, 2))
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	wantArchiveLoss(t, loss, 1, "during the outage")
 
 	setExportFailures(exp, 0)
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	a.wantWholeLines(t, exp.get())
 	wantArchiveLoss(t, loss, 1, "after the outage")
 }
@@ -383,10 +375,10 @@ func TestGrowingIncompleteArchiveIsNeverCounted(t *testing.T) {
 	tl, a := startIncomplete(t, exp, 0)
 	for i := 11; i <= 20; i++ {
 		a.growTo(t, a.part(i, 20))
-		driveArchive(ctx, tl, 1)
+		pass(ctx, tl, 1)
 		wantArchiveLoss(t, loss, 0, "while growing")
 	}
-	driveArchive(ctx, tl, 3)
+	pass(ctx, tl, 3)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 0, "after completion")
 }
@@ -399,11 +391,11 @@ func TestAbandonedArchiveReleasesItsDescriptor(t *testing.T) {
 	loss := archiveLoss()
 	dir := t.TempDir()
 	tl := newArchiveTailer(dir, exp)
-	tl.segmentStallLimit = 0
+	tl.stallLimit = 0
 	a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
 	a.growTo(t, len(a.data)-8)
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 1, "after the stall limit")
 	if f := tl.files[a.path]; f.f != nil || f.gz != nil {
@@ -412,7 +404,7 @@ func TestAbandonedArchiveReleasesItsDescriptor(t *testing.T) {
 
 	a.growTo(t, len(a.data))
 	appendGzip(t, a.path, "late")
-	driveArchive(ctx, tl, 3)
+	pass(ctx, tl, 3)
 	a.lines = append(a.lines, "late")
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 1, "after completion")
@@ -445,13 +437,13 @@ func TestDeletedIncompleteArchiveIsCountedOnce(t *testing.T) {
 			exp := &fakeExporter{}
 			loss := archiveLoss()
 			tl, a := startIncomplete(t, exp, tc.stallLimit)
-			driveArchive(ctx, tl, 3)
+			pass(ctx, tl, 3)
 			setExportFailures(exp, tc.failures)
 			if err := os.Remove(a.path); err != nil {
 				t.Fatal(err)
 			}
 			f := tl.files[a.path]
-			driveArchive(ctx, tl, 10)
+			pass(ctx, tl, 10)
 
 			a.wantCutArchive(t, exp.get())
 			wantArchiveLoss(t, loss, 1, "after the deletion")
@@ -472,7 +464,7 @@ func TestArchiveCompletedJustBeforeItsDeletionLosesNothing(t *testing.T) {
 	if err := os.Remove(a.path); err != nil {
 		t.Fatal(err)
 	}
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 0, "after the deletion")
 	if len(tl.files) != 0 {
@@ -492,7 +484,7 @@ func TestArchiveCompletedAndDeletedWhileBeingReadLosesNothing(t *testing.T) {
 	a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
 	a.growTo(t, a.part(1, 3))
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 1)
+	pass(ctx, tl, 1)
 	if tl.files[a.path].gz == nil {
 		t.Fatal("setup: the archive is not being read")
 	}
@@ -500,7 +492,7 @@ func TestArchiveCompletedAndDeletedWhileBeingReadLosesNothing(t *testing.T) {
 	if err := os.Remove(a.path); err != nil {
 		t.Fatal(err)
 	}
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 0, "after the deletion")
 	if len(tl.files) != 0 {
@@ -521,14 +513,14 @@ func TestArchiveMemberEndingInsideALineIsContinued(t *testing.T) {
 			path := filepath.Join(dir, "app.log.gz")
 			writeGzipRaw(t, path, "a\nb-first-")
 			tl.scanDir(tl.loadCheckpoints(), true)
-			driveArchive(ctx, tl, 3)
+			pass(ctx, tl, 3)
 			appendGzip(t, path, "half", "c", "d")
 			if deleted {
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
 				}
 			}
-			driveArchive(ctx, tl, 5)
+			pass(ctx, tl, 5)
 			if got, want := exp.get(), []string{"a", "b-first-half", "c", "d"}; !slices.Equal(got, want) {
 				t.Fatalf("exported %q, want %q", got, want)
 			}
@@ -547,14 +539,10 @@ func TestReplacedIncompleteArchiveIsCountedOnce(t *testing.T) {
 			exp := &fakeExporter{}
 			loss := archiveLoss()
 			tl, a := startIncomplete(t, exp, stallLimit)
-			driveArchive(ctx, tl, 3)
-			next := filepath.Join(filepath.Dir(a.path), "next.tmp")
-			writeGzip(t, next, "new-1", "new-2")
+			pass(ctx, tl, 3)
 			setExportFailures(exp, 3)
-			if err := os.Rename(next, a.path); err != nil {
-				t.Fatal(err)
-			}
-			driveArchive(ctx, tl, 10)
+			replaceArchive(t, a.path, "new-1", "new-2")
+			pass(ctx, tl, 10)
 			a.wantCutArchive(t, exp.get(), "new-1", "new-2")
 			wantArchiveLoss(t, loss, 1, "after the replacement")
 			if tl.files[a.path].f != nil {
@@ -580,9 +568,9 @@ func TestReplacedArchiveCutInsideAnOversizedLineIsRead(t *testing.T) {
 	a := archiveOf(t, filepath.Join(dir, "app.log.gz"), "first", long.String(), "last")
 	a.growTo(t, a.part(1, 2))
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 3)
+	pass(ctx, tl, 3)
 	replaceArchive(t, a.path, "new")
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 5)
 	if got, want := exp.get(), []string{"first", "new"}; !slices.Equal(got, want) {
 		t.Fatalf("exported %q, want %q", got, want)
 	}
@@ -604,7 +592,7 @@ func TestIncompleteArchiveRewrittenInPlaceIsCountedOnce(t *testing.T) {
 	tl, a := startIncomplete(t, exp, time.Hour)
 	delivered := exp.get()
 	writeGzip(t, a.path, "new-1", "new-2")
-	driveArchive(ctx, tl, 10)
+	pass(ctx, tl, 10)
 	if got, want := exp.get(), append(delivered, "new-1", "new-2"); !slices.Equal(got, want) {
 		t.Fatalf("exported %d records ending in %q, want the old whole lines and the new archive", len(got), got[len(got)-2:])
 	}
@@ -621,14 +609,14 @@ func TestRateLimitedIncompleteArchiveIsReadToItsEnd(t *testing.T) {
 	a := newGrowingArchive(t, filepath.Join(dir, "app.log.gz"), "a")
 	a.growTo(t, a.part(1, 2))
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 2)
+	pass(ctx, tl, 2)
 	if !tl.files[a.path].limited {
 		t.Fatal("setup: the archive is not paused")
 	}
 	a.growTo(t, len(a.data))
 	for range 20 {
 		refillTokens(tl)
-		driveArchive(ctx, tl, 1)
+		pass(ctx, tl, 1)
 	}
 	a.wantAllLines(t, exp.get())
 	wantArchiveLoss(t, loss, 0, "after completion")
@@ -645,13 +633,9 @@ func TestReplacedArchiveWithUnterminatedLastLineIsRead(t *testing.T) {
 	path := filepath.Join(dir, "app.log.gz")
 	writeGzipRaw(t, path, "old\ntorn")
 	tl.scanDir(tl.loadCheckpoints(), true)
-	driveArchive(ctx, tl, 3)
-	next := filepath.Join(dir, "next.tmp")
-	writeGzip(t, next, "new")
-	if err := os.Rename(next, path); err != nil {
-		t.Fatal(err)
-	}
-	driveArchive(ctx, tl, 5)
+	pass(ctx, tl, 3)
+	replaceArchive(t, path, "new")
+	pass(ctx, tl, 5)
 	if got, want := exp.get(), []string{"old", "torn", "new"}; !slices.Equal(got, want) {
 		t.Fatalf("exported %q, want %q", got, want)
 	}
@@ -683,25 +667,21 @@ func TestDeletedArchiveIsCountedByOneCounter(t *testing.T) {
 			a.growTo(t, tc.written)
 			tl.scanDir(tl.loadCheckpoints(), true)
 			if tc.opened {
-				driveArchive(ctx, tl, 3)
+				pass(ctx, tl, 3)
 			} else {
 				tl.files[a.path].resolved = true
 			}
 			if tc.replaced {
-				next := filepath.Join(dir, "next.tmp")
-				writeGzip(t, next, "new")
-				if err := os.Rename(next, a.path); err != nil {
-					t.Fatal(err)
-				}
+				replaceArchive(t, a.path, "new")
 				tl.scanDir(nil, false)
 				if tc.opened {
-					driveArchive(ctx, tl, 5)
+					pass(ctx, tl, 5)
 				}
 			}
 			if err := os.Remove(a.path); err != nil {
 				t.Fatal(err)
 			}
-			driveArchive(ctx, tl, 5)
+			pass(ctx, tl, 5)
 			if incomplete, lost := loss(); incomplete != tc.incomplete || lost != tc.lost {
 				t.Errorf("counted %v as incomplete and %v as lost, want %v and %v", incomplete, lost, tc.incomplete, tc.lost)
 			}

@@ -1686,7 +1686,8 @@ signal for that.
   unwanted history. A partially-read archive resumes correctly across a restart.
   One that is still being written is read as it grows; if it stops growing
   unfinished for two minutes, or is deleted or replaced first, its missing
-  remainder is counted in `kubescrape_log_archive_errors_total`.
+  remainder is counted in `kubescrape_log_archive_errors_total`. An
+  abandoned one is counted again after an agent restart.
 
 - `pathAttributes` (plain sources) derives **per-file** resource attributes
   from the file's path — a build agent's diagnostic tree encodes job identity

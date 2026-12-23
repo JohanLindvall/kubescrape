@@ -349,8 +349,7 @@ func (t *Tailer) quarantineArchive(f *file, st os.FileInfo) {
 // It is deliberately keyed on the fingerprint of the fd WE hold, not of the
 // path: when the old archive was unlinked and a different file took its name,
 // our fd still sees the original, intact content — that data is still owed and
-// must not be discarded (openArchive keeps reading it; the EOF path declines to
-// mark the replacement consumed).
+// must not be discarded. settleArchive then moves on to the new file.
 func (t *Tailer) archiveReplaced(f *file) bool {
 	if f.f == nil {
 		return false

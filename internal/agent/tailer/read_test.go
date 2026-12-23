@@ -909,7 +909,7 @@ func TestReadErrorDoesNotHideARotation(t *testing.T) {
 			if r, d := obs.LogReadErrors.Value()-readErrs, drainErrors.Value()-drainErrs; r != 1 || d != 1 {
 				t.Fatalf("read errors %v, drain errors %v, want 1 and 1", r, d)
 			}
-			wantLoss(t, delta, 0, 0, 1)
+			wantLoss(t, delta, losses{rotations: 1})
 		})
 	}
 }
@@ -941,7 +941,7 @@ func TestReadErrorWhileThePathIsAbsentIsNotARewrite(t *testing.T) {
 	if got := drainErrors.Value() - before; got != 1 {
 		t.Fatalf("drain errors %v, want 1 for the unreadable rest", got)
 	}
-	wantLoss(t, delta, 0, 0, 1)
+	wantLoss(t, delta, losses{rotations: 1})
 }
 
 func TestReadErrorWithoutARotationIsRetried(t *testing.T) {
@@ -969,5 +969,5 @@ func TestReadErrorWithoutARotationIsRetried(t *testing.T) {
 	if got := obs.LogDrainErrors.WithLabelValues("file").Value() - drainErrs; got != 0 {
 		t.Fatalf("drain errors %v for a passing read error, want 0", got)
 	}
-	wantLoss(t, delta, 0, 0, 0)
+	wantLoss(t, delta, losses{})
 }

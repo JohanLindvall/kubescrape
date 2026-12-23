@@ -3670,7 +3670,12 @@ traces: |
   `bytes`, and `print` and `fail`, which render their arguments exactly as
   `str()` does, plus `re.findall`/`re.replace`), and `*` and `+` — operators, with
   no builtin to shadow — are rewritten into guarded calls between parse and
-  resolve. `int` is shadowed as well, for CPU rather than memory: it refuses a
+  resolve. `list`, `tuple`, `sorted`, `reversed`, `enumerate` and `zip` are
+  refused before they allocate, `zip` at rows × columns; an iterable with no
+  known length (`codepoints()`, `codepoint_ords()`, `bytes.elems()`) is read
+  only up to the limit. Not bounded: methods such as `l.extend(…)`, and
+  unpacking such an iterable into a call, `f(*s.codepoints())`, which builds
+  the whole argument list first. `int` is shadowed as well, for CPU rather than memory: it refuses a
   string argument over 4096 characters (positional or `x=`), because Go's
   decimal parse is quadratic and runs inside one uninterruptible step, so
   neither the step limit nor the clock could stop an `int()` over a long log

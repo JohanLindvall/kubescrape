@@ -13,22 +13,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// The package doc calls ignoredFields + specLimits.ignored the AUTHORITATIVE
-// list of what kubescrape does not interpret. That claim is only worth
-// something if it is enforced, and it cannot be: a field that is not PARSED
-// cannot be reported, so ten real CRD fields (scrapeProtocols, the
-// nativeHistogram pair, the three ProxyConfig siblings of proxyUrl, …) were
-// silent — set on a monitor, dropped without a word and without a
-// kubescrape_monitor_fields_ignored_total bump.
-//
-// What CAN be enforced is the half that lives in this package: every field the
-// spec shapes parse is either INTERPRETED or REPORTED. A new field added to
-// endpointSpec or specLimits fails here until it is classified, and every field
-// classified as reported is exercised — set alone on an otherwise empty
-// endpoint, it must appear in the report.
-//
-// (Adding the CRD field itself is still a human step. This is what makes the
-// step visible rather than a comment nobody re-reads.)
+// Every field the spec shapes parse must be interpreted or reported: a new one
+// fails here until it is classified, and each reported one is set alone and must
+// appear in the report. A CRD field that is not parsed at all cannot be caught.
 var (
 	// interpretedEndpointFields are honoured by toEndpoint.
 	interpretedEndpointFields = []string{
@@ -53,8 +40,8 @@ var (
 		"params":                   json.RawMessage(`{"module":["http_2xx"]}`),
 		"honorLabels":              new(true),
 		"relabelings":              json.RawMessage(`[{"action":"replace"}]`),
-		// The one whose DEFAULT (true) agrees with scrape.Scrapeable: only an
-		// explicit false is a partial application.
+		// The default (true) agrees with scrape.Scrapeable, so only an explicit false
+		// is reported.
 		"filterRunning":        new(false),
 		"portNumber":           new(int32(9090)),
 		"tlsConfig.minVersion": "TLS13",
@@ -67,7 +54,7 @@ var (
 		},
 		"tlsConfig.cert.configMap": map[string]string{"name": "cm", "key": "tls.crt"},
 	}
-	// reportedSpecFields are the monitor-level guard rails, same contract.
+	// reportedSpecFields are the monitor-level guard rails.
 	reportedSpecFields = map[string]any{
 		"sampleLimit":                    new(uint64(10000)),
 		"targetLimit":                    new(uint64(5)),

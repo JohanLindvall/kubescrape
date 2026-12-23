@@ -35,9 +35,8 @@ func realInsts(t *testing.T, pat string) int {
 	return len(prog.Inst)
 }
 
-// Beside a small charge for its class ranges, the estimate is regexp/syntax's
-// own arithmetic, so it tracks the real program for a human-written pattern and
-// for every multiplier shape.
+// Apart from a small charge for class ranges the estimate is regexp/syntax's own
+// arithmetic.
 func TestInstsTracksTheRealProgram(t *testing.T) {
 	const limit = 1 << 20
 	for _, pat := range []string{
@@ -52,18 +51,16 @@ func TestInstsTracksTheRealProgram(t *testing.T) {
 		`x{999}|y{999}|z{999}`,
 	} {
 		est, real := Insts(parse(t, pat), limit), realInsts(t, pat)
-		// The estimate may run slightly over (class tables, and the pessimistic
-		// star) or under by the fixed instructions every program carries; never
-		// by a factor.
+		// Slightly over (class tables, the pessimistic star) or under (the fixed
+		// instructions every program carries), never by a factor.
 		if diff := est - real; diff < -4 || diff > real/50+8 {
 			t.Errorf("%q: estimated %d instructions, the compiled program has %d", pat, est, real)
 		}
 	}
 }
 
-// Past the limit the estimate saturates at limit+1 — whatever the shape that
-// crosses it: a concatenation, an alternation, or a counted repeat of a
-// subexpression that is itself already past the limit.
+// The estimate saturates at limit+1 whatever crosses the limit: a concatenation, an
+// alternation, or a repeat of something already past it.
 func TestInstsSaturatesAtLimitPlusOne(t *testing.T) {
 	var alt []string
 	for c := 'a'; c <= 't'; c++ {
@@ -81,7 +78,6 @@ func TestInstsSaturatesAtLimitPlusOne(t *testing.T) {
 			t.Errorf("%.40q: Insts = %d, want the saturation value %d", tc.pat, got, tc.limit+1)
 		}
 	}
-	// And a pattern under the limit is not saturated.
 	if got := Insts(parse(t, `abc`), 8); got != 3 {
 		t.Errorf("Insts(abc) = %d, want 3", got)
 	}
@@ -153,9 +149,8 @@ func TestParseCostFromSkipsRangesEndingBelowTheBound(t *testing.T) {
 	}
 }
 
-// unicodeClassCharge must cover the ranges the parser appends for any \p name
-// it accepts — the table plus its fold table — or a class of many of them is
-// under-charged.
+// unicodeClassCharge must cover the ranges the parser appends for any \p name, the table
+// plus its fold table, or a class of many of them is under-charged.
 func TestUnicodeClassChargeCoversEveryTable(t *testing.T) {
 	ranges := func(tab *unicode.RangeTable) int {
 		if tab == nil {

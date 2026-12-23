@@ -2,13 +2,9 @@
 
 package bearer
 
-// The first failure of a RUN warns; the repeats drop to Debug. The transition
-// is what these pin: reWarnInterval documented it, and neither half
-// implemented it — both consulted the throttle alone, whose zero value fires
-// once per PROCESS. A mount that broke, was fixed, and broke again inside the
-// re-warn window therefore opened its second outage at Debug, directly below
-// the "succeeded again" Info line, which reads as a mount that got better and
-// stayed better.
+// The first failure of each run warns and its repeats drop to Debug. A throttle
+// alone would log a second outage inside the re-warn window at Debug, right below
+// the recovery line.
 
 import (
 	"os"
@@ -27,7 +23,6 @@ func TestClientSecondFailureRunWarnsAgain(t *testing.T) {
 	if _, err := f.Token(); err != nil {
 		t.Fatal(err)
 	}
-	// Run one: broken.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +34,6 @@ func TestClientSecondFailureRunWarnsAgain(t *testing.T) {
 		t.Fatalf("the first run did not open on a WARN (%d):\n%s", n, buf.String())
 	}
 
-	// Fixed.
 	write(t, path, "second")
 	c.advance(2 * DefaultReadInterval)
 	if _, err := f.Token(); err != nil {
@@ -47,8 +41,7 @@ func TestClientSecondFailureRunWarnsAgain(t *testing.T) {
 	}
 	buf.Reset()
 
-	// Run two, still inside reWarnInterval of the first run's warn: it is a
-	// NEW outage and must be reported as one.
+	// A new outage, still inside reWarnInterval of the first run's warn.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}

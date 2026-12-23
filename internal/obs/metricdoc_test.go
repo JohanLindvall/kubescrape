@@ -14,10 +14,7 @@ var updateMetricsDoc = flag.Bool("update-metrics-doc", false, "rewrite docs/METR
 
 const metricsDocPath = "../../docs/METRICS.md"
 
-// docs/METRICS.md is generated from the registrations rather than maintained
-// by hand: 49 metrics is well past what stays accurate through manual edits,
-// and the one that had already drifted (a documented label name that did not
-// exist) was invisible precisely because nothing checked.
+// docs/METRICS.md is generated from the registrations.
 //
 // Regenerate with:
 //
@@ -119,11 +116,8 @@ func renderMetricsDoc(docs []MetricDoc) string {
 	return b.String()
 }
 
-// Every registered metric must document itself. A help string too long for one
-// line is written as `"a" + "b"`, and the parser used to read only the first
-// BasicLit — yielding an EMPTY help that docs/METRICS.md dutifully published as
-// a blank cell, invisible to TestMetricsDocIsCurrent (which compares the
-// generated doc against the same generator).
+// A blank help is invisible to TestMetricsDocIsCurrent, which compares the generator
+// with itself. A help built from "a" + "b" must be read whole.
 func TestEveryMetricHasHelp(t *testing.T) {
 	docs, err := ParseMetricDocs(".")
 	if err != nil {

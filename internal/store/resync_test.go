@@ -13,9 +13,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// resyncPod is the shape a resync re-delivers: an ordinary application pod
-// with labels, annotations, owner references and two containers — the fields
-// kubeconvert.FromPod deep-copies.
+// resyncPod is an ordinary application pod with the fields kubeconvert.FromPod
+// deep-copies.
 func resyncPod(rv string) *corev1.Pod {
 	// Two named values rather than a two-literal return: gofmt 1.26 and 1.27
 	// indent that return differently, and no formatting satisfies both.
@@ -56,15 +55,9 @@ func resyncPod(rv string) *corev1.Pod {
 	}
 }
 
-// A resync re-delivers every pod in the cluster byte-identical, and UpsertPod
-// has always had a short-circuit for it — but the short-circuit only skipped
-// the INDEXING. The conversion ran first, so each of those deliveries deep-
-// copied a pod's labels, annotations, owner refs and containers to discard
-// them on the next line, and took the store's exclusive lock to discover there
-// was nothing to do.
-//
-// Allocations are the proxy: FromPod's copies are the whole cost, and zero of
-// them is the only number that says the conversion did not run.
+// A resync re-delivers every pod unchanged, and must be recognised before the
+// conversion and the exclusive lock. FromPod's copies are the whole cost, so zero
+// allocations shows that it did not run.
 func TestResyncOfAnUnchangedPodConvertsNothing(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -82,8 +75,7 @@ func TestResyncOfAnUnchangedPodConvertsNothing(t *testing.T) {
 	}
 }
 
-// The fast path must not swallow the two cases that look like a resync from
-// the resourceVersion alone.
+// Two cases look like a resync from the resourceVersion alone.
 func TestResyncFastPathStillResurrectsAndStillUpdates(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(resyncPod("1"))
@@ -93,8 +85,7 @@ func TestResyncFastPathStillResurrectsAndStillUpdates(t *testing.T) {
 	}
 
 	// A tombstoned record carries the resourceVersion of the delivery that
-	// tombstoned it; the upsert that follows must resurrect it, not be read as
-	// a resync of a live record.
+	// tombstoned it, so the next upsert must resurrect it.
 	s.UpsertPod(resyncPod("1"))
 	if got := s.PodsOnNode("node-1"); len(got) != 1 {
 		t.Fatalf("a re-delivery after a delete did not resurrect the pod: %+v", got)
@@ -103,7 +94,6 @@ func TestResyncFastPathStillResurrectsAndStillUpdates(t *testing.T) {
 		t.Errorf("resurrected pod still carries DeletedAt %v", res.Pod.DeletedAt)
 	}
 
-	// And a delivery that really did change something is still applied.
 	moved := resyncPod("2")
 	moved.Spec.NodeName = "node-2"
 	s.UpsertPod(moved)
@@ -116,13 +106,9 @@ func TestResyncFastPathStillResurrectsAndStillUpdates(t *testing.T) {
 	clk.Advance(time.Second)
 }
 
-// A delivery with NO resourceVersion is never a resync, whichever half of the
-// short-circuit sees it (the read-locked probe or the write-locked re-check).
-// The informer always sets one, so only a hand-built pod — a test fixture, an
-// embedder — lacks it, and for those two empty strings say nothing about the
-// content: believing them silently dropped a re-upsert carrying a recycled pod
-// IP or a restarted container, while services.Index.Upsert, which cites this
-// path as its precedent, had always treated empty as changed.
+// Only hand-built pods lack a resourceVersion, and it then says nothing about the
+// content: treating them as unchanged would drop a recycled IP or a restarted
+// container.
 func TestVersionlessPodReUpsertIsApplied(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 	first := resyncPod("")

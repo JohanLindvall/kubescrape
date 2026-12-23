@@ -2,12 +2,9 @@
 
 package services
 
-// InNamespaces memoises its per-namespace sorted snapshot against the index's
-// change token. A memo on a discovery path is exactly the kind of optimisation
-// that fails silently and expensively — a deleted Service kept in the memo is a
-// scrape target the fleet keeps hitting, and a missed update is a port scraped
-// at up=0 forever — so every way the index can change has a test that the next
-// call reflects it, and the concurrent shape has one too.
+// InNamespaces memoises its per-namespace sorted snapshot on the index's change
+// token. A stale memo serves targets for a deleted Service or misses an updated
+// port, so every mutation kind is covered here.
 
 import (
 	"fmt"
@@ -55,9 +52,7 @@ func eq(a, b []string) bool {
 	return true
 }
 
-// The memo must be transparent: repeated calls answer exactly what a fresh
-// build answers, and a hit takes no lock (Reads counts locked reads, so a hit
-// leaves it still).
+// Reads counts locked reads, so a memo hit leaves it still.
 func TestInNamespacesMemoIsTransparentAndTakesNoLock(t *testing.T) {
 	ix := NewIndex()
 	for i := range 5 {
@@ -78,8 +73,7 @@ func TestInNamespacesMemoIsTransparentAndTakesNoLock(t *testing.T) {
 	}
 }
 
-// Every mutation kind must invalidate. An Upsert that CHANGES nothing must not
-// (that is the informer-resync case the memo exists to survive).
+// Every mutation kind must invalidate; an Upsert that changes nothing must not.
 func TestInNamespacesMemoTracksEveryMutation(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(memoService("prod", "a", "uid-a", "1", 80))
@@ -94,9 +88,8 @@ func TestInNamespacesMemoTracksEveryMutation(t *testing.T) {
 		t.Errorf("after an add = %v, want [a b c]", got)
 	}
 
-	// UPDATE: same UID and name, new resourceVersion and a changed port. The
-	// memo holds *Service POINTERS, so a rebuild that reused the old record
-	// would serve the old port with the right name.
+	// UPDATE: the memo holds *Service pointers, so a rebuild that reused the old
+	// record would serve the old port under the right name.
 	ix.Upsert(memoService("prod", "b", "uid-b", "2", 9090))
 	svcs := ix.InNamespaces([]string{"prod"})["prod"]
 	for _, svc := range svcs {
@@ -105,9 +98,7 @@ func TestInNamespacesMemoTracksEveryMutation(t *testing.T) {
 		}
 	}
 
-	// RESYNC: identical resourceVersion, which Upsert ignores. The memo must
-	// still be valid — a resync re-delivers every object, and invalidating on
-	// it would mean the memo never survives one.
+	// RESYNC: re-delivers every object unchanged, so the memo must survive it.
 	before := ix.Reads()
 	ix.Upsert(memoService("prod", "b", "uid-b", "2", 9090))
 	if got := memoNames(t, ix, "prod"); !eq(got, []string{"a", "b", "c"}) {
@@ -124,9 +115,8 @@ func TestInNamespacesMemoTracksEveryMutation(t *testing.T) {
 	}
 }
 
-// A namespace with no Services is remembered as a FACT — otherwise every
-// request rebuilds it, which is most namespaces on most nodes — and that
-// memory must still yield to a Service arriving in it.
+// An empty namespace must be remembered, or every request rebuilds it, and must
+// still yield to a Service arriving in it.
 func TestInNamespacesMemoRemembersEmptyAndYieldsToTheFirstService(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(memoService("prod", "a", "uid-a", "1", 80))
@@ -148,8 +138,6 @@ func TestInNamespacesMemoRemembersEmptyAndYieldsToTheFirstService(t *testing.T) 
 	}
 }
 
-// A namespace named twice in one call must appear once and correctly — the
-// pre-memo code had an explicit guard for it.
 func TestInNamespacesHandlesARepeatedNamespace(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(memoService("prod", "a", "uid-a", "1", 80))
@@ -161,20 +149,16 @@ func TestInNamespacesHandlesARepeatedNamespace(t *testing.T) {
 	if len(got["prod"]) != 2 {
 		t.Errorf("prod list = %v, want 2 services", got["prod"])
 	}
-	// …and the NEXT call must not be answered from a poisoned memo. The build
-	// loop writes one slot per entry of the missing list, so a repeat that took
-	// the "already built" branch without filling its slot memoised the
-	// namespace as EMPTY — a populated namespace serving no scrape targets at
-	// all until something unrelated changed the index. The first call looks
-	// perfect; only the second is wrong.
+	// The first call can look right and still poison the memo: a repeat whose slot
+	// is left unfilled would memoise the namespace as empty, serving no targets
+	// until the index changes.
 	for range 3 {
 		again := ix.InNamespaces([]string{"prod"})
 		if len(again["prod"]) != 2 {
 			t.Fatalf("after a repeated-namespace call the memo answers %v, want 2 services", again["prod"])
 		}
 	}
-	// The same shape with the repeat NOT first, so the ordering of the two
-	// branches is exercised both ways.
+	// The repeat not first, so both branch orders are exercised.
 	ix2 := NewIndex()
 	ix2.Upsert(memoService("a", "s1", "uid-1", "1", 80))
 	ix2.Upsert(memoService("b", "s2", "uid-2", "1", 80))
@@ -186,9 +170,8 @@ func TestInNamespacesHandlesARepeatedNamespace(t *testing.T) {
 	}
 }
 
-// Readers racing writers must never see a Service the index no longer holds.
-// Run under -race this also pins the lock discipline (sortMu → mu, never the
-// other way).
+// Readers racing writers must never see a Service the index no longer holds. Under
+// -race this also pins the lock order (sortMu → mu).
 func TestInNamespacesMemoUnderConcurrentChange(t *testing.T) {
 	ix := NewIndex()
 	for i := range 20 {
@@ -225,7 +208,6 @@ func TestInNamespacesMemoUnderConcurrentChange(t *testing.T) {
 	close(stop)
 	wg.Wait()
 
-	// And after the churn the memo agrees with the index it memoises.
 	ix.Upsert(memoService("prod", "final", "uid-final", "1", 80))
 	got := ix.InNamespaces([]string{"prod"})["prod"]
 	found := false

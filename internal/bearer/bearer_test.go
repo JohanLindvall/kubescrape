@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// clock is the injectable test clock: no sleeping to cross a read interval or
-// a grace window.
 type clock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -42,13 +40,8 @@ func write(t *testing.T, path, content string) {
 	}
 }
 
-// THE DRIFT this package exists to resolve: a token file that fails to re-read
-// mid-rotation must keep serving the last good value. Two of the five previous
-// implementations did (the agent's client-side cache, the metadata service's
-// accept set) and two did not — otlpexport.Client.bearer returned an error that
-// FAILED THE WHOLE EXPORT, and promscrape's kubelet path had no cache at all
-// and failed the scrape. The same survivable Secret-swap window was survivable
-// in one place and fatal in two.
+// A token file that fails to re-read mid-rotation must keep serving the last good
+// value: failing would fail exports and scrapes for a credential still held.
 func TestFileKeepsLastGoodTokenAcrossAFailedReread(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	write(t, path, "  first\n")
@@ -60,8 +53,6 @@ func TestFileKeepsLastGoodTokenAcrossAFailedReread(t *testing.T) {
 		t.Fatalf("Token = %q, %v; want first (whitespace trimmed)", got, err)
 	}
 
-	// A rotated Secret is picked up without a restart, once the interval has
-	// elapsed.
 	write(t, path, "second")
 	if got, err := f.Token(); err != nil || got != "first" {
 		t.Fatalf("within the read interval: Token = %q, %v; want the cached first", got, err)
@@ -71,9 +62,8 @@ func TestFileKeepsLastGoodTokenAcrossAFailedReread(t *testing.T) {
 		t.Fatalf("after rotation: Token = %q, %v; want second", got, err)
 	}
 
-	// The swap window: the file is briefly gone. The token must survive it,
-	// and WITHOUT an error — the caller's export/scrape/request would
-	// otherwise fail for a credential it still holds.
+	// The swap window: the file is briefly gone. The token must survive it without
+	// an error.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -87,10 +77,8 @@ func TestFileKeepsLastGoodTokenAcrossAFailedReread(t *testing.T) {
 	}
 }
 
-// The other half of the same decision: with NO last good value there is
-// nothing to serve, so the failure IS the caller's. This is what keeps a
-// missing kubelet token file a failed scrape rather than an unauthenticated
-// one.
+// With no last good value the failure is the caller's, so a missing kubelet token
+// file fails the scrape rather than sending it unauthenticated.
 func TestFileWithNoGoodValueReportsTheError(t *testing.T) {
 	f := NewFile(filepath.Join(t.TempDir(), "missing"), discard())
 	if tok, err := f.Token(); err == nil {
@@ -101,7 +89,6 @@ func TestFileWithNoGoodValueReportsTheError(t *testing.T) {
 	}
 }
 
-// An empty file is an error, not a silently empty credential.
 func TestFileRejectsAnEmptyFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	for _, blank := range []string{"", "\n", "  \n\t"} {
@@ -112,9 +99,8 @@ func TestFileRejectsAnEmptyFile(t *testing.T) {
 	}
 }
 
-// A broken file must not be re-read on every call: the interval is what keeps
-// a hot path (every kubelet scrape) off the filesystem, and a failure is
-// exactly when a retry storm would be least useful.
+// The interval keeps a hot path (every kubelet scrape) off the filesystem, and must
+// hold for failures too.
 func TestFileDoesNotRetryPerCallWhileBroken(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "token")
@@ -131,8 +117,8 @@ func TestFileDoesNotRetryPerCallWhileBroken(t *testing.T) {
 	if _, err := f.Token(); err != nil {
 		t.Fatal(err)
 	}
-	// Restore the file but do NOT advance the clock: the failed read must have
-	// re-stamped the fetch time, so this call is served from cache.
+	// Restored without advancing the clock: the failed read re-stamped the fetch
+	// time, so this call is served from cache.
 	write(t, path, "new")
 	if got, _ := f.Token(); got != "tok" {
 		t.Fatalf("Token = %q, want the cached tok: a failed read must still consume the interval", got)
@@ -143,9 +129,7 @@ func TestFileDoesNotRetryPerCallWhileBroken(t *testing.T) {
 	}
 }
 
-// A changed file promotes the old token to a grace-window second value, and
-// the window expires. Without the grace, clients (which re-read on their own
-// cadence) would 401 until they happened to reload.
+// Clients re-read on their own cadence and would get a 401 without the grace.
 func TestRotatingGraceWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	write(t, path, "old-token\n")
@@ -158,9 +142,8 @@ func TestRotatingGraceWindow(t *testing.T) {
 		t.Fatalf("fresh: %v, want [old-token]", got)
 	}
 
-	// Rotate the file; the cached value is still fresh, so nothing changes yet.
-	// "Fresh" for a receiver is DefaultRefreshInterval, not the read interval —
-	// the clock has not moved at all here, so neither cadence has elapsed.
+	// The clock has not moved, so neither the refresh nor the read interval has
+	// elapsed.
 	write(t, path, "new-token\n")
 	if got := r.Tokens(); len(got) != 1 || got[0] != "old-token" {
 		t.Fatalf("within the refresh cadence: %v, want the cached [old-token]", got)
@@ -181,7 +164,7 @@ func TestRotatingGraceWindow(t *testing.T) {
 	}
 }
 
-// The receiver's initial read is FATAL — deliberately unlike the client's.
+// The receiver's initial read is fatal, unlike the client's.
 func TestNewRotatingRefusesAMissingOrEmptyFile(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := NewRotating("", discard()); err != ErrNoPath {
@@ -200,37 +183,26 @@ func TestNewRotatingRefusesAMissingOrEmptyFile(t *testing.T) {
 	}
 }
 
-// THE OTHER DIRECTION of a rotation, which had no mechanism at all: the client
-// re-read FIRST and presents a token the receiver has not seen. No grace window
-// can cover that — a receiver cannot accept a value it has never read — so the
-// only remedy is that the receiver reads soon, which is what
-// DefaultRefreshInterval is for.
-//
-// The sequence is the friendliest possible case for the design: ONE shared
-// token file, one clock, no kubelet projection skew. With the receiver on the
-// same minute cadence as the client, the receiver's last read simply lands
-// EARLIER in the minute than the client's, and every request in between is a
-// hard 401 — measured at 57 consecutive seconds of rejection on
-// /v1/scrape-auth, at the moment this package's doc called rotation a
-// non-event.
+// When the client re-reads first it presents a token the receiver has never seen,
+// which no grace window can cover. The receiver must read soon instead, at
+// DefaultRefreshInterval; at the client's cadence it would answer 401 for up to a
+// minute.
 func TestRotatingAcceptsATokenTheClientRotatedToFirst(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	write(t, path, "A")
 	c := newClock()
 
-	// t=0: the receiver reads A at construction.
 	rt, err := NewRotating(path, discard(), WithClock(c.now))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// t=1: the client reads A. Its cadence is now one second AHEAD of the
-	// receiver's — which is the whole setup; nothing about it is unusual.
+	// t=1: the client reads A, so its cadence is one second ahead.
 	c.advance(time.Second)
 	f := NewFile(path, discard(), WithClock(c.now))
 	if _, err := f.Read(); err != nil {
 		t.Fatal(err)
 	}
-	// t=60: Run's ticker fires on the receiver. Nothing has changed.
+	// t=60: Run's ticker fires on the receiver.
 	c.advance(DefaultReadInterval - time.Second)
 	rt.Tokens()
 
@@ -250,19 +222,15 @@ func TestRotatingAcceptsATokenTheClientRotatedToFirst(t *testing.T) {
 		t.Fatalf("the receiver rejected the rotated token the client already presents "+
 			"(accepts %v); a client that re-reads first must not be 401'd", rt.Tokens())
 	}
-	// And the direction that DOES have a grace window is unaffected: a client
-	// that has not re-read yet still authenticates with the predecessor.
+	// A client that has not re-read yet still authenticates with the predecessor.
 	if !Authorized("Bearer A", rt.Tokens()) {
 		t.Fatalf("the predecessor stopped being accepted (accepts %v); the grace window is what "+
 			"covers every client that has not re-read yet", rt.Tokens())
 	}
 }
 
-// The refresh cadence must not become a per-second retry of a BROKEN file: a
-// projection that stays unreadable would otherwise be a failed read, a counter
-// increment and a log line once a second per receiver, fleet-wide, about a
-// state that is not changing. A failure that PERSISTS backs off to the
-// periodic interval.
+// A persisting failure backs off to the periodic interval, or a broken projection
+// costs a failed read and a counter increment every second per receiver.
 func TestRotatingBacksOffToTheIntervalOnceAFailurePersists(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	write(t, path, "tok")
@@ -274,16 +242,15 @@ func TestRotatingBacksOffToTheIntervalOnceAFailurePersists(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	// Two failures in a row: the first is retried at the refresh cadence (see
-	// the next test), the second is what makes the failure a persisting one.
+	// The first failure is retried at the refresh cadence; the second makes it a
+	// persisting one.
 	for i := range 2 {
 		c.advance(DefaultRefreshInterval)
 		if got := r.Tokens(); len(got) != 1 || got[0] != "tok" {
 			t.Fatalf("after failed read %d: %v, want the last good [tok]", i+1, got)
 		}
 	}
-	// Restore the file. A read at the refresh cadence would pick it up
-	// immediately; the backoff means it does not.
+	// A read at the refresh cadence would pick the new token up.
 	write(t, path, "new")
 	c.advance(2 * DefaultRefreshInterval)
 	if got := r.Tokens(); len(got) != 1 || got[0] != "tok" {
@@ -296,12 +263,8 @@ func TestRotatingBacksOffToTheIntervalOnceAFailurePersists(t *testing.T) {
 	}
 }
 
-// The FIRST failure of a run is not yet a broken projection: it may be the one
-// transient read a Secret swap can produce. Backing off a whole read interval
-// from it left the receiver blind to the swapped-in token for a minute — a
-// minute of hard 401s for every client that re-read first, the exact lag
-// DefaultRefreshInterval exists to remove. It is retried at the refresh
-// cadence instead.
+// One failed read may just be a Secret swap. Backing off a whole read interval from
+// it would mean a minute of 401s for every client that re-read first.
 func TestRotatingRetriesTheFirstFailedReadAtTheRefreshCadence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	write(t, path, "tok")
@@ -317,7 +280,6 @@ func TestRotatingRetriesTheFirstFailedReadAtTheRefreshCadence(t *testing.T) {
 	if got := r.Tokens(); len(got) != 1 || got[0] != "tok" {
 		t.Fatalf("after a failed read: %v, want the last good [tok]", got)
 	}
-	// The swap completes: the new token is readable one refresh later.
 	write(t, path, "new")
 	c.advance(DefaultRefreshInterval)
 	if got := r.Tokens(); len(got) != 2 || got[0] != "new" || got[1] != "tok" {
@@ -379,21 +341,15 @@ func TestAuthorized(t *testing.T) {
 	if Authorized("Bearer x", nil) {
 		t.Error("no configured tokens must authorize nothing")
 	}
-	// An empty candidate must never authorize: an unconfigured receiver has to
-	// reject, and "" would otherwise match an empty presented token.
+	// An empty candidate would match an empty presented token.
 	if Authorized("Bearer  ", []string{""}) {
 		t.Error("an empty candidate must never authorize")
 	}
 }
 
-// Run is what makes the rotation contract hold on a listener with NO traffic.
-// Tokens() re-reads only when called, and it arms the grace window at that
-// moment — so without a clock, a rotation on a quiet receiver is noticed by the
-// first request AFTER it and the revoked token stays accepted far past the
-// documented grace. That is not hypothetical: the ticker was hand-rolled at one
-// call site and simply absent at another (the trace tier's authenticated hop),
-// which is why the loop now belongs to the type rather than to whoever
-// remembers.
+// Tokens() re-reads only when called and arms the grace window then. Without Run a
+// rotation on a quiet receiver is noticed late, and the revoked token stays accepted
+// past the documented grace.
 func TestRotatingRunPicksUpRotationWithoutTraffic(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(path, []byte("first"), 0o600); err != nil {
@@ -404,11 +360,8 @@ func TestRotatingRunPicksUpRotationWithoutTraffic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Observe the state WITHOUT calling Tokens(). Tokens() re-reads when stale
-	// itself, so a test that polls through it passes with Run doing nothing at
-	// all — which is exactly what the first version of this test did. Reading
-	// the fields under the mutex is what makes the ticker the only thing that
-	// can move them.
+	// Read the fields directly: Tokens() re-reads when stale itself, so polling
+	// through it would pass with Run doing nothing.
 	state := func() (cur, prev string) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
@@ -425,8 +378,7 @@ func TestRotatingRunPicksUpRotationWithoutTraffic(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if cur, prev := state(); cur == "second" {
-			// The predecessor must still be accepted for the grace window, or
-			// the two ends would have to flip in lockstep.
+			// Without the predecessor the two ends would have to flip in lockstep.
 			if prev != "first" {
 				t.Fatalf("the previous token was not retained (prev=%q); the grace window did not arm", prev)
 			}

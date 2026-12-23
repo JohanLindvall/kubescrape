@@ -42,9 +42,7 @@ func TestFilterSemantics(t *testing.T) {
 		// Multiple patterns: any may match.
 		{[]string{`k8s\.pod\.name`, `k8s\.namespace\.name`}, nil, "k8s.namespace.name", true},
 		{[]string{`k8s\.pod\.name`, `k8s\.namespace\.name`}, nil, "k8s.pod.uid", false},
-		// A pattern may contain a comma — the whole reason the list form
-		// replaced the comma-separated one, which split this into fragments
-		// RE2 compiled as literal braces and silently dropped everything.
+		// A pattern may contain a comma.
 		{[]string{`k8s\.pod\.label\..{1,3}`}, nil, "k8s.pod.label.app", true},
 		{[]string{`k8s\.pod\.label\..{1,3}`}, nil, "k8s.pod.label.toolong", false},
 	}

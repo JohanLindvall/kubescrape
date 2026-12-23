@@ -10,23 +10,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// sweep runs under the EXCLUSIVE write lock, on Run's ticker (ttl/4, capped at
-// a minute). Every container lookup, every pod lookup and every node-targets
-// request waits behind it, and the informer's own upserts queue up too, so its
-// cost has to be proportional to what actually expired — not to the size of
-// the store.
-//
-// It has been wrong at two different scales. First a lapsing tombstone armed a
-// SECOND full pass over byContainer, each entry paying a s.pods lookup, though
-// the pods loop already holds the record's own container IDs. Then the two
-// remaining passes turned out to be the whole cost: they ran whether or not
-// anything was due, so a 40k-pod store paid 7.58 ms under the exclusive lock
-// every tick to remove nothing.
-//
-// The assertion is the SHAPE, measured as a ratio between two store sizes with
-// the same amount of expiring work in each: an absolute duration would measure
-// the machine, and a ratio against an idle sweep in one store measures whatever
-// the idle sweep happens to cost.
+// sweep holds the exclusive write lock, so its cost must be proportional to what
+// expired, not to the store. Asserted as a ratio between two store sizes with
+// equal expiring work, since an absolute duration would measure the machine.
 func TestSweepCostDoesNotScaleWithTheStore(t *testing.T) {
 	if testing.Short() {
 		t.Skip("scaling measurement")
@@ -39,9 +25,7 @@ func TestSweepCostDoesNotScaleWithTheStore(t *testing.T) {
 	cheap := sweepCost(t, small, batch)
 	dear := sweepCost(t, large, batch)
 
-	// 10x the store for the same work. The scanning shape measured 15-24x here
-	// and the current one 0.65-2.0x; anything under 4 is a sweep whose cost is
-	// its removals.
+	// 10x the store for the same work: a sweep that scans costs well over 4x.
 	if dear > 4*cheap {
 		t.Errorf("sweeping %d tombstones took %v in a %d-pod store and %v in a %d-pod store: "+
 			"the cost is scaling with the store, not with what expired", batch, cheap, small, dear, large)
@@ -79,17 +63,9 @@ func sweepCost(t *testing.T, pods, batch int) time.Duration {
 	return best
 }
 
-// A lapsed pod must take its NAME index entry with it too. Nothing else ever
-// revisits byPodName — sweep is the last event in a record's life — so an entry
-// left behind keeps the whole kubemeta.Pod reachable for the process lifetime,
-// one per expired tombstone, on a cluster whose pod names never repeat (Jobs,
-// CronJobs, any generateName workload).
-//
-// It is invisible from the API, which is why nothing caught it: the stale
-// record's expireAt is in the past, so GetPodByName's expiry check rejects it
-// and every lookup still answers correctly. Only the map grows. The existing
-// TestPodIPIndexDoesNotLeakAcrossDeletes runs the same create/delete/sweep loop
-// and checks byPodIP alone.
+// Nothing but the sweep revisits byPodName, so an entry left behind pins the pod
+// for the process lifetime. Lookups check expiry themselves, so the leak is
+// invisible from the API.
 func TestSweepDropsTheNameIndexEntry(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	const n = 300
@@ -99,8 +75,6 @@ func TestSweepDropsTheNameIndexEntry(t *testing.T) {
 			map[string]string{"app": fmt.Sprintf("c0ffee%06d", i)}))
 		s.DeletePod(types.UID(uid))
 	}
-	// One pod that is NOT deleted: the sweep must not take the live index with
-	// the dead entries.
 	s.UpsertPod(makePod("live", "pod-live", "node1", "1", map[string]string{"app": "abcdef000001"}))
 
 	clk.Advance(2 * time.Minute)
@@ -119,25 +93,16 @@ func TestSweepDropsTheNameIndexEntry(t *testing.T) {
 	}
 }
 
-// The sweep visits a LIST of stamped tombstones instead of scanning the store,
-// so a stamp that never reaches the list is a tombstone nothing ever reclaims —
-// and it is invisible, because every lookup checks expiry for itself and keeps
-// answering correctly while the map grows.
-//
-// This is the case that is not reclaimed by its pod: a pod is deleted (which
-// stamps the pod AND its container entries), then RESURRECTED by a late update
-// — a missed delete, which is exactly what the byPodName guard exists for —
-// whose status no longer reports one of the containers. The pod is live again,
-// so no pod sweep will ever run for it, and the aged-out entry keeps the stamp
-// its deletion gave it.
+// The sweep visits a list of stamped tombstones, so a stamp missing from it is
+// never reclaimed. Here a late update resurrects a deleted pod without one of its
+// containers: no pod sweep will reclaim that entry.
 func TestSweepReclaimsAContainerLeftBehindByAResurrectedPod(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(makePod("uid-1", "pod-1", "node1", "1",
 		map[string]string{"app": "aaaa01", "sidecar": "bbbb02"}))
 	s.DeletePod("uid-1")
 
-	// The late update: the pod is back, but the kubelet no longer reports the
-	// sidecar's container (a second restart aged it out of the status).
+	// The late update no longer reports the sidecar's container.
 	s.UpsertPod(makePod("uid-1", "pod-1", "node1", "2", map[string]string{"app": "aaaa01"}))
 	if _, ok := s.GetPodByUID("uid-1"); !ok {
 		t.Fatal("the pod was not resurrected")
@@ -160,10 +125,8 @@ func TestSweepReclaimsAContainerLeftBehindByAResurrectedPod(t *testing.T) {
 	}
 }
 
-// The same invariant over a churning store rather than one hand-built case:
-// after every tombstone has lapsed, a sweep must leave exactly the live pods
-// and their containers. Any stamp the sweep cannot reach shows up here as a
-// survivor.
+// The same invariant over a churning store: once every tombstone has lapsed, a
+// sweep must leave exactly the live pods and their containers.
 func TestSweepLeavesNothingExpiredBehind(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	live := map[string]bool{}
@@ -224,9 +187,8 @@ func TestSweepLeavesNothingExpiredBehind(t *testing.T) {
 	t.Logf("%d live pods, %d container entries, %d stamps still listed", pods, containers, len(s.pending))
 }
 
-// The pending list is reused across sweeps, but a burst's peak must not be
-// resident for the process lifetime: a rollout stamps three tombstones per pod
-// and drains them all within one TTL.
+// The pending list is reused across sweeps, but a burst's peak must not stay
+// resident.
 func TestSweepReleasesThePendingListItGrewForABurst(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	const n = 4000
@@ -257,12 +219,8 @@ func TestSweepReleasesThePendingListItGrewForABurst(t *testing.T) {
 	}
 }
 
-// The drained case above is the easy one. Under steady churn the list never
-// drains to zero — a fresh, unexpired stamp arrives between every two sweeps —
-// and releasing the burst's array only at zero kept the rollout's peak resident
-// behind a handful of live entries for as long as the churn lasted. The array
-// must be sized by what it HOLDS, and must not then be re-allocated on every
-// sweep by the churn that keeps it small.
+// Under steady churn the list never drains to zero, so the array must be sized by
+// what it holds, without being re-allocated on every sweep.
 func TestSweepGivesBackABurstsArrayWhileChurnKeepsItNonEmpty(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	const n = 4000
@@ -285,9 +243,8 @@ func TestSweepGivesBackABurstsArrayWhileChurnKeepsItNonEmpty(t *testing.T) {
 			map[string]string{"app": fmt.Sprintf("cccc%06d", i)}))
 		s.DeletePod(types.UID(uid))
 	}
-	// One pod deleted per 30s, a sweep after each: the burst lapses at the
-	// third tick, and from then on the list always holds the one or two churn
-	// stamps that have not.
+	// The burst lapses at the third tick; from then on the list holds only the one
+	// or two unexpired churn stamps.
 	var arrays []*pendingExpiry
 	for i := range 10 {
 		clk.Advance(30 * time.Second)
@@ -315,8 +272,8 @@ func TestSweepGivesBackABurstsArrayWhileChurnKeepsItNonEmpty(t *testing.T) {
 	}
 }
 
-// Shrinking is by occupancy, and the new array is at least half full: the
-// arithmetic that keeps a shrink from being undone by the very next append.
+// The new array is at least half full, so the next append does not undo the
+// shrink.
 func TestShrinkPendingIsByOccupancy(t *testing.T) {
 	big := maxIdlePendingStamps * 8
 	for _, tc := range []struct {
@@ -358,11 +315,8 @@ func TestShrinkPendingIsByOccupancy(t *testing.T) {
 	}
 }
 
-// A record keyed by an EMPTY UID is degenerate — the informer never delivers
-// one, only a hand-built caller can — but it is representable, and the sweep
-// must not decide what a listed tombstone IS from the emptiness of a field the
-// caller controls. Reading an empty pod UID as a container id would leave that
-// record in the store for the process lifetime.
+// Only a hand-built caller can store an empty UID, but the sweep must not take it
+// for a container id and leave the record behind.
 func TestSweepRetiresAPodWithNoUID(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(makePod("", "pod-nouid", "node1", "1", map[string]string{"app": "aaaa01"}))
@@ -376,8 +330,7 @@ func TestSweepRetiresAPodWithNoUID(t *testing.T) {
 	}
 }
 
-// Whatever the sweep's shape, a lapsed pod must take its container entries with
-// it: they are looked up by ID with no pod reference, so a survivor would
+// Containers are looked up by ID with no pod reference, so a survivor would
 // resolve into a record that no longer exists.
 func TestSweepRemovesTheLapsedPodsContainers(t *testing.T) {
 	s, clk := newTestStore(time.Minute)

@@ -2,16 +2,8 @@
 
 package store
 
-// Regression tests for the pod-IP index across deletion: what the delete path
-// must leave behind (no entry, no leak, the live owner promoted deterministically).
-//
-// What they do NOT cover, and used to claim to: promoteIPClaimantLocked's `skip`
-// exclusion. releaseIPLocked drops the releasing record from ipClaimants before
-// it promotes, so on this path the promotion never even sees it — replacing that
-// branch with a panic leaves the whole store and server suites green. The
-// exclusion is a contract of the promotion itself (nothing else in the scan
-// would catch a record whose tombstone is not stamped yet), so it is pinned by
-// calling the function directly, at the bottom of this file.
+// What deletion must leave behind in the pod-IP index: no entry, no leak, and the
+// live owner promoted.
 
 import (
 	"strconv"
@@ -48,10 +40,9 @@ func TestDeletePodDoesNotReclaimOwnIP(t *testing.T) {
 	}
 }
 
-// With the tombstone cache disabled the record leaves s.pods entirely, so a
-// re-claimed entry would keep serving a DELETED pod (DeletedAt never stamped on
-// that path) from GET /v1/pod-ips forever. Pod IPs recycle: that is a
-// mis-attribution of another workload's telemetry, not a stale-but-harmless read.
+// With the tombstone cache disabled DeletedAt is never stamped, so a re-claimed
+// entry would serve the deleted pod forever and mis-attribute another workload's
+// telemetry once the IP recycles.
 func TestZeroTTLDeletedPodDoesNotResolveByIP(t *testing.T) {
 	s := New(0)
 	s.UpsertPod(ipPod("a", "a", "10.0.0.5"))
@@ -63,8 +54,7 @@ func TestZeroTTLDeletedPodDoesNotResolveByIP(t *testing.T) {
 	}
 }
 
-// sweep never revisits byPodIP, so a re-claimed entry is permanent: one leaked
-// entry (pinning the whole record) per deleted pod that owned an IP.
+// sweep never revisits byPodIP, so a re-claimed entry pins its record for good.
 func TestPodIPIndexDoesNotLeakAcrossDeletes(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	const n = 500
@@ -85,14 +75,9 @@ func TestPodIPIndexDoesNotLeakAcrossDeletes(t *testing.T) {
 	}
 }
 
-// The `skip` exclusion itself, as a CONTRACT of promoteIPClaimantLocked rather
-// than as a property of one caller. releaseIPLocked drops the releasing record
-// from ipClaimants before promoting, so no test driving the public API can reach
-// this branch — and none of the scan's other filters would catch the releaser
-// either: DeletePod stamps expireAt only AFTER the promotion, and with
-// -cache-ttl 0 never stamps it at all, so the pod being deleted still reads as
-// live. The record here is given the HIGHEST ipSeq, which is what makes it the
-// winner under every other rule in the scan.
+// promoteIPClaimantLocked's `skip` exclusion, called directly because
+// releaseIPLocked already drops the releaser from ipClaimants. The leaver has the
+// highest ipSeq and no expireAt stamp, so no other filter would exclude it.
 func TestPromotionNeverReturnsTheAddressToTheRecordThatReleasedIt(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 	s.UpsertPod(ipPod("survivor", "p-survivor", "10.0.0.5")) // acquires first
@@ -100,8 +85,7 @@ func TestPromotionNeverReturnsTheAddressToTheRecordThatReleasedIt(t *testing.T) 
 
 	s.mu.Lock()
 	leaver, survivor := s.pods["leaver"], s.pods["survivor"]
-	// Exactly the state a release promotes from, minus the claimant drop that
-	// happens to precede it today.
+	// The state a release promotes from, but with the leaver still a claimant.
 	delete(s.byPodIP, "10.0.0.5")
 	s.promoteIPClaimantLocked("10.0.0.5", leaver)
 	got := s.byPodIP["10.0.0.5"]
@@ -117,10 +101,8 @@ func TestPromotionNeverReturnsTheAddressToTheRecordThatReleasedIt(t *testing.T) 
 	}
 }
 
-// When a stale claimant shadowing a live pod on a recycled IP is deleted, the
-// LIVE pod must be promoted — deterministically. While the deleted record stayed
-// an eligible candidate the winner depended on Go's randomized map iteration, so
-// the real owner was orphaned a fraction of the time.
+// The live pod must be promoted every time. The deleted record has the higher ipSeq,
+// so left as a candidate it would win and orphan the live owner.
 func TestPromotionAfterDeleteIsDeterministic(t *testing.T) {
 	const runs = 200
 	orphaned := 0

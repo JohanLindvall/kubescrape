@@ -10,8 +10,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// TestAuditFilterOverlapDisableWins: when a key matches both the enable and the
-// disable set, disable wins (it is removed).
+// A key that matches both sets is removed.
 func TestAuditFilterOverlapDisableWins(t *testing.T) {
 	f, err := NewFilterFromLists([]string{`k8s\..*`}, []string{`k8s\.pod\.label\..*`})
 	if err != nil {
@@ -28,10 +27,8 @@ func TestAuditFilterOverlapDisableWins(t *testing.T) {
 	}
 }
 
-// TestAuditFilterCanStripIdentity documents a footgun: because Filter.Apply runs
-// AFTER Identity/PrefixInstance in Build, a restrictive enable set that omits the
-// service.* keys strips the derived Mimir job/instance identity. Not a bug (the
-// filter is applied to all keys by contract) but worth knowing.
+// Filter.Apply runs last in Build, so an enable set that omits the service.* keys strips
+// the derived job/instance identity. That is the contract: the filter sees every key.
 func TestAuditFilterCanStripIdentity(t *testing.T) {
 	f, err := NewFilterFromLists([]string{`k8s\..*`}, nil) // only k8s.* survive
 	if err != nil {
@@ -53,8 +50,8 @@ func TestAuditFilterCanStripIdentity(t *testing.T) {
 	t.Log("NOTE: an enable filter excluding service.* strips derived job/instance identity")
 }
 
-// TestAuditStaticEmptyValueEmitted: a static attribute with an empty value is
-// emitted verbatim as "" (unlike a template evaluating empty, which is omitted).
+// A static attribute with an empty value is emitted as "", unlike a template that
+// evaluates empty.
 func TestAuditStaticEmptyValueEmitted(t *testing.T) {
 	got := build(t, &Config{
 		Static:     map[string]string{"empty.static": ""},
@@ -68,9 +65,7 @@ func TestAuditStaticEmptyValueEmitted(t *testing.T) {
 	}
 }
 
-// TestAuditServiceNameBareReplicaSet: a pod owned ONLY by a ReplicaSet (no
-// Deployment resolved) falls back to the pod NAME, not the ReplicaSet name —
-// the documented behavior ("A ReplicaSet owner is not used").
+// A pod whose only owner is a ReplicaSet falls back to the pod name.
 func TestAuditServiceNameBareReplicaSet(t *testing.T) {
 	pod := kubemeta.Pod{
 		Name:   "web-abc123-xyz",
@@ -79,15 +74,13 @@ func TestAuditServiceNameBareReplicaSet(t *testing.T) {
 	if got := ServiceName(pod); got != "web-abc123-xyz" {
 		t.Errorf("ServiceName = %q, want the pod name (bare ReplicaSet is skipped)", got)
 	}
-	// With the Deployment resolved, that wins.
 	pod.Owners = append(pod.Owners, kubemeta.Owner{Kind: "Deployment", Name: "web"})
 	if got := ServiceName(pod); got != "web" {
 		t.Errorf("ServiceName = %q, want the Deployment name", got)
 	}
 }
 
-// TestAuditTemplateNilContextNoPanic: templates dereferencing a Context field
-// that is nil for this resource (no Pod/Container/Service/Node) must render as
+// A template dereferencing a Context field that is nil for this resource must render as
 // omitted, never panic.
 func TestAuditTemplateNilContextNoPanic(t *testing.T) {
 	got := build(t, &Config{
@@ -98,7 +91,7 @@ func TestAuditTemplateNilContextNoPanic(t *testing.T) {
 			"d": `{{ .Service.Name }}`,
 			"e": `{{ index .Pod.Labels "x" }}`,
 		},
-	}, nil, Context{}) // everything nil
+	}, nil, Context{})
 	for _, k := range []string{"a", "b", "c", "d", "e"} {
 		if _, ok := got[k]; ok {
 			t.Errorf("attr %q should be omitted on an empty Context: %v", k, got[k])
@@ -106,9 +99,8 @@ func TestAuditTemplateNilContextNoPanic(t *testing.T) {
 	}
 }
 
-// TestAuditCadvisorDefaultSurvivesTopLevelBase re-confirms the precedence rule
-// the audit targeted: a top-level base instancePrefix must NOT strip cadvisor's
-// built-in collision protection.
+// A top-level base instancePrefix must not strip cadvisor's built-in collision
+// protection.
 func TestAuditCadvisorDefaultSurvivesTopLevelBase(t *testing.T) {
 	base := "globalbase"
 	bs, err := NewBuilders(&Config{InstancePrefix: &base}, nil)

@@ -62,15 +62,8 @@ func TestIndexPodMonitorLifecycle(t *testing.T) {
 	}
 }
 
-// `scheme: HTTPS` is CRD-valid on both kinds (the enum is
-// http;https;HTTP;HTTPS) and the upper-case spelling is the one the CRD's own
-// documentation shows. Carried verbatim it fell through scrape's `!= "https"`
-// default to plain http, and the agent attaches the endpoint's credential
-// without looking at the scheme — so the bearer token crossed the pod network in
-// cleartext with the tlsConfig unused. The parse door folds it for both kinds.
-//
-// Reverse-patch check: carrying ep.Scheme verbatim in toEndpoint fails both
-// arms.
+// `scheme: HTTPS` is CRD-valid on both kinds. Unfolded it would scrape over plain
+// http and send the endpoint's credential in cleartext.
 func TestUpperCaseSchemeIsFoldedAtTheParseDoor(t *testing.T) {
 	ep := map[string]any{
 		"port": "metrics", "scheme": "HTTPS",
@@ -90,8 +83,8 @@ func TestUpperCaseSchemeIsFoldedAtTheParseDoor(t *testing.T) {
 				kind, got.Scheme, got.AuthSecret)
 		}
 	}
-	// Anything else is carried verbatim (and scraped over http, as before):
-	// only the two recognised spellings are folded.
+	// Only the two recognised spellings are folded; anything else is carried
+	// verbatim and scraped over http.
 	if got := canonicalScheme("Http"); got != "http" {
 		t.Errorf("canonicalScheme(Http) = %q", got)
 	}

@@ -12,10 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// Promotion must not walk every pod in the cluster. It runs on the single
-// informer goroutine under the exclusive write lock, once per pod lifecycle
-// end, while every reader waits behind it — and a rollout delivers those in
-// bursts.
+// Promotion runs on the informer goroutine under the exclusive write lock, once per
+// pod lifecycle end, so it must not walk every pod in the cluster.
 func BenchmarkDeletePodWithManyPods(b *testing.B) {
 	for _, n := range []int{1000, 10000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -53,16 +51,13 @@ func TestIPClaimantsDoNotLeak(t *testing.T) {
 	}
 }
 
-// Among live claimants the LATER acquisition wins, exactly as the claim path
-// decides it. Promotion used to pick at map-iteration random, reintroducing
-// the stale-pod-wins outcome ipSeq exists to prevent.
+// Among live claimants the later acquisition wins, as on the claim path.
 func TestPromotionPrefersTheLaterAcquirer(t *testing.T) {
 	s := New(time.Minute)
 	s.UpsertPod(ipPod("holder", "p-holder", "10.0.0.9"))
 	s.UpsertPod(ipPod("older", "p-older", "10.0.0.9"))
 	s.UpsertPod(ipPod("newest", "p-newest", "10.0.0.9"))
 
-	// The winner releases it; the most recent other acquirer must take over.
 	s.DeletePod(types.UID("newest"))
 	np, ok := s.GetPodByIP("10.0.0.9")
 	if !ok {
@@ -73,10 +68,8 @@ func TestPromotionPrefersTheLaterAcquirer(t *testing.T) {
 	}
 }
 
-// A dual-stack pod is reachable at every address in status.podIPs, and a
-// connection can arrive from the family status.podIP does not carry. Indexing
-// only the primary made /v1/self and /v1/pod-ips 404 for the other one, which
-// silently disabled agent self-attribution and the ingest peer-IP fallback.
+// A connection can arrive from the family status.podIP does not carry; missing it
+// breaks agent self-attribution and the ingest peer-IP fallback.
 func TestDualStackAddressesResolve(t *testing.T) {
 	s := New(time.Minute)
 	p := ipPod("ds", "p-ds", "10.0.0.7")
@@ -90,13 +83,9 @@ func TestDualStackAddressesResolve(t *testing.T) {
 		}
 	}
 
-	// Deleting it releases both, leaving nothing behind. GetPodByIP alone does
-	// NOT prove that: with a tombstone TTL the record keeps a DeletedAt stamp
-	// and the lookup's tombstone guard rejects it whether or not the index
-	// entry is still there. The INDEX is what has to be empty — sweep never
-	// revisits byPodIP, so an entry left behind pins the whole kubemeta.Pod for
-	// the process lifetime and blocks the live pod that later takes the
-	// address from ever being promoted onto it.
+	// GetPodByIP cannot prove the index is empty, since its tombstone guard also
+	// rejects the record. A leftover byPodIP entry would pin the pod and block the
+	// address from being promoted to a live one.
 	s.DeletePod(types.UID("ds"))
 	for _, ip := range []string{"10.0.0.7", "fd00::7"} {
 		if _, ok := s.GetPodByIP(ip); ok {
@@ -112,11 +101,8 @@ func TestDualStackAddressesResolve(t *testing.T) {
 	}
 }
 
-// Deleting a dual-stack pod must release EVERY address from byPodIP, not just
-// the primary. sweep never revisits byPodIP, so a leftover entry serves a
-// deleted pod for the process lifetime — and with -cache-ttl 0 the record is
-// removed without a DeletedAt stamp, so even the tombstone guard cannot catch
-// it.
+// With -cache-ttl 0 the record is removed without a DeletedAt stamp, so a leftover
+// byPodIP entry would keep serving the deleted pod.
 func TestDeleteReleasesEveryAddressWithoutTTL(t *testing.T) {
 	s := New(0) // no tombstones: the record is removed outright
 	p := ipPod("ds", "p-ds", "10.0.0.7")
@@ -134,8 +120,6 @@ func TestDeleteReleasesEveryAddressWithoutTTL(t *testing.T) {
 	}
 }
 
-// And the live pod that takes a released address is promoted onto BOTH
-// families, not only the primary.
 func TestPromotionCoversEveryAddress(t *testing.T) {
 	s := New(time.Minute)
 	old := ipPod("old", "p-old", "10.0.0.8")

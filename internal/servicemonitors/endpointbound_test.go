@@ -31,18 +31,9 @@ func monitorWithEndpoint(t *testing.T, ep map[string]any) *Monitor {
 	return m
 }
 
-// THE ATTACK, and the one the measurement was taken from: a tenant with edit
-// rights in ONE namespace creates a single cluster-wide ServiceMonitor
-// (`selector: {}` + `namespaceSelector.any: true`, which the default
-// -monitor-namespaces honours) whose endpoint carries a 1 MiB `path` and no
-// metricRelabelings at all — so neither relabel ceiling is approached and the
-// CR is well inside etcd's object limit. The path is copied into BOTH t.URL and
-// t.Path of every target the monitor resolves to; before the bound, ONE such
-// endpoint yielded ONE target of 2,097,625 bytes, embedded once per matched pod
-// in a document re-derived and re-marshalled on every agent poll.
-//
-// Reverse-patch check: dropping the enforceFieldBounds call from toEndpoint
-// restores Path (1,048,577 bytes retained on the endpoint) and this fails.
+// The path is copied into both URL and Path of every target the monitor resolves
+// to, so one 1 MiB path would be marshalled once per matched pod on every agent
+// poll.
 func TestOversizePathIsRefusedAtTheParseDoor(t *testing.T) {
 	m := monitorWithEndpoint(t, map[string]any{
 		"port": "http", "path": "/" + strings.Repeat("a", 1<<20),
@@ -58,10 +49,9 @@ func TestOversizePathIsRefusedAtTheParseDoor(t *testing.T) {
 		t.Errorf("the refusal is not reported through Ignored (so it never reaches "+
 			"kubescrape_monitor_fields_ignored_total or the per-upsert warning): %v", ep.Ignored)
 	}
-	// The whole endpoint is unresolvable, belt and braces: a caller that has
-	// not learned to read Refused must not fall back to scraping the DEFAULT
-	// path — where the pod very often already has a target this endpoint's
-	// rules and credentials would then merge into.
+	// It must resolve to nothing: a caller that does not read Refused would
+	// otherwise scrape the default path, merging this endpoint's rules and
+	// credentials into the target already there.
 	if ep.Port != "" || ep.TargetPort != nil {
 		t.Errorf("a refused endpoint still names a port (%q/%v): it must resolve to nothing", ep.Port, ep.TargetPort)
 	}
@@ -72,10 +62,6 @@ func TestOversizePathIsRefusedAtTheParseDoor(t *testing.T) {
 	}
 }
 
-// Every bounded field, at its own door, through the real CRD shape. The [high]
-// finding's whole point is that closing one multiplier leaves its identical
-// siblings open, so the test is the family and not the one member that was
-// measured.
 func TestEveryOversizeEndpointStringRefusesTheEndpoint(t *testing.T) {
 	big := strings.Repeat("a", 1<<20)
 	for _, tc := range []struct {
@@ -111,8 +97,7 @@ func TestEveryOversizeEndpointStringRefusesTheEndpoint(t *testing.T) {
 			if !slices.Contains(e.Ignored, tc.field+oversizeSuffix) {
 				t.Errorf("refusal of %s is not reported through Ignored: %v", tc.field, e.Ignored)
 			}
-			// Nothing the tenant wrote is retained, on ANY field: the refusal
-			// clears the whole group so the index holds none of it.
+			// The refusal clears every field, so the index holds no tenant text.
 			for _, f := range e.boundedFields() {
 				if len(*f.value) > 0 {
 					t.Errorf("%s is still retained (%d bytes) on a refused endpoint", f.name, len(*f.value))
@@ -122,11 +107,8 @@ func TestEveryOversizeEndpointStringRefusesTheEndpoint(t *testing.T) {
 	}
 }
 
-// The structural half, the merge_guard_test.go move: every tenant-supplied
-// STRING of Endpoint that scrape stamps onto a target must have a door in
-// boundedFields. A new one that is forgotten is unbounded and fails nowhere
-// until somebody sends a megabyte through it — which is exactly how `path`
-// came to be unbounded beside a chain that was not.
+// Every tenant-supplied string that scrape stamps onto a target must have a door
+// in boundedFields; a forgotten one is unbounded and fails nowhere else.
 func TestEveryTenantSuppliedEndpointStringIsBounded(t *testing.T) {
 	// The exemptions, each with the reason it cannot carry size to a target.
 	exempt := map[string]string{
@@ -141,9 +123,8 @@ func TestEveryTenantSuppliedEndpointStringIsBounded(t *testing.T) {
 	}
 	v := reflect.ValueOf(&e).Elem()
 	typ := v.Type()
-	// VisibleFields, not NumField: the auth/TLS strings are PROMOTED from the
-	// embedded kubemeta.ScrapeAuth, and a top-level walk would silently stop
-	// covering them — the credential refs among them.
+	// VisibleFields, not NumField: the auth/TLS strings, credential refs among them,
+	// are promoted from the embedded kubemeta.ScrapeAuth.
 	walked := 0
 	for _, f := range reflect.VisibleFields(typ) {
 		if f.Anonymous || f.Type.Kind() != reflect.String {
@@ -164,16 +145,13 @@ func TestEveryTenantSuppliedEndpointStringIsBounded(t *testing.T) {
 			t.Errorf("exempt names %q, which is no longer an Endpoint field", name)
 		}
 	}
-	// The embedded group is walked, not skipped: its ten fields include nine
-	// strings, and a walk that reached none of them would pass vacuously.
+	// Otherwise a walk that reached none of the embedded strings would pass
+	// vacuously.
 	if _, ok := typ.FieldByName("AuthCredentials"); !ok || walked < len(e.boundedFields())+len(exempt) {
 		t.Errorf("walked %d string fields; the promoted auth/TLS strings were not reached", walked)
 	}
 }
 
-// An ordinary monitor is untouched: the ceilings are far above every legitimate
-// value, and a bound that refused real configuration would be a worse outage
-// than the one it prevents.
 func TestOrdinaryEndpointStringsAreNotRefused(t *testing.T) {
 	m := monitorWithEndpoint(t, map[string]any{
 		"port": "http", "path": "/actuator/prometheus?full=true",
@@ -194,17 +172,9 @@ func TestOrdinaryEndpointStringsAreNotRefused(t *testing.T) {
 	}
 }
 
-// The LIST is bounded too, and it is the dimension every other ceiling in this
-// package was measured underneath: each endpoint STRING is bounded, each
-// relabel chain is bounded, each report is bounded — and 100,000 minimal
-// endpoints in one 1.3 MB CR (inside etcd's object limit, writable by any
-// namespace-scoped tenant with the default -monitor-namespaces) still retained
-// ~38 MB in the singleton for the life of the CR, multiplied into one
-// monitor→services memo entry per (matched Service, endpoint), and were walked
-// per pod per Service on every node-targets derivation — 1.69 s for ONE 110-pod
-// node at a tenth of that scale. The response stays small, so nothing
-// downstream could report it: the symptoms are the singleton's RSS and every
-// agent's targets poll timing out.
+// Each endpoint is bounded on its own, but 100,000 minimal ones fit in one CR, are
+// retained for its lifetime and are walked per pod per Service on every
+// node-targets derivation.
 func TestAMonitorsEndpointListIsBoundedAtTheParseDoor(t *testing.T) {
 	eps := make([]any, 0, maxEndpointsPerMonitor+500)
 	for i := range maxEndpointsPerMonitor + 500 {
@@ -224,16 +194,14 @@ func TestAMonitorsEndpointListIsBoundedAtTheParseDoor(t *testing.T) {
 	if len(m.Endpoints) != maxEndpointsPerMonitor {
 		t.Fatalf("kept %d endpoints, want the %d-endpoint ceiling", len(m.Endpoints), maxEndpointsPerMonitor)
 	}
-	// The PREFIX, in the operator's own order — like the aggregate relabel
-	// ceilings, and for the same reason: refusing the CR would take every
-	// target its earlier endpoints contribute with it.
+	// The prefix is kept: refusing the CR would take every target its earlier
+	// endpoints contribute.
 	if m.Endpoints[0].Port != "p0" || m.Endpoints[maxEndpointsPerMonitor-1].Port != "p"+strconv.Itoa(maxEndpointsPerMonitor-1) {
 		t.Errorf("the kept endpoints are not the head of the list: first=%q last=%q",
 			m.Endpoints[0].Port, m.Endpoints[maxEndpointsPerMonitor-1].Port)
 	}
-	// Reported, or the refusal is exactly the silent partial application the
-	// Ignored machinery exists to prevent: it must reach
-	// kubescrape_monitor_fields_ignored_total and the per-upsert warning.
+	// The refusal must reach kubescrape_monitor_fields_ignored_total and the
+	// per-upsert warning.
 	ig := IgnoredFields(m.Endpoints)
 	if !slices.Contains(ig, "endpoints"+cappedSuffix) {
 		t.Errorf("the refusal is not reported: IgnoredFields = %v", ig)
@@ -250,8 +218,7 @@ func TestAMonitorsEndpointListIsBoundedAtTheParseDoor(t *testing.T) {
 	}
 }
 
-// The PodMonitor arm shares the skeleton, so it shares the bound — and reports
-// it under the CRD's own name for the list, which is not the ServiceMonitor's.
+// Reported under the PodMonitor CRD's own name for the list.
 func TestAPodMonitorsEndpointListIsBoundedToo(t *testing.T) {
 	eps := make([]any, 0, maxEndpointsPerMonitor+10)
 	for i := range maxEndpointsPerMonitor + 10 {
@@ -276,16 +243,9 @@ func TestAPodMonitorsEndpointListIsBoundedToo(t *testing.T) {
 	}
 }
 
-// The cap must bind BEFORE the typed decode, or it bounds what is retained but
-// not what each delivery costs: FromUnstructured over a 100,000-endpoint CR
-// measured ~216 ms, 37 MB and ~100k allocations per Parse, to keep 128 of
-// them. With the raw list cut first the decode is ~400 allocations whatever
-// the list's length, which is what the ceiling below pins — 20,000 endpoints
-// cost ~20,000 allocations when the cut ran after the decode. Both kinds share
-// the skeleton, so both are measured.
-//
-// The fixture's elements all alias ONE map, which keeps building it cheap;
-// the decode cannot tell.
+// The cap must bind before the typed decode, or every delivery costs the CR's full
+// size; decoding all 20,000 endpoints takes ~20,000 allocations. The fixture's
+// elements alias one map to keep building it cheap.
 func TestAMonitorsEndpointListIsCutBeforeTheDecode(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("allocation budgets are meaningless under -race")
@@ -324,8 +284,7 @@ func TestAMonitorsEndpointListIsCutBeforeTheDecode(t *testing.T) {
 			if ig := IgnoredFields(eps); !slices.Contains(ig, endpointsKey(kind)+cappedSuffix) {
 				t.Errorf("the pre-decode cut is not reported: %v", ig)
 			}
-			// The object is the informer's cache entry: the cut must not
-			// write through to it.
+			// The object is the informer's cache entry, so the cut must not write to it.
 			if got, _, _ := unstructured.NestedSlice(u.Object, "spec", endpointsKey(kind)); len(got) != n {
 				t.Errorf("Parse shortened the informer's own endpoint list to %d entries", len(got))
 			}
@@ -338,10 +297,8 @@ func TestAMonitorsEndpointListIsCutBeforeTheDecode(t *testing.T) {
 	}
 }
 
-// A consequence of cutting before the decode, pinned so it is a decision: a
-// malformed element in the REFUSED tail is never decoded, so it cannot fail the
-// monitor — the kept prefix is served, and the list is reported capped. The
-// tail is refused either way; failing the parse would also drop the prefix.
+// A malformed element in the refused tail is never decoded. Failing the parse on
+// it would also drop the kept prefix.
 func TestAMalformedEndpointPastTheCapDoesNotRejectTheMonitor(t *testing.T) {
 	raw := make([]any, 0, maxEndpointsPerMonitor+1)
 	for i := range maxEndpointsPerMonitor {
@@ -362,9 +319,6 @@ func TestAMalformedEndpointPastTheCapDoesNotRejectTheMonitor(t *testing.T) {
 	}
 }
 
-// A monitor of an ordinary size is untouched and reports nothing: the ceiling
-// is on the pathological, and a spurious "(capped)" entry would be a warning
-// per upsert about a monitor that is entirely honoured.
 func TestAnOrdinaryEndpointListIsNotCapped(t *testing.T) {
 	eps := make([]any, 0, 8)
 	for i := range 8 {
@@ -405,20 +359,9 @@ func parseKind(kind string, u *unstructured.Unstructured) error {
 	return err
 }
 
-// THE ATTACK, one door over from the endpoint list: a monitor's two SELECTORS
-// are tenant-authored and neither is bounded upstream (no maxItems in the CRD;
-// apimachinery validates each key and value but not the count). Measured: a
-// ~1.4 MiB CR of ~25,000 `DoesNotExist` requirements parsed without error and
-// cost 744 µs per Selector.Matches — per Service in the server's
-// monitor→services rebuild under its lock, and per pod in every PodMonitor
-// node-targets derivation — while a 150,000-entry matchNames list was retained
-// whole and scanned per pod.
-//
-// The MONITOR is refused, never trimmed: dropping a requirement WIDENS what it
-// selects, the opposite of the endpoint cap's fail-safe.
-//
-// Reverse-patch check: removing the checkSelectorBounds call accepts all three
-// bombs and this fails.
+// Neither selector is bounded upstream, and both are matched per Service and per
+// pod. The monitor is refused, never trimmed: dropping a requirement widens what
+// it selects.
 func TestAMonitorsSelectorsAreBoundedAtTheParseDoor(t *testing.T) {
 	requirements := make([]any, 0, 25000)
 	for i := range 25000 {
@@ -453,9 +396,6 @@ func TestAMonitorsSelectorsAreBoundedAtTheParseDoor(t *testing.T) {
 	}
 }
 
-// …and the ceilings are far above anything real: a kube-prometheus-stack
-// shaped selector, a platform monitor's namespace list and a set-based
-// expression all parse.
 func TestOrdinaryMonitorSelectorsParse(t *testing.T) {
 	names := make([]any, 0, 40)
 	for i := range 40 {

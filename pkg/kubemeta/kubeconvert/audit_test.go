@@ -16,9 +16,7 @@ import (
 
 func ptrTime(t time.Time) *metav1.Time { m := metav1.NewTime(t); return &m }
 
-// richPod builds a pod exercising every field FromPod reads: labels,
-// annotations, init/regular/ephemeral containers, ports, running/waiting/
-// terminated states and a lastState.terminated (restarted container).
+// richPod builds a pod exercising every field FromPod reads.
 func richPod() *corev1.Pod {
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	return &corev1.Pod{
@@ -79,10 +77,7 @@ func richPod() *corev1.Pod {
 	}
 }
 
-// TestAudit_FromPodDeepCopy is the load-bearing invariant: the returned model
-// must share NOTHING with the informer object. Mutate every nested map, slice,
-// pointer and string of the source after conversion and require the model —
-// and the byID index — to be byte-for-byte unchanged.
+// The returned model and the byID index must share nothing with the informer object.
 func TestAudit_FromPodDeepCopy(t *testing.T) {
 	p := richPod()
 	pod, byID := FromPod(p)
@@ -95,7 +90,6 @@ func TestAudit_FromPodDeepCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Now vandalize the source pod in every way an informer update could.
 	p.Name = "MUTATED"
 	p.Namespace = "MUTATED"
 	p.UID = "MUTATED"
@@ -159,15 +153,15 @@ func TestAudit_FromPodDeepCopy(t *testing.T) {
 		t.Fatalf("BUG: FromPod result aliases the informer object.\nbefore: %s\nafter:  %s", before, after)
 	}
 
-	// And the returned model's own maps must not be the source's maps.
+	// The returned model's own maps must not be the source's either.
 	pod.Labels["x"] = "y"
 	if _, ok := p.Labels["x"]; ok {
 		t.Fatal("BUG: the model's Labels map is the pod's Labels map")
 	}
 }
 
-// TestAudit_FromPodByIDIndex pins the container-ID index contract: current and
-// previous (lastState) incarnations, normalized, and no empty-ID entry.
+// The index holds current and previous (lastState) incarnations, normalised, with no
+// empty-ID entry.
 func TestAudit_FromPodByIDIndex(t *testing.T) {
 	pod, byID := FromPod(richPod())
 
@@ -190,9 +184,8 @@ func TestAudit_FromPodByIDIndex(t *testing.T) {
 	if prev.RuntimeID != "containerd://appid1" {
 		t.Errorf("previous RuntimeID = %q", prev.RuntimeID)
 	}
-	// The status's restartCount is 1 and describes the LIVE container; the
-	// incarnation that terminated to produce it ran as 0. See
-	// TestPreviousIncarnationDoesNotCarryTheLiveContainersImageOrRestartCount.
+	// The status's restartCount is 1 and describes the live container; the
+	// incarnation before it ran as 0.
 	if prev.RestartCount != 0 {
 		t.Errorf("previous RestartCount = %d, want 0 (the status's 1 describes the live container)", prev.RestartCount)
 	}
@@ -204,7 +197,6 @@ func TestAudit_FromPodByIDIndex(t *testing.T) {
 		t.Fatalf("ports: prev=%v cur=%v", prev.Ports, cur.Ports)
 	}
 
-	// Types.
 	types := map[string]string{}
 	for _, c := range pod.Containers {
 		types[c.Name] = c.Type
@@ -217,16 +209,9 @@ func TestAudit_FromPodByIDIndex(t *testing.T) {
 	}
 }
 
-// TestFromPodPortsNotAliased: FromPod deep-copies from the informer object,
-// but WITHIN its own result the three views of one container share a single
-// Ports backing array. `prev := c` copies the struct (slice header only), and
-// `c` is also appended to pod.Containers and stored in byID under the current
-// ID — so pod.Containers[app].Ports, byID["appid2"].Ports and
-// byID["appid1"].Ports (the previous incarnation) are the SAME array. A
-// consumer that mutates one container's ports silently mutates the others.
-// Benign only because the store never mutates a returned Pod in place — but the
-// package doc promises the result shares no memory it should not, and this is a
-// latent trap for any importer that edits the model.
+// The three views of one container (pod.Containers, and byID's current and previous
+// entries) must not share a Ports backing array, or an importer that edits one changes
+// the others.
 func TestFromPodPortsNotAliased(t *testing.T) {
 	pod, byID := FromPod(richPod())
 	prev := byID["appid1"]
@@ -242,11 +227,7 @@ func TestFromPodPortsNotAliased(t *testing.T) {
 	}
 }
 
-// The same aliasing one level down: the struct copy that produces byID's view
-// duplicates a slice HEADER, and every pointer field with it. StartedAt,
-// FinishedAt and ExitCode are allocated once per container, so both views held
-// one pointer apiece — the exact trap the ports clone exists to close, in a
-// package importers decode the model with.
+// The same for pointer fields: StartedAt, FinishedAt and ExitCode.
 func TestFromPodPointerFieldsNotAliased(t *testing.T) {
 	pod, byID := FromPod(richPod())
 	var started, finished, exit int
@@ -289,8 +270,7 @@ func keys(m map[string]kubemeta.Container) []string {
 	return out
 }
 
-// TestAudit_FromPodEmptyPod: the zero pod must not panic and must produce a
-// usable zero model.
+// The zero pod must not panic and must produce a usable zero model.
 func TestAudit_FromPodEmptyPod(t *testing.T) {
 	pod, byID := FromPod(&corev1.Pod{})
 	if len(byID) != 0 {

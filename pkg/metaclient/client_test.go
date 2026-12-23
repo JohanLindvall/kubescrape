@@ -66,8 +66,7 @@ func TestClientRevalidatesAfterTTL(t *testing.T) {
 	ctx := context.Background()
 	_, _ = c.PodByUID(ctx, "u1") // populate cache (hit 1)
 	now = now.Add(2 * time.Minute)
-	// Stale: a conditional request is made; the server returns 304 and the
-	// value is still served from the cached body.
+	// Stale: a conditional request gets a 304, and the cached value is served.
 	if p, err := c.PodByUID(ctx, "u1"); err != nil || p.Name != "web" {
 		t.Fatalf("revalidated pod=%v err=%v", p, err)
 	}
@@ -83,9 +82,8 @@ func TestClientRevalidatesAfterTTL(t *testing.T) {
 	}
 }
 
-// A 304 must not clobber a newer 200 entry that a concurrent goroutine stored
-// while the revalidating request was in flight: only the entry whose ETag this
-// request actually validated may have its freshness extended.
+// Only the entry whose ETag this request validated may have its freshness extended, not
+// a newer 200 that a concurrent goroutine stored meanwhile.
 func TestClient304DoesNotClobberNewerEntry(t *testing.T) {
 	c := &Client{now: time.Now, http: &http.Client{Timeout: 5 * time.Second}, cache: make(map[string]cacheEntry)}
 	now := time.Now()
@@ -94,9 +92,8 @@ func TestClient304DoesNotClobberNewerEntry(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "max-age=60")
 		if r.Header.Get("If-None-Match") == `"v1"` {
-			// Simulate the race: while this revalidation is in flight (the
-			// client lock is released), a concurrent goroutine stores a newer
-			// 200 entry under the same key.
+			// While this revalidation is in flight, a concurrent goroutine stores a
+			// newer 200 entry under the same key.
 			key := "http://" + r.Host + r.URL.Path
 			c.mu.Lock()
 			c.cache[key] = cacheEntry{
@@ -122,11 +119,10 @@ func TestClient304DoesNotClobberNewerEntry(t *testing.T) {
 	}
 	now = now.Add(2 * time.Minute) // entry goes stale -> next call revalidates
 
-	// The revalidating request itself still serves the body it validated.
+	// The revalidating request still serves the body it validated.
 	if p, err := c.PodByUID(ctx, "u1"); err != nil || p.Name != "web-v1" {
 		t.Fatalf("revalidate: pod=%+v err=%v", p, err)
 	}
-	// But the concurrently stored newer entry must survive the 304.
 	c.mu.Lock()
 	entry := c.cache[key]
 	c.mu.Unlock()
@@ -151,10 +147,8 @@ func TestClientCacheIgnoresWaitParam(t *testing.T) {
 	c := New(Config{Base: srv.URL, Timeout: 5 * time.Second})
 
 	ctx := context.Background()
-	// Different wait values must resolve to the same cache entry. Both waits
-	// sit under the 5s Timeout: Container now refuses wait >= Timeout (the
-	// deadline would fire before the server's wait elapses — pinned by
-	// TestContainerRefusesWaitAtOrPastTimeout), so this test may not use 5s.
+	// Both waits stay under the 5s Timeout, since Container refuses one at or past
+	// it.
 	if _, err := c.Container(ctx, "cafe01", 2*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -166,10 +160,8 @@ func TestClientCacheIgnoresWaitParam(t *testing.T) {
 	}
 }
 
-// Config.Timeout covers the whole request, server-side wait included, so a
-// wait at or past it can never be honored: the client deadline fires while
-// the server is still legitimately holding the request, and the misuse reads
-// as a transport error. Container refuses the combination by name instead.
+// Config.Timeout covers the server-side wait, so a wait at or past it would always end
+// in a client deadline that reads as a transport error.
 func TestContainerRefusesWaitAtOrPastTimeout(t *testing.T) {
 	srv, _ := cachingServer(t, `"v1"`, `{"containerId":"abc"}`)
 	var outcomes []string
@@ -182,34 +174,28 @@ func TestContainerRefusesWaitAtOrPastTimeout(t *testing.T) {
 		if err == nil {
 			t.Fatalf("wait %v with Timeout 1s was accepted", wait)
 		}
-		// The error names both values and the required relationship.
 		for _, want := range []string{wait.String(), "1s", "shorter"} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error %q does not name %q", err, want)
 			}
 		}
 	}
-	// The refusal is still a lookup: Observe is called once per lookup on
-	// every path, this one included.
+	// A refusal is still a lookup, and Observe is called once per lookup.
 	if fmt.Sprint(outcomes) != fmt.Sprint([]string{OutcomeError, OutcomeError}) {
 		t.Errorf("outcomes = %v, want two %s", outcomes, OutcomeError)
 	}
 
-	// Under the timeout the lookup proceeds.
 	if _, err := c.Container(ctx, "abc", 500*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
-	// With no client timeout there is nothing for the wait to conflict with.
 	c2 := New(Config{Base: srv.URL, Timeout: 0})
 	if _, err := c2.Container(ctx, "abc", time.Hour); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// no-store / no-cache forbid serving a stored response, and either beats an
-// accompanying max-age regardless of directive order. Unreachable against
-// kubescrape's own server (it never combines them with a max-age), but this
-// package is public and other servers do.
+// no-store and no-cache beat an accompanying max-age in either order. kubescrape's own
+// server never combines them, but other servers do.
 func TestNoStoreNoCacheNeverCached(t *testing.T) {
 	for _, cc := range []string{"no-store, max-age=60", "max-age=60, no-cache", "private, no-store"} {
 		t.Run(cc, func(t *testing.T) {
@@ -300,8 +286,7 @@ func TestClientEndpoints(t *testing.T) {
 	}
 }
 
-// The response cache is bounded: churning through more distinct URLs than the
-// cap does not grow the map without limit.
+// Churning through more distinct URLs than the cap must not grow the map without limit.
 func TestCacheEviction(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "max-age=3600")
@@ -369,10 +354,8 @@ func BenchmarkCacheHitPod(b *testing.B) {
 	}
 }
 
-// Cache hits hand out SHALLOW copies of one decoded value: a caller
-// overwriting top-level fields of its result must not corrupt what the next
-// caller receives (maps/slices are shared under the treat-as-immutable
-// contract; the struct itself is not).
+// Cache hits return shallow copies of one decoded value, so overwriting top-level fields
+// of a result must not corrupt the next caller's.
 func TestCacheHitShallowCopyIsolation(t *testing.T) {
 	s := newSrv(t)
 	s.maxAge = "3600"
@@ -396,12 +379,9 @@ func TestCacheHitShallowCopyIsolation(t *testing.T) {
 	}
 }
 
-// The flip side of the shallow copy, pinned so that moving to deep copies is a
-// decision rather than an accident: two hits share ONE Labels map and one
-// NodeTargets backing array with the cache. That sharing is the documented
-// read-only contract (see the package doc) — a caller that writes into either
-// corrupts every later lookup, and the hit path's allocation budget
-// (TestCacheHitAllocationBudget) is what copying would cost.
+// Two hits share one Labels map and one NodeTargets backing array with the cache. That is
+// the documented read-only contract; deep copies would cost the hit path's allocation
+// budget (TestCacheHitAllocationBudget).
 func TestCacheHitsShareMapsAndSlicesWithTheCache(t *testing.T) {
 	s := newSrv(t)
 	s.maxAge = "3600"
@@ -445,13 +425,9 @@ func TestCacheHitsShareMapsAndSlicesWithTheCache(t *testing.T) {
 	}
 }
 
-// Concurrent lookups of the same STALE URL each issue their own conditional
-// GET — there is deliberately no single-flight (the requests are cheap 304s;
-// the trade-off is noted in the audit rather than fixed here). This test PINS
-// that behaviour deterministically: the handler holds every revalidation until
-// all n have arrived, so exactly n conditional GETs reach the service. If
-// single-flighting is ever added, the barrier never fills, the test fails
-// loudly on its timeout, and the assertion is the one to flip.
+// There is deliberately no single-flight: concurrent lookups of one stale URL each issue
+// a conditional GET, and those are cheap 304s. The handler holds every revalidation until
+// all n have arrived, so single-flighting would fail this test on its timeout.
 func TestConcurrentRevalidationNoSingleFlight(t *testing.T) {
 	const n = 8
 	var hits, arrived, timedOut atomic.Int32
@@ -461,9 +437,8 @@ func TestConcurrentRevalidationNoSingleFlight(t *testing.T) {
 		w.Header().Set("Cache-Control", "max-age=60")
 		w.Header().Set("ETag", `"v1"`)
 		if r.Header.Get("If-None-Match") == `"v1"` {
-			// The barrier: nothing answers until every revalidation is in
-			// flight at once. NewTransport sets no MaxConnsPerHost, so n
-			// concurrent connections are allowed.
+			// Nothing answers until every revalidation is in flight. NewTransport
+			// sets no MaxConnsPerHost, so n connections are allowed.
 			if arrived.Add(1) == n {
 				close(all)
 			}
@@ -507,16 +482,11 @@ func TestConcurrentRevalidationNoSingleFlight(t *testing.T) {
 		t.Fatalf("%d revalidations waited out the barrier: only %d of %d concurrent lookups reached the "+
 			"service — single-flight was added, so flip this test", k, arrived.Load(), n)
 	}
-	// 1 initial fetch + exactly n concurrent revalidations, every one a
-	// correct 304 against the same ETag: the herd is a documented efficiency
-	// gap, not a correctness bug.
 	if got := hits.Load(); got != n+1 {
 		t.Fatalf("hits = %d; want %d (one populate + one revalidation per concurrent lookup)", got, n+1)
 	}
 }
 
-// The Observe hook must be optional (nil) on every outcome path, including
-// errors.
 func TestObserveNilSafe(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "nope", http.StatusNotFound)
@@ -528,10 +498,8 @@ func TestObserveNilSafe(t *testing.T) {
 	}
 }
 
-// 404s are never cached (only 200s with a max-age are). Every lookup of an
-// unresolvable ID therefore costs a full round trip — relevant for the peer-IP
-// fallback, where a hostNetwork or non-pod sender pushing at a high rate
-// re-queries /v1/pod-ips/{ip} for every single resource it ever pushes.
+// Only 200s with a max-age are cached, so every lookup of an unresolvable ID costs a
+// round trip.
 func TestNotFoundIsNotCached(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -551,11 +519,9 @@ func TestNotFoundIsNotCached(t *testing.T) {
 	}
 }
 
-// The container endpoint's wait is part of the REQUEST, never of the cache
-// key: every request carries it — a zero wait included, spelled ?wait=0s,
-// because a lookup naming no wait gets the service's own -wait-timeout — while
-// lookups differing only in their wait share one entry, so a stale one is
-// REVALIDATED under the new wait rather than fetched again from scratch.
+// Every request carries the wait, zero included, because a lookup naming none gets the
+// service's own -wait-timeout. It is not part of the cache key, so a stale entry is
+// revalidated under a new wait rather than fetched again.
 func TestContainerWaitIsSentButNotKeyed(t *testing.T) {
 	var mu sync.Mutex
 	var queries, conds []string
@@ -599,10 +565,6 @@ func TestContainerWaitIsSentButNotKeyed(t *testing.T) {
 			"one cached entry, not fetch a second one", conds, want)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// M2. ETag / 304 / max-age combinations.
-// ---------------------------------------------------------------------------
 
 type srv struct {
 	*httptest.Server
@@ -657,14 +619,12 @@ func TestAudit_ETagRevalidation(t *testing.T) {
 	if _, err := c.PodByName(ctx, "ns", "p"); err != nil {
 		t.Fatal(err)
 	}
-	// Fresh: served from cache, no request.
 	if _, err := c.PodByName(ctx, "ns", "p"); err != nil {
 		t.Fatal(err)
 	}
 	if s.hits.Load() != 1 {
 		t.Fatalf("fresh cache hit still made %d requests", s.hits.Load())
 	}
-	// Stale: conditional GET -> 304, and the entry's freshness is extended.
 	now = now.Add(11 * time.Second)
 	if _, err := c.PodByName(ctx, "ns", "p"); err != nil {
 		t.Fatal(err)
@@ -684,8 +644,7 @@ func TestAudit_ETagRevalidation(t *testing.T) {
 	}
 }
 
-// TestAudit_ETagWithoutMaxAge: an ETag with no Cache-Control is never cached, so
-// it can never be revalidated either — every lookup is a full GET.
+// An ETag without Cache-Control is never cached, so every lookup is a full GET.
 func TestAudit_ETagWithoutMaxAge(t *testing.T) {
 	s := newSrv(t)
 	s.etag, s.maxAge = `"v1"`, "" // ETag but no max-age
@@ -706,8 +665,8 @@ func TestAudit_ETagWithoutMaxAge(t *testing.T) {
 		"caching is gated on max-age>0 only", s.hits.Load())
 }
 
-// TestAudit_MaxAgeWithoutETag: cacheable but not revalidatable — a stale entry
-// must fall back to a full GET, not send an empty If-None-Match.
+// Cacheable but not revalidatable: a stale entry must fall back to a full GET, not send
+// an empty If-None-Match.
 func TestAudit_MaxAgeWithoutETag(t *testing.T) {
 	s := newSrv(t)
 	s.etag, s.maxAge = "", "10"
@@ -730,8 +689,7 @@ func TestAudit_MaxAgeWithoutETag(t *testing.T) {
 	}
 }
 
-// TestAudit_UnsolicitedNotModified: a 304 with no cached entry must surface as
-// an error, not as an empty/zero object silently unmarshalled.
+// A 304 with no cached entry must surface as an error, not as a zero object.
 func TestAudit_UnsolicitedNotModified(t *testing.T) {
 	s := newSrv(t)
 	s.code = 304
@@ -759,9 +717,8 @@ func as(err error, target **StatusError) bool {
 	return ok
 }
 
-// A changed ETag replaces the cached body: once the entry goes stale, the
-// revalidation carries the OLD ETag, the service answers 200 with a new one,
-// and both that lookup and every later hit serve the NEW body.
+// Once the entry is stale the revalidation carries the old ETag and gets a 200 with a
+// new one; that lookup and later hits serve the new body.
 func TestAudit_ETagChangeRefetches(t *testing.T) {
 	s := newSrv(t)
 	s.etag, s.maxAge = `"v1"`, "10"
@@ -773,7 +730,6 @@ func TestAudit_ETagChangeRefetches(t *testing.T) {
 	if err != nil || p.Name != "p" {
 		t.Fatalf("%+v %v", p, err)
 	}
-	// The pod changes; the service issues a new ETag.
 	s.mu.Lock()
 	s.etag, s.body = `"v2"`, `{"name":"p2","namespace":"ns"}`
 	s.mu.Unlock()
@@ -785,16 +741,11 @@ func TestAudit_ETagChangeRefetches(t *testing.T) {
 	if p.Name != "p2" {
 		t.Fatalf("stale body served after the ETag changed: %+v", p)
 	}
-	// And the new body must be what the cache now holds.
 	p, err = c.PodByName(ctx, "ns", "p")
 	if err != nil || p.Name != "p2" {
 		t.Fatalf("cache not updated with the new body: %+v %v", p, err)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// M3. Concurrency.
-// ---------------------------------------------------------------------------
 
 func TestAudit_ConcurrentSameURL(t *testing.T) {
 	s := newSrv(t)
@@ -859,10 +810,6 @@ func TestAudit_ConcurrentMixedURLsRace(t *testing.T) {
 	wg.Wait()
 }
 
-// ---------------------------------------------------------------------------
-// M4. Errors and Observe.
-// ---------------------------------------------------------------------------
-
 func TestAudit_ObserveOutcomes(t *testing.T) {
 	s := newSrv(t)
 	var got []string
@@ -885,7 +832,6 @@ func TestAudit_ObserveOutcomes(t *testing.T) {
 		t.Fatal("500 returned nil error")
 	}
 
-	// Transport failure.
 	dead := New(Config{Base: "http://127.0.0.1:1", Timeout: 200 * time.Millisecond,
 		Observe: func(o string) { got = append(got, o) }})
 	if _, err := dead.PodByName(ctx, "ns", "x"); err == nil {
@@ -898,8 +844,7 @@ func TestAudit_ObserveOutcomes(t *testing.T) {
 	}
 }
 
-// TestAudit_MalformedJSONObservedOK pins that a 200 whose body will not decode
-// is still reported as OutcomeOK (and cached).
+// A 200 whose body does not decode is reported as OutcomeError and is not cached.
 func TestAudit_MalformedJSONObservedNotCached(t *testing.T) {
 	s := newSrv(t)
 	s.maxAge = "10"
@@ -913,10 +858,8 @@ func TestAudit_MalformedJSONObservedNotCached(t *testing.T) {
 	if len(got) != 1 || got[0] != OutcomeError {
 		t.Fatalf("outcome = %v, want [%s]: a body that fails to decode must not be reported ok", got, OutcomeError)
 	}
-	// The malformed body must NOT be cached (decode-before-store): the second
-	// call reaches the server again instead of re-failing from a poisoned
-	// entry for the whole TTL — the same stance as 404s, which are never
-	// cached either.
+	// The second call reaches the server again, instead of failing from a poisoned
+	// entry for the whole TTL.
 	if _, err := c.PodByName(context.Background(), "ns", "p"); err == nil {
 		t.Fatal("second call decoded without error")
 	}
@@ -925,9 +868,8 @@ func TestAudit_MalformedJSONObservedNotCached(t *testing.T) {
 	}
 }
 
-// TestAudit_ContainerNormalizesID: the runtime prefix must be stripped before
-// the URL is built, so a caller passing "containerd://x" and one passing "x"
-// share a cache entry and hit the same endpoint.
+// The runtime prefix is stripped before the URL is built, so "containerd://x" and "x"
+// share a cache entry.
 func TestAudit_ContainerNormalizesID(t *testing.T) {
 	s := newSrv(t)
 	s.maxAge = "60"
@@ -959,11 +901,9 @@ func TestAudit_ContainerNormalizesID(t *testing.T) {
 	}
 }
 
-// The cache stores ONE decoded value per URL and no raw body beside it, so an
-// entry that cannot be copied into the caller's result type is dropped and
-// re-fetched (unconditionally — an If-None-Match would only earn another 304 it
-// could not decode). Unreachable in practice: every caller of an endpoint asks
-// for the same type.
+// The cache stores one decoded value per URL, so an entry that cannot be copied into the
+// caller's type is dropped and re-fetched unconditionally: an If-None-Match would only
+// earn another 304.
 func TestCacheTypeMismatchRefetches(t *testing.T) {
 	s := newSrv(t)
 	s.etag, s.maxAge = `"v1"`, "3600"
@@ -980,7 +920,6 @@ func TestCacheTypeMismatchRefetches(t *testing.T) {
 		t.Fatalf("hits = %d after populate, want 1", n)
 	}
 
-	// Same URL, different result type: the cached (fresh) entry cannot serve it.
 	var other struct {
 		Name string `json:"name"`
 	}
@@ -1000,7 +939,6 @@ func TestCacheTypeMismatchRefetches(t *testing.T) {
 		t.Fatalf("re-fetch sent If-None-Match %q; it must not revalidate an entry it cannot decode", cond)
 	}
 
-	// The re-fetch re-populated the cache under the new type: no more requests.
 	var again struct {
 		Name string `json:"name"`
 	}
@@ -1012,10 +950,8 @@ func TestCacheTypeMismatchRefetches(t *testing.T) {
 	}
 }
 
-// A slow poller must keep its ETag. The sweep used to delete on EXPIRY —
-// which is precisely the stale-but-revalidatable state If-None-Match exists
-// for — so every URL read less often than the 1m sweep (the 1m self and
-// node-metadata refreshes against a 10s TTL) re-fetched a full body forever.
+// The sweep must not delete on expiry: a stale entry still holds the ETag, and a URL read
+// less often than the sweep would re-fetch a full body every time.
 func TestSweepKeepsStaleEntriesForRevalidation(t *testing.T) {
 	srv, hits := cachingServer(t, `"v1"`, `{"name":"web","uid":"u1"}`)
 	c := New(Config{Base: srv.URL, Timeout: 5 * time.Second})
@@ -1025,8 +961,7 @@ func TestSweepKeepsStaleEntriesForRevalidation(t *testing.T) {
 	ctx := context.Background()
 	_, _ = c.PodByUID(ctx, "u1") // populate (hit 1)
 
-	// Three reads at a 1m cadence: each is stale (10s TTL), so each is a
-	// conditional GET the server answers 304 — never a full re-fetch.
+	// Each read is past the 10s TTL, so each is a conditional GET answered 304.
 	for i := range 3 {
 		now = now.Add(time.Minute)
 		if p, err := c.PodByUID(ctx, "u1"); err != nil || p.Name != "web" {
@@ -1040,8 +975,8 @@ func TestSweepKeepsStaleEntriesForRevalidation(t *testing.T) {
 		t.Fatalf("cache entries = %d; want 1 — the entry the slow poller keeps revalidating", got)
 	}
 
-	// Left alone past the idle window, it IS swept: a dead container's pod
-	// document must not be held forever.
+	// Past the idle window it is swept, or a dead container's pod document would be
+	// held forever.
 	now = now.Add(cacheMaxIdle + time.Minute)
 	c.mu.Lock()
 	c.evictLocked()
@@ -1051,11 +986,8 @@ func TestSweepKeepsStaleEntriesForRevalidation(t *testing.T) {
 	}
 }
 
-// A decode failure used to leave this package bare: the consumer saw
-// encoding/json's `invalid character 'x' ...` with nothing naming metaclient,
-// the endpoint or the URL, while every sibling failure path returned a typed
-// error. Both cache arms (a cacheable 200 and a no-store one) go through the
-// same wrapper.
+// encoding/json's bare error names neither the package nor the URL. Both a cacheable 200
+// and a no-store one must be wrapped.
 func TestDecodeErrorNamesThePackageAndTheURL(t *testing.T) {
 	for _, maxAge := range []string{"10", ""} {
 		name := "cacheable"
@@ -1095,10 +1027,8 @@ func TestDecodeErrorNamesThePackageAndTheURL(t *testing.T) {
 	}
 }
 
-// The over-cap eviction performs the same idle sweep the periodic branch does,
-// so it must advance lastSweep: left behind, the next below-cap insert re-ran
-// a full O(n) idle sweep under the mutex shared with the concurrent ingest and
-// cadvisor lookups, however recently the hard trim had swept.
+// The over-cap eviction sweeps idle entries too, so it must advance lastSweep, or the next
+// insert repeats the full sweep under the shared mutex.
 func TestOverCapEvictionAdvancesSweepCadence(t *testing.T) {
 	c := New(Config{Base: "http://unused", Timeout: time.Second})
 	now := time.Now()

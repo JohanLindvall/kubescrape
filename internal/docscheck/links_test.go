@@ -71,8 +71,7 @@ func brokenLinks(path string) ([]string, error) {
 	return broken, nil
 }
 
-// Every relative link in the documentation resolves, fragment included, so a
-// section cannot move to another page and leave its readers behind.
+// A section must not move to another page and leave its readers behind.
 func TestMarkdownLinksResolve(t *testing.T) {
 	files := docFiles(t)
 	root, err := filepath.Glob(filepath.Join("..", "..", "*.md"))
@@ -107,9 +106,8 @@ func TestBrokenLinksReadsFragments(t *testing.T) {
 	}
 }
 
-// Source comments, manifests, flag help and error messages name documentation
-// pages, some with a quoted section title. Both must exist: an operator
-// follows them from a file no markdown link check reads.
+// Comments, manifests, flag help and error messages name documentation pages, which
+// no markdown link check reads.
 func TestPagesNamedInSourceExist(t *testing.T) {
 	root := filepath.Join("..", "..")
 	named := 0

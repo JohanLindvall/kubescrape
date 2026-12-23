@@ -11,9 +11,8 @@ import (
 	"testing"
 )
 
-// A recursive shape of both kinds the real config has: a MAP of self (the
-// agent's resourceAttributes.pipelines) and a SLICE of self inside a nested
-// struct (tailSampling's and/composite sub-policies).
+// A recursive shape of both kinds the real config has: a map of self and a slice of
+// self inside a nested struct.
 type recPolicy struct {
 	Name string    `json:"name,omitempty"`
 	And  recAndArm `json:"and"`
@@ -33,13 +32,9 @@ type recConfig struct {
 	Policies []recPolicy `json:"policies,omitempty"`
 }
 
-// The generator's whole claim is parity with UnmarshalStrict, and a cycle used
-// to be answered with an unconstrained {} — which in draft-07 accepts ANY
-// instance. That made exactly the deepest, most hand-written nodes
-// (per-pipeline resourceAttributes overrides, and/composite sub-policies) the
-// three places a typo validated clean and then killed every agent on startup.
-// A recursive type must render once under definitions and by $ref thereafter,
-// so those subtrees keep additionalProperties: false like everything else.
+// A recursive type must render once under definitions and by $ref thereafter. An
+// unconstrained {} in its place accepts a typo that the strict decoder refuses at
+// agent startup.
 func TestRecursiveTypesRefTheirDefinitionRatherThanAcceptingAnything(t *testing.T) {
 	root := schemaOf(t, recConfig{})
 
@@ -48,7 +43,6 @@ func TestRecursiveTypesRefTheirDefinitionRatherThanAcceptingAnything(t *testing.
 		t.Fatal("no definitions emitted for a recursive config tree")
 	}
 
-	// The map-of-self door.
 	attrs := prop(t, root, "resourceAttributes")
 	mustBeStrictObject(t, attrs, "resourceAttributes")
 	pipelines := prop(t, attrs, "pipelines")
@@ -57,11 +51,10 @@ func TestRecursiveTypesRefTheirDefinitionRatherThanAcceptingAnything(t *testing.
 	if _, ok := propsOf(t, target)["instancePrefix"]; !ok {
 		t.Error("the pipelines definition does not describe the type's own fields")
 	}
-	// ...and it recurses through the definition, not through a fresh expansion.
+	// It recurses through the definition, not through a fresh expansion.
 	inner := prop(t, target, "pipelines")
 	refTarget(t, root, inner["additionalProperties"], "the definition's own pipelines value")
 
-	// The slice-of-self door, one struct deeper.
 	policies := prop(t, root, "policies")
 	item, ok := policies["items"].(map[string]any)
 	if !ok {
@@ -77,19 +70,16 @@ func TestRecursiveTypesRefTheirDefinitionRatherThanAcceptingAnything(t *testing.
 		t.Error("the sub-policy definition does not describe the type's own fields")
 	}
 
-	// Nothing anywhere may be an empty schema: an empty schema is the "anything
-	// goes" this test exists to keep out, and the only loosenings that produce
+	// An empty schema accepts anything. The loosenings that legitimately produce
 	// one (a custom UnmarshalJSON, an interface field) are absent from this
-	// fixture. The null arm is not one of them: it adds {type: null} beside a
-	// schema, it never replaces one.
+	// fixture, and the null arm only adds {type: null} beside a schema.
 	if paths := emptySchemas(root, "#"); len(paths) > 0 {
 		t.Errorf("unconstrained subschemas at %v — every one of them accepts a typo the strict decoder refuses",
 			paths)
 	}
 }
 
-// The definitions registry is shared across the walk, so a type reached from
-// two branches must not be defined twice under one name with different bodies,
+// A type reached from two branches must not be defined twice with different bodies,
 // and a $ref must always resolve.
 func TestEveryRefResolvesToADefinition(t *testing.T) {
 	root := schemaOf(t, recConfig{})
@@ -97,8 +87,7 @@ func TestEveryRefResolvesToADefinition(t *testing.T) {
 	var walk func(n any, path string)
 	walk = func(n any, path string) {
 		if arr, ok := n.([]any); ok {
-			// The null arm wraps every $ref below the root in an anyOf, so a
-			// walk that stopped at arrays would check none of them.
+			// The null arm wraps every $ref below the root in an anyOf.
 			for i, v := range arr {
 				walk(v, path+"/"+itoa(i))
 			}
@@ -126,11 +115,8 @@ func TestEveryRefResolvesToADefinition(t *testing.T) {
 	walk(root, "#")
 }
 
-// The three nodes the fix is about, asserted on the SHIPPED artifact rather
-// than on a fixture: these are the exact paths a Draft7Validator accepted any
-// object at (a typo'd per-pipeline override, a typo'd and/composite sub-policy
-// field), while -check-config refused the same document. The generator test in
-// cmd/kubescrape-agent keeps the file CURRENT; this keeps it CONSTRAINED.
+// Asserted on the shipped file: its generator test in cmd/kubescrape-agent keeps it
+// current, and this keeps its recursive nodes constrained.
 func TestShippedConfigSchemaConstrainsItsRecursiveNodes(t *testing.T) {
 	b, err := os.ReadFile("../../docs/agent-config.schema.json")
 	if err != nil {
@@ -165,8 +151,8 @@ func TestShippedConfigSchemaConstrainsItsRecursiveNodes(t *testing.T) {
 	}
 }
 
-// Every kind of value the config tree holds, each reachable as a property, a
-// map value and a list item.
+// Every kind of value the config tree holds, as a property, a map value and a list
+// item.
 type nullLeaf struct {
 	S string `json:"s"`
 }
@@ -184,14 +170,10 @@ type nullConfig struct {
 	Rec    recAttrs            `json:"rec"`
 }
 
-// YAML spells null as a key with nothing after it — which is what a section
-// whose children are all commented out looks like — and encoding/json accepts
-// null for ANY field. A schema that refused it made an editor flag `logs:` as
-// the wrong type on a file the agent loads without a word, which is the
-// optimistic direction the package doc says the schema never takes.
+// A section whose children are all commented out is null in YAML, and encoding/json
+// accepts null for any field. A schema that refuses it flags a file the agent loads.
 func TestNullIsAcceptedWhereverTheDecoderAcceptsIt(t *testing.T) {
-	// The decoder half, so the schema is held to what the binary DOES: every
-	// field, map value and list item null, under the strict decode.
+	// The decoder half, so the schema is held to what the binary does.
 	doc := `{"str":null,"num":null,"flag":null,"ratio":null,"ptr":null,"leaf":null,"list":[null],` +
 		`"leaves":[null],"byName":{"x":null},"rec":{"pipelines":{"logs":null}}}`
 	dec := json.NewDecoder(strings.NewReader(doc))
@@ -221,13 +203,11 @@ func TestNullIsAcceptedWhereverTheDecoderAcceptsIt(t *testing.T) {
 			t.Errorf("%s = %v refuses null, which the decoder accepts", c.what, c.node)
 		}
 	}
-	// And null is an ADDITION, never a replacement: a nested section is still
-	// the strict object it was.
+	// Null is an addition: a nested section is still a strict object.
 	mustBeStrictObject(t, prop(t, root, "leaf"), "leaf")
 }
 
-// A config type the generator does not describe structurally, reached the way
-// encoding/json reaches it.
+// Reached by promotion through an unexported embedded struct.
 type embeddedInner struct {
 	Promoted string `json:"promoted"`
 }
@@ -242,12 +222,9 @@ type textAndEmbedConfig struct {
 	Addr netip.Addr `json:"addr"`
 }
 
-// Two encoding/json rules that are not about tags, each of which made the
-// schema refuse a document the binary accepts: a TextUnmarshaler decodes from a
-// JSON STRING (describing netip.Addr's struct fields refused "10.0.0.1"), and an
-// UNEXPORTED embedded struct's exported fields are promoted (skipping the field
-// as unexported dropped them, and additionalProperties: false then refused
-// them).
+// Two encoding/json rules that are not about tags: a TextUnmarshaler decodes from a
+// JSON string, and an unexported embedded struct's exported fields are promoted. A
+// schema that misses either refuses a document the binary accepts.
 func TestTextUnmarshalersAndUnexportedEmbeddingFollowTheDecoder(t *testing.T) {
 	dec := json.NewDecoder(strings.NewReader(`{"promoted":"x","addr":"10.0.0.1"}`))
 	dec.DisallowUnknownFields()
@@ -255,8 +232,8 @@ func TestTextUnmarshalersAndUnexportedEmbeddingFollowTheDecoder(t *testing.T) {
 	if err := dec.Decode(&v); err != nil {
 		t.Fatalf("fixture: the strict decoder refused the document: %v", err)
 	}
-	// ...while a pointer to an unexported embedded struct cannot be allocated,
-	// so the decoder refuses a key reaching it.
+	// A pointer to an unexported embedded struct cannot be allocated, so the
+	// decoder refuses a key reaching it.
 	dec = json.NewDecoder(strings.NewReader(`{"unreachable":"x"}`))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&textAndEmbedConfig{}); err == nil {
@@ -311,10 +288,8 @@ func prop(t *testing.T, schema map[string]any, name string) map[string]any {
 	return m
 }
 
-// refTarget resolves a $ref subschema to its definition, failing if the node is
-// not a ref at all — which is the regression: an inline {} in its place. A ref
-// below the root arrives wrapped in its null arm (anyOf [$ref, null]; see
-// nullable), which is unwrapped first.
+// refTarget resolves a $ref subschema to its definition, unwrapping the null arm
+// (anyOf [$ref, null]) of a ref below the root. It fails if the node is not a ref.
 func refTarget(t *testing.T, root map[string]any, node any, what string) map[string]any {
 	t.Helper()
 	m, ok := node.(map[string]any)
@@ -351,8 +326,8 @@ func mustBeStrictObject(t *testing.T, schema map[string]any, what string) {
 	}
 }
 
-// typesOf reads a schema's "type" keyword in either spelling (one name, or a
-// list of them), reporting whether it had one at all.
+// typesOf reads a schema's "type" keyword, one name or a list, and reports whether
+// it had one.
 func typesOf(schema map[string]any) (map[string]bool, bool) {
 	out := map[string]bool{}
 	switch v := schema["type"].(type) {
@@ -375,9 +350,8 @@ func isNullSchema(n any) bool {
 	return ok && len(m) == 1 && m["type"] == "null"
 }
 
-// admitsNull reports whether a (non-root) subschema accepts a JSON null in the
-// three shapes the generator emits: an unconstrained {}, a type list naming
-// null, or the anyOf wrapper around a $ref.
+// admitsNull reports whether a non-root subschema accepts null in any shape the
+// generator emits: {}, a type list naming null, or an anyOf around a $ref.
 func admitsNull(schema map[string]any) bool {
 	if len(schema) == 0 {
 		return true

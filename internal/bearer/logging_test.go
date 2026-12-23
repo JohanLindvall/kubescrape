@@ -11,19 +11,15 @@ import (
 	"testing"
 )
 
-// capture returns a logger writing logfmt into buf at Debug, plus the buffer.
-// The whole point of these assertions is the OPERATOR's view, so they read the
-// rendered line rather than a structured record: a key that renders wrong is
-// exactly the defect that would not be caught by inspecting slog.Attr values.
+// capture returns a Debug logger and its buffer. The assertions read the rendered
+// line because that is what an operator sees.
 func capture() (*slog.Logger, *bytes.Buffer) {
 	var buf bytes.Buffer
 	return slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})), &buf
 }
 
-// A read failure with NOTHING to fall back on used to be entirely silent here:
-// the error goes to the caller, which reports it as its OWN failure (an export,
-// a scrape), and Get — the shape a token PROVIDER must have — drops it. No line
-// said the cause was a credential file, or named it.
+// With nothing to fall back on the caller reports the error as its own failure, and
+// Get drops it, so only this line names the credential file as the cause.
 func TestClientWithNoTokenEverReadWarnsAndCounts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent")
 	log, buf := capture()
@@ -34,14 +30,13 @@ func TestClientWithNoTokenEverReadWarnsAndCounts(t *testing.T) {
 		t.Fatalf("Get = %q, want empty", got)
 	}
 	line := buf.String()
-	// The consequence, stated as what the callers actually do: a Token caller
-	// fails the request locally and sends nothing, so "requests are going out
-	// unauthenticated" sent an operator looking for 401s nobody received.
+	// The consequence must match what callers do: they fail the request locally
+	// and send nothing, so no server returns a 401.
 	if !strings.Contains(line, "level=WARN") || !strings.Contains(line, "every request that needs it fails") {
 		t.Errorf("want a WARN naming the consequence, got:\n%s", line)
 	}
-	// tokenFile, the vocabulary's key for a credential file's PATH (internal/cli),
-	// so one grep finds this line beside every other token-file line.
+	// tokenFile is the key every token-file line uses for the path, so one grep
+	// finds them all.
 	if !strings.Contains(line, "tokenFile="+path) {
 		t.Errorf("the warn must name the file as tokenFile=; got:\n%s", line)
 	}
@@ -50,9 +45,8 @@ func TestClientWithNoTokenEverReadWarnsAndCounts(t *testing.T) {
 	}
 }
 
-// A PERSISTING failure must not become a flood proportional to the request
-// rate: the first is a Warn, the repeats drop to Debug (and every one of them
-// still moves the counter, which is where the rate lives).
+// A persisting failure must not log at the request rate: the first is a Warn, the
+// repeats are Debug, and every one moves the counter.
 func TestRepeatedClientReadFailuresDropToDebug(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "absent")
 	log, buf := capture()
@@ -75,8 +69,7 @@ func TestRepeatedClientReadFailuresDropToDebug(t *testing.T) {
 	}
 }
 
-// The recovery is the half a bare warn cannot express: without it an operator
-// cannot tell a fixed mount from one nobody is watching any more.
+// Without the recovery line an operator cannot tell a fixed mount from a silent one.
 func TestClientReportsRecoveryAndRotation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "token")
@@ -95,7 +88,6 @@ func TestClientReportsRecoveryAndRotation(t *testing.T) {
 	if !strings.Contains(out, "succeeded again") {
 		t.Errorf("want a recovery line, got:\n%s", out)
 	}
-	// The FIRST successful read is not a rotation.
 	if strings.Contains(out, "token file changed") {
 		t.Errorf("the first read must not report a change:\n%s", out)
 	}
@@ -115,8 +107,8 @@ func TestClientReportsRecoveryAndRotation(t *testing.T) {
 	}
 }
 
-// The receiver half: a failed re-read keeps the accept set, which is exactly
-// why it needs saying — the 401 arrives later and somewhere else.
+// The accept set survives a failed re-read, so the resulting 401 arrives later and
+// somewhere else unless it is reported here.
 func TestReceiverReadFailureWarnsCountsAndRecovers(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "token")

@@ -44,10 +44,8 @@ func TestReWarnsAfterTheWindow(t *testing.T) {
 	}
 }
 
-// THE point of this package. A full table must SUPPRESS new keys, never clear
-// itself: clearing means that at cap+1 distinct keys the table re-fills,
-// overflows and clears on every cycle, so every key logs every time — worse
-// than no cap at all, and silent.
+// A full table must suppress new keys, never clear itself: with cap+1 distinct keys
+// a clearing table re-arms every key on every cycle, so all of them always log.
 func TestSaturationSuppressesAndNeverClears(t *testing.T) {
 	now := time.Unix(0, 0)
 	tab := New(4, time.Minute)
@@ -58,25 +56,22 @@ func TestSaturationSuppressesAndNeverClears(t *testing.T) {
 			t.Fatalf("key %d: allow=%v saturated=%v, want true/false", i, allow, sat)
 		}
 	}
-	// The 5th distinct key is refused, and exactly that call reports saturation.
+	// The 5th distinct key is refused, and only that call reports saturation.
 	allow, sat := tab.Allow("e")
 	if allow || !sat {
 		t.Fatalf("at cap: allow=%v saturated=%v, want false/true", allow, sat)
 	}
-	// The notice fires ONCE, however many further keys arrive.
 	for _, k := range []string{"f", "g", "h"} {
 		if allow, sat := tab.Allow(k); allow || sat {
 			t.Fatalf("key %q after saturation: allow=%v saturated=%v, want false/false", k, allow, sat)
 		}
 	}
-	// And the table did not grow past the cap, nor lose what it holds.
 	if n := tab.Len(); n != 4 {
 		t.Fatalf("table holds %d keys, want 4 (it must neither grow nor clear)", n)
 	}
 
-	// The regression this package exists to prevent: cycle through cap+1 keys
-	// repeatedly, WITHIN the window. A clearing table would allow on every
-	// lap; a suppressing one allows nothing new.
+	// Cycle through cap+1 keys within the window: a clearing table would allow on
+	// every lap.
 	for lap := range 3 {
 		for i := range 5 {
 			if allow, _ := tab.Allow(string(rune('a' + i))); allow {
@@ -86,8 +81,7 @@ func TestSaturationSuppressesAndNeverClears(t *testing.T) {
 	}
 }
 
-// A key already in the table must keep its schedule even when the table is
-// full — saturation refuses NEW keys, it does not freeze existing ones.
+// Saturation refuses new keys; it does not freeze the schedule of existing ones.
 func TestSaturationDoesNotBlockExistingKeys(t *testing.T) {
 	now := time.Unix(0, 0)
 	tab := New(2, time.Minute)
@@ -103,9 +97,7 @@ func TestSaturationDoesNotBlockExistingKeys(t *testing.T) {
 	}
 }
 
-// Expired entries are reclaimed rather than counted against the cap — that is
-// honest bookkeeping (an expired entry would have been allowed to log anyway),
-// as distinct from clearing live suppression state.
+// An expired entry could log anyway, so it does not count against the cap.
 func TestExpiredEntriesAreReclaimed(t *testing.T) {
 	now := time.Unix(0, 0)
 	tab := New(2, time.Minute)
@@ -118,11 +110,9 @@ func TestExpiredEntriesAreReclaimed(t *testing.T) {
 	}
 }
 
-// A FULL table must not walk its whole map for every refused new key: a
-// refused key is never inserted, so it would pay the walk again next time, and
-// nothing can have expired before the oldest entry's window runs out. The
-// sweep runs once per reclaimable instant — and is never late: the new key
-// arriving when the oldest entry expires is admitted into its slot.
+// A refused key is never inserted, so sweeping for each would walk the whole map
+// every time. A sweep runs once per instant something can have expired, and never
+// late: a new key arriving as the oldest entry expires takes its slot.
 func TestAReclaimSweepIsSkippedUntilSomethingCanHaveExpired(t *testing.T) {
 	t0 := time.Unix(0, 0)
 	now := t0
@@ -142,9 +132,8 @@ func TestAReclaimSweepIsSkippedUntilSomethingCanHaveExpired(t *testing.T) {
 	if tab.sweeps != 1 {
 		t.Fatalf("first refusal at a full table swept %d times, want 1 (it cannot know yet)", tab.sweeps)
 	}
-	// Two more refusals, one at the same instant and one just before the
-	// oldest entry ("a", stamped at t0) expires: nothing can have expired, so
-	// neither may walk the map.
+	// Neither refusal may walk the map: the oldest entry ("a", stamped at t0)
+	// expires a nanosecond after the second.
 	tab.Allow("f")
 	now = t0.Add(time.Minute - time.Nanosecond)
 	tab.Allow("g")
@@ -153,7 +142,6 @@ func TestAReclaimSweepIsSkippedUntilSomethingCanHaveExpired(t *testing.T) {
 			"every refused new key is walking the whole table", tab.sweeps)
 	}
 
-	// The instant "a" expires, a sweep runs and the new key takes its slot.
 	now = t0.Add(time.Minute)
 	if allow, _ := tab.Allow("h"); !allow {
 		t.Fatal("the new key arriving as the oldest entry expires was refused: the skipped sweep is LATE")
@@ -177,9 +165,8 @@ func TestAReclaimSweepIsSkippedUntilSomethingCanHaveExpired(t *testing.T) {
 	}
 }
 
-// An existing key's refresh moves its own expiry LATER than the recorded
-// bound. That may cost a sweep that frees nothing — but it must never make a
-// later reclaim late.
+// A refresh moves a key's expiry past the recorded bound. That may cost a sweep that
+// frees nothing, but must never make a later reclaim late.
 func TestARefreshedKeyDoesNotDelayTheNextReclaim(t *testing.T) {
 	t0 := time.Unix(0, 0)
 	now := t0
@@ -194,8 +181,8 @@ func TestARefreshedKeyDoesNotDelayTheNextReclaim(t *testing.T) {
 	if allow, _ := tab.Allow("a"); !allow { // refresh: a now expires at t0+120s
 		t.Fatal("setup: an existing key did not re-warn after its window")
 	}
-	// At the recorded bound nothing has expired (a was refreshed): the sweep
-	// frees nothing, and re-derives the bound from b.
+	// At the recorded bound nothing has expired, since a was refreshed: the sweep
+	// frees nothing and re-derives the bound from b.
 	if allow, _ := tab.Allow("c"); allow {
 		t.Fatal("admitted past the cap")
 	}
@@ -205,10 +192,8 @@ func TestARefreshedKeyDoesNotDelayTheNextReclaim(t *testing.T) {
 	}
 }
 
-// Concurrent use must be race-free AND must respect the cap: the earlier
-// version of this test used a key space of 26x26 with a cap of 1000, so it
-// never reached the cap, reclaim or saturation branches at all and asserted
-// nothing. 1000 distinct keys against a cap of 200 exercises all three.
+// 1000 distinct keys against a cap of 200, so that the cap, reclaim and saturation
+// branches all run.
 func TestConcurrentUse(t *testing.T) {
 	tab := New(200, time.Minute)
 	var wg sync.WaitGroup
@@ -226,9 +211,8 @@ func TestConcurrentUse(t *testing.T) {
 	}
 }
 
-// The ordering inside Allow — look the key up BEFORE the cap check — is what
-// keeps the one-shot saturation notice attached to a genuinely NEW key. An
-// existing key inside its window at a full table must be refused QUIETLY.
+// Allow looks the key up before the cap check, so the one-shot saturation notice
+// goes to a genuinely new key.
 func TestExistingKeyAtSaturationIsQuiet(t *testing.T) {
 	now := time.Unix(0, 0)
 	tab := New(2, time.Minute)
@@ -238,15 +222,13 @@ func TestExistingKeyAtSaturationIsQuiet(t *testing.T) {
 	if allow, sat := tab.Allow("c"); allow || !sat {
 		t.Fatalf("setup: want the saturation notice on the third key, got %v/%v", allow, sat)
 	}
-	// "a" is present and inside its window: refused, and NOT re-announced as a
-	// truncation — the notice belongs to new keys.
 	if allow, sat := tab.Allow("a"); allow || sat {
 		t.Errorf("existing key at saturation: allow=%v saturated=%v, want false/false", allow, sat)
 	}
 }
 
-// Throttle: first caller through fires, a caller inside the interval does not,
-// and the CAS loser rule keeps concurrent racers to ONE fire per interval.
+// A caller inside the interval does not fire, and concurrent racers get one fire per
+// interval between them.
 func TestThrottle(t *testing.T) {
 	var th Throttle
 	if !th.Allow(time.Hour) {
@@ -274,10 +256,8 @@ func TestThrottle(t *testing.T) {
 	}
 }
 
-// The re-fire through the REAL Allow and clock, which the claim-level tests
-// cannot see: with a zero interval every call has waited long enough, so a
-// throttle that fired once per process — a CompareAndSwap from 0 only, say —
-// is caught here.
+// With a zero interval every call has waited long enough, so this catches a throttle
+// that fires only once per process.
 func TestThrottleFiresAgainOnceTheIntervalHasElapsed(t *testing.T) {
 	var th Throttle
 	for i := range 3 {
@@ -287,11 +267,8 @@ func TestThrottleFiresAgainOnceTheIntervalHasElapsed(t *testing.T) {
 	}
 }
 
-// AllowAt follows the caller's clock, whatever that clock's origin: first call
-// fires, repeats inside the interval stay silent, the interval elapsing fires
-// again. A holder with an injected clock relies on exactly this to test its
-// re-warn cadence without sleeping — a fake clock far from the process epoch
-// included.
+// AllowAt follows the caller's clock, whatever its origin, so a holder with an
+// injected clock can test its re-warn cadence without sleeping.
 func TestThrottleAllowAtFollowsTheCallersClock(t *testing.T) {
 	for _, start := range []time.Time{time.Now(), time.Unix(1_700_000_000, 0), time.Now().Add(1000 * time.Hour)} {
 		var th Throttle
@@ -310,10 +287,8 @@ func TestThrottleAllowAtFollowsTheCallersClock(t *testing.T) {
 	}
 }
 
-// The loser rule, deterministically: two callers that observed the SAME last
-// value race for one slot, and exactly one wins. TestThrottle's goroutine race
-// passes most of the time even without the CompareAndSwap (the racers rarely
-// interleave), so it cannot tell whether the rule is there; this can.
+// Two callers that observed the same last value race for one slot. This is
+// deterministic, where TestThrottle's goroutines rarely interleave.
 func TestThrottleLoserOfTheRaceStaysSilent(t *testing.T) {
 	var th Throttle
 	last, now := th.last.Load(), int64(time.Hour)
@@ -323,8 +298,7 @@ func TestThrottleLoserOfTheRaceStaysSilent(t *testing.T) {
 	if th.claim(last, now, time.Minute) {
 		t.Fatal("a second caller that observed the same last value won too: the loser of the race must stay silent")
 	}
-	// And the slot re-opens once the interval has elapsed from the winner's
-	// claim — the re-fire TestThrottle cannot reach without waiting an hour.
+	// The slot re-opens once the interval has elapsed from the winner's claim.
 	if th.claim(th.last.Load(), now+int64(time.Minute)-1, time.Minute) {
 		t.Fatal("re-fired before the interval elapsed")
 	}
@@ -333,10 +307,8 @@ func TestThrottleLoserOfTheRaceStaysSilent(t *testing.T) {
 	}
 }
 
-// The clock is an offset from process start, so a never-fired throttle must
-// fire even when "now" is smaller than the interval — which is every call in
-// the first interval after start. Without the never-fired arm a 5-minute
-// throttle stayed silent for the first 5 minutes of the process.
+// The clock is an offset from process start, so a never-fired throttle must fire even
+// while "now" is smaller than the interval.
 func TestThrottleFiresFirstEvenRightAfterProcessStart(t *testing.T) {
 	var th Throttle
 	if !th.claim(0, 1, time.Hour) {

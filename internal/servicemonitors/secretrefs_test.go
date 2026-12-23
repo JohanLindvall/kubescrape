@@ -9,9 +9,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// everySecretField is a CR endpoint body naming EVERY secret-bearing field a
-// monitor endpoint can carry, each with a distinct secret name so a missing one
-// is identifiable rather than merely absent.
+// everySecretField is an endpoint body naming every secret-bearing field, each
+// with a distinct secret name so a missing one is identifiable.
 func everySecretField() map[string]any {
 	return map[string]any{
 		"port":              "metrics",
@@ -52,17 +51,9 @@ func podMonitorCR(ns, name string) *unstructured.Unstructured {
 	}}
 }
 
-// The three places that used to write out the secret-bearing field list by hand
-// — the ServiceMonitor parser's namespacing loop, the PodMonitor parser's
-// verbatim copy of it, and AuthSecretRefs' harvesting loop — must agree, field
-// for field. They do so now by construction (Endpoint.secretRefs), and this is
-// what fails if anyone re-opens a hand-written list:
-//
-//   - a ref NAMESPACED but not ALLOWLISTED makes /v1/scrape-auth 404 it;
-//   - a ref ALLOWLISTED but not NAMESPACED can never match an allowlist entry
-//     (the entries are "ns/name/key", the ref would be "name/key").
-//
-// Either way the target scrapes unauthenticated and the only signal is up=0.
+// Every secret ref must be both namespaced and allowlisted. One that is not
+// namespaced can never match an allowlist entry, and one that is not allowlisted
+// gets a 404 from /v1/scrape-auth; either way the only signal is up=0.
 func TestEverySecretRefIsNamespacedAndAllowlisted(t *testing.T) {
 	for _, tc := range []struct {
 		kind   string
@@ -101,9 +92,7 @@ func TestEverySecretRefIsNamespacedAndAllowlisted(t *testing.T) {
 					continue
 				}
 				set++
-				// Namespaced with the MONITOR's namespace: that prefix is what
-				// confines a monitor to secrets in its own namespace, and what
-				// makes the allowlist entry matchable at all.
+				// The prefix confines a monitor to secrets in its own namespace.
 				if !strings.HasPrefix(*p, "monitoring/") {
 					t.Errorf("%s ref %q is not namespaced; it can never match an allowlist entry", tc.kind, *p)
 				}
@@ -114,9 +103,8 @@ func TestEverySecretRefIsNamespacedAndAllowlisted(t *testing.T) {
 					t.Errorf("%s ref %q is carried on the endpoint but NOT allowlisted: /v1/scrape-auth would 404 it and the target scrapes unauthenticated", tc.kind, *p)
 				}
 			}
-			// Every field the shared list names must have been populated by the
-			// CR above; a new secret-bearing field with no fixture here would
-			// otherwise pass this test vacuously.
+			// A new secret-bearing field without a fixture above would otherwise pass
+			// vacuously.
 			if set != len(ep.secretRefs()) {
 				t.Errorf("%s populated %d of %d secret fields: everySecretField() must name every one, or a new field goes untested",
 					tc.kind, set, len(ep.secretRefs()))
@@ -128,11 +116,8 @@ func TestEverySecretRefIsNamespacedAndAllowlisted(t *testing.T) {
 	}
 }
 
-// AuthSecretRefs must read the STORED endpoints' fields, not a loop variable's
-// copy of them. secretRefs returns pointers, so ranging by value would take the
-// addresses of a per-iteration copy — harmless for reading today, and exactly
-// the kind of aliasing bug that turns into "the allowlist is empty" the moment
-// someone writes through the same accessor.
+// secretRefs returns pointers, so AuthSecretRefs must read the stored endpoints
+// rather than a loop variable's copy.
 func TestAuthSecretRefsReadsTheStoredEndpoints(t *testing.T) {
 	ix := NewIndex()
 	if err := ix.Upsert(serviceMonitorCR("monitoring", "sm")); err != nil {
@@ -154,16 +139,9 @@ func TestAuthSecretRefsReadsTheStoredEndpoints(t *testing.T) {
 	}
 }
 
-// A '/' inside a SecretKeySelector's name or key would make the
-// "namespace/name/key" allowlist entry ambiguous, and the allowlist is checked
-// against three separately-chosen URL path segments — Go's ServeMux unescapes
-// %2F inside one wildcard segment, so the ambiguity is reachable from the wire.
-// The CRD validates neither field, so a monitor in namespace `tenant` could
-// otherwise mint "tenant/victim/creds/token" and have GET
-// /v1/scrape-auth/tenant%2Fvictim/creds/token satisfy it — an allowlist entry
-// naming one secret, an argument naming another.
-//
-// The ref reads as ABSENT, exactly like an incomplete one.
+// ServeMux unescapes %2F inside one path segment, so a '/' in a name or key would
+// let a monitor in `tenant` mint "tenant/victim/creds/token" and satisfy a request
+// for another namespace's secret. Such a ref reads as absent.
 func TestSecretRefsRejectPathSeparators(t *testing.T) {
 	for _, tc := range []struct{ name, key string }{
 		{"victim/creds", "token"},
@@ -196,7 +174,6 @@ func TestSecretRefsRejectPathSeparators(t *testing.T) {
 			t.Errorf("allowlist gained %q from a ref carrying a path separator", ref)
 		}
 	}
-	// The ordinary ref is untouched.
 	m, err := Parse(serviceMonitorCR("prod", "sm"))
 	if err != nil {
 		t.Fatal(err)

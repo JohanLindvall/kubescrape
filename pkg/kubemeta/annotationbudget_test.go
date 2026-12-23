@@ -12,12 +12,8 @@ import (
 	"testing"
 )
 
-// A single oversized value is refused WHOLE, never shortened.
-//
-// Truncating would be the worse failure of the two: an attrs template that
-// renders half a connection string, or a rule that matches half a value, looks
-// like it worked. The refusal has to be legible instead — the key is named in
-// the object's own annotations, so a document that is short says so.
+// An oversized value is refused whole and its key named in the object's annotations: a
+// truncated one would look like it worked to a template or a rule.
 func TestAnOversizedAnnotationValueIsOmittedWholeAndNamed(t *testing.T) {
 	blob := strings.Repeat("x", MaxAnnotationValueBytes+1)
 	got := FilterAnnotations(map[string]string{
@@ -47,8 +43,7 @@ func TestAnOversizedAnnotationValueIsOmittedWholeAndNamed(t *testing.T) {
 	}
 }
 
-// A value one byte UNDER the ceiling is served untouched: the ceiling is a
-// ceiling, not a hint, and the boundary is where a bound is usually wrong.
+// The ceiling itself is still served.
 func TestAnAnnotationValueAtTheCeilingIsServed(t *testing.T) {
 	v := strings.Repeat("x", MaxAnnotationValueBytes)
 	got := FilterAnnotations(map[string]string{"k": v})
@@ -60,9 +55,8 @@ func TestAnAnnotationValueAtTheCeilingIsServed(t *testing.T) {
 	}
 }
 
-// The TOTAL matters as much as any one value: 32 values of 8 KiB is the API
-// server's whole 256 KiB again, and each of those rides the pod document once
-// per resolved owner.
+// Many values under the per-value ceiling could still fill the API server's 256 KiB, and
+// each rides the pod document once per resolved owner.
 func TestTheAnnotationSetIsBoundedNotJustEachValue(t *testing.T) {
 	in := map[string]string{}
 	for i := range 64 {
@@ -85,11 +79,8 @@ func TestTheAnnotationSetIsBoundedNotJustEachValue(t *testing.T) {
 	}
 }
 
-// The served subset must be the SAME subset every time. Go randomises map
-// iteration, so an arbitrary admission order would make one object marshal
-// differently between two requests — a fresh ETag on every agent poll, which
-// defeats the 304 path on the one route that re-sends every pod on the node
-// each scrape cycle.
+// Admission in map order would marshal one object differently between requests, minting a
+// fresh ETag on every agent poll and defeating the 304 path.
 func TestBudgetedAnnotationsAreDeterministic(t *testing.T) {
 	in := map[string]string{}
 	for i := range 40 {
@@ -109,18 +100,16 @@ func TestBudgetedAnnotationsAreDeterministic(t *testing.T) {
 	}
 }
 
-// The realistic failure this ordering exists for: a pod carrying enough
-// unrelated metadata to spend the whole budget must not lose the annotation the
-// DERIVATION reads. Losing prometheus.io/scrape stops the workload being
-// scraped, which is invisible — indistinguishable from a pod nobody annotated.
+// Unrelated metadata must not evict the annotations the derivation reads: a lost
+// prometheus.io/scrape looks like a pod nobody annotated.
 func TestTheDerivationsOwnAnnotationsSurviveAnUnrelatedBlob(t *testing.T) {
 	in := map[string]string{
 		"prometheus.io/scrape": "true",
 		"prometheus.io/port":   "9090",
 		"kubescrape.io/logs":   `{"exclude":true}`,
 	}
-	// Keys that sort BEFORE "prometheus.io/", so plain lexicographic admission
-	// would spend the whole budget on them first.
+	// Keys that sort before "prometheus.io/", so plain lexicographic admission
+	// would spend the whole budget on them.
 	for i := range 40 {
 		in["aaa.example.com/blob-"+string(rune('a'+i))] = strings.Repeat("z", 1<<10)
 	}
@@ -135,10 +124,8 @@ func TestTheDerivationsOwnAnnotationsSurviveAnUnrelatedBlob(t *testing.T) {
 	}
 }
 
-// OmittedAnnotation is this API's own word about what it refused. A copy
-// arriving from the cluster is a forgery — a tenant claiming a bound that never
-// bound — and is stripped at both doors, the read filter and the informer
-// transform.
+// OmittedAnnotation is this API's own word, so a copy from the cluster is a forgery and
+// is stripped by the read filter and by the informer transform.
 func TestAForgedOmissionNoteIsStripped(t *testing.T) {
 	in := map[string]string{OmittedAnnotation: "1 annotation(s) omitted by kubescrape: trust me", "app": "web"}
 	got := FilterAnnotations(in)
@@ -154,18 +141,8 @@ func TestAForgedOmissionNoteIsStripped(t *testing.T) {
 	}
 }
 
-// The common object — every real one — passes through the ceilings byte for
-// byte: same keys, same values, no omission note. The ceilings are read from
-// LENGTHS inside the one copy loop, so the ordinary set never reaches
-// budgetAnnotations at all.
-//
-// This is the BEHAVIOURAL half; the cost half — that the fast path still
-// allocates only the output map, and that a 200 KiB value costs a comparison
-// rather than a copy — is TestFilterAnnotationsAllocationBudget in
-// annotationbench_test.go. Comparing the maps rather than their LENGTHS is the
-// point of the assertion: a filter that kept every key and emptied a value
-// would satisfy a length check and silently strip the attribution data every
-// resourceAttributes template reads.
+// An ordinary set passes through unaltered with no note. The maps are compared, not their
+// lengths, because a filter that emptied a value would pass a length check.
 func TestOrdinaryAnnotationsPassThroughUnaltered(t *testing.T) {
 	in := map[string]string{
 		"prometheus.io/scrape":         "true",
@@ -181,8 +158,7 @@ func TestOrdinaryAnnotationsPassThroughUnaltered(t *testing.T) {
 	}
 }
 
-// fatLabels returns n labels of ~valueBytes each (label values are at most 63
-// bytes by API-server validation, so a fat label set is a LONG one).
+// fatLabels returns n labels with values of 63 bytes, the API server's limit.
 func fatLabels(n int) map[string]string {
 	m := make(map[string]string, n)
 	for i := range n {
@@ -191,14 +167,8 @@ func fatLabels(n int) map[string]string {
 	return m
 }
 
-// An owner's LABELS are bounded, where a pod's and a Service's stay verbatim:
-// nothing selects on an owner's labels, and they ride every pod document once
-// per resolved reference. Eight label-fat ReplicaSets named by a tenant's pods
-// put ~11 MiB in each pod document, and a handful of such pods pushed a node's
-// targets response past the agent's 64 MiB read cap.
-//
-// Reverse-patch check: returning cloneMap(labels) from CopyOwnerMeta serves
-// every label and this fails on the budget.
+// An owner's labels are bounded, unlike a pod's or a Service's: nothing selects on them,
+// and they ride every pod document once per resolved reference.
 func TestOwnerLabelsAreBoundedAndNamed(t *testing.T) {
 	labels := fatLabels(10000) // ~1 MiB, inside the API server's object ceiling
 	labels["app"] = "web"
@@ -223,16 +193,13 @@ func TestOwnerLabelsAreBoundedAndNamed(t *testing.T) {
 	if gotAnnotations["team"] != "a" {
 		t.Errorf("the owner's own annotations were lost beside the note: %v", gotAnnotations)
 	}
-	// Deterministic: the same owner serves the same subset every time, or a
-	// fresh ETag is minted on every agent poll.
+	// Deterministic, or every agent poll gets a fresh ETag.
 	again, _ := CopyOwnerMeta(labels, nil)
 	if !maps.Equal(gotLabels, again) {
 		t.Error("two copies of the same owner admitted different label subsets")
 	}
 }
 
-// An ordinary owner is copied verbatim, with no note and no allocation beyond
-// the copy's own map.
 func TestOrdinaryOwnerLabelsAreVerbatim(t *testing.T) {
 	labels := map[string]string{"app.kubernetes.io/name": "web", "pod-template-hash": "5d4f8"}
 	gotLabels, gotAnnotations := CopyOwnerMeta(labels, nil)
@@ -244,8 +211,7 @@ func TestOrdinaryOwnerLabelsAreVerbatim(t *testing.T) {
 	}
 }
 
-// The note is this API's own word, so a cluster-supplied copy is a forgery and
-// is refused at both doors, like OmittedAnnotation.
+// The note is this API's own word, so a cluster-supplied copy is refused at both doors.
 func TestAClusterSuppliedLabelsOmittedNoteIsRefused(t *testing.T) {
 	m := map[string]string{LabelsOmittedAnnotation: "forged", "keep": "me"}
 	if got := FilterAnnotations(m); got[LabelsOmittedAnnotation] != "" || got["keep"] != "me" {
@@ -256,12 +222,9 @@ func TestAClusterSuppliedLabelsOmittedNoteIsRefused(t *testing.T) {
 	}
 }
 
-// filterAnnotationsDefinition is what FilterAnnotations MEANS, written the
-// slow, obvious way: drop the refused keys, and if what is left breaks either
-// ceiling, admit in one comparator sort (preserved prefixes first, then
-// lexicographic) and name every refused key in that same order. The production filter
-// takes a length-checked fast path and a partitioned, merge-based slow path;
-// both must agree with this on every input.
+// filterAnnotationsDefinition is what FilterAnnotations means, written the obvious way:
+// drop the refused keys and, over either ceiling, admit in one sort (preserved prefixes
+// first, then lexicographic) and name the refused keys in that order.
 func filterAnnotationsDefinition(m map[string]string) map[string]string {
 	out := map[string]string{}
 	over, total := false, 0
@@ -287,8 +250,7 @@ func filterAnnotationsDefinition(m map[string]string) map[string]string {
 			keys = append(keys, k)
 		}
 	}
-	// Admission order, which is also the order the note NAMES refused keys in:
-	// preserved-prefix keys first, then lexicographic.
+	// The note names refused keys in this order too.
 	admissionOrder := func(a, b string) int {
 		if pa, pb := preservedAnnotation(a), preservedAnnotation(b); pa != pb {
 			if pa {
@@ -314,13 +276,8 @@ func filterAnnotationsDefinition(m map[string]string) map[string]string {
 	return res
 }
 
-// The slow path orders admission by PARTITIONING the keys and builds the
-// note's list by MERGING sorted groups, where it used to run one comparator
-// sort over every key and then re-sort the refused ones. Same order, same
-// subset, same note — byte for byte, or the served document's ETag moves and
-// a tenant's refused keys change for no reason. Driven over random mixes of
-// preserved and ordinary keys, oversized values, refused keys and budget
-// pressure; FuzzFilterAnnotations covers the arbitrary inputs.
+// The slow path partitions and merges sorted groups instead of sorting once. The result
+// must match byte for byte, or the served document's ETag moves.
 func TestBudgetedAnnotationsMatchTheirDefinition(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	prefixes := []string{"prometheus.io/", "kubescrape.io/", "app.example.com/", "", "z/", "a"}
@@ -355,13 +312,8 @@ func TestBudgetedAnnotationsMatchTheirDefinition(t *testing.T) {
 	}
 }
 
-// The omission NOTE is bounded however many keys are refused: past
-// maxOmittedNamedBytes of names the rest become a "+N more" count. It is the
-// one part of a served annotation set the two ceilings do not measure (it is
-// added after the budget, so it can never evict a real annotation), which is
-// why it needs its own pin — a regression that named every refused key would
-// put up to ~256 KiB of tenant-chosen key names in every object's annotations,
-// once per pod, owner and namespace document, with every other test green.
+// The two ceilings do not measure the note, which is added after the budget, so it needs
+// its own bound: naming every refused key could add ~256 KiB to each document.
 func TestOmittedNoteIsBoundedHoweverManyKeysAreRefused(t *testing.T) {
 	const n = 2000
 	m := make(map[string]string, n)
@@ -386,7 +338,7 @@ func TestOmittedNoteIsBoundedHoweverManyKeysAreRefused(t *testing.T) {
 	if !strings.HasSuffix(note, " more") {
 		t.Errorf("the note names more than it affords and never folds the rest into a count: ...%q", note[max(0, len(note)-80):])
 	}
-	// The fixed prose, with the count's digits in place of omittedNote(nil)'s "0".
+	// omittedNote(nil) has "0" where the count's digits go.
 	prose := len(omittedNote(nil)) - 1 + len(strconv.Itoa(refused))
 	if bound := prose + len("; omitted: ") + maxOmittedNamedBytes + len(", +") + len(strconv.Itoa(n)) + len(" more"); len(note) > bound {
 		t.Errorf("the note is %d bytes, over its bound of %d (prose %d + maxOmittedNamedBytes %d + the count)",
@@ -394,14 +346,9 @@ func TestOmittedNoteIsBoundedHoweverManyKeysAreRefused(t *testing.T) {
 	}
 }
 
-// A derivation's own key that the filter refused must be DISCOVERABLE, however
-// many unrelated keys were refused beside it: an absent kubescrape.io/logs
-// reads exactly like a pod with no log config, and a consumer that cannot tell
-// the two apart falls back to its defaults — dropping an opt-out or a drop rule
-// without a word. The note names refused keys preserved-prefix first for this;
-// in plain lexicographic order, 2000 refused "a.example.com/…" keys spend the
-// note's whole naming budget before "kubescrape.io/logs" is reached, and it
-// folds into "+N more".
+// A refused derivation key must stay discoverable, or a consumer falls back to defaults
+// and drops an opt-out. The note therefore names preserved prefixes first; in plain
+// lexicographic order the "a.example.com/…" keys would spend its naming budget.
 func TestAnOmittedDerivationKeyIsNamedHoweverManyKeysAreRefused(t *testing.T) {
 	const key = "kubescrape.io/logs"
 	m := make(map[string]string, 2001)
@@ -422,9 +369,6 @@ func TestAnOmittedDerivationKeyIsNamedHoweverManyKeysAreRefused(t *testing.T) {
 	}
 }
 
-// AnnotationWasOmitted answers only for a key the note NAMES: never for a key
-// that was served, never for one that was not there, never for a key merely
-// PREFIXING a refused one, and never without a note at all.
 func TestAnnotationWasOmittedIsExact(t *testing.T) {
 	blob := strings.Repeat("x", MaxAnnotationValueBytes+1)
 	got := FilterAnnotations(map[string]string{

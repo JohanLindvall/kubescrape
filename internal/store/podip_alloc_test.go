@@ -2,15 +2,9 @@
 
 package store
 
-// The address enumeration runs on the informer goroutine holding the store's
-// EXCLUSIVE write lock — twice per upsert (the record's old addresses and the
-// pod's new ones), again on every delete and once per claimant a promotion
-// scans — so every allocation it makes is paid by every container, pod-uid,
-// pod-ip and node-targets reader waiting on that lock. It used to make four per
-// ordinary upsert (rawIPs' unconditional copy and podAddresses' append-built
-// second one, twice) for addresses that needed neither canonicalising nor
-// filtering, which is every address on every cluster that spells them the
-// ordinary way.
+// Address enumeration runs under the store's exclusive write lock, several times
+// per upsert, so it must not allocate when no address needs canonicalising or
+// filtering.
 
 import (
 	"slices"
@@ -43,10 +37,8 @@ func TestAddressEnumerationIsAllocationFreeForOrdinaryPods(t *testing.T) {
 	}
 }
 
-// And the copy is still made — correctly — when an address is NOT canonical, or
-// when one has to be filtered out. The fast path is a shortcut, never a change
-// of answer: the index is keyed in peerip's form and a claim taken from an
-// address one enumeration sees and another does not is never released.
+// The fast path must not change the answer: a claim on an address one enumeration
+// sees and another does not is never released.
 func TestAddressEnumerationStillNormalisesAndFilters(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -62,8 +54,8 @@ func TestAddressEnumerationStillNormalisesAndFilters(t *testing.T) {
 		{"podIP backstop when podIPs is empty", kubemeta.Pod{PodIP: "::ffff:10.1.2.3", Phase: "Running"}, []string{"10.1.2.3"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The pod's own slice must survive the walk untouched: the fast
-			// path returns it BY ALIAS, and it is the value the store serves.
+			// The fast path returns the pod's own slice by alias, and the store
+			// serves it, so the walk must not modify it.
 			before := append([]string(nil), tc.pod.PodIPs...)
 			got := podAddresses(tc.pod)
 			if !slices.Equal(got, tc.want) {

@@ -12,35 +12,16 @@ import (
 	"testing"
 )
 
-// Flags say what to RUN; a host mount says whether it can read anything, and
-// -journald is where the two came apart. The reader opens a journal that holds
-// no journal files perfectly happily: it logs "journald reader started", blocks
-// in sd_journal_wait, answers /readyz 200 and exports zero records — and moves
-// no counter either, because an untouched counter is never exported at all. So
-// the failure is INVISIBLE unless the manifest hands the pod the journal.
+// A flag says what to run; a host mount says whether it can read anything. Without
+// the journal mounted, -journald starts, reports ready and exports nothing, so the
+// failure is invisible.
 //
-// charts/kubescrape/templates/agent.yaml mounts /run/log/journal behind
-// agent.journald.enabled. deploy/agent.yaml — the copy the docs tell you to
-// `kubectl apply -f` — contained the string "journal" ZERO times, so the two
-// shipped install paths disagreed about whether the pipeline was even offered,
-// and on the raw one an operator who added the flag by hand (the only way to
-// enable it there) got the silent-nothing above on every node with a volatile
-// journal.
+// The rule is therefore parity plus co-occurrence: a host-path pipeline offered by
+// any per-node agent manifest must be offered by all of them, and within each the
+// flag and its mount must both be live or both be commented out.
 //
-// The rule pinned here is therefore parity plus co-occurrence, not a hardcoded
-// spelling of one manifest: a host-path pipeline offered by ANY per-node agent
-// manifest must be offered by ALL of them, and within each manifest the flag
-// and its mount must be in the SAME state. Commented out is a perfectly good
-// state — that is how deploy/ carries every other opt-in surface (see the
-// azure block in deploy/events.yaml). HALF commented is the bug.
-//
-// A MOUNT is two entries and both are checked: the hostPath VOLUME naming the
-// node path, and a volumeMount naming that volume. Only those lines count. The
-// guard used to count any line containing the path, and both manifests explain
-// their mounts in prose — `#` comments in deploy/, `{{/* */}}` template
-// comments in the chart — so deleting the real volume and mount left the prose
-// standing in for them and the guard green, on deploy/ in particular, which no
-// rendered test covers.
+// A mount is two entries, the hostPath volume and a volumeMount naming it, and only
+// those lines count: both manifests also name the paths in prose.
 //
 // A flag may need more than one host path, one row each.
 type hostPathPipeline struct {
@@ -70,23 +51,16 @@ var hostPathPipelines = []hostPathPipeline{
 	},
 }
 
-// manifestDirs is Dirs resolved from THIS package. Dirs is spelled relative to
-// a cmd/<binary> package and this one happens to sit at the same depth, but
-// the strings are repeated rather than reused so that moving either package
-// fails loudly in ManifestFiles below (WalkDir returns the missing root's
-// lstat error, which ManifestFiles propagates) instead of quietly checking no
-// manifests.
+// manifestDirs is Dirs resolved from this package. The strings are repeated so that
+// moving either package fails loudly in ManifestFiles.
 var manifestDirs = []string{"../../charts/kubescrape/templates", "../../deploy"}
 
 // mention records whether something appears in a manifest at all and whether
 // any occurrence of it is live (not inside a YAML comment).
 type mention struct{ seen, live bool }
 
-// hostMountProblems is the guard's verdict on ONE per-node agent document for
-// one pipeline: whether the document offers the flag at all, and every way the
-// flag and its host mount disagree. Both the real-manifest test and the
-// discrimination test below go through it, so the fixtures exercise the same
-// decision the shipped manifests get.
+// hostMountProblems judges one per-node agent document for one pipeline: whether it
+// offers the flag, and every way the flag and its host mount disagree.
 func hostMountProblems(doc string, p hostPathPipeline) (offered bool, problems []string) {
 	flag := flagMention(doc, p.flag)
 	if !flag.seen {
@@ -112,14 +86,8 @@ func hostMountProblems(doc string, p hostPathPipeline) (offered bool, problems [
 	return true, problems
 }
 
-// hostMountViolations is the guard's WHOLE verdict over a set of per-node
-// agent documents (keyed as agentDaemonSetDocs keys them): every per-document
-// problem hostMountProblems finds, plus the two cross-document rules — a
-// pipeline no document offers at all, and a pipeline some documents offer and
-// others do not. The real-manifest test reports what this returns and the
-// discrimination tests below feed it fixtures, so the parity rule is exercised
-// by a test that can fail rather than only by the shipped tree, where it
-// happens to hold.
+// hostMountViolations is the whole verdict over a set of documents: each one's
+// problems, plus a pipeline that no document offers or that only some do.
 func hostMountViolations(docs map[string]string, pipelines []hostPathPipeline) []string {
 	paths := keys(docs)
 	sort.Strings(paths)
@@ -150,9 +118,7 @@ func hostMountViolations(docs map[string]string, pipelines []hostPathPipeline) [
 
 func TestPerNodeAgentManifestsCarryTheirHostMounts(t *testing.T) {
 	docs := agentDaemonSetDocs(t, manifestDirs...)
-	// Both shipped install paths must be in there, or a discovery bug (a moved
-	// directory, a renamed kind) would make every assertion below vacuous.
-	// DOCUMENTS, not files: agentDaemonSetDocs keys one entry per document.
+	// Without both shipped install paths every assertion below is vacuous.
 	if len(docs) < 2 {
 		t.Fatalf("found %d per-node agent DaemonSet documents (%v); the chart's and deploy/'s are both expected", len(docs), keys(docs))
 	}
@@ -161,12 +127,8 @@ func TestPerNodeAgentManifestsCarryTheirHostMounts(t *testing.T) {
 	}
 }
 
-// An OFFER must stay invisible to the production extractor. Flags asserts that
-// every flag a manifest PASSES exists in that binary's flag set, and a
-// commented-out flag is not passed: extracting it would assert a manifest
-// against a pipeline it does not run — and, in the other direction, let a
-// commented sibling stand in for a live flag. This is what makes "offer it
-// commented out" a safe house pattern rather than a way around the guard.
+// A commented-out flag is not passed. Extracting it would assert a manifest against
+// a pipeline it does not run, or let a comment stand in for a live flag.
 func TestACommentedOfferIsNotReadAsAPassedFlag(t *testing.T) {
 	byFile, err := Flags(manifestDirs, true)
 	if err != nil {
@@ -191,20 +153,14 @@ func TestACommentedOfferIsNotReadAsAPassedFlag(t *testing.T) {
 	}
 }
 
-// agentDaemonSetDocs returns the DaemonSet documents under dirs running the
-// agent binary, keyed by "<path>#<n>" (n the document's index in its file, so
-// two DaemonSets in one file are two entries rather than the second
-// overwriting the first), with Go-template comments stripped: helm never
-// renders them, so their prose must not stand in for a mount or a flag.
-// DaemonSet because these are the PER-NODE pipelines: the singleton Deployment
-// runs the same binary and reads no node-local path, so a journal mount there
-// would be meaningless.
+// agentDaemonSetDocs returns the DaemonSet documents under dirs running the agent
+// binary, keyed by "<path>#<document index>". Go-template comments are stripped,
+// since their prose must not stand in for a mount or a flag. The singleton
+// Deployment reads no node-local path, so it is left out.
 func agentDaemonSetDocs(t *testing.T, dirs ...string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	// The SAME walk Flags uses: a subdirectory template or a .yml one is part
-	// of the shipped corpus, and a host-mount check that never opened it is a
-	// green tick over a file nobody read.
+	// The same walk Flags uses, so subdirectories and .yml files are covered.
 	paths, err := ManifestFiles(dirs...)
 	if err != nil {
 		t.Fatal(err)
@@ -224,10 +180,8 @@ func agentDaemonSetDocs(t *testing.T, dirs ...string) map[string]string {
 	return out
 }
 
-// isKind matches the kind LINE exactly, so "kind: DaemonSetFoo" or a kind named
-// in prose does not count. Text parsing, like the rest of this package: the
-// chart file is a Helm TEMPLATE and does not parse as YAML, and the point is to
-// read the source an operator edits rather than one rendering of it.
+// isKind matches the whole kind line. It parses text because the chart file is a Helm
+// template, which is not YAML.
 func isKind(doc, kind string) bool {
 	for line := range strings.SplitSeq(doc, "\n") {
 		if strings.TrimSpace(line) == "kind: "+kind {
@@ -237,9 +191,8 @@ func isKind(doc, kind string) bool {
 	return false
 }
 
-// flagMention reports whether the doc names exactly this flag in an args list.
-// The name is compared whole: `-journald-dir` is a different flag and must not
-// stand in for `-journald`.
+// flagMention reports whether the doc names exactly this flag in an args list:
+// `-journald-dir` must not stand in for `-journald`.
 func flagMention(doc, name string) mention {
 	var m mention
 	for _, g := range argEntry.FindAllStringSubmatch(doc, -1) {
@@ -254,24 +207,17 @@ func flagMention(doc, name string) mention {
 	return m
 }
 
-// nameEntry matches a list entry's `- name: X` line, live or commented out: it
-// opens a volume and a volumeMount alike, so it is what ties a mount to the
-// volume it mounts.
+// nameEntry matches a list entry's `- name: X` line, live or commented out. It ties a
+// volumeMount to its volume.
 var nameEntry = regexp.MustCompile(`^[ \t]*(?:#[ \t]*)?-[ \t]+name:[ \t]*(\S+)[ \t]*$`)
 
 // mountEntry matches a volume's `path:` line or a volumeMount's `mountPath:`
 // line, live or commented out, with an optional list marker.
 var mountEntry = regexp.MustCompile(`^[ \t]*(#[ \t]*)?(?:-[ \t]+)?(mountPath|path):[ \t]*(.*?)[ \t]*$`)
 
-// hostMount reports the hostPath VOLUME whose path is exactly hostPath and the
-// volumeMount of that volume (matched by the name of the list entry each line
-// sits in), each live or commented out. Only those two kinds of line count:
-// prose that merely names the path is neither.
-//
-// The mount is found through the volume's NAME rather than by its own path,
-// because the mount point is not the host path — deploy/ and the chart mount
-// the cgroup hierarchy at /host/sys/fs/cgroup, and the chart spells even that
-// as a template expression.
+// hostMount reports the hostPath volume whose path is exactly hostPath, and the
+// volumeMount of that volume, each live or commented out. The mount is found through
+// the volume's name because the mount point need not be the host path.
 func hostMount(doc, hostPath string) (volume, mount mention) {
 	volumes := map[string]bool{}
 	type mountLine struct {
@@ -339,17 +285,9 @@ func missing(all map[string]string, have []string) []string {
 	return out
 }
 
-// The guard is only worth having if it DISCRIMINATES, so this runs its real
-// per-document verdict over the shapes it exists to reject: the manifest that
-// offers the flag with no mount (deploy/agent.yaml as shipped before this
-// test), the half-commented one (the flag live, the mount left commented out —
-// the same silent nothing, arrived at by an operator uncommenting one of the
-// two), a volume kept with its mount deleted, and — the reason the matcher
-// reads volume and mount LINES only — a manifest whose only trace of the path
-// is the prose explaining it, in a YAML comment or a template comment.
-// The fixture pieces the discrimination tests assemble per-node agent
-// DaemonSet documents from: a head ending in an open args list, and the
-// /run/log/journal volume and mount, each live or commented out.
+// The fixture pieces the discrimination tests assemble per-node agent DaemonSet
+// documents from: a head ending in an open args list, and the /run/log/journal volume
+// and mount, each live or commented out.
 const (
 	head           = "apiVersion: apps/v1\nkind: DaemonSet\nspec:\n  template:\n    spec:\n      containers:\n        - name: agent\n          command: [\"" + AgentCommand + "\"]\n          args:\n"
 	liveMount      = "          volumeMounts:\n            - name: runlogjournal\n              mountPath: /run/log/journal\n"
@@ -428,9 +366,7 @@ func TestHostMountGuardCatchesAFlagWithoutItsMount(t *testing.T) {
 			doc:  head + "            - -journald-dir=/run/log/journal\n",
 		},
 		{
-			// YAML strips the quotes, so this RUNS the pipeline exactly as a
-			// bare `- -journald` does; skipping it passed a manifest that reads
-			// a journal it was never handed.
+			// YAML strips the quotes, so this runs the pipeline as a bare flag does.
 			name:         "a quoted flag is a flag",
 			doc:          head + "            - \"-journald\"\n",
 			wantOffered:  true,
@@ -455,10 +391,8 @@ func TestHostMountGuardCatchesAFlagWithoutItsMount(t *testing.T) {
 	}
 }
 
-// Deleting the real volume and mount from deploy/agent.yaml must turn the guard
-// red. This is the shipped manifest with exactly those lines removed — the
-// regression the guard exists for — and every path deploy/ explains in prose
-// (all three of them) is still named by that prose afterwards.
+// The shipped manifest without its volume and mount lines: the prose that still names
+// every path must not satisfy the guard.
 func TestHostMountGuardFiresOnTheShippedManifestWithItsMountsDeleted(t *testing.T) {
 	var deploy string
 	for key, doc := range agentDaemonSetDocs(t, manifestDirs...) {
@@ -490,12 +424,8 @@ func TestHostMountGuardFiresOnTheShippedManifestWithItsMountsDeleted(t *testing.
 	}
 }
 
-// The cross-document half of the guard, which the shipped tree cannot exercise
-// negatively because it holds: a pipeline offered by SOME per-node agent
-// manifests and not others is the deploy/agent.yaml-without-journald shape this
-// file was written for, and a pipeline NO manifest offers is a stale row in
-// hostPathPipelines. Each must be a violation, and a clean offer on every
-// document — live or commented out — must not be.
+// The cross-document rules, which the shipped tree cannot exercise negatively because
+// it satisfies them.
 func TestHostMountGuardRequiresParityAcrossAgentManifests(t *testing.T) {
 	var (
 		cleanOffer = head + "            #- -journald\n" + commentedMount + commentedVol
@@ -512,8 +442,8 @@ func TestHostMountGuardRequiresParityAcrossAgentManifests(t *testing.T) {
 		{"only one install path offers it", map[string]string{"chart#0": liveOffer, "deploy#0": noOffer}, 1},
 		{"no install path offers it", map[string]string{"chart#0": noOffer, "deploy#0": noOffer}, 1},
 		{
-			// Both rules fire together: the offering document is itself
-			// broken (flag, no mount) AND the other does not offer it.
+			// Both rules fire: the offering document lacks its mount, and the other does
+			// not offer the flag.
 			"the one offer is also missing its mount",
 			map[string]string{"chart#0": head + "            - -journald\n", "deploy#0": noOffer},
 			3,
@@ -527,10 +457,8 @@ func TestHostMountGuardRequiresParityAcrossAgentManifests(t *testing.T) {
 	}
 }
 
-// Two agent DaemonSets in ONE file are two documents to check. Keyed by path,
-// the second overwrote the first, so the first — here the one passing -journald
-// with no mount — was never judged, and the document-count floor in the
-// real-tree test counted files and could not notice.
+// Keyed by path alone, the second document would hide the first, which is the broken
+// one here.
 func TestTwoAgentDaemonSetsInOneFileAreBothChecked(t *testing.T) {
 	dir := t.TempDir()
 	broken := head + "            - -journald\n"

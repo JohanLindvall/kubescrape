@@ -14,20 +14,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// THE ATTACK the owner-label bound closes, one door over from fatRefs': the
-// annotation budget bounded what each owner ADDS in annotations and MaxOwners
-// bounded how many owners a pod document carries — but an owner's LABELS were
-// copied verbatim, and the API server bounds their count only by the object's
-// ~1.5 MiB ceiling. A tenant creates MaxOwners ReplicaSets each carrying ~1 MiB
-// of labels and points its pods at all of them: ~8 MiB of owner labels in EVERY
-// pod document, and the node-targets response carries one per pod on the first,
-// unconditional target — six such pods pushed it past the agent's 64 MiB read
-// cap, and the agent then scheduled no annotation or monitor target for ANY pod
-// on that node. Nothing selects on an owner's labels, so they are bounded where
-// a pod's and a Service's cannot be.
-//
-// Reverse-patch check: restoring kubemeta.CopyMeta in Resolve serves the full
-// ~8 MiB and this fails on the byte bound.
+// The API server bounds labels only by object size, and an owner's are copied into
+// every pod document, so a few fat owners could push the node-targets response past
+// the agent's read cap. Nothing selects on an owner's labels, so they are bounded.
 func TestLabelFatOwnersAreBoundedInThePodDocument(t *testing.T) {
 	objects := map[string]*metav1.PartialObjectMetadata{}
 	refs := make([]metav1.OwnerReference, 0, MaxOwners)

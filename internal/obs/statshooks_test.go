@@ -4,17 +4,12 @@ package obs
 
 import "testing"
 
-// Every struct-shaped Register*Stats hook turns ONE snapshot closure into one
-// func registration per field, and the Registry evaluates them back to back in
-// a single pass. Unmemoised, each field called the snapshot again — the
-// source's lock taken once per field per export, and the fields published as
-// readings from different instants. The memo (metrics.PerPass) used to exist at
-// one caller only (the service-graph wiring in cmd/kubescrape-agent); it now
-// sits inside the hooks, so every caller gets it.
+// Every struct-shaped Register*Stats hook registers one func per field from one
+// snapshot closure. The snapshot must run once per pass, or the source's lock is taken
+// per field and the fields come from different instants.
 //
-// This registers into the process-global Registry, like the hooks themselves:
-// the series are func-backed and read nothing but the fakes below, so a repeat
-// run (-count=N) only adds another func beside the first one's.
+// This registers into the process-global Registry, but the series read only the fakes
+// below, so repeat runs (-count=N) are harmless.
 func TestStatsHooksSampleTheirSourceOncePerPass(t *testing.T) {
 	var sg, ts, st, buf int
 	RegisterServiceGraphStats(func() ServiceGraphStat {

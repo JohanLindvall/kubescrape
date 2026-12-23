@@ -8,9 +8,8 @@ import (
 	"time"
 )
 
-// BenchmarkAllowNewKeySaturated is the refused-new-key path of a full table
-// with a window, which used to walk the whole map under the lock on every call
-// (see Table.reclaimAt). It should cost about what an existing key does.
+// BenchmarkAllowNewKeySaturated is the refused-new-key path of a full table. It
+// should cost about what an existing key does (see Table.reclaimAt).
 func BenchmarkAllowNewKeySaturated(b *testing.B) {
 	for _, n := range []int{64, 1024} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {

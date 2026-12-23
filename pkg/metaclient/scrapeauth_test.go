@@ -11,9 +11,8 @@ import (
 	"time"
 )
 
-// The metadata endpoints are unauthenticated (they return object metadata the
-// node already has); /v1/scrape-auth returns Secret VALUES and must carry the
-// bearer token — and only it, so the token spreads no further than needed.
+// /v1/scrape-auth returns Secret values and must carry the bearer token. The other
+// endpoints are unauthenticated and must not, so the token spreads no further than needed.
 func TestScrapeAuthSendsBearerTokenOnlyThere(t *testing.T) {
 	seen := map[string]string{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,8 +43,7 @@ func TestScrapeAuthSendsBearerTokenOnlyThere(t *testing.T) {
 		t.Fatalf("metadata request carried Authorization %q — the token must not spread", got)
 	}
 
-	// The token is read per request, so a rotated file takes effect without a
-	// restart.
+	// Read per request, so a rotated file takes effect without a restart.
 	rotated = "tok-2"
 	if _, err := c.ScrapeAuth(context.Background(), "ns/name/key"); err != nil {
 		t.Fatal(err)
@@ -55,10 +53,8 @@ func TestScrapeAuthSendsBearerTokenOnlyThere(t *testing.T) {
 	}
 }
 
-// Each ref segment is path-escaped while the "/" separators between
-// namespace, name and key stay literal route structure: a well-formed ref
-// builds the same URL it always did, and a hostile segment cannot splice
-// extra path segments, a query or a fragment into the request.
+// Each ref segment is path-escaped while the "/" separators stay, so a hostile segment
+// cannot splice path segments, a query or a fragment into the request.
 func TestScrapeAuthEscapesRefSegments(t *testing.T) {
 	var mu sync.Mutex
 	var escapedPath, rawQuery string
@@ -73,7 +69,6 @@ func TestScrapeAuthEscapesRefSegments(t *testing.T) {
 	c := New(Config{Base: srv.URL, Timeout: 5 * time.Second,
 		ScrapeAuthToken: func() string { return "t" }})
 
-	// Well-formed refs (DNS names, a Secret key) pass through byte-for-byte.
 	if _, err := c.ScrapeAuth(context.Background(), "ns/name/key.1-2_3"); err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +79,8 @@ func TestScrapeAuthEscapesRefSegments(t *testing.T) {
 		t.Fatalf("escaped path = %q; a well-formed ref must be unchanged", got)
 	}
 
-	// A hostile segment stays ONE path segment: "?" cannot start a query, and
-	// space/"%" travel escaped so the server decodes the original bytes.
+	// A hostile segment stays one path segment, and the server decodes the original
+	// bytes.
 	if _, err := c.ScrapeAuth(context.Background(), "ns/name/k?x=1&y 2%"); err != nil {
 		t.Fatal(err)
 	}

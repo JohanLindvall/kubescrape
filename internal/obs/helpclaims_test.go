@@ -14,36 +14,12 @@ import (
 	"testing"
 )
 
-// A help string that ENUMERATES the values of one of its labels is read as
-// exhaustive — it is the only description an operator has, since docs/METRICS.md
-// is generated from it — so a value the code emits and the enumeration omits is
-// a live series that no documentation admits exists. An operator's dashboard
-// filters the documented domain and hides exactly that series.
+// A help string that enumerates some values of a label reads as exhaustive, and
+// docs/METRICS.md is generated from it, so a value the code emits and the help omits
+// is an undocumented series. The rule fires only where the help names at least one
+// value of that label.
 //
-// This had happened: kubescrape_scrape_samples_dropped_total documented
-// `filter` and `relabel` (the two an operator CONFIGURED) while the converter
-// also emitted `accumulator` — the one reason that is a refusal of OURS rather
-// than a rule somebody wrote, i.e. the only one of the three worth alerting on.
-//
-// Neither existing guard can see it. TestDocumentedMetricsExist checks label
-// NAMES (it truncates a documented selector at the first of `=!~`), and
-// TestMetricsDocIsCurrent only keeps the generated file in step with whatever
-// the registrations happen to say. So the domain is checked here, against the
-// call sites.
-//
-// The rule is deliberately SELF-SCOPING — it fires only where the help already
-// names at least one value of that label position. A terse help that enumerates
-// nothing (kubescrape_export_requests_total's `signal`, say) promises nothing
-// and is left alone; the defect is a PARTIAL enumeration, which reads as
-// complete.
-//
-// What it cannot see, said plainly so silence is not mistaken for coverage: a
-// value reached through a variable or a constant rather than written at the
-// call site (BodyReader.noteRejected classifies into `reason` and passes the
-// result; bodyRejectReasons is that domain's list). Resolving constants was
-// tried and dropped — comparing a constant's VALUE against the help brings back
-// the substring problem namesWord exists to avoid, and a guard that cries wolf
-// gets loosened rather than obeyed.
+// It does not see a value that reaches the call site through a variable or constant.
 func TestHelpEnumeratingLabelValuesNamesThemAll(t *testing.T) {
 	docs, err := ParseMetricDocs(".")
 	if err != nil {
@@ -53,8 +29,7 @@ func TestHelpEnumeratingLabelValuesNamesThemAll(t *testing.T) {
 	for _, d := range docs {
 		byName[d.Name] = d
 	}
-	// The Go identifier each registration is assigned to — call sites name
-	// obs.Ingested, not kubescrape_ingest_resources_total.
+	// Call sites name obs.Ingested, not kubescrape_ingest_resources_total.
 	varToMetric, err := registrationVars(".")
 	if err != nil {
 		t.Fatalf("registrationVars: %v", err)
@@ -78,16 +53,15 @@ func TestHelpEnumeratingLabelValuesNamesThemAll(t *testing.T) {
 			}
 			return nil
 		}
-		// Tests pass arbitrary values (reading a counter back is how half of
-		// them assert), so only production call sites define the domain.
+		// Tests pass arbitrary values, so only production call sites count.
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		fset := token.NewFileSet()
 		af, perr := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
 		if perr != nil {
-			// Another package mid-edit must not fail this test; the vacuity
-			// check below is what keeps a broken scan from passing silently.
+			// Another package mid-edit must not fail this test; the check on
+			// total below catches a broken scan.
 			t.Logf("skipping unparseable %s: %v", path, perr)
 			return nil
 		}
@@ -133,9 +107,8 @@ func TestHelpEnumeratingLabelValuesNamesThemAll(t *testing.T) {
 	if err != nil {
 		t.Fatalf("walking the repo: %v", err)
 	}
-	// Vacuity guard: this is a search, and a search that finds nothing passes.
-	// There are dozens of literal call sites; a handful means the walk or the
-	// matching broke, not that the help strings got better.
+	// A search that finds nothing passes, and there are dozens of literal call
+	// sites.
 	if total < 20 {
 		t.Fatalf("found only %d literal label values across the repo — the scan is broken, not the help strings", total)
 	}
@@ -169,10 +142,8 @@ func TestHelpEnumeratingLabelValuesNamesThemAll(t *testing.T) {
 	}
 }
 
-// registrationVars maps the identifier a Registry.* registration is assigned to
-// onto the metric name it registers, over the same files ParseMetricDocs reads
-// for path. ParseMetricDocs deliberately does not keep it (docs/METRICS.md
-// names metrics, not variables), and the call sites name only the identifier.
+// registrationVars maps the identifier a Registry.* registration is assigned to onto
+// the metric name, which ParseMetricDocs does not keep.
 func registrationVars(path string) (map[string]string, error) {
 	files, err := sourceFiles(path)
 	if err != nil {
@@ -187,7 +158,6 @@ func registrationVars(path string) (map[string]string, error) {
 	return out, nil
 }
 
-// registrationVarsFile adds one file's registrations to out.
 func registrationVarsFile(filename string, out map[string]string) error {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filename, nil, parser.SkipObjectResolution)
@@ -214,7 +184,7 @@ func registrationVarsFile(filename string, out map[string]string) error {
 			return true
 		}
 		// stringLit is the generator's own literal evaluation (metricdoc.go), so
-		// a fix to how the doc reads a name reaches this guard too.
+		// both read names alike.
 		if name, ok := stringLit(call.Args[0]); ok && strings.HasPrefix(name, "kubescrape_") {
 			out[spec.Names[0].Name] = name
 		}
@@ -223,11 +193,8 @@ func registrationVarsFile(filename string, out map[string]string) error {
 	return nil
 }
 
-// namesWord reports whether help mentions val as a WHOLE token. Substring
-// matching would read the "summary" in "histogram/summary family" as the
-// `summary` pipeline value and report a partial enumeration that is not there —
-// and a false alarm on a guard like this is worse than no guard, because the
-// fix everyone reaches for is to loosen it.
+// namesWord reports whether help mentions val as a whole token: a substring match
+// would find `summary` in "histogram/summary family" and raise a false alarm.
 func namesWord(help, val string) bool {
 	if val == "" {
 		return false
@@ -246,9 +213,8 @@ func namesWord(help, val string) bool {
 	return false
 }
 
-// identByte reports whether help[i] continues an identifier-like token. `.` and
-// `_` count: metric and attribute names are written with both, and `peer_ip`
-// must not match inside `peer_ip_rejected`.
+// identByte reports whether help[i] continues an identifier-like token. `.` and `_`
+// count, so `peer_ip` does not match inside `peer_ip_rejected`.
 func identByte(help string, i int) bool {
 	if i < 0 || i >= len(help) {
 		return false
@@ -275,18 +241,9 @@ func sortedIntKeys[V any](m map[int]V) []int {
 	return out
 }
 
-// Three help strings described a counter that in fact does something else, and
-// each sent an operator looking in a different wrong place. They are pinned
-// LITERALLY — the retired sentence, and one fragment of the fact that replaced
-// it — because there is nothing structural left to check here: a compiler
-// cannot tell a true sentence from a plausible one, and all three were
-// plausible. Rewording is fine and expected; it just has to be a deliberate act
-// that comes back to this table, which is the whole point of the pin.
-//
-// The same review's fourth defect of this shape — a reason value the help never
-// listed at all — is pinned structurally instead, by
-// TestHelpEnumeratingLabelValuesNamesThemAll above. Prefer that form when a fix
-// admits it; this one only catches the mistake it already knows about.
+// False help claims that nothing structural can catch, so the wrong sentence and a
+// fragment of the right one are pinned literally. Prefer a structural check like
+// TestHelpEnumeratingLabelValuesNamesThemAll where one is possible.
 func TestRetiredHelpClaimsStayRetired(t *testing.T) {
 	docs, err := ParseMetricDocs(".")
 	if err != nil {

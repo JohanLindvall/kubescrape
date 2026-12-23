@@ -2,11 +2,8 @@
 
 package servicemonitors
 
-// The index's change token, for the same reason as internal/services': the
-// metadata service holds its monitor→Service cross product until one of the two
-// tokens moves, so anything that moves a token without changing the index makes
-// the memo worthless. An informer resync re-delivers every monitor
-// byte-identical.
+// The metadata service memoises its monitor→Service cross product on this token,
+// so a resync that re-delivers every monitor unchanged must not move it.
 
 import (
 	"testing"
@@ -36,7 +33,6 @@ func TestGenerationIgnoresMonitorReDeliveries(t *testing.T) {
 				t.Fatal(err)
 			}
 			after := ix.Generation()
-			// The resync.
 			if err := upsert(genMonitorObj(kind, "m", "7", "http")); err != nil {
 				t.Fatal(err)
 			}
@@ -78,9 +74,8 @@ func TestGenerationIgnoresMonitorReDeliveries(t *testing.T) {
 	}
 }
 
-// An UNPARSEABLE monitor is removed rather than kept (upsertMonitor's policy).
-// The removal itself is a change; a resync re-delivering the same broken object
-// afterwards is not — it deletes a key that is already gone.
+// Removing an unparseable monitor is a change; a resync re-delivering the same
+// broken object afterwards is not.
 func TestGenerationIgnoresRepeatsOfARejectedMonitor(t *testing.T) {
 	ix := NewIndex()
 	broken := &unstructured.Unstructured{Object: map[string]any{

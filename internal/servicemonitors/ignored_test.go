@@ -9,9 +9,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// kubescrape implements a documented SUBSET of the monitor spec. That is fine;
-// applying part of a user's CR without saying so is not — they would see
-// targets appear and never learn their relabelings or sampleLimit did nothing.
+// A CR applied only in part must say so, or its author never learns that the rest
+// did nothing.
 func TestIgnoredFieldsReported(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "m1", "namespace": "default"},
@@ -30,8 +29,7 @@ func TestIgnoredFieldsReported(t *testing.T) {
 				"relabelings": []any{map[string]any{"action": "replace"}},
 				"tlsConfig": map[string]any{
 					"serverName": "svc.local",
-					// A configMap-backed CA is NOT resolvable (the agent reads
-					// secret keys only), so it must be reported.
+					// Not resolvable: the agent reads secret keys only.
 					"ca": map[string]any{"configMap": map[string]any{"name": "ca", "key": "ca.crt"}},
 				},
 				"metricRelabelings": []any{
@@ -54,8 +52,6 @@ func TestIgnoredFieldsReported(t *testing.T) {
 			t.Errorf("ignored fields %q missing %q", got, want)
 		}
 	}
-	// Interpreted fields must NOT be reported as ignored — basicAuth, a
-	// secret-backed CA/cert and serverName are all honoured now.
 	for _, unwanted := range []string{
 		"port", "interval", "metricRelabelings.action=drop",
 		"basicAuth", "tlsConfig.serverName", "authorization",
@@ -64,13 +60,11 @@ func TestIgnoredFieldsReported(t *testing.T) {
 			t.Errorf("ignored fields %q wrongly includes the interpreted %q", got, unwanted)
 		}
 	}
-	// And the interval is actually carried.
 	if m.Endpoints[0].Interval != "10s" {
 		t.Errorf("endpoint interval = %q, want 10s", m.Endpoints[0].Interval)
 	}
 }
 
-// A monitor using only interpreted fields reports nothing.
 func TestNoIgnoredFieldsWhenFullySupported(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "m2", "namespace": "default"},
@@ -88,9 +82,8 @@ func TestNoIgnoredFieldsWhenFullySupported(t *testing.T) {
 	}
 }
 
-// The auth material an endpoint references must be carried onto the endpoint
-// AND authorized for serving: /v1/scrape-auth refuses any ref no monitor names,
-// which is what keeps -scrape-auth-secrets from being a general secret-read API.
+// /v1/scrape-auth refuses any ref no monitor names, which keeps
+// -scrape-auth-secrets from being a general secret-read API.
 func TestAuthMaterialParsedAndAuthorized(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "etcd", "namespace": "monitoring"},

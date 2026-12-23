@@ -16,8 +16,7 @@ import (
 	"time"
 )
 
-// syncBuf is written by the client on the caller's goroutine, but the cache
-// summary test drives concurrent lookups.
+// syncBuf is locked because the cache summary test drives concurrent lookups.
 type syncBuf struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -40,10 +39,8 @@ func captureAt(level slog.Level) (*slog.Logger, *syncBuf) {
 	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level})), buf
 }
 
-// An unexpected status is a deployment fault the CALLER cannot diagnose: the
-// agent paths that use this client hardest classify a failure into a counter
-// and move on, so a wrong -metadata-endpoint, an unready replica or a 401 on
-// /v1/scrape-auth produced a rising error counter and no line at all.
+// Callers classify a failure into a counter and move on, so only this line shows a wrong
+// -metadata-endpoint, an unready replica or a 401 on /v1/scrape-auth.
 func TestUnexpectedStatusIsWarnedWithTheURL(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "upstream connect error", http.StatusServiceUnavailable)
@@ -63,7 +60,6 @@ func TestUnexpectedStatusIsWarnedWithTheURL(t *testing.T) {
 	if !strings.Contains(out, "/v1/pods/ns1/pod1") {
 		t.Errorf("want the URL on the line, or the operator cannot tell which endpoint answered:\n%s", out)
 	}
-	// ...and the typed error carries it too, for wherever a caller logs it.
 	var se *StatusError
 	if !errors.As(err, &se) || se.URL == "" {
 		t.Fatalf("StatusError = %+v; the URL is what makes it diagnosable", se)
@@ -73,9 +69,7 @@ func TestUnexpectedStatusIsWarnedWithTheURL(t *testing.T) {
 	}
 }
 
-// A 404 is the metadata service's NORMAL answer (a container the kubelet has
-// not posted yet, an IP that is not a pod's, a hostNetwork caller asking
-// /v1/self) and must never produce a line: it happens per object per push.
+// A 404 is the service's normal answer, per object per push, so it must never log.
 func TestNotFoundIsNotLogged(t *testing.T) {
 	srv := httptest.NewServer(http.NotFoundHandler())
 	defer srv.Close()
@@ -92,8 +86,7 @@ func TestNotFoundIsNotLogged(t *testing.T) {
 	}
 }
 
-// A repeatable condition must not become a flood: the client is called once
-// per object per push on the concurrent ingest path.
+// The client is called once per object per push, so a repeating condition must not flood.
 func TestStatusWarningIsThrottled(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -110,8 +103,7 @@ func TestStatusWarningIsThrottled(t *testing.T) {
 	}
 }
 
-// An undecodable 200 means this endpoint is not a kubescrape metadata service.
-// The typed *DecodeError already named the URL, but only to whoever prints it.
+// An undecodable 200 means the endpoint is not a kubescrape metadata service.
 func TestUndecodableBodyIsWarned(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -132,9 +124,8 @@ func TestUndecodableBodyIsWarned(t *testing.T) {
 	}
 }
 
-// The cache question an operator asks — "is the ETag path working, or is every
-// lookup a full body?" — is a RATIO, so it is a periodic aggregate and never a
-// line per request. At Info it costs nothing and prints nothing.
+// Whether the ETag path works is a ratio, so it is a periodic Debug aggregate, never a
+// line per request.
 func TestCacheSummaryIsAggregatedAndDebugOnly(t *testing.T) {
 	srv, _ := cachingServer(t, `"v1"`, `{"name":"pod1","namespace":"ns1"}`)
 
@@ -163,13 +154,11 @@ func TestCacheSummaryIsAggregatedAndDebugOnly(t *testing.T) {
 	}
 }
 
-// A first live run is exactly when a leaked credential reaches a log
-// aggregator forever. /v1/scrape-auth is the one authenticated route AND the
-// one that returns Secret VALUES, so both directions are asserted.
+// /v1/scrape-auth is authenticated and returns Secret values, so neither the token nor
+// the body may reach a log.
 func TestScrapeAuthFailureLeaksNeitherTokenNorSecret(t *testing.T) {
 	const token = "super-secret-bearer-token"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// A body carrying a secret VALUE, answered with a status that warns.
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write([]byte(`{"value":"the-secret-material"}`))
 	}))
@@ -191,16 +180,14 @@ func TestScrapeAuthFailureLeaksNeitherTokenNorSecret(t *testing.T) {
 	if strings.Contains(out, "the-secret-material") {
 		t.Fatalf("THE RESPONSE BODY LEAKED INTO THE LOG:\n%s", out)
 	}
-	// The ref itself is fine and is what makes the line actionable.
+	// The ref itself is safe, and makes the line actionable.
 	if !strings.Contains(out, "ns/name/key") {
 		t.Errorf("the warning should name the ref it was resolving:\n%s", out)
 	}
 }
 
-// The hard cap's ARBITRARY trim has a cost nothing else reports: an entry
-// evicted this way takes its ETag with it, so that URL's next lookup is a full
-// 200 instead of a 304. On a node whose live URL count sits above the cap that
-// is permanent, and the only other symptom is load on the singleton service.
+// An entry trimmed at the hard cap loses its ETag, so its next lookup is a full 200. The
+// only other symptom is load on the metadata service.
 func TestHardCapEvictionIsWarned(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "max-age=3600")

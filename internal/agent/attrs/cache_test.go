@@ -31,11 +31,8 @@ func countGenerations[V any](c *genCache[V]) int {
 	return n
 }
 
-// Past the cap the cache must keep CACHING. Stopping admission bounds memory
-// and nothing else: a working set larger than the cap then recompiles on every
-// call — three orders of magnitude dearer than the lookup, on exactly the
-// data-derived pattern (a template composing a regex from a label value) the
-// cap was added for.
+// Past the cap the cache must keep caching: stopping admission would recompile on every
+// call once the working set exceeds it, as data-derived patterns can.
 func TestCachedRegexpKeepsCachingPastTheCap(t *testing.T) {
 	for i := range maxRegexKeys + maxRegexKeys/2 {
 		if _, err := cachedRegexp(fmt.Sprintf(`^fill-%d-[a-z0-9]+$`, i)); err != nil {
@@ -54,15 +51,12 @@ func TestCachedRegexpKeepsCachingPastTheCap(t *testing.T) {
 	if first != again {
 		t.Fatal("a pattern compiled past the cap was not cached: every later call recompiles it")
 	}
-	// And the eviction is what keeps that bounded: two generations, never more.
 	if n := countGenerations(regexCache); n > 2*maxRegexKeys {
 		t.Fatalf("cache holds %d entries; the cap bounds it at %d", n, 2*maxRegexKeys)
 	}
 }
 
-// A compile ERROR is cached like a compiled regex — recompiling a broken
-// pattern per resource built is the same cliff, and the error must stay the
-// answer.
+// A compile error is cached too, or a broken pattern is recompiled per resource.
 func TestCachedRegexpCachesFailures(t *testing.T) {
 	if _, err := cachedRegexp(`^(unclosed`); err == nil {
 		t.Fatal("want a compile error")
@@ -72,9 +66,8 @@ func TestCachedRegexpCachesFailures(t *testing.T) {
 	}
 }
 
-// An entry in continuous use must survive a rotation: the previous generation
-// is consulted and a hit there is PROMOTED, so the hot working set is not
-// thrown away every time the cap is reached.
+// A hit in the previous generation is promoted, so the hot working set survives a
+// rotation.
 func TestGenCachePromotesAcrossRotations(t *testing.T) {
 	c := newGenCache[int](4)
 	c.store("hot", 1)
@@ -90,8 +83,7 @@ func TestGenCachePromotesAcrossRotations(t *testing.T) {
 	}
 }
 
-// A nil cache is a no-op, not a panic: Filter keeps one only when it filters
-// anything at all.
+// Filter keeps a cache only when it filters anything.
 func TestGenCacheNilIsNoOp(t *testing.T) {
 	var c *genCache[bool]
 	c.store("k", true)
@@ -110,12 +102,9 @@ func repeatAlternation(n int) string {
 	return strings.Join(alts, "|")
 }
 
-// A template regex's pattern may be DATA (an annotation, up to 8 KiB), and a
-// repeat multiplies at compile time: 800 alternatives of `x{999}` fit in ~7 KB
-// and compile to an 800k-instruction program — ~0.27 s and ~187 MB allocated
-// to build, ~35 MB retained, per distinct pattern, with 2048 cached. The count
-// cap bounded none of that. Such a pattern is now refused from its parse tree,
-// before it is compiled, as regexp/syntax's own ErrLarge.
+// A template regex's pattern may be data (an annotation), and a repeat multiplies at
+// compile time: a few KB can build a program of hundreds of MB. It is refused from its
+// parse tree, before compiling, as regexp/syntax's own ErrLarge.
 func TestOversizedRegexIsRefusedBeforeItIsCompiled(t *testing.T) {
 	pat := repeatAlternation(800)
 	if len(pat) > 8<<10 {
@@ -138,8 +127,8 @@ func TestOversizedRegexIsRefusedBeforeItIsCompiled(t *testing.T) {
 	}
 }
 
-// The ceiling sits where regexcost.Insts puts it: 8 alternatives of x{999}
-// are 7999 instructions and compile; 9 are 8999 and are refused.
+// 8 alternatives of x{999} are 7999 instructions and compile; 9 are 8999 and are
+// refused.
 func TestRegexProgramSizeCeiling(t *testing.T) {
 	for _, tc := range []struct {
 		alts    int
@@ -156,7 +145,6 @@ func TestRegexProgramSizeCeiling(t *testing.T) {
 			t.Errorf("%d alternatives: compiled=%v refused=%v, want refused=%v", tc.alts, re != nil, err != nil, tc.refused)
 		}
 	}
-	// And an ordinary DNS-label pattern is nowhere near it.
 	parsed, err := syntax.Parse(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`, syntax.Perl)
 	if err != nil {
 		t.Fatal(err)
@@ -166,9 +154,8 @@ func TestRegexProgramSizeCeiling(t *testing.T) {
 	}
 }
 
-// A LITERAL oversized pattern is config, not data: the construction dry-run
-// must refuse it at startup (templateConfigError reads the *syntax.Error), not
-// leave the attribute silently absent from every resource.
+// A literal pattern is config, not data, so it must be refused at startup rather than
+// leave the attribute silently absent.
 func TestOversizedLiteralTemplateRegexIsAConfigError(t *testing.T) {
 	tmpl := "{{ regexMatch `" + repeatAlternation(20) + "` .Pod.Name }}"
 	_, err := NewBuilder(&Config{Attributes: map[string]string{"m": tmpl}}, nil)
@@ -176,7 +163,7 @@ func TestOversizedLiteralTemplateRegexIsAConfigError(t *testing.T) {
 	if !errors.As(err, &syn) || syn.Code != syntax.ErrLarge {
 		t.Fatalf("NewBuilder = %v, want a startup error carrying syntax.ErrLarge", err)
 	}
-	// While a data-derived pattern of the same shape fails only its own render.
+	// A data-derived pattern of the same shape fails only its own render.
 	b, err := NewBuilder(&Config{Attributes: map[string]string{
 		"m": `{{ if regexMatch (index .Pod.Annotations "p") "x" }}yes{{ end }}`,
 	}}, nil)
@@ -195,8 +182,7 @@ func TestOversizedLiteralTemplateRegexIsAConfigError(t *testing.T) {
 	}
 }
 
-// The COUNT cap is not a memory bound when entries differ in size by orders of
-// magnitude, so a weighted cache also rotates on WEIGHT.
+// Entries differ in size by orders of magnitude, so the count cap is no memory bound.
 func TestGenCacheRotatesOnWeight(t *testing.T) {
 	c := newWeightedGenCache(100, 10, func(v int) int { return v })
 	weight := func() int {
@@ -222,8 +208,7 @@ func TestGenCacheRotatesOnWeight(t *testing.T) {
 	}
 }
 
-// And the template regex cache is wired to that budget: however large the
-// accepted patterns are, what stays live is bounded by weight, not by count.
+// The template regex cache must use that weight budget.
 func TestRegexCacheIsBoundedByWeight(t *testing.T) {
 	for i := range 40 {
 		// ~7000 instructions each, under the per-pattern ceiling.

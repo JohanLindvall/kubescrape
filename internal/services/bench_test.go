@@ -2,16 +2,8 @@
 
 package services
 
-// InNamespaces is called once per GET /v1/nodes/{node}/targets — the route
-// every agent in the fleet re-fetches every scrape cycle — and it COPIES and
-// SORTS every Service of every namespace the node's pods live in. That work is
-// a pure function of the index, so its cost is repeated per request and per
-// node: a namespace's Service population is the same list for all 200 nodes
-// asking about it.
-//
-// The shapes bracket what a real cluster does to it: a node whose pods span
-// many small namespaces (the common multi-tenant shape) and a node with pods in
-// one very large namespace (kube-system, or a monolith namespace).
+// InNamespaces runs once per GET /v1/nodes/{node}/targets. The shapes are a node
+// whose pods span many small namespaces and one with pods in a very large one.
 
 import (
 	"fmt"
@@ -33,9 +25,7 @@ func benchIndex(namespaces, perNamespace int) (*Index, []string) {
 		for i := range perNamespace {
 			ix.Upsert(&corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
-					// Reverse-ordered names so the sort has real work to do:
-					// map iteration is arbitrary, but a fixture inserted in
-					// sorted order can still flatter an adaptive sort.
+					// Reverse-ordered names: a sorted fixture can flatter an adaptive sort.
 					Name: fmt.Sprintf("svc-%06d", perNamespace-i), Namespace: ns,
 					UID:             types.UID(fmt.Sprintf("uid-%s-%d", ns, i)),
 					ResourceVersion: "1",
@@ -70,9 +60,8 @@ func BenchmarkInNamespaces(b *testing.B) {
 	}
 }
 
-// The invalidating shape: a Service changes between every call, so the memo (if
-// any) can never hit. It is what an index under churn costs, and it must not be
-// DEARER than no memo at all.
+// A Service changes between calls, so the memo never hits; this must not cost
+// more than having no memo.
 func BenchmarkInNamespacesChurn(b *testing.B) {
 	ix, names := benchIndex(20, 200)
 	rv := 1

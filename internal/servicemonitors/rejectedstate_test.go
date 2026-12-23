@@ -8,17 +8,14 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// brokenMonitor is an object Parse refuses: selector.matchLabels must be a
-// map, and this one is a string. The kind decides which index door it goes
-// through; the shape is equally broken for both.
+// brokenMonitorOf is an object Parse refuses: selector.matchLabels must be a map.
 func brokenMonitorOf(kind, ns, name, rv string) *unstructured.Unstructured {
 	return crObject(kind, ns, name, rv, map[string]any{
 		"selector": map[string]any{"matchLabels": "not-a-map"},
 	})
 }
 
-// validMonitorOf is a parseable monitor of the given kind with one endpoint,
-// under the kind's own endpoint-list key.
+// validMonitorOf is a parseable monitor of the given kind with one endpoint.
 func validMonitorOf(kind, ns, name, rv string) *unstructured.Unstructured {
 	return crObject(kind, ns, name, rv, map[string]any{
 		"selector":         map[string]any{"matchLabels": map[string]any{"app": "x"}},
@@ -26,10 +23,8 @@ func validMonitorOf(kind, ns, name, rv string) *unstructured.Unstructured {
 	})
 }
 
-// Rejected is the STATE the gauge publishes, so every transition an operator
-// would see has to move it: broken counts, a resync of the same broken object
-// does not double-count, a fix clears, a delete clears, and the two kinds are
-// independent. The event counter cannot carry any of this — it only goes up.
+// Rejected is the state the gauge publishes, unlike the event counter, which only
+// goes up.
 func TestRejectedTracksCurrentlyBrokenMonitors(t *testing.T) {
 	ix := NewIndex()
 	assertRejected := func(step string, wantSM, wantPM int) {
@@ -47,7 +42,6 @@ func TestRejectedTracksCurrentlyBrokenMonitors(t *testing.T) {
 	}
 	assertRejected("one broken ServiceMonitor", 1, 0)
 
-	// The informer resync re-delivers the SAME broken object: state unchanged.
 	if _, _, err := ix.UpsertChanged(brokenMonitorOf("ServiceMonitor", "team-a", "web", "1")); err == nil {
 		t.Fatal("re-delivery parsed")
 	}
@@ -58,15 +52,13 @@ func TestRejectedTracksCurrentlyBrokenMonitors(t *testing.T) {
 	}
 	assertRejected("kinds are independent", 1, 1)
 
-	// The operator fixes the ServiceMonitor: the state clears, and only the
-	// fixed kind's.
+	// Fixing the ServiceMonitor clears only that kind's state.
 	if _, _, err := ix.UpsertChanged(validMonitorOf("ServiceMonitor", "team-a", "web", "2")); err != nil {
 		t.Fatalf("the fixed ServiceMonitor did not parse: %v", err)
 	}
 	assertRejected("a parse success clears the state", 0, 1)
 
-	// The operator deletes the broken PodMonitor instead of fixing it: a
-	// configuration that no longer exists is not "still broken".
+	// A deleted configuration is not "still broken".
 	ix.DeletePodMonitor("team-b", "api")
 	assertRejected("a delete clears the state", 0, 0)
 }

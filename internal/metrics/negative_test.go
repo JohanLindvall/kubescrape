@@ -15,18 +15,11 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// A counter's exported form is an OTLP Sum with IsMonotonic(true) and
-// CUMULATIVE temporality, and its StartTimestamp only ever moves when the
-// stream is (re)admitted. So a negative observation folded into the running
-// total ships a DECREASE on an unchanged start — a counter reset this process
-// never declared, which rate()/increase() reads as one and adds the whole new
-// value on top of everything already counted, permanently inflating the rate.
-//
-// The value is extracted from tenant-authored log content, so a workload can
-// cause it at will. It is refused instead, and this asserts on the RENDERED
-// pmetric because the defect is only visible there: the store's running total
-// going down is the mechanism, but the monotonic flag and the unchanged start
-// timestamp are what make it a lie.
+// A counter exports as a monotonic CUMULATIVE Sum whose StartTimestamp moves only
+// when the stream is (re)admitted. A negative observation would ship a DECREASE on
+// an unchanged start, which rate()/increase() reads as a reset and adds the whole
+// value again. Any workload can log one, so it is refused. This asserts on the
+// RENDERED pmetric, where the flag and the start are visible.
 func TestNegativeValueIsRefusedSoACounterStaysMonotonic(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_000, 0))
 	defer testEpoch.Store(0)
@@ -69,12 +62,9 @@ func TestNegativeValueIsRefusedSoACounterStaysMonotonic(t *testing.T) {
 	}
 }
 
-// sumPoint reads the LIVE data point of a rendered Sum — its value and the
-// StartTimestamp that decides whether a change in that value is a reset.
-//
-// It is the last point because a counter's first export brings two synthetic
-// zero-baseline points ahead of it (renderNumber), all three sharing the one
-// start stamp.
+// sumPoint reads the LIVE data point of a rendered Sum: its value and
+// StartTimestamp. It is the last point, because a counter's first export puts
+// synthetic zero-baseline points ahead of it.
 func sumPoint(t *testing.T, m pmetric.Metric) (float64, pcommon.Timestamp) {
 	t.Helper()
 	dps := m.Sum().DataPoints()
@@ -85,10 +75,8 @@ func sumPoint(t *testing.T, m pmetric.Metric) (float64, pcommon.Timestamp) {
 	return dp.DoubleValue(), dp.StartTimestamp()
 }
 
-// A summary carries a running count and sum, and its sum reaches Prometheus as
-// the counter-typed <name>_sum — so it takes the same refusal as a counter, for
-// the same reason. This is the half a guard written only against
-// MetricTypeSum would miss.
+// A summary's sum reaches Prometheus as the counter-typed <name>_sum, so it takes
+// the same refusal as a counter.
 func TestNegativeValueIsRefusedForASummarySum(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_100, 0))
 	defer testEpoch.Store(0)
@@ -124,12 +112,8 @@ func TestNegativeValueIsRefusedForASummarySum(t *testing.T) {
 	}
 }
 
-// The guard is a REFUSAL on two kinds, not a sign filter on the package. A
-// gauge's ordinary range is signed (that is what add/sub and the min/max
-// windows are for) and a histogram's bucket bounds are operator-configured and
-// validated only as INCREASING — so a distribution over signed values is a
-// configuration this package supports on purpose. Refusing there would
-// silently delete points from a metric designed to hold them.
+// The refusal covers only monotonic kinds: a gauge's range is signed, and a
+// histogram's operator-configured bounds may be negative.
 func TestNegativeValueIsStillAdmittedWhereTheKindIsNotMonotonic(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_200, 0))
 	defer testEpoch.Store(0)
@@ -160,9 +144,8 @@ func TestNegativeValueIsStillAdmittedWhereTheKindIsNotMonotonic(t *testing.T) {
 	}
 }
 
-// -Inf is both negative and non-finite, and it must be reported as non-finite:
-// that is the sharper diagnosis (the extraction produced something that is not
-// a number at all), and it is the counter an operator already alerts on.
+// -Inf is both negative and non-finite, and is counted as non-finite: the extraction
+// produced something that is not a number.
 func TestNegativeInfinityIsCountedAsNonFiniteAndNotAsNegative(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_300, 0))
 	defer testEpoch.Store(0)
@@ -178,10 +161,8 @@ func TestNegativeInfinityIsCountedAsNonFiniteAndNotAsNegative(t *testing.T) {
 	}
 }
 
-// The counter says the rate; only the line can reach the rule whose
-// value/valueRegexp is extracting a signed quantity onto a monotonic type. It
-// is throttled, because a workload logging a negative delta does it on every
-// line and one sweep goroutine serves every log file on the node.
+// The line names the metric, so the operator can reach the rule. It is throttled
+// because a workload logging a negative delta does it on every line.
 func TestNegativeObservationNamesTheMetricAndIsThrottled(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_400, 0))
 	defer testEpoch.Store(0)
@@ -210,10 +191,8 @@ func TestNegativeObservationNamesTheMetricAndIsThrottled(t *testing.T) {
 	}
 }
 
-// The negative and non-finite notices hold SEPARATE throttles. The two
-// conditions co-occur on a rule whose extraction is simply wrong, and one
-// shared gate would let whichever fired first silence the other for the hour —
-// leaving the operator one of the two remedies.
+// The negative and non-finite notices hold SEPARATE throttles: both occur on a rule
+// whose extraction is wrong, and neither may silence the other.
 func TestNegativeAndNonFiniteNoticesDoNotSilenceEachOther(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_500, 0))
 	defer testEpoch.Store(0)
@@ -233,12 +212,9 @@ func TestNegativeAndNonFiniteNoticesDoNotSilenceEachOther(t *testing.T) {
 	}
 }
 
-// RegCounter.Add documents "must be >= 0" and never enforced it. It reaches the
-// same guard now, so the documented invariant is true rather than merely
-// written down — and the refusal speaks the SELF-metric vocabulary, since the
-// Registry's drops are deliberately unpublished and a line citing
-// kubescrape_log_metrics_dropped_* would point at a counter that can never
-// move for it.
+// RegCounter.Add refuses a negative value through the same guard. The refusal speaks
+// the SELF-metric vocabulary: kubescrape_log_metrics_dropped_* never moves for the
+// Registry, whose drops are unpublished.
 func TestRegistryCounterRefusesANegativeAddAndSaysSoAsASelfMetric(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_600, 0))
 	defer testEpoch.Store(0)
@@ -272,11 +248,8 @@ func TestRegistryCounterRefusesANegativeAddAndSaysSoAsASelfMetric(t *testing.T) 
 	}
 }
 
-// A set built as a LITERAL leaves log nil, which is the shape this package's
-// own tests use to reach retain and the export loop. The permanent-rejection
-// branch used the raw field where every other line in the file goes through
-// the nil-safe helper, so the one branch whose whole job is to report data
-// loss panicked instead — in a repo that carries no recover() by design.
+// A set built as a LITERAL leaves log nil. The permanent-rejection branch must go
+// through the nil-safe logger, or the branch that reports data loss panics.
 func TestPermanentRejectionReportsWithoutALogger(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_700, 0))
 	defer testEpoch.Store(0)
@@ -304,10 +277,8 @@ func (failExporter) ExportMetrics(context.Context, pmetric.Metrics) error {
 	return errors.New("collector refused the payload")
 }
 
-// One cycle used to log an Error saying a chunk was DROPPED and a Warn saying
-// the samples were RETAINED. The Warn is the line the throttle guarantees an
-// operator sees first and repeatedly, so they read it and stopped chasing the
-// drop.
+// A cycle that DROPPED a chunk must not also say its samples were RETAINED: the
+// operator would stop chasing the loss.
 func TestPermanentRejectionIsNotNarratedAsRetained(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_800, 0))
 	defer testEpoch.Store(0)
@@ -342,12 +313,9 @@ func TestPermanentRejectionIsNotNarratedAsRetained(t *testing.T) {
 	}
 }
 
-// A permanent rejection recurs: the store keeps every live series, so the next
-// snapshot re-renders the same resources into the same refused chunk on every
-// interval, on every node. The per-chunk Error was the one line on this path
-// with no throttle — one Error per chunk per interval per node for as long as
-// the rejection lasted, beside a transition Warn that was throttled. The
-// counter carries the rate; the line restates the running total.
+// A permanent rejection recurs every interval, because the store re-renders the same
+// live series into the same refused chunk, so its Error line must be throttled. The
+// counter carries the rate.
 func TestPermanentRejectionLineIsThrottled(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_900_900, 0))
 	defer testEpoch.Store(0)
@@ -397,11 +365,8 @@ func (e *sequenceExporter) ExportMetrics(context.Context, pmetric.Metrics) error
 	return err
 }
 
-// In a cycle where one chunk fails TRANSIENTLY and a later one PERMANENTLY, the
-// export used to return the first error it met — so noteExport's Warn, the one
-// that says "rejected PERMANENTLY and those observations are LOST", carried the
-// transient error as the reason, and the operator chasing the loss read an
-// unrelated outage. The permanent error is the one that explains the loss.
+// When one chunk fails TRANSIENTLY and a later one PERMANENTLY, the export must
+// return the permanent error: it is the one that explains the observations lost.
 func TestPermanentRejectionIsReportedWithThePermanentError(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_901_000, 0))
 	defer testEpoch.Store(0)
@@ -417,8 +382,8 @@ func TestPermanentRejectionIsReportedWithThePermanentError(t *testing.T) {
 	set.Add(nil, nil, res(map[string]string{"k8s.pod.name": "a"}), "anything")
 	set.Add(nil, nil, res(map[string]string{"k8s.pod.name": "b"}), "anything")
 
-	// maxBytes 1: every resource is its own chunk, so the two sends are the
-	// transient one and then the permanent one.
+	// maxBytes 1: every resource is its own chunk, the first send transient and the
+	// second permanent.
 	exp := &sequenceExporter{errs: []error{errTransient, errPermanent}}
 	dropped, gotErr := set.export(context.Background(), exp, 1)
 	if exp.calls != 2 {
@@ -439,11 +404,9 @@ func TestPermanentRejectionIsReportedWithThePermanentError(t *testing.T) {
 	}
 }
 
-// A transform script's emit_metric reaches the same value guard as a rule's
-// extraction — refused, counted, never admitted, and NOT a script error (which
-// would fail the export and have the tailer re-run the batch forever). But the
-// refusal line's remedy used to say "check the rule's value/valueRegexp", a
-// source that played no part: the script computed the value.
+// A transform script's emit_metric reaches the same value guard: refused, counted,
+// and NOT a script error, which would have the tailer re-run the batch forever. The
+// remedy must name the script and not a rule's value/valueRegexp.
 func TestEmitMetricRefusalNamesTheScriptNotARule(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_901_100, 0))
 	defer testEpoch.Store(0)
@@ -483,12 +446,10 @@ func TestEmitMetricRefusalNamesTheScriptNotARule(t *testing.T) {
 	}
 }
 
-// Every Registry series is built in obs's package-level var blocks, BEFORE
-// either main installs its handler with slog.SetDefault. A logger captured at
-// construction is therefore the stdlib bridge: the refusal Warn came out as
-// `level=INFO msg="WARN ..."` with every attribute flattened into the message,
-// or not at all under a Warn-level handler — and for a Registry refusal, whose
-// count is deliberately unpublished, that line is the only signal there is.
+// Registry series are built in package-level var blocks, BEFORE either main calls
+// slog.SetDefault. The logger must be resolved at the call, not captured at
+// construction, or the refusal Warn, the only signal there is, goes to the stdlib
+// bridge.
 func TestRegistryRefusalLogsThroughTheHandlerInstalledAfterConstruction(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_901_200, 0))
 	defer testEpoch.Store(0)
@@ -508,13 +469,9 @@ func TestRegistryRefusalLogsThroughTheHandlerInstalledAfterConstruction(t *testi
 	}
 }
 
-// The Registry's door must stamp roleSelfMetric. roleLogMetric is the zero
-// value, so dropping the role from Registry.add compiles, and every test that
-// builds a series by hand with the role spelled out keeps passing — while every
-// self-metric refusal starts sending the operator to a
-// kubescrape_log_metrics_dropped_* counter that is flat for it by construction.
-// This goes through Registry.Counter itself, and through slog.Default() the
-// way every Registry series logs (its logger is resolved at the call).
+// Registry.add must stamp roleSelfMetric. roleLogMetric is the zero value, so
+// dropping it compiles, and refusals would cite a counter that never moves for a
+// self-metric. This goes through Registry.Counter itself.
 func TestRegistryRefusalSpeaksTheSelfMetricVocabulary(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_901_300, 0))
 	defer testEpoch.Store(0)

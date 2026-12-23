@@ -2,11 +2,10 @@
 
 package metrics
 
-// Regression tests for the export retention (retryBy) semantics: retained
-// generations keep their own snapshot timestamps, permanent rejections are
-// dropped counted instead of re-offered forever, the pile is bounded by
-// SAMPLES and not only by resources, and the hashed resource identity matches
-// the rendered (truncated) one. Each pins a defect found by audit.
+// Tests for the export retention (retryBy): retained generations keep their own
+// snapshot timestamps, permanent rejections are dropped and counted, the pile is
+// bounded by SAMPLES as well as resources, and the hashed resource identity matches
+// the rendered (truncated) one.
 
 import (
 	"context"
@@ -55,13 +54,11 @@ func numberPoints(md []pmetric.Metrics, name string) (ts []uint64, vals []float6
 	return ts, vals
 }
 
-// A failed export's retained samples must re-offer at their ORIGINAL snapshot
-// time. Restamping them with the retrying export's clock rendered a retained
-// generation and the fresh snapshot of the same series twice under ONE
-// timestamp with two different values in one payload: a duplicate a
-// Prometheus-lineage backend rejects or ingests order-dependently. Only values
-// the store no longer holds are retained, so the fixture is an aggregating
-// gauge, whose sealed window the next observation replaces.
+// A failed export's retained samples must re-offer at their ORIGINAL snapshot time.
+// Restamped, a retained generation and the fresh snapshot of one series would share
+// a timestamp with two values, which a Prometheus-lineage backend rejects. The
+// fixture is an aggregating gauge because only values the store no longer holds are
+// retained.
 func TestRetryKeepsOriginalTimestamps(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_000_000, 0))
 	defer testEpoch.Store(0)
@@ -90,8 +87,7 @@ func TestRetryKeepsOriginalTimestamps(t *testing.T) {
 	if len(vals) == 0 {
 		t.Fatal("no points rendered")
 	}
-	// No two points may share a timestamp, and they render oldest first — the
-	// retained generation is the OLDER point of the same series.
+	// No two points may share a timestamp, and they render oldest first.
 	seen := map[uint64]float64{}
 	for i, tsv := range ts {
 		if prev, dup := seen[tsv]; dup {
@@ -110,10 +106,9 @@ func TestRetryKeepsOriginalTimestamps(t *testing.T) {
 	}
 }
 
-// A retained generation and the fresh snapshot of one series must render into
-// ONE Metric per ScopeMetrics: two same-named Metrics in one scope violate
-// OTLP's one-metric-per-name rule, and a strict consumer may reject the chunk
-// (classified permanent → the samples dropped) or dedupe order-dependently.
+// A retained generation and the fresh snapshot of one series must render into ONE
+// Metric per ScopeMetrics: OTLP allows one metric per name, and a strict consumer
+// may reject the chunk permanently.
 func TestRetryMergesIntoOneMetricPerScope(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_000_000, 0))
 	defer testEpoch.Store(0)
@@ -166,10 +161,8 @@ func TestRetryMergesIntoOneMetricPerScope(t *testing.T) {
 }
 
 // The Registry has no retention, so a FAILED export must give each counter's
-// consumed zero-baseline flag back: without the re-arm, a collector outage at
-// the first self-metrics interval permanently ate the synthetic zero points
-// and increase()/rate() missed every counter's whole first ramp — the exact
-// defect the baselines were added for.
+// consumed zero-baseline flag back, or increase()/rate() miss every counter's first
+// ramp.
 func TestRegistryFailedExportKeepsCounterBaseline(t *testing.T) {
 	r := NewRegistry()
 	c := r.Counter("test_baseline_total", "d")
@@ -200,11 +193,9 @@ func TestRegistryFailedExportKeepsCounterBaseline(t *testing.T) {
 	}
 }
 
-// A permanently rejected chunk must be dropped and counted, never retained:
-// the payload cannot become acceptable, and re-offering it re-sent the same
-// refused chunk every interval forever while the pile grew. Every other
-// producer in the repo classifies; the set takes the classifier by injection
-// (it cannot import otlpexport — obs sits between the packages).
+// A permanently rejected chunk must be dropped and counted, never retained: it
+// cannot become acceptable, and re-offering it repeats the refusal forever. The set
+// takes the classifier by injection because it cannot import otlpexport.
 func TestPermanentRejectionDropsInsteadOfRetaining(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_100_000, 0))
 	defer testEpoch.Store(0)
@@ -227,10 +218,9 @@ func TestPermanentRejectionDropsInsteadOfRetaining(t *testing.T) {
 	}
 }
 
-// The retention is bounded by SAMPLES, not only by distinct resources: a node
-// has a handful of log resources, so the resource cap never bound while every
-// failed export appended one more generation of every aggregation window. Past
-// the bound the OLDEST generations go, and the pile never exceeds it.
+// The retention is bounded by SAMPLES, not only by distinct resources: a node has
+// few log resources, so the resource cap alone never binds. Past the bound the
+// OLDEST generations go.
 func TestRetryPileIsBoundedBySamples(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_200_000, 0))
 	defer testEpoch.Store(0)
@@ -271,14 +261,10 @@ func TestRetryPileIsBoundedBySamples(t *testing.T) {
 	}
 }
 
-// The case the retention used to get most wrong: a LIVE series is not a
-// value the store has lost, so a failed export must not keep a copy of it —
-// every such copy was one more generation of every live series per failed
-// cycle, which filled the sample cap within about thirteen cycles of an outage
-// and then evicted whole resources, counting as LOST counters that the next
-// export delivers in full. The store re-reads them; the failed export only
-// hands back what its snapshot consumed, so the recovery still carries the
-// full total AND the baseline zeros the failed first export never delivered.
+// A LIVE series is not a value the store has lost, so a failed export must not
+// retain a copy: copies would fill the sample cap and evict real losses. It only
+// hands back what its snapshot consumed, so the recovery carries the full total AND
+// the undelivered baseline zeros.
 func TestLiveSeriesAreReReadNotRetained(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_250_000, 0)) // in the PAST: the render clock is the wall clock, and baseline zeros need room before it
 	defer testEpoch.Store(0)
@@ -334,12 +320,9 @@ func TestLiveSeriesAreReReadNotRetained(t *testing.T) {
 	}
 }
 
-// A series that goes QUIET during an outage is the one the store will stop
-// emitting: past maxAge it is not exported again, past the grace it is deleted.
-// A failed export must therefore hand back `exported` as well as `initial`
-// (series.rearm), so the delete still emits the value — as a final sample the
-// retention then keeps — rather than the failure having silently counted as
-// its one export.
+// A series that goes QUIET during an outage is deleted past maxAge and the grace. A
+// failed export must hand back `exported` as well as `initial` (series.rearm), so
+// the delete still emits the value as a final sample, which the retention keeps.
 func TestQuietSeriesSurvivesAnOutageThroughTheStore(t *testing.T) {
 	t0 := int64(1_800_260_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -379,13 +362,9 @@ func TestQuietSeriesSurvivesAnOutageThroughTheStore(t *testing.T) {
 	}
 }
 
-// The hashed resource identity must be the RENDERED one: values are truncated
-// at maxLabelValueBytes for retention and rendering, so the hash folds the
-// same truncated view. Hashing the full value made two resources differing
-// only past the bound two live samples sharing one serialized identity —
-// duplicate same-timestamp points every export (and, for histograms, one
-// merged point whose buckets summed both variants). Under truncation they ARE
-// one identity, so they must be ONE series.
+// The hashed resource identity must be the RENDERED one, truncated at
+// maxLabelValueBytes. Hashing the full value would give two resources differing only
+// past the bound two samples with one serialized identity: duplicate points.
 func TestLongResourceAttrHashMatchesRenderedIdentity(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_300_000, 0))
 	defer testEpoch.Store(0)
@@ -420,9 +399,8 @@ func TestLongResourceAttrHashMatchesRenderedIdentity(t *testing.T) {
 	}
 }
 
-// A name prefix must not mask the empty-name check: "" + prefix compiled into
-// a metric literally named the prefix, and two such rules silently shared one
-// series.
+// A name prefix must not mask the empty-name check: "" + prefix would compile into a
+// metric named the prefix, shared by every such rule.
 func TestNamePrefixDoesNotMaskEmptyName(t *testing.T) {
 	_, err := NewDynamicMetricSet([]Dynamic{{
 		Type: CounterType, Value: "1", Match: []string{"m=1"},
@@ -432,13 +410,9 @@ func TestNamePrefixDoesNotMaskEmptyName(t *testing.T) {
 	}
 }
 
-// A retained histogram generation must be immune to observations that arrive
-// between the failed export and the successful re-offer. The retained point is
-// a FINAL one — here the grace delete's emit of a never-exported sample — and
-// the same label set observed again in between is a fresh admit whose counts
-// are its own: the retained (older) point must still render the pre-failure
-// distribution under its older timestamp and count, not an internally
-// inconsistent mix of the two.
+// A retained histogram generation must be immune to observations that arrive before
+// the re-offer. The retained point is the grace delete's final emit; the same label
+// set observed again is a fresh admit whose counts are its own.
 func TestRetainedHistogramGenerationImmutable(t *testing.T) {
 	t0 := int64(1_800_100_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -473,8 +447,8 @@ func TestRetainedHistogramGenerationImmutable(t *testing.T) {
 	if dps.Len() != 2 {
 		t.Fatalf("points = %d, want 2 (retained generation + fresh snapshot)", dps.Len())
 	}
-	// mergeRetry prepends: the retained generation renders first, and must
-	// carry the pre-failure distribution exactly.
+	// mergeRetry prepends: the retained generation renders first, with the
+	// pre-failure distribution.
 	old := dps.At(0)
 	if old.Count() != 1 {
 		t.Fatalf("retained count = %d, want 1", old.Count())
@@ -494,11 +468,9 @@ func TestRetainedHistogramGenerationImmutable(t *testing.T) {
 	}
 }
 
-// A failed export hands its consumed flags back to the LIVE samples
-// (series.rearm) while producers keep observing into them. The re-arm takes the
-// series lock like every other writer; run with -race, this is the exercise.
-// Nothing observed during the outage may be lost or double counted: the
-// recovery export carries every series at its full total.
+// A failed export hands its consumed flags back to the LIVE samples (series.rearm)
+// under the series lock while producers keep observing. Run with -race. The recovery
+// export carries every series at its full total.
 func TestFailedExportRearmIsSafeAgainstConcurrentObservation(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_270_000, 0))
 	defer testEpoch.Store(0)
@@ -520,8 +492,8 @@ func TestFailedExportRearmIsSafeAgainstConcurrentObservation(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
-	// Fail exports until the producers are done, then once more: the last
-	// failed export reads every observation, so the re-arm has all of them.
+	// Fail exports until the producers are done, then once more, so the last failed
+	// export reads every observation.
 	fails := 0
 	for finished := false; !finished; {
 		select {

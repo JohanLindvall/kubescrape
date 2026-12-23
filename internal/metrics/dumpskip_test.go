@@ -11,17 +11,13 @@ import (
 	"github.com/JohanLindvall/haste/xxh3"
 )
 
-// Dump serves GET /metrics — the delivery path for this process's OWN
-// telemetry whenever -self-metrics-interval=0 — and it used to answer a label
-// string it could not parse by dropping the data point and moving on: no
-// counter, no log line, and the series simply absent from the response. That is
-// the one place where a silent skip degrades the signal an operator uses to
-// diagnose everything else.
+// Dump serves GET /metrics, so a data point it skips because its label string does
+// not parse must be counted and logged: a silent skip would degrade the signal an
+// operator diagnoses everything else with.
 
-// corrupt installs a sample whose stored label string cannot be parsed back.
-// The Registry's own label sets come from code, so this state is only reachable
-// through memory corruption or a round-trip bug — which is exactly why its
-// arrival must be reported rather than absorbed.
+// corrupt installs a sample whose stored label string cannot be parsed back. The
+// Registry's own label sets come from code, so only memory corruption or a
+// round-trip bug reaches this state.
 func corrupt(s *series, labels string, value float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -40,15 +36,13 @@ func TestDumpCountsAndNamesAnUnparseableLabelSet(t *testing.T) {
 	if delta := r.SkippedPoints() - before; delta != 1 {
 		t.Fatalf("SkippedPoints moved by %d, want 1", delta)
 	}
-	// The good point still renders: one bad label string must not cost the
-	// whole series.
+	// One bad label string must not cost the whole series.
 	if len(got) != 1 || len(got[0].Points) != 1 {
 		t.Fatalf("dump = %+v, want the one parseable point", got)
 	}
 }
 
-// A histogram takes the same skip on its own branch of dumpSeries; both had the
-// defect and both need the count, or a corrupt histogram is the invisible half.
+// A histogram takes the same skip on its own branch of dumpSeries.
 func TestDumpCountsAnUnparseableHistogramLabelSet(t *testing.T) {
 	r := NewRegistry()
 	h := r.HistogramVec("kubescrape_test_hist", "help", nil, "reason")
@@ -64,10 +58,8 @@ func TestDumpCountsAnUnparseableHistogramLabelSet(t *testing.T) {
 	}
 }
 
-// The counter carries the RATE; the line names the metric so the corruption can
-// be reached. It is throttled because Dump runs once per scrape and the stored
-// string does not repair itself — unthrottled, this is one line per series per
-// scrape for the life of the process.
+// The line names the metric so the corruption can be found. It is throttled because
+// Dump runs once per scrape and the stored string does not repair itself.
 func TestDumpLabelParseWarningNamesTheMetricAndIsThrottled(t *testing.T) {
 	log, buf := capture()
 	prev := slog.Default()
@@ -95,8 +87,8 @@ func TestDumpLabelParseWarningNamesTheMetricAndIsThrottled(t *testing.T) {
 	}
 }
 
-// A corrupt label string is this process's own memory, not caller input, so it
-// is safe to log — but its length is nobody's decision, so the line cuts it.
+// A corrupt label string is this process's own memory, so it is safe to log, but
+// its length is unbounded, so the line cuts it.
 func TestCorruptLabelStringIsTruncatedInTheLog(t *testing.T) {
 	long := strings.Repeat("x", 1000)
 	if got := truncLabelString(long); len(got) >= len(long) || !strings.HasSuffix(got, "…") {
@@ -107,8 +99,8 @@ func TestCorruptLabelStringIsTruncatedInTheLog(t *testing.T) {
 	}
 }
 
-// Dump must stay non-mutating (TestDumpNonMutating's contract) even on the skip
-// path: the counter is the only state it may touch.
+// Dump must stay non-mutating even on the skip path: the counter is the only state
+// it may touch.
 func TestDumpSkipDoesNotDisturbTheExportPath(t *testing.T) {
 	r := NewRegistry()
 	c := r.Counter("kubescrape_test_export", "help")
@@ -116,8 +108,7 @@ func TestDumpSkipDoesNotDisturbTheExportPath(t *testing.T) {
 	corrupt(r.byName["kubescrape_test_export"], "oops", 5)
 	r.Dump()
 
-	// The good sample is still there with its value intact and still unsealed
-	// for the push path.
+	// The good sample keeps its value and is still unsealed for the push path.
 	s := r.byName["kubescrape_test_export"]
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,12 +124,8 @@ func TestDumpSkipDoesNotDisturbTheExportPath(t *testing.T) {
 	}
 }
 
-// The Prometheus bridge that turns Dump's output into an exposition sits one
-// layer UP, in internal/obs, and used to discard a point whose const-metric
-// construction failed with no counter and no log — the identical invisible
-// shrinkage of the operator's own telemetry that the label-parse skip above
-// exists to close. It reports through the SAME counter, because both layers
-// drop a point from the same /metrics response and the remedy is the same.
+// The Prometheus bridge in internal/obs can also refuse a point. It reports through
+// the SAME counter, because both layers drop a point from one /metrics response.
 func TestASkippedPointIsCountedWhereverTheExpositionRefusesIt(t *testing.T) {
 	log, buf := capture()
 	prev := slog.Default()

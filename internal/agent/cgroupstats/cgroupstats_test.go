@@ -66,8 +66,7 @@ func newHarness(t *testing.T) *harness {
 }
 
 // discover runs one full discovery pass (walk, reconcile, resolve) at the
-// harness clock. It shadows Sampler.discover so the tests read as the discovery
-// goroutine's loop does.
+// harness clock, shadowing Sampler.discover.
 func (h *harness) discover() { h.Sampler.discover(context.Background(), h.t) }
 
 // advance moves the fixed clock and takes one sample sweep, as the ticker
@@ -128,14 +127,12 @@ func setMem(t *testing.T, dir string, current, inactive uint64) {
 
 // --- version / startup -------------------------------------------------
 
-// cgroup v1 is refused, and the message has to say v2 — an operator reading
-// "no containers found" would go looking for a mount problem that is not
-// there.
+// cgroup v1 is refused, and the message has to say v2, or an operator goes
+// looking for a mount problem that is not there.
 func TestCgroupV1IsRefused(t *testing.T) {
-	// A v1 node's /sys/fs/cgroup is a tmpfs with one directory per controller
-	// and NO cgroup.controllers file, which is what this reproduces (statfs
-	// over a tmpdir reports the tmpdir's own filesystem, so the file probe is
-	// the branch under test — see checkCgroup2).
+	// A v1 node's /sys/fs/cgroup is a tmpfs with one directory per controller and
+	// NO cgroup.controllers file. The file probe is the branch under test: statfs
+	// over a tmpdir reports the tmpdir's own filesystem.
 	root := t.TempDir()
 	for _, c := range []string{"cpu", "cpuacct", "memory", "blkio"} {
 		if err := os.MkdirAll(filepath.Join(root, c), 0o755); err != nil {
@@ -151,22 +148,16 @@ func TestCgroupV1IsRefused(t *testing.T) {
 	}
 }
 
-// A node this sampler cannot read is a property of the NODE, and enabling one
-// flag on a mixed fleet must not CrashLoop the DaemonSet on every cgroup v1
-// node — which would take that node's LOG pipeline down for the sake of a
-// metric. An UNCONFIGURED root therefore reports ErrUnsupportedNode, which the
-// agent turns into "this pipeline off, everything else running".
+// A node this sampler cannot read must not CrashLoop the DaemonSet, which would
+// take that node's LOGS down for the sake of a metric. An UNCONFIGURED root
+// therefore reports ErrUnsupportedNode, and the agent disables this pipeline alone.
 func TestUnsupportedNodeIsDistinguishableFromAnOperatorError(t *testing.T) {
-	// The same v1 verdict, twice, differing only in whether the operator chose
-	// the root. (The probe is injected so this decides the classification on any
-	// machine, rather than only on one whose real /sys/fs/cgroup happens to be
-	// the shape the test needs.)
+	// The same v1 verdict twice, differing only in whether the operator chose the
+	// root. The probe is injected so the result does not depend on this machine.
 	v1 := func(string) error { return errors.New("that is a cgroup v1 hierarchy") }
 	quiet := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 
-	// The DEFAULT root: a property of the node. Enabling one flag on a mixed
-	// fleet must not CrashLoop this DaemonSet — that takes the node's LOGS down
-	// for the sake of a metric — so the agent disables this pipeline alone.
+	// The DEFAULT root: a property of the node.
 	_, err := New(Config{Resolver: &fakeResolver{}, Logger: quiet, check: v1})
 	if !errors.Is(err, ErrUnsupportedNode) {
 		t.Fatalf("err = %v, want ErrUnsupportedNode so the agent degrades instead of CrashLooping the node's other pipelines", err)
@@ -193,12 +184,9 @@ func TestUnmountedRootIsRefused(t *testing.T) {
 	}
 }
 
-// Being cgroup v2 is necessary and not sufficient: memory.current and
-// memory.stat exist only where the memory controller is enabled. A systemd
-// hybrid node's unified mount is v2 with an EMPTY cgroup.controllers and
-// container scopes carrying only the core files, and accepting it started a
-// sampler that resolved every container, opened none and exported nothing,
-// under a warning that blamed the metadata service.
+// cgroup v2 is not sufficient: memory.current and memory.stat exist only where the
+// memory controller is enabled. A systemd hybrid node's unified mount is v2 with
+// an EMPTY cgroup.controllers, where the sampler would open and export nothing.
 func TestAV2HierarchyWithoutTheMemoryControllerIsRefused(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, controllersFile), "\n")
@@ -217,8 +205,7 @@ func TestAV2HierarchyWithoutTheMemoryControllerIsRefused(t *testing.T) {
 		t.Errorf("the refusal does not name the missing controller: %v", err)
 	}
 
-	// The same verdict on the DEFAULT root is the node's property: this
-	// pipeline off, the rest running (see ErrUnsupportedNode).
+	// On the DEFAULT root the same verdict is the node's property.
 	_, err = New(Config{Resolver: &fakeResolver{}, Logger: quiet,
 		check: func(string) error { return checkCgroup2(root) }})
 	if !errors.Is(err, ErrUnsupportedNode) {
@@ -232,9 +219,8 @@ func TestResolverIsRequired(t *testing.T) {
 	}
 }
 
-// A sampling period below the floor arrives here only from a Config built in
-// code (the flag is refused in checkFlagValues), and the library guarantee is
-// the same as for a non-positive one: normalise, and say so.
+// A period below the floor arrives only from a Config built in code (the flag is
+// refused in checkFlagValues): normalise it, and say so.
 func TestSubFloorIntervalIsClampedAndNamed(t *testing.T) {
 	buf := &bytes.Buffer{}
 	s, err := New(Config{Root: newRoot(t), Interval: time.Millisecond, Resolver: &fakeResolver{},
@@ -257,9 +243,8 @@ func TestSubFloorIntervalIsClampedAndNamed(t *testing.T) {
 	}
 }
 
-// The journald lesson: a v2 root with nothing in it must produce a LOUD line,
-// not a clean start followed by silence. It is a warning rather than a refusal
-// because a freshly joined node genuinely has no pods yet — see New.
+// A v2 root with nothing in it must produce a LOUD line. It is a warning rather
+// than a refusal because a freshly joined node has no pods yet.
 func TestEmptyRootWarnsLoudlyAndNamesTheMount(t *testing.T) {
 	h := newHarness(t)
 	out := h.log.String()
@@ -274,9 +259,8 @@ func TestEmptyRootWarnsLoudlyAndNamesTheMount(t *testing.T) {
 	}
 }
 
-// The other way to export nothing, which needs a DIFFERENT answer: the cgroups
-// are there and none of them resolves. "Mount /sys/fs/cgroup" would send the
-// operator to the wrong place, so the line names the metadata service instead.
+// When the cgroups are there and none resolves, the line must name the metadata
+// service: "mount /sys/fs/cgroup" would send the operator to the wrong place.
 func TestUnresolvableCgroupsWarnAboutMetadataNotTheMount(t *testing.T) {
 	h := newHarness(t)
 	makeContainer(t, systemdContainerDir(h.root, 1, hexID(1)), 1000, 1<<20, 1<<18)
@@ -296,12 +280,9 @@ func TestUnresolvableCgroupsWarnAboutMetadataNotTheMount(t *testing.T) {
 	}
 }
 
-// And the THIRD way, which must not borrow the second's words: every container
-// RESOLVES and its files then will not open. Those containers sit in the
-// pending set too, so the line used to say "resolved none" and send the
-// operator to the metadata service — while the counter actually moving,
-// kubescrape_cgroup_open_errors_total, was named nowhere and the error saying
-// which file was missing had been dropped.
+// When a container RESOLVES but its files will not open, the line must not say
+// "resolved none" and blame the metadata service: it must name the file error and
+// kubescrape_cgroup_open_errors_total. Such containers are in the pending set too.
 func TestResolvedButUnopenableCgroupsDoNotBlameTheMetadataService(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -332,19 +313,15 @@ func TestResolvedButUnopenableCgroupsDoNotBlameTheMetadataService(t *testing.T) 
 }
 
 // The two pending-set diagnoses above name different causes, so neither may
-// silence the other: they used to share one throttle slot, claimed BEFORE the
-// arm was chosen, so a metadata outage healing onto cgroups whose files will
-// not open kept the operator on the "resolved none" line (and its metadata
-// hint) for the whole ten-minute window — and the reverse, an outage starting
-// after the unreadable line had fired, said nothing at all. Both orders, each
-// on one sampler inside one window.
+// silence the other: they must not share a throttle slot. Both orders, each on one
+// sampler inside one window.
 func TestNothingSampledDiagnosesDoNotSilenceEachOther(t *testing.T) {
 	const (
 		unresolved = "resolved none"
 		unreadable = "could not read their files"
 	)
-	// A container whose identity resolves and whose memory.stat is missing:
-	// with the resolver down it is unresolved, with it up it is unreadable.
+	// Identity resolves, memory.stat is missing: unresolved while the resolver is
+	// down, unreadable while it is up.
 	setup := func(t *testing.T) *harness {
 		h := newHarness(t)
 		dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -391,9 +368,8 @@ func TestNonEmptyRootDoesNotWarn(t *testing.T) {
 	if strings.Contains(buf.String(), "level=WARN") {
 		t.Fatalf("warned about a root that has containers:\n%s", buf.String())
 	}
-	// New deliberately resolves nothing (a whole node's metadata lookups must
-	// not run in front of every other pipeline's start), so what it can report
-	// is what it FOUND.
+	// New resolves nothing (a whole node's metadata lookups must not run in front
+	// of every other pipeline's start), so it reports what it FOUND.
 	if got := s.Discovered(); got != 1 {
 		t.Fatalf("Discovered() = %d, want 1", got)
 	}
@@ -408,10 +384,9 @@ func TestNonEmptyRootDoesNotWarn(t *testing.T) {
 
 // --- sampling ----------------------------------------------------------
 
-// The whole feature, as an assertion. The fixture is the motivating story from
-// the package doc: a 30-second window in which a container idles at 0.02 cores
-// for 28 seconds and then spikes to 4 cores for 2. A cadvisor scrape spanning
-// that window reports the average, ~0.29 cores; _max reports 4.
+// In a 30-second window a container idles at 0.02 cores for 28 seconds, then
+// spikes to 4 cores for 2. A cadvisor scrape over it reports the average, ~0.29
+// cores; _max reports 4.
 func TestBurstSurvivesAsMaxWhileTheAverageErasesIt(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -446,9 +421,8 @@ func TestBurstSurvivesAsMaxWhileTheAverageErasesIt(t *testing.T) {
 		t.Errorf("%s = %v, want %v", nameCPUStddev, g[nameCPUStddev], populationStddev(rates))
 	}
 
-	// What the cadvisor scrape over the same window would have said. If this
-	// ratio ever stops being large the fixture has stopped demonstrating the
-	// feature, and the test is worth nothing.
+	// What the cadvisor scrape over the same window would have said. If this ratio
+	// is not large, the fixture no longer demonstrates the feature.
 	var sum float64
 	for _, r := range rates {
 		sum += r
@@ -474,9 +448,8 @@ func populationStddev(xs []float64) float64 {
 	return math.Sqrt(ss / float64(len(xs)))
 }
 
-// Working set is cadvisor's: memory.current minus inactive_file. A different
-// definition would make _max and _min incomparable with the series they sit
-// beside, which is the entire reason for the naming.
+// Working set is cadvisor's definition, memory.current minus inactive_file:
+// another one would make _max and _min incomparable with the series they join.
 func TestWorkingSetMatchesCadvisorsDefinition(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -498,9 +471,8 @@ func TestWorkingSetMatchesCadvisorsDefinition(t *testing.T) {
 	}
 }
 
-// A restarted cgroup resets usage_usec. The unsigned subtraction would turn
-// that into an enormous positive rate, which is exactly the shape of the burst
-// this package exists to report — so it must be recognised and dropped.
+// A restarted cgroup resets usage_usec. The unsigned subtraction would turn that
+// into an enormous positive rate, so it must be recognised and dropped.
 func TestCounterResetProducesNoRate(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -524,8 +496,8 @@ func TestCounterResetProducesNoRate(t *testing.T) {
 	}
 }
 
-// A container that has never been sampled at all contributes nothing — not an
-// empty resource, not a zero.
+// A container that has never been sampled contributes nothing: no empty resource,
+// no zero.
 func TestUnsampledContainerIsNotExported(t *testing.T) {
 	h := newHarness(t)
 	makeContainer(t, systemdContainerDir(h.root, 1, hexID(1)), 1000, 100<<20, 0)
@@ -535,8 +507,7 @@ func TestUnsampledContainerIsNotExported(t *testing.T) {
 	}
 }
 
-// Containers come and go mid-window. The one that appeared must be picked up
-// and exported for the part of the window it existed for.
+// A container that appears mid-window is exported for the part it existed for.
 func TestContainerAppearsMidWindow(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 2, hexID(2))
@@ -558,13 +529,8 @@ func TestContainerAppearsMidWindow(t *testing.T) {
 	}
 }
 
-// A container whose cgroup disappears has its WINDOW FLUSHED, once, and is then
-// retired. That window is the OOM-killed or crashed container's last seconds —
-// the case the package doc names as the motivation — and dropping it threw the
-// burst away at exactly the moment it mattered. The identity needs no lookup at
-// that point (it was resolved once at discovery and cached), and the metadata
-// service would serve one anyway: a deleted pod stays resolvable by container
-// id for its -cache-ttl.
+// A container whose cgroup disappears has its window flushed once, then is
+// retired: that window holds an OOM-killed or crashed container's last seconds.
 func TestVanishedContainerFlushesItsFinalWindow(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -577,7 +543,7 @@ func TestVanishedContainerFlushesItsFinalWindow(t *testing.T) {
 	setUsage(t, dir, 4_100_000)
 	h.advance(time.Second)
 
-	// The container is torn down. Its last window has not been exported yet.
+	// The container is torn down before its last window was exported.
 	if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
 		t.Fatal(err)
 	}
@@ -586,8 +552,8 @@ func TestVanishedContainerFlushesItsFinalWindow(t *testing.T) {
 		t.Fatalf("Containers() = %d after the teardown, want 0 (its descriptors must be released immediately)", got)
 	}
 
-	// A sweep over a container whose descriptors are gone must not invent
-	// anything — no partial interval, no zero rate folded into the window.
+	// A sweep over a container whose descriptors are gone must not fold a partial
+	// interval or a zero rate into the window.
 	h.advance(time.Second)
 
 	g := h.exportOnce(t)[hexID(1)]
@@ -601,14 +567,13 @@ func TestVanishedContainerFlushesItsFinalWindow(t *testing.T) {
 		t.Errorf("%s = %v, want 0.1; a read against a released descriptor produced a bogus rate", nameCPUMin, g[nameCPUMin])
 	}
 
-	// And it is retired: the flush happens once, not every window forever.
+	// And it is retired: the flush happens once.
 	if got := h.exportOnce(t); len(got) != 0 {
 		t.Fatalf("the retired container is still being exported: %v", got)
 	}
 }
 
-// Windows are per-export, not cumulative: the second export must describe the
-// second interval only.
+// Windows are per-export, not cumulative.
 func TestWindowsResetAtEachExport(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -634,9 +599,8 @@ func TestWindowsResetAtEachExport(t *testing.T) {
 	}
 }
 
-// A cgroup whose files stop being readable must not stop the sweep, must not
-// fabricate a value, and must be diagnosable: the counters say what broke, the
-// throttled warning says where.
+// A cgroup whose files stop being readable must not stop the sweep or fabricate a
+// value, and must be diagnosable from the counters and the throttled warning.
 func TestUnreadableCgroupIsSurvivedAndNamed(t *testing.T) {
 	h := newHarness(t)
 	broken := systemdContainerDir(h.root, 1, hexID(1))
@@ -646,10 +610,8 @@ func TestUnreadableCgroupIsSurvivedAndNamed(t *testing.T) {
 	h.discover()
 
 	h.advance(time.Second)
-	// Replace the broken container's cpu.stat with something unparseable, in
-	// place, so the held descriptor keeps working and the CONTENT is what
-	// fails. (A removed directory is the other case — see
-	// TestVanishedContainerFlushesItsFinalWindow.)
+	// Unparseable content written in place, so the held descriptor keeps working.
+	// A removed directory is TestVanishedContainerFlushesItsFinalWindow's case.
 	writeFile(t, filepath.Join(broken, fileCPUStat), "user_usec 1\n")
 	setUsage(t, healthy, 1_000_000)
 	h.log.Reset()
@@ -671,21 +633,17 @@ func TestUnreadableCgroupIsSurvivedAndNamed(t *testing.T) {
 
 // --- sparse windows: hold the last value -------------------------------
 
-// A window holding one sample of a signal is not a distribution: its stddev is
-// 0 by construction and its max and min are the same number, which is the
-// average the cadvisor scrape already publishes. Such a window re-states the
-// last distribution that WAS measured, per signal, so the series keeps its
-// shape instead of alternating between real and degenerate points.
+// A window holding one sample of a signal is not a distribution (stddev 0, max ==
+// min). It re-states the last distribution that WAS measured, per signal, so the
+// series does not alternate between real and degenerate points.
 func TestSparseWindowHoldsTheLastValuePerSignal(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
 	makeContainer(t, dir, 0, 100<<20, 0)
 	h.discover()
 
-	// A container's FIRST window with one memory reading and no CPU rate at
-	// all: nothing is held yet, so nothing is emitted for either signal. A gap
-	// is honest about a distribution that has not been measured; inventing one
-	// is not.
+	// A FIRST window with one memory reading and no CPU rate: nothing is held yet,
+	// so nothing is emitted for either signal.
 	h.advance(time.Second)
 	if got := h.exportOnce(t); len(got) != 0 {
 		t.Fatalf("a first window of one sample emitted %v; there is no previous value to hold", got)
@@ -703,10 +661,8 @@ func TestSparseWindowHoldsTheLastValuePerSignal(t *testing.T) {
 		t.Fatalf("the measured window is wrong: %v", first)
 	}
 
-	// Now a window with ONE memory sample and NO new CPU rate... except that a
-	// CPU rate needs two raw readings, so a single sweep yields exactly one
-	// rate and one working-set value. Both signals are therefore sparse, and
-	// both hold.
+	// A single sweep yields one CPU rate and one working-set value, so both signals
+	// are sparse and both hold.
 	setUsage(t, dir, 3_500_000)
 	setMem(t, dir, 999<<20, 0)
 	h.advance(time.Second)
@@ -727,9 +683,8 @@ func TestSparseWindowHoldsTheLastValuePerSignal(t *testing.T) {
 	}
 }
 
-// The hold is PER SIGNAL because the two fill at different rates: a CPU rate
-// costs two raw readings, so CPU is permanently one sample behind memory. A
-// per-container rule would throw away a perfectly good working-set
+// The hold is PER SIGNAL: a CPU rate costs two raw readings, so CPU is one sample
+// behind memory, and a per-container rule would discard a good working-set
 // distribution to protect the CPU one.
 func TestHoldIsPerSignalNotPerContainer(t *testing.T) {
 	h := newHarness(t)
@@ -737,11 +692,8 @@ func TestHoldIsPerSignalNotPerContainer(t *testing.T) {
 	makeContainer(t, dir, 0, 100<<20, 0)
 	h.discover()
 
-	// Two sweeps with the CPU counter frozen: two working-set readings (a real
-	// distribution) but two identical rates of 0 — which is also a real
-	// distribution, so this fixture has to make the two DIFFER. Freeze memory
-	// instead: one memory value repeated is still two samples, so drive the
-	// sparsity where it actually occurs — a container discovered mid-window.
+	// Two sweeps from discovery give memory two readings but CPU one rate, so only
+	// CPU is sparse.
 	h.advance(time.Second) // reading 1: mem only, no rate
 	setMem(t, dir, 500<<20, 0)
 	h.advance(time.Second) // reading 2: mem n=2, cpu n=1 (one rate)
@@ -760,10 +712,8 @@ func TestHoldIsPerSignalNotPerContainer(t *testing.T) {
 
 // --- identity ----------------------------------------------------------
 
-// The identity handed to the resolver is what decides whether these series join
-// the cadvisor ones. Both halves of it come from the cgroup PATH, so both must
-// arrive — at discovery, which is where the sampler decides whether the cgroup
-// is worth three descriptors.
+// The resolved identity decides whether these series join the cadvisor ones. Both
+// halves come from the cgroup PATH and must reach the resolver at discovery.
 func TestTheCgroupPathSuppliesBothHalvesOfTheIdentity(t *testing.T) {
 	h := newHarness(t)
 	dir := kindContainerDir(h.root, 6, hexID(3))
@@ -797,16 +747,10 @@ func TestTheCgroupPathSuppliesBothHalvesOfTheIdentity(t *testing.T) {
 	}
 }
 
-// The resource is REBUILT from current metadata at every export, and a label
-// edited in place has to show up here on the same schedule it shows up on the
-// cadvisor series these gauges annotate.
-//
-// Caching the resource for the container's lifetime does fix identity FLAPPING,
-// and it buys staleness that defeats the feature just as thoroughly: an edited
-// pod or namespace label — or a `.Node` attribute template that resolved before
-// node metadata landed — leaves these ten gauges carrying one attribute set
-// while cadvisor's carry another, under the same job and instance. Two
-// attribute sets that disagree do not join, and joining is the entire premise.
+// The resource is REBUILT from current metadata at every export. Cached for the
+// container's lifetime, an edited label, or a `.Node` attribute that resolves
+// late, would make these gauges' attributes disagree with cadvisor's, and the two
+// would not join.
 func TestResourceIsRebuiltFromCurrentMetadataOnEveryExport(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -837,17 +781,15 @@ func TestResourceIsRebuiltFromCurrentMetadataOnEveryExport(t *testing.T) {
 		t.Fatalf("k8s.pod.label.team = %v, want the resolved value", got)
 	}
 
-	// Somebody relabels the pod. cadvisor's rows pick it up on their next
-	// scrape, through the same lookup and the same cache.
+	// Somebody relabels the pod; cadvisor's rows pick it up on their next scrape.
 	h.res.set("k8s.pod.label.team", "checkout")
 	window()
 	if got := attrsOf()["k8s.pod.label.team"]; got != "checkout" {
 		t.Errorf("k8s.pod.label.team = %v after the label was edited, want %q — a resource cached for the container's lifetime diverges PERMANENTLY from the cadvisor resource it has to join", got, "checkout")
 	}
 
-	// And an attribute that only becomes resolvable later — the shape a `.Node`
-	// template takes when node metadata lands after this container was first
-	// seen — appears rather than being missing forever.
+	// An attribute that only becomes resolvable later, as a `.Node` template does
+	// when node metadata lands late, appears.
 	h.res.set("k8s.node.label.zone", "eu-north-1a")
 	window()
 	if got := attrsOf()["k8s.node.label.zone"]; got != "eu-north-1a" {
@@ -855,14 +797,9 @@ func TestResourceIsRebuiltFromCurrentMetadataOnEveryExport(t *testing.T) {
 	}
 }
 
-// The property the caching experiment was RIGHT about, and the one kept: a
-// container the metadata service cannot place is not exported, so a series
-// never appears and disappears with a `job` label attached. Resolution failing
-// is the flap risk — a label edit is not.
-//
-// The window it measured is destroyed by the same act (snapshot resets as it
-// renders), so it is COUNTED. A loss nobody can see is the one thing worse
-// than a loss.
+// A container the metadata service cannot place is not exported, so a series never
+// flaps with a `job` label attached. Its window is destroyed by the same act (the
+// snapshot resets as it renders), so the loss is COUNTED.
 func TestAContainerThatStopsResolvingIsNotExportedAndTheLossIsCounted(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -876,9 +813,8 @@ func TestAContainerThatStopsResolvingIsNotExportedAndTheLossIsCounted(t *testing
 	setMem(t, dir, 40<<20, 0)
 	h.advance(time.Second)
 
-	// The metadata service loses the container between discovery and export —
-	// an outage, or a pod tombstone that aged out from under a cgroup nobody
-	// has cleaned up yet.
+	// The metadata service loses the container between discovery and export: an
+	// outage, or a pod tombstone that aged out before its cgroup was cleaned up.
 	h.res.reject(hexID(1))
 	beforeDrop := obs.CgroupWindowsDropped.WithLabelValues("unresolved").Value()
 	beforeUnres := obs.CgroupUnresolved.WithLabelValues("export").Value()
@@ -908,10 +844,8 @@ func TestAContainerThatStopsResolvingIsNotExportedAndTheLossIsCounted(t *testing
 	}
 }
 
-// A failed SEND destroys the window too — the snapshot resets as it renders,
-// deliberately, because a window carried forward either double-counts into the
-// next one or silently stretches the interval its numbers claim to describe.
-// That trade is defensible; making it invisible is not.
+// A failed SEND destroys the window too, and must be counted. The window is not
+// carried forward: that would double-count or silently stretch its interval.
 func TestAFailedExportCountsTheWindowsItLost(t *testing.T) {
 	h := newHarness(t)
 	for i := 1; i <= 3; i++ {
@@ -935,13 +869,9 @@ func TestAFailedExportCountsTheWindowsItLost(t *testing.T) {
 	}
 }
 
-// A collector outage is a persisting STATE, and the export loop narrates it as
-// one: a Warn when it starts (saying the windows are lost, and where they are
-// counted), Debug while it lasts, one Info when an export gets through. It was
-// an unthrottled Warn per failed tick — two identical lines a minute per node
-// at the default -scrape-interval — with nothing marking the recovery, so a
-// sampler that stopped exporting and one whose collector came back looked the
-// same in the log.
+// A collector outage is narrated as a state: a Warn when it starts (saying the
+// windows are lost, and where they are counted), Debug while it lasts, one Info
+// when an export gets through.
 func TestAFailingExportWarnsOnceAndSaysWhenItRecovered(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -1001,16 +931,13 @@ func TestAFailingExportWarnsOnceAndSaysWhenItRecovered(t *testing.T) {
 	}
 }
 
-// A container the metadata service cannot place is NOT EXPORTED. Its resource
-// would carry no service.name, hence no Prometheus job, hence a series
-// attributed to nothing that joins none of the cadvisor series these gauges
-// exist to explain — and one successful later lookup would silently turn it
-// into a DIFFERENT series.
+// A container the metadata service cannot place is NOT EXPORTED: with no
+// service.name it has no Prometheus job and joins no cadvisor series, and a later
+// successful lookup would turn it into a DIFFERENT series.
 //
-// This is also what keeps every pod's SANDBOX out of the payload: the pause
-// container's id appears in no pod's containerStatuses, so the metadata service
-// cannot resolve it (proved against the real store, server and metaclient in
-// internal/server's TestSandboxContainerIDDoesNotResolve).
+// This also keeps every pod's SANDBOX out of the payload: the pause container's id
+// is in no containerStatuses (see internal/server's
+// TestSandboxContainerIDDoesNotResolve).
 func TestUnresolvedContainerIsNotExportedAndIsCounted(t *testing.T) {
 	h := newHarness(t)
 	workload := systemdContainerDir(h.root, 1, hexID(1))
@@ -1046,16 +973,14 @@ func TestUnresolvedContainerIsNotExportedAndIsCounted(t *testing.T) {
 	if _, ok := g[hexID(1)]; !ok {
 		t.Errorf("the resolvable container was not exported: %v", g)
 	}
-	// Nothing is even READ for it: no descriptors are opened until an identity
-	// exists.
+	// No descriptors are opened until an identity exists.
 	if _, ok := h.tracked[hexID(2)]; ok {
 		t.Errorf("an unresolved container holds descriptors and is sampled for data nobody will ever export")
 	}
 }
 
-// A container that does not resolve on the first pass is RETRIED, and starts
-// being sampled the moment it does — which is the normal case for a container
-// discovered in the second before the kubelet posts its id to the API server.
+// A container that does not resolve on the first pass is RETRIED: one discovered
+// before the kubelet posts its id to the API server is the normal case.
 func TestUnresolvedContainerIsRetriedOnEachDiscoveryPass(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -1083,12 +1008,9 @@ func TestUnresolvedContainerIsRetriedOnEachDiscoveryPass(t *testing.T) {
 	}
 }
 
-// The retry is BOUNDED: a cgroup that never resolves — every pod's sandbox is
-// exactly that — must not be offered to the metadata service every fifteen
-// seconds for the life of the node. It is given up on, counted, and retried far
-// more slowly (a give-up is not a deletion: the other way to never resolve is a
-// metadata service that is briefly unreachable, and abandoning a real container
-// for its whole lifetime over that would be the worse bug).
+// The retry is BOUNDED: a cgroup that never resolves, as every pod's sandbox does,
+// must not cost a lookup per pass for the life of the node. It is given up on,
+// counted, and retried slowly rather than never, so a real container recovers.
 func TestUnresolvableContainerIsGivenUpOnAndRetriedSlowly(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -1129,15 +1051,15 @@ func TestUnresolvableContainerIsGivenUpOnAndRetriedSlowly(t *testing.T) {
 	}
 }
 
-// One slow lookup must not stall the sweep goroutine behind a whole node's
-// worth of them. What does not fit in the pass's budget rolls to the next one.
+// One slow lookup must not be followed by a whole node's worth of them. What does
+// not fit in the pass's budget rolls to the next one.
 func TestResolutionBudgetBoundsOnePass(t *testing.T) {
 	h := newHarness(t)
 	for i := 1; i <= 3; i++ {
 		makeContainer(t, systemdContainerDir(h.root, i, hexID(i)), 0, 1<<20, 0)
 	}
-	// A budget of zero: the first lookup always runs (progress can never stall
-	// entirely), the rest wait for the next pass.
+	// A budget of zero: the first lookup always runs, so progress never stalls
+	// entirely; the rest wait for the next pass.
 	h.resolveBudget = 0
 	h.res.delay = time.Millisecond
 	h.discover()
@@ -1154,10 +1076,8 @@ func TestResolutionBudgetBoundsOnePass(t *testing.T) {
 }
 
 // emittedNames returns the metric names build renders for ONE container whose
-// window measured both signals, in the order it renders them. It reads what
-// goes on the WIRE: a list of the name constants kept beside build would be
-// held equal to it by nothing, and an eleventh gauge written straight into
-// build would pass every check that read the list.
+// window measured both signals, in render order. It reads the built payload, so a
+// gauge written straight into build is seen too.
 func emittedNames(t *testing.T) []string {
 	t.Helper()
 	h := newHarness(t)
@@ -1180,16 +1100,9 @@ func emittedNames(t *testing.T) []string {
 	return names
 }
 
-// The ten names are the contract with every dashboard that will join them
-// against cadvisor's. A rename is a wire break, so it costs a deliberate test
-// edit. (An ADDITION is not a break, which is what made _mean and _samples
-// affordable; see the argument above the name block — but it is still a
-// change to the wire set, so it too costs an edit here.)
-//
-// The set is read off build's OUTPUT. It used to be read off a metricNames
-// slice that no production code consulted, so a renamed constant was caught
-// and an extra gauge rendered directly in build was not: the whole package
-// stayed green with an eleventh metric on the wire.
+// The ten names are the contract with every dashboard that joins them against
+// cadvisor's: a rename is a wire break and any change to the set costs a
+// deliberate edit here.
 func TestMetricNamesAreExactlyTheDocumentedTen(t *testing.T) {
 	want := []string{
 		"container_cpu_usage_stddev",
@@ -1208,10 +1121,9 @@ func TestMetricNamesAreExactlyTheDocumentedTen(t *testing.T) {
 	}
 }
 
-// The unit field can rewrite the NAME under the OTLP→Prometheus translation
-// (it appends the unit as a suffix), so the memory gauges deliberately leave it
-// empty and the CPU ones use a brace-annotated unit, which is never appended.
-// See the block comment above the name constants in names.go.
+// The OTLP-to-Prometheus translation appends the unit to the NAME, so the memory
+// gauges leave it empty and the CPU ones use a brace-annotated unit, which is
+// never appended.
 func TestUnitsCannotRewriteTheNames(t *testing.T) {
 	if !strings.HasPrefix(unitCores, "{") || !strings.HasSuffix(unitCores, "}") {
 		t.Errorf("unitCores = %q; a non-annotated unit would be appended to container_cpu_usage_* as a name suffix", unitCores)
@@ -1227,22 +1139,13 @@ func TestUnitsCannotRewriteTheNames(t *testing.T) {
 
 // --- sweep jitter ------------------------------------------------------
 
-// The CPU rate is CPU time divided by the wall time it accrued over, and both
-// ends of that interval have to be read at the same point of the sweep.
+// A CPU rate divides by the wall time between two reads of that container, so each
+// must be timed from its OWN read. One instant shared by the sweep puts the jitter
+// of its offset inside the sweep into the divisor, and a flat container reports a
+// stddev and an inflated max.
 //
-// Timing every container from the SWEEP'S START instead — one clock reading
-// handed to every container, while each is actually read at its own varying
-// offset inside the sweep — puts the difference between those two offsets
-// straight into the divisor. Measured on a live node: a dead-flat container
-// reported a standard deviation of up to 0.012 cores and a correspondingly
-// inflated max, out of nothing but the jitter between "when the sweep began"
-// and "when this container's cpu.stat was actually read".
-//
-// The assertion is the mechanism, because the consequence cannot be pinned
-// order-independently: Go randomises map iteration, so which container is read
-// first is not the test's to choose. What IS decidable is that each container
-// was timed from its own read — n distinct instants for n containers, rather
-// than one instant shared by all of them.
+// The assertion is n distinct instants for n containers, because map iteration
+// makes the read order random.
 func TestEachContainerIsTimedFromItsOwnRead(t *testing.T) {
 	h := newHarness(t)
 	const n = 4
@@ -1251,8 +1154,7 @@ func TestEachContainerIsTimedFromItsOwnRead(t *testing.T) {
 	}
 	h.discover()
 
-	// A clock that advances on every reading, which is what a real one does:
-	// the sweep takes time, and the containers in it are not read at once.
+	// A clock that advances on every reading: the sweep takes time.
 	base := h.t
 	var handed []time.Time
 	h.now = func() time.Time {
@@ -1282,15 +1184,11 @@ func TestEachContainerIsTimedFromItsOwnRead(t *testing.T) {
 		}
 	}
 
-	// And a second sweep re-times each of them individually rather than
-	// stamping one shared instant again: the divisor of every rate derived
-	// below is that container's own read-to-read distance.
+	// A second sweep re-times each of them individually too.
 	//
-	// The base moves a whole sampling period first, because the clock above
-	// only models the offsets WITHIN a sweep: back to back it would put the two
-	// sweeps 40ms apart, which sampleOne's minimum-elapsed guard refuses to
-	// derive a rate from (and, refusing, deliberately KEEPS the old stamp — the
-	// behaviour TestAStalledSweepDoesNotInflateTheMax pins).
+	// The base moves a whole sampling period first: back to back, the two sweeps
+	// would be 40ms apart, which sampleOne's minimum-elapsed guard refuses to derive
+	// a rate from while KEEPING the old stamp.
 	sweep1 := len(handed)
 	base = base.Add(time.Second)
 	h.sample()
@@ -1308,9 +1206,8 @@ func TestEachContainerIsTimedFromItsOwnRead(t *testing.T) {
 	}
 }
 
-// Containers() backs a self-metrics gauge evaluated on the export goroutine. It
-// must not queue behind a sweep that is reading every cgroup on the node, or
-// one pipeline's filesystem reads delay the whole process's self-metrics.
+// Containers() backs a self-metrics gauge evaluated on the export goroutine, so it
+// must not queue behind a sweep that is reading every cgroup on the node.
 func TestContainersDoesNotTakeTheSampleLock(t *testing.T) {
 	h := newHarness(t)
 	makeContainer(t, systemdContainerDir(h.root, 1, hexID(1)), 0, 1<<20, 0)
@@ -1334,9 +1231,8 @@ func TestContainersDoesNotTakeTheSampleLock(t *testing.T) {
 // --- lifecycle ---------------------------------------------------------
 
 // Run must stop on cancellation and leave the final window for the caller to
-// export on ITS budget: a self-manufactured timeout cannot be fitted inside the
-// pod's termination grace, which only the agent's shutdown sequence tracks
-// (metrics.Registry.FinalExport carries the same correction).
+// export on ITS budget: only the agent's shutdown sequence tracks the pod's
+// termination grace.
 func TestRunLeavesTheFinalWindowToTheCallersBudget(t *testing.T) {
 	root := newRoot(t)
 	dir := systemdContainerDir(root, 1, hexID(1))
@@ -1353,8 +1249,8 @@ func TestRunLeavesTheFinalWindowToTheCallersBudget(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// An export interval far longer than the test: no periodic export can
-		// happen, so whatever is sent came from the shutdown path.
+		// An export interval far longer than the test, so whatever is sent came from
+		// the shutdown path.
 		s.Run(ctx, exp, time.Hour)
 	}()
 	// Let a few sample ticks land, moving usage so a rate exists.
@@ -1397,8 +1293,7 @@ func TestRunLeavesTheFinalWindowToTheCallersBudget(t *testing.T) {
 	}
 }
 
-// samplesTaken counts completed readings, for tests that must wait for the
-// ticker without sleeping a fixed amount.
+// samplesTaken counts completed readings, for tests that wait for the ticker.
 func (s *Sampler) samplesTaken() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1411,8 +1306,7 @@ func (s *Sampler) samplesTaken() int {
 
 // --- two exporters at once ----------------------------------------------
 
-// blockingExporter parks inside ExportMetrics until it is released, which is
-// how a test holds one exporter in the middle of a send while another runs.
+// blockingExporter parks inside ExportMetrics until it is released.
 type blockingExporter struct {
 	entered chan struct{}
 	release chan struct{}
@@ -1437,23 +1331,13 @@ func (d *discardExporter) ExportMetrics(_ context.Context, _ pmetric.Metrics) er
 	return nil
 }
 
-// Run's export loop and FinalExport are CONCURRENT in production, and this is
-// the shape that makes them so: the agent's shutdown joins its producers under
-// a bounded budget and proceeds to the final exports when the join times out
-// (main.go) — deliberately, so one stuck producer cannot cost every other
-// pipeline its last window. A collector that has stopped answering is exactly
-// what makes the join time out, and it is exactly what leaves Run's export loop
-// inside a send.
+// Run's export loop and FinalExport are CONCURRENT in production: the agent's
+// shutdown joins its producers under a budget and proceeds to the final exports on
+// timeout, while a collector that stopped answering holds the loop inside a send.
 //
-// So both bodies snapshot, render and reset the same windows at the same time.
-// They shared one reusable scratch slice and neither held a lock while reading
-// it: the second's snapshot overwrote the array the first was still rendering
-// from, which is a data race in the plain sense and, quietly, one payload's
-// containers split across two exports.
-//
-// Under -race this fails outright without the fix. Without -race it still
-// pins the observable half: the final export must carry the window rather than
-// interleaving with the loop's.
+// Both snapshot, render and reset the same windows through one scratch slice, so
+// they must be serialised: otherwise it is a data race (caught under -race), and
+// one payload's containers can be split across two exports.
 func TestFinalExportDoesNotRaceTheExportLoop(t *testing.T) {
 	root := newRoot(t)
 	for i := 1; i <= 4; i++ {
@@ -1465,8 +1349,7 @@ func TestFinalExportDoesNotRaceTheExportLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.closeAll)
-	// Two readings apiece, so every container has a real distribution and the
-	// sparse-window hold keeps them emitting while the test runs.
+	// Two readings apiece, so every container has a real distribution.
 	s.discover(context.Background(), time.Now())
 	for i := 1; i <= 4; i++ {
 		setMem(t, systemdContainerDir(root, i, hexID(i)), uint64(i+10)<<20, 0)
@@ -1487,13 +1370,10 @@ func TestFinalExportDoesNotRaceTheExportLoop(t *testing.T) {
 	// SIGTERM. The sample loop stops; the export loop cannot.
 	cancel()
 
-	// The blocked export has already snapshotted and RESET every window, so the
-	// one the final export will carry is the empty one behind it. Fill it here:
-	// a retiring container's flush carries what it MEASURED and never a held
-	// value (a dead container's last datapoint has to be real), so a fixture
-	// leaving fewer than two samples in that window would send an empty payload
-	// and prove nothing about which exporter sent what. Sampling from the test
-	// is safe with the sample loop stopping — sample() takes the same mutex.
+	// The blocked export has already snapshotted and RESET every window. Refill
+	// them: a retiring container's flush never carries a held value, so fewer than
+	// two samples would send an empty payload and prove nothing. sample() takes the
+	// mutex, so calling it from the test is safe.
 	for range 3 {
 		s.sample()
 	}
@@ -1512,11 +1392,10 @@ func TestFinalExportDoesNotRaceTheExportLoop(t *testing.T) {
 
 	select {
 	case <-final.entered:
-		// The unfixed shape: a second payload was snapshotted and rendered out
-		// of the same scratch while the first was still in flight. Under -race
-		// the detector has already fired on it.
+		// Not serialised: a second payload was rendered out of the same scratch
+		// while the first was in flight. -race reports it.
 	case <-time.After(250 * time.Millisecond):
-		// The fixed shape: FinalExport is waiting on the export token.
+		// Serialised: FinalExport is waiting on the export token.
 	}
 	close(blocked.release)
 
@@ -1537,9 +1416,8 @@ func TestFinalExportDoesNotRaceTheExportLoop(t *testing.T) {
 	}
 }
 
-// The same body reached from two goroutines with nothing blocking, hammered:
-// the rendezvous above proves one overlap, this proves the fix holds under
-// repetition rather than by luck of scheduling.
+// The same body from two goroutines with nothing blocking, repeated: the
+// rendezvous above proves only one overlap.
 func TestConcurrentExportsAreSerialised(t *testing.T) {
 	root := newRoot(t)
 	for i := 1; i <= 8; i++ {
@@ -1577,20 +1455,15 @@ func TestConcurrentExportsAreSerialised(t *testing.T) {
 
 // --- caps ---------------------------------------------------------------
 
-// The container cap bounds FILE DESCRIPTORS — three are held open per sampled
-// container — so it must count only entries that hold some.
-//
-// Testing it against tracked+pending spent that budget on entries that own no
-// descriptor at all, and the entries in question are not exotic: EVERY pod
-// contributes one permanently unresolvable cgroup (its sandbox), by design. On
-// a large node the sandboxes therefore filled the cap and the real workload
-// containers — the only ones that can ever be exported — were refused.
+// The container cap bounds FILE DESCRIPTORS (three per sampled container), so it
+// must count only entries that hold some. Every pod contributes one permanently
+// unresolvable sandbox cgroup; counting those would fill the cap and refuse the
+// workload containers.
 func TestPendingCgroupsDoNotConsumeTheDescriptorCap(t *testing.T) {
 	h := newHarness(t)
 	h.maxTracked = 3
 	// One pod slice holding three sandbox cgroups and three workload ones. The
-	// sandboxes sort FIRST in the listing (lower ids), which is what put them
-	// at the front of the queue for a cap they cannot use.
+	// sandboxes sort FIRST in the listing (lower ids).
 	for i := 1; i <= 3; i++ {
 		makeContainer(t, systemdContainerDir(h.root, 1, hexID(i)), 0, 1<<20, 0)
 		h.res.reject(hexID(i))
@@ -1623,22 +1496,16 @@ func TestTheDescriptorCapBindsOnPromotion(t *testing.T) {
 	if got := obs.CgroupContainersCapped.WithLabelValues("tracked").Value(); got != before+1 {
 		t.Errorf("capped{tracked} = %v, want %v", got, before+1)
 	}
-	// Refused, not discarded: it stays pending, so it takes the slot of
-	// whichever sampled container retires first.
+	// Refused, not discarded: it stays pending and takes the slot of whichever
+	// sampled container retires first.
 	if got := h.Unresolved(); got != 1 {
 		t.Errorf("Unresolved() = %d, want the refused container still queued", got)
 	}
 }
 
-// And a GONE container does not hold a descriptor slot either — the same rule
-// as the pending set, one map further in.
-//
-// markGone releases the three descriptors immediately and keeps the entry only
-// until the next export carries its final window, which is up to a whole
-// -scrape-interval away. Charging those entries against a DESCRIPTOR cap meant
-// that on a dense node a batch of exits refused newly resolved live containers
-// for a budget nobody was spending: the container is counted capped, latched
-// into the one-shot warning, and simply not measured.
+// A GONE container must not hold a descriptor slot either: markGone closes its
+// descriptors at once and keeps the entry only until the next export carries its
+// final window. Charged to the cap, a batch of exits would refuse live containers.
 func TestAGoneContainerDoesNotHoldADescriptorSlot(t *testing.T) {
 	h := newHarness(t)
 	h.maxTracked = 2
@@ -1650,9 +1517,9 @@ func TestAGoneContainerDoesNotHoldADescriptorSlot(t *testing.T) {
 		t.Fatalf("Containers() = %d, want the cap of 2 filled", got)
 	}
 
-	// One of them exits, and a replacement is started in the same window. The
-	// dead one's descriptors are already closed; only its window is left (two
-	// readings, which is the least that is a distribution — see measured).
+	// One exits and a replacement starts in the same window. The dead one's
+	// descriptors are closed; its window has two readings, the least that is a
+	// distribution.
 	h.advance(time.Second)
 	h.advance(time.Second)
 	if err := os.RemoveAll(first); err != nil {
@@ -1672,28 +1539,21 @@ func TestAGoneContainerDoesNotHoldADescriptorSlot(t *testing.T) {
 		t.Errorf("capped{tracked} moved to %v from %v: nothing was over the cap — one of the two entries holds no descriptors", got, before)
 	}
 
-	// And the gone entry still does the one job it was kept for.
+	// The gone entry still delivers its final window.
 	if _, ok := h.exportOnce(t)[hexID(1)]; !ok {
 		t.Error("the exited container's final window was lost")
 	}
 }
 
-// A container REFUSED by the descriptor cap has still had a lookup spent on it,
-// and the queue ordering has to know that.
-//
-// The resolution pass is ordered least-recently-tried first, so that a budget
-// that truncates the pass rotates through the pending set instead of running a
-// fresh lottery every time. An entry that resolves but is then refused by the
-// cap took the cap-refusal branch, which left its lastTry at the zero value —
-// so it sorted to the FRONT of every later pass, forever, and the containers
-// queued behind it were never asked about at all. That is the starvation the
-// ordering exists to prevent, reintroduced at exactly the moment the node is
-// under pressure.
+// The resolution pass is ordered least-recently-tried first, so a truncating
+// budget rotates through the pending set. An entry that resolves and is then
+// REFUSED by the descriptor cap must record that try too, or it sorts to the front
+// of every later pass and starves the containers behind it.
 func TestACapRefusedContainerDoesNotStarveTheQueue(t *testing.T) {
 	h := newHarness(t)
 	h.maxTracked = 1
-	// A budget of zero attempts exactly one lookup per pass (the first is
-	// always attempted), which is what makes the ORDER observable.
+	// A budget of zero attempts exactly one lookup per pass, which makes the ORDER
+	// observable.
 	h.resolveBudget = 0
 	for i := 1; i <= 3; i++ {
 		makeContainer(t, systemdContainerDir(h.root, 1, hexID(i)), 0, uint64(i)<<20, 0)
@@ -1707,8 +1567,7 @@ func TestACapRefusedContainerDoesNotStarveTheQueue(t *testing.T) {
 	// Pass 2 asks about the next one, which the cap refuses.
 	h.t = h.t.Add(DefaultDiscoverInterval)
 	h.discover()
-	// Pass 3 must ask about the LAST one — the only pending container that has
-	// never been tried.
+	// Pass 3 must ask about the LAST one, the only one never tried.
 	h.t = h.t.Add(DefaultDiscoverInterval)
 	h.discover()
 
@@ -1727,8 +1586,7 @@ func TestACapRefusedContainerDoesNotStarveTheQueue(t *testing.T) {
 	}
 }
 
-// The pending set is bounded too — separately, because it bounds MEMORY and not
-// descriptors, and because a cap that cannot be reached is not a cap.
+// The pending set has its own cap, because it bounds MEMORY and not descriptors.
 func TestThePendingSetHasItsOwnCap(t *testing.T) {
 	h := newHarness(t)
 	h.maxPending = 2
@@ -1752,19 +1610,16 @@ func TestThePendingSetHasItsOwnCap(t *testing.T) {
 // --- the hold is bounded ------------------------------------------------
 
 // The sparse-window hold bridges a SAMPLING gap; it must not impersonate a live
-// container. Unbounded, a dead-but-still-listed cgroup — the state
-// repointLocked deliberately creates on CRI-O, where a container's own scope is
-// removed while its conmon scope lingers under the same id, and the state a
-// stale listing creates anywhere — republishes its last measurement as fresh
-// data forever, indistinguishable from a live reading.
+// container. Unbounded, a dead but still listed cgroup (on CRI-O a conmon scope
+// outlives its container's scope under the same id) would republish its last
+// measurement as fresh data forever.
 func TestTheHoldIsBoundedAndThenTheSignalStops(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
 	makeContainer(t, dir, 0, 100<<20, 0)
 	h.discover()
 
-	// A real distribution for BOTH signals, so both have something to hold: a
-	// CPU rate costs two raw readings before it yields even one value, so
+	// A real distribution for BOTH signals: a CPU rate costs two raw readings, so
 	// three sweeps are the minimum that gives CPU two rates.
 	h.advance(time.Second)
 	setUsage(t, dir, 1_000_000)
@@ -1781,7 +1636,7 @@ func TestTheHoldIsBoundedAndThenTheSignalStops(t *testing.T) {
 		t.Fatalf("the CPU signal has no measured distribution to hold: %v", first)
 	}
 
-	// Now nothing is sampled at all — the container is listed and unreadable.
+	// Now nothing is sampled: the container is listed and unreadable.
 	beforeHeld := obs.CgroupHeldWindows.WithLabelValues("held").Value()
 	for i := 1; i <= maxHeldWindows; i++ {
 		g := h.exportOnce(t)[hexID(1)]
@@ -1793,8 +1648,7 @@ func TestTheHoldIsBoundedAndThenTheSignalStops(t *testing.T) {
 		t.Errorf("held counter = %v, want %v (both signals hold, per window)", got, beforeHeld+float64(2*maxHeldWindows))
 	}
 
-	// Past the bound the signal stops. A gap is the honest report of a
-	// container producing nothing; a flat max forever is not.
+	// Past the bound the signal stops.
 	beforeExpired := obs.CgroupHeldWindows.WithLabelValues("expired").Value()
 	if g := h.exportOnce(t); len(g) != 0 {
 		t.Fatalf("the hold republished past its bound (%d windows): %v", maxHeldWindows, g)
@@ -1803,7 +1657,7 @@ func TestTheHoldIsBoundedAndThenTheSignalStops(t *testing.T) {
 		t.Errorf("expired counter = %v, want %v (one per signal, once, at the transition)", got, beforeExpired+2)
 	}
 
-	// And it stays stopped, without re-counting the transition on every window.
+	// It stays stopped, without re-counting the transition on every window.
 	for range 3 {
 		if g := h.exportOnce(t); len(g) != 0 {
 			t.Fatalf("the signal came back with no new samples: %v", g)
@@ -1827,11 +1681,9 @@ func TestTheHoldIsBoundedAndThenTheSignalStops(t *testing.T) {
 
 // --- retiring a container that is listed but no longer readable ----------
 
-// breakContainer makes every read of a container's three files fail while
-// leaving the DIRECTORY in place, so discovery keeps listing it. That is the
-// state repointLocked deliberately creates on CRI-O (the container's own scope
-// is removed while its conmon scope lingers under the same id) and the state a
-// stale listing creates anywhere.
+// breakContainer makes every read of a container's three files fail while leaving
+// the DIRECTORY in place, so discovery keeps listing it, as with a lingering
+// conmon scope on CRI-O.
 func breakContainer(t *testing.T, dir string) {
 	t.Helper()
 	for _, f := range []string{fileCPUStat, fileMemCurrent, fileMemStat} {
@@ -1839,22 +1691,17 @@ func breakContainer(t *testing.T, dir string) {
 	}
 }
 
-// A container that is still listed and no longer readable must be RETIRED, not
-// carried forever.
-//
-// Without this it kept its three open descriptors and issued three failing
-// preads every sampling period — on the goroutine that also tails every log
-// file on the node — for the life of the process, and went on being counted in
-// kubescrape_cgroup_containers as a container currently being sampled. The hold
-// bound stopped it EXPORTING; nothing stopped it costing.
+// A container that is still listed and no longer readable must be RETIRED.
+// Otherwise it keeps three open descriptors and three failing reads per sampling
+// period for the life of the process, and still counts in
+// kubescrape_cgroup_containers.
 func TestAListedButUnreadableContainerIsRetired(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
 	makeContainer(t, dir, 0, 100<<20, 0)
 	h.discover()
 
-	// A real window first, so the container has a distribution to hold and the
-	// retirement is not just "it never produced anything".
+	// A real window first, so the container has a distribution to hold.
 	h.advance(time.Second)
 	setUsage(t, dir, 1_000_000)
 	setMem(t, dir, 200<<20, 0)
@@ -1878,9 +1725,8 @@ func TestAListedButUnreadableContainerIsRetired(t *testing.T) {
 		h.advance(time.Second)
 		return h.exportOnce(t)
 	}
-	// While the hold lasts the signal still emits — that is the hold's job, and
-	// retiring earlier would cut it short — but the container already stops
-	// counting as SAMPLED, because it is not being sampled.
+	// While the hold lasts the signal still emits, but the container already stops
+	// counting as SAMPLED.
 	for i := 1; i <= maxHeldWindows; i++ {
 		if g := window()[hexID(1)]; g == nil {
 			t.Fatalf("window %d emitted nothing; the hold is supposed to bridge this", i)
@@ -1896,8 +1742,8 @@ func TestAListedButUnreadableContainerIsRetired(t *testing.T) {
 		}
 	}
 
-	// The window the hold expires on is the window it is retired on: the first
-	// one in which it would export nothing anyway.
+	// It is retired on the window the hold expires on: the first in which it would
+	// export nothing anyway.
 	if g := window(); len(g) != 0 {
 		t.Errorf("a container that has answered no read for %d windows is still exporting: %v", maxDeadWindows, g)
 	}
@@ -1914,10 +1760,8 @@ func TestAListedButUnreadableContainerIsRetired(t *testing.T) {
 		t.Errorf("the retirement was silent:\n%s", h.log.String())
 	}
 
-	// And the retirement STICKS. The cgroup is still in the hierarchy, so a
-	// discovery pass that treated it as new would re-open its descriptors
-	// fifteen seconds later and start the same three dead windows again — a
-	// retirement undone before it saved anything.
+	// The retirement STICKS: the cgroup is still in the hierarchy, and a discovery
+	// pass that treated it as new would re-open its descriptors and start over.
 	h.t = h.t.Add(DefaultDiscoverInterval)
 	h.discover()
 	if got := h.Containers(); got != 0 {
@@ -1935,9 +1779,7 @@ func TestAListedButUnreadableContainerIsRetired(t *testing.T) {
 		t.Errorf("Containers() = %d after five passes; the quarantine must hold for %s", got, abandonRetryEvery)
 	}
 
-	// It does get another chance, though, and takes it when the files read
-	// again — the state this bound exists for is usually permanent, but a
-	// retirement that could never be undone would be a deletion.
+	// It does get another chance, and takes it when the files read again.
 	makeContainer(t, dir, 0, 100<<20, 0)
 	h.t = h.t.Add(abandonRetryEvery)
 	h.discover()
@@ -1977,15 +1819,9 @@ func lookupsOf(h *harness, id string) int {
 	return n
 }
 
-// The quarantine's retry is ONE retry per abandonRetryEvery, including when the
-// files still will not OPEN on it.
-//
-// track()'s open-failure arm returned without re-arming the entry's slow clock,
-// so after the first allowed retry nextTry stayed in the past and dueLocked
-// held true on every later pass: a metadata lookup and a failed open per
-// container per discovery cycle, for the life of a leaked scope — the "three
-// failing reads out of every ten minutes instead of forever" the quarantine
-// promises, undone by its own retry.
+// The quarantine allows ONE retry per abandonRetryEvery, including when the files
+// still will not OPEN on it: track()'s open-failure arm must re-arm the slow
+// clock, or a leaked scope costs a lookup and a failed open every pass.
 func TestAQuarantinedContainerWhoseFilesWillNotOpenStaysOnItsSlowClock(t *testing.T) {
 	h := newHarness(t)
 	id := hexID(1)
@@ -1994,8 +1830,8 @@ func TestAQuarantinedContainerWhoseFilesWillNotOpenStaysOnItsSlowClock(t *testin
 	h.discover()
 	retireForTest(t, h, dir, id)
 
-	// The files are now GONE rather than empty, with the directory still
-	// listed: the leaked-scope shape. An open fails.
+	// The files are now GONE rather than empty, with the directory still listed, so
+	// an open fails.
 	if err := os.Remove(filepath.Join(dir, fileCPUStat)); err != nil {
 		t.Fatal(err)
 	}
@@ -2030,11 +1866,10 @@ func TestAQuarantinedContainerWhoseFilesWillNotOpenStaysOnItsSlowClock(t *testin
 	}
 }
 
-// Same clock, the other early return in track(): a given-up container whose
-// retry resolves and is then refused by the DESCRIPTOR cap must not be asked
-// about on every pass either. It goes back on reconsiderEvery rather than the
-// ten-minute clock, because the refusal says nothing about the cgroup and a
-// slot can free up sooner.
+// The same clock on track()'s other early return: a given-up container whose retry
+// resolves and is then refused by the DESCRIPTOR cap goes back on reconsiderEvery,
+// not the ten-minute clock, because the refusal says nothing about the cgroup and
+// a slot can free up sooner.
 func TestACapRefusedRetryOfAGivenUpContainerIsNotAskedEveryPass(t *testing.T) {
 	h := newHarness(t)
 	id := hexID(1)
@@ -2044,8 +1879,8 @@ func TestACapRefusedRetryOfAGivenUpContainerIsNotAskedEveryPass(t *testing.T) {
 	h.discover()
 	retireForTest(t, h, dir, id)
 
-	// The healthy container now fills the only slot, and the retired one's
-	// files read again — so its retry resolves and the CAP is what refuses it.
+	// The healthy container now fills the only slot, and the retired one's files
+	// read again, so its retry resolves and the CAP refuses it.
 	h.maxTracked = 1
 	makeContainer(t, dir, 0, 100<<20, 0)
 	h.t = h.t.Add(abandonRetryEvery)
@@ -2075,10 +1910,9 @@ func TestACapRefusedRetryOfAGivenUpContainerIsNotAskedEveryPass(t *testing.T) {
 	}
 }
 
-// The retirement must not fire on a container that merely went quiet, or a
-// perfectly healthy container is dropped every time its cgroup files are slow
-// to change. Only a window in which a sample was ATTEMPTED and NOTHING was read
-// counts, and one successful read of any of the three files clears the streak.
+// Retirement must not fire on a container that merely went quiet. Only a window in
+// which a sample was ATTEMPTED and NOTHING was read counts, and one successful
+// read of any of the three files clears the streak.
 func TestRetirementNeedsFailedReadsAndNotJustSilence(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -2087,8 +1921,7 @@ func TestRetirementNeedsFailedReadsAndNotJustSilence(t *testing.T) {
 	h.advance(time.Second)
 	h.advance(time.Second)
 
-	// Windows with no sweep at all: the sampler was not running, which says
-	// nothing about whether this cgroup is readable.
+	// Windows with no sweep at all say nothing about whether the cgroup is readable.
 	for range maxDeadWindows + 2 {
 		h.exportOnce(t)
 	}
@@ -2096,8 +1929,8 @@ func TestRetirementNeedsFailedReadsAndNotJustSilence(t *testing.T) {
 		t.Fatal("a container was retired over windows in which nothing was sampled")
 	}
 
-	// And a container whose cpu.stat is broken while memory still reads is
-	// still being sampled: it produces one of the two signals, which is data.
+	// A container whose cpu.stat is broken while memory still reads is still being
+	// sampled.
 	writeFile(t, filepath.Join(dir, fileCPUStat), "user_usec 1\n")
 	for range maxDeadWindows + 2 {
 		h.advance(time.Second)
@@ -2114,15 +1947,9 @@ func TestRetirementNeedsFailedReadsAndNotJustSilence(t *testing.T) {
 
 // --- the last datapoint of a dead container ------------------------------
 
-// A vanished container's final flush must carry what was MEASURED or nothing at
-// all — never the previous window's numbers re-stamped at the retirement
-// instant.
-//
-// The hold exists to bridge a sampling hiccup in a LIVING container. Applied to
-// a dying one it invents a final reading, and the last datapoint of a container
-// is exactly the one an operator zooms into after an OOM kill: it would show the
-// working set the container had a window earlier, timestamped at the moment it
-// died, with nothing to say it was a copy.
+// A vanished container's final flush must carry what was MEASURED or nothing,
+// never a held value. That datapoint is what an operator zooms into after an OOM
+// kill, and a copy of the previous window would be stamped at the moment it died.
 func TestAVanishedContainersFinalWindowIsNeverAHeldValue(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -2142,8 +1969,7 @@ func TestAVanishedContainersFinalWindowIsNeverAHeldValue(t *testing.T) {
 		t.Fatalf("the measured window is wrong: %v", first)
 	}
 
-	// The container is torn down one sample into the next window — too few for
-	// a distribution, which is the whole case.
+	// Torn down one sample into the next window: too few for a distribution.
 	h.advance(time.Second)
 	if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
 		t.Fatal(err)
@@ -2154,7 +1980,7 @@ func TestAVanishedContainersFinalWindowIsNeverAHeldValue(t *testing.T) {
 	if len(g) != 0 {
 		t.Errorf("the final flush of a dead container republished %v. Those are the PREVIOUS window's numbers stamped at the retirement time: a fabricated last datapoint, on the one datapoint an operator reads most carefully", g[hexID(1)])
 	}
-	// And it is retired either way — a gap is not a reason to keep it around.
+	// And it is retired either way.
 	if _, ok := h.tracked[hexID(1)]; ok {
 		t.Error("the vanished container was not retired")
 	}
@@ -2162,39 +1988,13 @@ func TestAVanishedContainersFinalWindowIsNeverAHeldValue(t *testing.T) {
 
 // --- payload cost -------------------------------------------------------
 
-// Every metric of every ResourceMetrics carries its description, and this
-// pipeline emits one ResourceMetrics PER CONTAINER: descriptor text is repeated
-// once per container per metric per export, forever.
-//
-// The first cut of the descriptions — six of them then — carried a ~480-byte
-// explanatory note apiece. Measured by this test's own fixture at that revision
-// — 110 containers, a realistic resource — that was 410,740 bytes per export of
-// which 288,640 were description: 70% of the payload, four bytes of prose
-// shipped and parsed for every byte of data, every scrape interval, forever.
-// (Shipped and parsed, not STORED: Prometheus and Mimir keep HELP per metric
-// family, not per series, so the repetition is a wire and parse cost and not a
-// storage one.) Shortening them took that payload to 173,800 bytes with 51,700
-// of description, a 58% cut overall and an 82% cut in descriptor text.
-//
-// The set is TEN now, and the fixture re-measures at 237,930 bytes with 86,900
-// of description (37%) — 790 bytes of prose per container per export. Both
-// budgets below are asserted because they answer different questions and the
-// per-metric one alone let the per-container one grow unwatched: a longer
-// description is caught per metric, and a wider SET is caught per container.
-//
-// That is the same arithmetic promscrape's cadvisor and split batchers charge
-// to their chunk estimate (metricMeta.apply / metaFieldBytes), and the reason
-// the answer here is SHORTENING rather than chunking: chunking bounds a payload
-// against a receiver's message limit, which otlpexport already does for
-// everything this agent sends (exact proto size, split at -otlp-max-send-bytes
-// via pkg/otlpsplit), and it would still ship every one of those bytes.
+// This pipeline emits one ResourceMetrics PER CONTAINER, so every description is
+// repeated per container per metric per export. The per-metric budget catches a
+// description growing; the per-container one catches the SET growing.
 func TestDescriptionsAreAffordablePerContainer(t *testing.T) {
 	const containers = 110 // the kubelet's default max-pods
 	h := newHarness(t)
-	// A REALISTIC resource, because the share depends on it: the resolver
-	// stamps roughly this much (the cadvisor attribute set plus the derived
-	// identity), and measuring against the three-attribute test fake would
-	// overstate the description's share of a payload nobody ships.
+	// A REALISTIC resource, because the description's share depends on it.
 	for k, v := range map[string]string{
 		"k8s.namespace.name":   "payments-production",
 		"k8s.pod.name":         "checkout-api-7d9f4b6c88-x2kqp",
@@ -2224,8 +2024,7 @@ func TestDescriptionsAreAffordablePerContainer(t *testing.T) {
 	var m pmetric.ProtoMarshaler
 	total := m.MetricsSize(md)
 
-	// The same payload with the descriptions stripped is the floor: everything
-	// but the prose.
+	// The same payload with the descriptions stripped is the floor.
 	rms := md.ResourceMetrics()
 	for i := range rms.Len() {
 		sms := rms.At(i).ScopeMetrics()
@@ -2241,18 +2040,8 @@ func TestDescriptionsAreAffordablePerContainer(t *testing.T) {
 	share := float64(desc) / float64(total)
 	t.Logf("%d containers: %d bytes total, %d bytes of description (%.0f%%); the pre-shortening fixture measured 410740 / 288640 (70%%)",
 		containers, total, desc, share*100)
-	// TWO budgets, because one of them was silently lost. This test is named for
-	// the PER-CONTAINER cost — the thing an operator pays, once per container
-	// per export, forever — and it was rebased onto a per-metric budget alone
-	// when _mean and _samples were added. The per-metric cost did not move (79
-	// bytes, then and now); the per-container cost went from 474 to 790 bytes
-	// and sailed past the 700-byte limit this test used to enforce, with
-	// nothing left watching it.
-	//
-	// So: per-METRIC catches a description growing, per-CONTAINER catches the
-	// SET growing. 850 is the measured 790 plus headroom deliberately smaller
-	// than one more gauge (+79), so an eleventh gauge has to arrive together
-	// with a new number here rather than instead of one.
+	// The per-container budget's headroom is deliberately smaller than one more
+	// gauge, so an eleventh gauge has to come with a new number here.
 	metricsPerContainer := len(emittedNames(t))
 	const perMetricBudget = 90
 	if per := desc / containers / metricsPerContainer; per > perMetricBudget {
@@ -2270,8 +2059,7 @@ func TestDescriptionsAreAffordablePerContainer(t *testing.T) {
 			"A description is repeated once per container per metric per export; the long-form argument for the pipeline belongs in the package doc, docs/METRICS.md and the flag help, none of which is charged per container",
 			share*100, desc, total, containers)
 	}
-	// And each one has to be short enough that a longer one is a deliberate act
-	// rather than an accident.
+	// Each one is short enough that a longer one is a deliberate act.
 	for _, d := range []string{
 		descCPUStddev, descCPUMax, descCPUMin, descCPUMean, descCPUSamples,
 		descMemStddev, descMemMax, descMemMin, descMemMean, descMemSamples,
@@ -2284,18 +2072,13 @@ func TestDescriptionsAreAffordablePerContainer(t *testing.T) {
 
 // --- giving up, and un-giving up ----------------------------------------
 
-// Abandonment is measured from the first FAILED ATTEMPT, not from discovery.
-//
-// A resolution pass is budgeted, so a metadata service that has gone slow rolls
-// most of the pending set over to the next pass. Timed from discovery, a cgroup
-// that waited out its whole grace period in the QUEUE was abandoned on its very
-// first failure — one slow minute dropping a whole node to the ten-minute retry
-// cadence, which is the opposite of what a grace period is for.
+// Abandonment is measured from the first FAILED ATTEMPT, not from discovery: a
+// slow metadata service rolls budgeted lookups over, and a cgroup that spent its
+// grace period in the QUEUE must not be abandoned on its first failure.
 func TestAbandonmentIsTimedFromTheFirstFailedAttempt(t *testing.T) {
 	h := newHarness(t)
-	// A budget of zero attempts exactly one cgroup per pass (the first is
-	// always attempted), which is the queueing this is about. The order is
-	// least-recently-tried, so the two rotate.
+	// A budget of zero attempts exactly one cgroup per pass, least recently tried
+	// first, so the two rotate.
 	h.resolveBudget = 0
 	for _, seed := range []int{1, 2} {
 		makeContainer(t, systemdContainerDir(h.root, 1, hexID(seed)), 0, 1<<20, 0)
@@ -2319,8 +2102,7 @@ func TestAbandonmentIsTimedFromTheFirstFailedAttempt(t *testing.T) {
 		t.Errorf("a cgroup was abandoned on its FIRST failed lookup (%v -> %v) because it had been sitting in a budget-truncated queue since discovery; the grace period exists to survive a slow metadata service, and timing it from discovery spends it before the first attempt", before, got)
 	}
 
-	// The one that really has been failing that long IS abandoned, so this is
-	// not just "nothing is ever given up on".
+	// The one that really has been failing that long IS abandoned.
 	h.t = h.t.Add(time.Second)
 	h.discover() // pass 3: hexID(1) again, first failed at T0
 	if got := obs.CgroupUnresolved.WithLabelValues("abandoned").Value(); got != before+1 {
@@ -2328,30 +2110,15 @@ func TestAbandonmentIsTimedFromTheFirstFailedAttempt(t *testing.T) {
 	}
 }
 
-// The steady-state COST of the give-up rule, counted in lookups, on the node
-// shape that actually exists: a full complement of permanently-404 sandbox
-// cgroups beside a workload container that resolves and exports every window.
-//
-// The rule is "one metadata lookup per abandoned cgroup per abandonRetryEvery",
-// and the previous design could not deliver it. It reconsidered the whole
-// abandoned set on EVIDENCE — any successful lookup anywhere — and bumped that
-// evidence once per resolved container per EXPORT, so on any node that exports
-// anything the evidence arm was permanently satisfied and every sandbox fell
-// back to the reconsiderEvery floor: measured on this fixture, 20 lookups per
-// sandbox per 20 minutes instead of 2, i.e. ~110 metadata GETs a minute on a
-// 110-pod node. Worse, the floor equals the resolver's negative-cache depth, so
-// each of those retries landed just OUTSIDE the cache and cost a real round
-// trip — the precise opposite of the reason the floor was chosen.
-//
-// Classifying the failure is what makes the cadence real: a sandbox's 404 is a
-// statement about the sandbox, and somebody else's success is not evidence
-// against it.
+// An abandoned cgroup costs one metadata lookup per abandonRetryEvery, on a node
+// with a full complement of sandboxes (permanent 404s) beside a workload that
+// exports every window. Another container's success must not bring the sandboxes
+// back sooner: each retry is a real round trip outside the negative cache.
 func TestAbandonedSandboxesCostOneLookupPerSlowRetry(t *testing.T) {
 	const sandboxes = 8
 	h := newHarness(t)
 	// One workload container that resolves, is sampled, and is exported every
-	// window — the "whether or not the node is exporting" half of the claim,
-	// and what fed the old evidence arm.
+	// window: the steady successes that must not count as evidence.
 	live := systemdContainerDir(h.root, 99, hexID(99))
 	makeContainer(t, live, 0, 100<<20, 0)
 	for i := 1; i <= sandboxes; i++ {
@@ -2388,8 +2155,8 @@ func TestAbandonedSandboxesCostOneLookupPerSlowRetry(t *testing.T) {
 	const minutes = 20
 	tick(minutes * 4)
 	lookups := len(h.res.asked()) - base
-	// The workload container is asked once per EXPORT (the resource rebuild),
-	// which is not what this bounds.
+	// The workload container is asked once per EXPORT (the resource rebuild), which
+	// is not what this bounds.
 	sandboxLookups := 0
 	for _, c := range h.res.asked()[base:] {
 		if c.containerID != hexID(99) {
@@ -2404,20 +2171,15 @@ func TestAbandonedSandboxesCostOneLookupPerSlowRetry(t *testing.T) {
 			"At the reconsiderEvery floor this would be %d — one per sandbox per minute — which is what a node that exports anything used to do, every one of them a real round trip just outside the metadata service's negative cache",
 			sandboxLookups, minutes, budget, abandonRetryEvery, sandboxes*minutes)
 	}
-	// And it is not vacuously low: the slow retry does still happen, because a
-	// give-up is not a deletion.
+	// Not vacuously low: the slow retry does still happen.
 	if sandboxLookups == 0 {
 		t.Errorf("no abandoned cgroup was retried at all in %d minutes; a real container caught by the give-up rule would never come back", minutes)
 	}
 }
 
-// An unreachable metadata service is not evidence about any container, and the
-// two consequences are what this pins.
-//
-// Nothing is abandoned while the service cannot answer — an outage otherwise
-// drops a whole node's REAL containers to the ten-minute cadence, having learnt
-// nothing about any of them — and when the service returns, sampling resumes on
-// the next pass rather than after the long clock.
+// An unreachable metadata service is not evidence about any container: nothing is
+// abandoned during an outage, or a whole node's REAL containers would drop to the
+// ten-minute cadence, and sampling resumes on the first pass after it returns.
 func TestAnUnreachableServiceAbandonsNothingAndRecoversPromptly(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -2448,11 +2210,9 @@ func TestAnUnreachableServiceAbandonsNothingAndRecoversPromptly(t *testing.T) {
 	}
 }
 
-// The other half of the same rule: an already-abandoned cgroup whose retry finds
-// the service unreachable goes back on the FAST clock. The give-up was justified
-// by a definitive answer, and the failure that has just replaced that answer is
-// not one — so the node resumes within reconsiderEvery of the service returning
-// instead of serving out the rest of abandonRetryEvery.
+// An already-abandoned cgroup whose retry finds the service unreachable goes back
+// on the FAST clock: a non-answer has replaced the definitive answer that
+// justified the give-up.
 func TestAnAbandonedCgroupDropsBackToTheFastClockWhenTheServiceBreaks(t *testing.T) {
 	h := newHarness(t)
 	makeContainer(t, systemdContainerDir(h.root, 1, hexID(1)), 0, 1<<20, 0)
@@ -2473,8 +2233,8 @@ func TestAnAbandonedCgroupDropsBackToTheFastClockWhenTheServiceBreaks(t *testing
 		t.Fatal("the abandoned cgroup was never retried; the fixture proves nothing")
 	}
 
-	// The service comes back a minute later. Under the slow clock this cgroup
-	// would wait another ten.
+	// The service comes back within reconsiderEvery; the slow clock would wait
+	// abandonRetryEvery.
 	h.res.accept(hexID(1))
 	h.res.setDown(false)
 	h.t = h.t.Add(reconsiderEvery)
@@ -2484,10 +2244,8 @@ func TestAnAbandonedCgroupDropsBackToTheFastClockWhenTheServiceBreaks(t *testing
 	}
 }
 
-// A cgroup the service DEFINITIVELY does not know stays on the slow clock, and
-// other containers resolving all around it changes nothing. That is the rule the
-// evidence arm used to break: a sandbox is unresolvable because it is a sandbox,
-// and somebody else's successful lookup is not an argument about it.
+// A cgroup the service DEFINITIVELY does not know stays on the slow clock, whatever
+// other containers resolve around it.
 func TestSomebodyElsesSuccessDoesNotReconsiderADefinitiveMiss(t *testing.T) {
 	h := newHarness(t)
 	makeContainer(t, systemdContainerDir(h.root, 1, hexID(1)), 0, 1<<20, 0)
@@ -2496,8 +2254,7 @@ func TestSomebodyElsesSuccessDoesNotReconsiderADefinitiveMiss(t *testing.T) {
 	h.t = h.t.Add(maxUnresolvedAge + time.Second)
 	h.discover()
 
-	// A stream of new containers, each resolving: on the old design, evidence
-	// on every pass.
+	// A stream of new containers, each resolving.
 	asked := len(h.res.asked())
 	for i := 2; i <= 5; i++ {
 		makeContainer(t, systemdContainerDir(h.root, i, hexID(i)), 0, uint64(i)<<20, 0)

@@ -7,12 +7,8 @@ import (
 	"testing"
 )
 
-// The bound is on the LINE the parser returns, which excludes the terminator:
-// a line of exactly MaxLineBytes content bytes is not "longer than" the limit
-// and must parse. It used to be measured on the ReadSlice chunk, so the '\n'
-// counted — and the identical bytes were then accepted or dropped depending on
-// whether they happened to be the final unterminated line of the body, which is
-// a property of the exposition's last byte and not of the line at all.
+// The bound is on the LINE, terminator excluded: a line of exactly MaxLineBytes
+// content bytes parses whether or not it is the final unterminated line.
 func TestMaxLineBytesMeasuresTheLineNotItsTerminator(t *testing.T) {
 	const limit = 32
 	exact := "m" + strings.Repeat("x", limit-3) + " 1" // exactly limit bytes
@@ -48,7 +44,7 @@ func TestMaxLineBytesMeasuresTheLineNotItsTerminator(t *testing.T) {
 			if n != tc.want || malformed != tc.wantM {
 				t.Errorf("got %d in-budget samples (malformed=%d), want %d (malformed=%d)", n, malformed, tc.want, tc.wantM)
 			}
-			// The line after a skipped one must still parse, whichever verdict.
+			// The line after a skipped one must still parse.
 			if strings.Contains(tc.body, "after") && (len(got) == 0 || got[len(got)-1].Name != "after") {
 				t.Errorf("DESYNC: the line after was lost (got %+v)", got)
 			}
@@ -57,9 +53,7 @@ func TestMaxLineBytesMeasuresTheLineNotItsTerminator(t *testing.T) {
 }
 
 // The same boundary through the SPILL path: a line longer than bufio's buffer
-// arrives in several chunks, and the terminator rides the last one — so the
-// accounting there has to exclude it too, or the two paths disagree about the
-// same line.
+// arrives in several chunks, and the terminator rides the last one.
 func TestMaxLineBytesBoundaryAcrossBufioRefills(t *testing.T) {
 	// bufio's default reader is 4096 bytes; a limit well past it forces refills.
 	const limit = 10_000

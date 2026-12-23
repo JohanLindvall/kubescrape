@@ -7,16 +7,10 @@ import (
 	"testing"
 )
 
-// The series key is rebuilt for EVERY span and every completed edge, on the
-// trace tier's receive path, and then hashed and compared by the map lookup it
-// feeds — profiling agent/spanmetrics' fold at the 20000-series cap put key
-// construction plus that lookup at about half the per-span cost. So the
-// encoding is worth measuring on its own: it is not a formatting detail, it is
-// two of the four things a span costs.
-//
-// The shapes are the two aggregators' real ones: spanmetrics keys
-// (service, span name, kind, status), servicegraph keys (client, server,
-// connection_type, virtual_node) plus a pair per configured dimension.
+// The series key is rebuilt for every span and completed edge, so its encoding is
+// worth measuring on its own. The shapes are the aggregators' real ones:
+// spanmetrics keys (service, span name, kind, status); servicegraph keys (client,
+// server, connection_type, virtual_node) plus a pair per configured dimension.
 var (
 	spanKeyParts  = []string{"checkout", "GET /api/v2/orders/{orderId}/shipments", "SPAN_KIND_SERVER", "STATUS_CODE_OK"}
 	edgeKeyParts  = []string{"checkout", "orders", "database", "", "client_http.method", "GET", "server_db.system", "postgresql"}
@@ -45,10 +39,8 @@ func BenchmarkAppendKeyPart(b *testing.B) {
 
 var sink int
 
-// The prefix's only job is to make the concatenation injective: ("a","bc") and
-// ("ab","c") must not key the same. Nothing ever reads it back, so the encoding
-// is free to be whatever is cheapest — but it MUST stay injective, and the
-// value that proves it is the pair a plain concatenation collides on.
+// The length prefix must keep the concatenation injective: ("a","bc") and
+// ("ab","c") must not key the same. Nothing reads it back.
 func TestKeyPartsAreInjective(t *testing.T) {
 	seen := map[string][]string{}
 	for _, parts := range [][]string{

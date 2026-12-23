@@ -21,22 +21,18 @@ func finalGen(ts time.Time, n int) seriesSamples {
 	return seriesSamples{samples: samples, ts: ts}
 }
 
-// The undelivered-chunk eviction must drop what has gone QUIETEST, never what
-// is still producing. retryOrder is rebuilt every Export in chunk order —
-// fresh resources first, retained-only ones appended last — so popping index 0
-// systematically destroyed a live resource's whole retained pile (its sealed
-// aggregation windows and expiry-grace samples are held nowhere else) while a
-// dead pile survived at the tail.
+// The undelivered-chunk eviction must drop what has gone QUIETEST, never what is
+// still producing. retryOrder puts fresh resources first and retained-only ones
+// last, so popping index 0 would destroy a live resource's sealed windows, which
+// are held nowhere else.
 func TestRetainEvictsTheStalestResourceNotTheLiveOne(t *testing.T) {
 	set := &DynamicMetricSet{}
 
 	t1 := time.Now().Add(-time.Minute)
 	t2 := t1.Add(30 * time.Second)
 
-	// The shape one Export past the first failure produces: "live" carries the
-	// retained generation AND a fresh one (mergeRetry prepends the old), "quiet"
-	// only the retained one — and mergeRetry appended "quiet" to the order after
-	// the resources that had fresh samples, so it is at the TAIL.
+	// One Export past the first failure: "live" carries the retained generation AND
+	// a fresh one, "quiet" only the retained one, at the TAIL of the order.
 	byResource := map[string][]seriesSamples{
 		"live":  {finalGen(t1, 15_000), finalGen(t2, 15_000)},
 		"quiet": {finalGen(t1, 30_000)},
@@ -63,10 +59,8 @@ func TestRetainEvictsTheStalestResourceNotTheLiveOne(t *testing.T) {
 	}
 }
 
-// Past the sample bound the OLDEST GENERATION goes, not the whole resource: the
-// retention is a sliding window over an outage, and dropping a resource's whole
-// pile to make room for one more generation emptied it — a single busy
-// resource lost every retained point at once, about every thirteen cycles.
+// Past the sample bound the OLDEST GENERATION goes, not the whole resource: a
+// single busy resource would otherwise lose every retained point at once.
 func TestRetentionEvictsTheOldestGenerationNotTheWholeResource(t *testing.T) {
 	set := &DynamicMetricSet{}
 	base := time.Now().Add(-time.Hour)
@@ -102,10 +96,8 @@ func TestRetainKeepsOnlyFinalSamples(t *testing.T) {
 	}
 }
 
-// dupKeyResource builds a resource whose attributes REPEAT a key. Legal on the
-// OTLP wire (attributes are a repeated KeyValue) and impossible through pdata's
-// public Map API, so it goes through the JSON unmarshaler like a hostile sender
-// would.
+// dupKeyResource builds a resource whose attributes REPEAT a key: legal on the OTLP
+// wire but impossible through pdata's Map API, so it uses the JSON unmarshaler.
 func dupKeyResource(t *testing.T, key, first, second string) pcommon.Map {
 	t.Helper()
 	raw := []byte(`{"resourceMetrics":[{"resource":{"attributes":[
@@ -124,12 +116,9 @@ func dupKeyResource(t *testing.T, key, first, second string) pcommon.Map {
 	return attrs
 }
 
-// EmitDirect is a door into the store for a resource that arrived on the wire
-// (a transform script's emit_metric over an ingested metrics/traces payload,
-// which the ingest log chain's dedupe does not cover). resourceAccum folds one
-// term per map ENTRY while resourceString renders last-wins, so {k=v,k=v} used
-// to mint a series distinct from {k=v} whose rendered identity is the same —
-// two byte-identical data points in one exported Metric.
+// EmitDirect takes resources that arrived on the wire, which may repeat a key. The
+// hash must match the rendered (last-wins) identity, or {k=v,k=v} and {k=v} become
+// two byte-identical data points in one Metric.
 func TestEmitDirectHashesTheRenderedResourceIdentity(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_400_000, 0))
 	defer testEpoch.Store(0)
@@ -165,11 +154,9 @@ func TestEmitDirectHashesTheRenderedResourceIdentity(t *testing.T) {
 	}
 }
 
-// The permutation half of the same divergence: {k=p,k=q} and {k=q,k=p} are the
-// same multiset, so any order-independent fold over one term per ENTRY hashes
-// them identically while they render as different resources — two senders'
-// observations merged under whichever string was frozen at admit. Resolving
-// the repeat last-wins, as the render does, is what separates them.
+// {k=p,k=q} and {k=q,k=p} are the same multiset but render as different resources.
+// The hash must resolve the repeat last-wins, as the render does, or two senders'
+// observations merge.
 func TestEmitDirectDistinguishesPermutedDuplicateKeys(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_500_000, 0))
 	defer testEpoch.Store(0)

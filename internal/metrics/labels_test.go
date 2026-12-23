@@ -25,35 +25,27 @@ func TestLabelsHashOrderIndependent(t *testing.T) {
 }
 
 func TestLabelsHashAccumFoldable(t *testing.T) {
-	// Folding a label in via addition must equal hashing the full set — the
-	// property the histogram observe path relies on.
+	// Folding a label in must equal hashing the full set.
 	base := labels{{"a", "1"}, {"b", "2"}}
 	full := append(labels{}, base...).set("le", "0.5")
-	// The fold is xor128, and folding a pair in must equal hashing the full set.
 	folded := xor128(base.hashAccum(), combineHash(strHash("le"), strHash("0.5")))
 	if mixHash(folded) != full.hash() {
 		t.Error("the folded-in le label does not match hashing the full set")
 	}
 }
 
-// TestXorFoldIsSafeBecauseNoFoldCanRepeatAPair pins the price of the XOR fold
-// and the guarantees that pay it.
-//
-// XOR is blind to EVEN MULTIPLICITY: a contribution folded twice cancels. That
-// is not a defect to fix in the arithmetic — it is the property that makes the
-// fold self-inverse, which is what resLabelsAccum's cancel relies on. It is
-// safe only because no fold in this package can be handed a duplicate, so this
-// test asserts BOTH halves: that the hazard is real, and that each fold closes
-// it itself rather than requiring it of a caller.
+// XOR is blind to EVEN MULTIPLICITY: a contribution folded twice cancels, which is
+// what resLabelsAccum's cancel relies on. It is safe only because no fold in this
+// package can be handed a duplicate, so this asserts both the hazard and that each
+// fold closes it itself.
 func TestXorFoldIsSafeBecauseNoFoldCanRepeatAPair(t *testing.T) {
-	// The hazard, stated outright: fold one pair twice and it vanishes.
+	// The hazard: fold one pair twice and it vanishes.
 	c := combineHash(strHash("user"), strHash("alice"))
 	if xor128(c, c) != (xxh3.Uint128{}) {
 		t.Fatal("xor128 is no longer self-inverse; the cancel in resLabelsAccum depends on it")
 	}
 
-	// Door 1: labels.set replaces by key, so a label set cannot hold one key
-	// twice — the shape that would cancel is unrepresentable.
+	// labels.set replaces by key, so a label set cannot hold one key twice.
 	l := labels{}.set("user", "alice").set("user", "alice")
 	if len(l) != 1 {
 		t.Fatalf("set kept %d entries for one key; a duplicate would cancel under XOR", len(l))
@@ -62,12 +54,9 @@ func TestXorFoldIsSafeBecauseNoFoldCanRepeatAPair(t *testing.T) {
 		t.Fatal("a deduped single-pair set collided with the empty set")
 	}
 
-	// Door 2: a WIRE resource may legally repeat a key (OTLP encodes attributes
-	// as a repeated KeyValue; pdata does not dedupe on decode). Folded entry by
-	// entry that would cancel to the EMPTY resource's hash — a merge with
-	// something unrelated, which is strictly worse than the duplicate-series
-	// bug a wrapping sum would have left. resourceAccum proves key-uniqueness
-	// before it takes that shortcut, so it does not.
+	// A WIRE resource may legally repeat a key (pdata does not dedupe on decode).
+	// Folded entry by entry it would cancel to the EMPTY resource's hash and merge
+	// with something unrelated; resourceAccum must prove key-uniqueness first.
 	dup := dupKeyResource(t, "service.name", "a", "a")
 	if got := resourceAccum(dup); got == (xxh3.Uint128{}) {
 		t.Fatal("a resource repeating one key cancelled to the empty hash")
@@ -111,11 +100,9 @@ func TestLabelsParseUnparseRoundTrip(t *testing.T) {
 	}
 }
 
-// TestResourceLabelOverrideKeysMergedIdentity pins resLabelsAccum: a resource
-// label overriding a resource attribute must hash like the merged set that
-// resourceString serializes, so {svc:foo}+override svc=bar and a plain
-// {svc:bar} are ONE series, not two samples with identical serialized
-// identity (duplicate data points in one payload).
+// A resource label overriding a resource attribute must hash like the merged set
+// that resourceString serializes, so {svc:foo}+override svc=bar and a plain
+// {svc:bar} are ONE series, not duplicate data points in one payload.
 func TestResourceLabelOverrideKeysMergedIdentity(t *testing.T) {
 	resFoo := pcommon.NewMap()
 	resFoo.PutStr("svc", "foo")
@@ -136,10 +123,9 @@ func TestResourceLabelOverrideKeysMergedIdentity(t *testing.T) {
 	}
 }
 
-// Resource keys are arbitrary config-supplied strings: a key containing '='
-// (or ',', '"', '\') must round-trip String→parseLabels exactly — an
-// unescaped '=' made the parser cut the pair at the wrong place, silently
-// renaming the exported attribute and mangling its value.
+// Resource keys are arbitrary strings: a key containing '=', ',', '"' or '\' must
+// round-trip String→parseLabels exactly, or the exported attribute is silently
+// renamed and its value mangled.
 func TestLabelsKeyEscapingRoundTrip(t *testing.T) {
 	in := labels{}
 	in = in.set("evil=key", "v")
@@ -158,12 +144,9 @@ func TestLabelsKeyEscapingRoundTrip(t *testing.T) {
 	}
 }
 
-// A key's HASHED identity must equal its RENDERED one. String writes ", "
-// between pairs, so parseLabels — which is what the render (putLabels) reads a
-// sample's labels back through — used to TrimSpace the key and ate an edge space the
-// hash had counted: " env" and "env" were two live series exporting
-// byte-identical attributes, and an escaped trailing space came back with a
-// dangling backslash.
+// A key's HASHED identity must equal its RENDERED one, edge spaces included: the
+// render reads labels back through parseLabels, and trimming would make " env" and
+// "env" two live series exporting identical attributes.
 func TestLabelKeyEdgeSpaceRoundTrips(t *testing.T) {
 	for _, key := range []string{" env", "env ", " env ", " ", "two words"} {
 		in := labels{}.set(key, "v")
@@ -188,10 +171,8 @@ func TestLabelKeyEdgeSpaceRoundTrips(t *testing.T) {
 	}
 }
 
-// TestXor128IsItsOwnInverse pins the property the fold rests on: folding a
-// contribution out is the SAME operation as folding it in, which is what lets
-// resLabelsAccum cancel a resource key an extra label overrides without a
-// second primitive. Checked over values that exercise both halves.
+// Folding a contribution out is the SAME operation as folding it in, which lets
+// resLabelsAccum cancel a resource key that an extra label overrides.
 func TestXor128IsItsOwnInverse(t *testing.T) {
 	const max = ^uint64(0)
 	vals := []xxh3.Uint128{

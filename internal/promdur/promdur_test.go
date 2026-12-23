@@ -8,14 +8,9 @@ import (
 	"time"
 )
 
-// The shared corpus: prometheus-operator's Duration pattern admits y/w/d,
-// which time.ParseDuration rejects outright — so `interval: 1d` passed CRD
-// validation and used to parse-fail in the agent, silently dropping the
-// target back to the default cadence. Both consumers (internal/scrape's
-// merge, internal/agent/promscrape's scheduler) now read through this one
-// parser and its Interval gate; their own tests cover their REACTIONS to an
-// unusable value (the merge keeps the holder, the scraper warns and falls
-// back).
+// The shared corpus. prometheus-operator's Duration pattern admits y/w/d, which
+// time.ParseDuration rejects. The consumers' own tests (internal/scrape's merge,
+// promscrape's scheduler) cover their REACTIONS to an unusable value.
 var parseCases = []struct {
 	in      string
 	want    time.Duration
@@ -56,10 +51,8 @@ func TestParse(t *testing.T) {
 	}
 }
 
-// Interval is the usability rule both consumers apply: a value that parses to
-// a positive duration is usable, and "0", an empty string, a negative Go
-// duration, an overflow and garbage are not. Pinned here because the merge and
-// the scraper must reach the same verdict on every value.
+// A value that parses to a positive duration is usable. The merge and the scraper
+// must reach the same verdict on every value.
 func TestIntervalIsUsableOnlyWhenPositive(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
@@ -81,7 +74,7 @@ func TestIntervalIsUsableOnlyWhenPositive(t *testing.T) {
 			t.Errorf("Interval(%q) = %v, %v; want %v, %v", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
-	// And it is exactly Parse plus the gate, across the whole parse corpus.
+	// Interval is exactly Parse plus the gate, across the whole parse corpus.
 	for _, tc := range parseCases {
 		d, err := Parse(tc.in)
 		got, ok := Interval(tc.in)
@@ -91,14 +84,11 @@ func TestIntervalIsUsableOnlyWhenPositive(t *testing.T) {
 	}
 }
 
-// FuzzParse holds the parser to an independent oracle. The input is
-// TENANT-AUTHORED — a ServiceMonitor's interval/scrapeTimeout, admitted by the
-// CRD's `[0-9]+` pattern at any magnitude — and the failure this package has
-// already had once is a SILENT wrap: an overflowing value landing on a small
-// positive duration that no caller's gate reads as invalid. So for every input
-// on the CRD path the answer must be exactly the arbitrary-precision sum of
-// n_i*unit_i when that fits, and an error when it does not; and any input at
-// all must not panic.
+// FuzzParse holds the parser to an independent oracle. The input is TENANT-AUTHORED
+// (a ServiceMonitor's interval/scrapeTimeout) at any magnitude, and an overflow must
+// not wrap to a small positive duration no caller's gate rejects. So on the CRD path
+// the answer is the arbitrary-precision sum of n_i*unit_i when that fits, and an
+// error when it does not; no input may panic.
 func FuzzParse(f *testing.F) {
 	for _, tc := range parseCases {
 		f.Add(tc.in)

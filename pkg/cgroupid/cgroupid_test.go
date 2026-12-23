@@ -27,11 +27,9 @@ func TestCgroupIdentity(t *testing.T) {
 		{"/kubepods.slice/kubepods-pod" + strings.ReplaceAll(uid1, "-", "_") + ".slice/docker-" + appCID + ".scope", uid1, appCID},
 		{"/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" +
 			strings.ReplaceAll(uid1, "-", "_") + ".slice/crio-" + appCID + ".scope", uid1, appCID},
-		// A kubelet run with --cgroup-root (kind and several distros): the whole
-		// kubepods tree hangs under kubelet.slice and every segment gains a
-		// "kubelet-" prefix. Telling the POD SLICE from the container SCOPE
-		// beneath it is what cadvisor sandbox detection turns on, so both halves
-		// of this layout are pinned.
+		// A kubelet run with --cgroup-root (kind and several distros): the kubepods tree
+		// hangs under kubelet.slice and every segment gains a "kubelet-" prefix. cadvisor
+		// sandbox detection turns on telling the POD SLICE from the container SCOPE.
 		{"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" +
 			strings.ReplaceAll(uid1, "-", "_") + ".slice", uid1, ""},
 		{"/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod" +
@@ -50,17 +48,11 @@ func TestCgroupIdentity(t *testing.T) {
 	}
 }
 
-// A STATIC pod's cgroup is named after a UID no API server ever assigned: the
-// kubelet mints it from the manifest as an md5, so it is 32 bare hex digits
-// rather than the canonical 8-4-4-4-12. Dropping it is not a cosmetic loss of
-// one attribute — it is the loss of the only thing a caller can cross-check a
-// by-name metadata lookup against, and the pods it happens to are the control
-// plane's, on every node.
+// A STATIC pod's UID is minted by the kubelet from the manifest as an md5: 32 bare hex
+// digits, not the canonical 8-4-4-4-12. It is the only thing a caller can cross-check
+// a by-name metadata lookup against for the control plane's pods.
 //
-// The path and both ids are copied from a live kind v1.33 node (kubelet run
-// with --cgroup-root, hence the kubelet- prefixes): the pod is
-// kube-system/kube-apiserver-<node>, whose mirror pod carries this very value
-// as kubernetes.io/config.hash.
+// The path and both ids are from a real kind node, run with --cgroup-root.
 func TestIdentityReadsAStaticPodsKubeletMintedUID(t *testing.T) {
 	const (
 		staticUID = "690540eda46e8f874de849cc6a40a909"
@@ -76,9 +68,7 @@ func TestIdentityReadsAStaticPodsKubeletMintedUID(t *testing.T) {
 		{podSlice + "/cri-containerd-" + cid + ".scope", staticUID, cid, true},
 		// The cgroupfs driver's spelling of the same pod.
 		{"/kubepods/burstable/pod" + staticUID + "/" + cid, staticUID, cid, true},
-		// Not a UID: 31 and 33 hex digits, and one with a non-hex byte. The
-		// 32-hex form is accepted because the kubelet writes it, not because
-		// "a hex-looking tail" is enough.
+		// Not a UID: 31 and 33 hex digits, and one with a non-hex byte.
 		{"/kubepods/burstable/pod" + staticUID[:31] + "/" + cid, "", cid, false},
 		{"/kubepods/burstable/pod" + staticUID + "aa/" + cid, "", cid, false},
 		{"/kubepods/burstable/pod" + staticUID[:31] + "g/" + cid, "", cid, false},
@@ -92,12 +82,10 @@ func TestIdentityReadsAStaticPodsKubeletMintedUID(t *testing.T) {
 	}
 }
 
-// Parse's shape verdict is what tells a container OF a pod from anything else
-// living under the pod slice. cadvisor's sandbox detection folds such a row onto
-// the pod's resource, and folding something that merely sits beside the
-// containers renames every series of that pod (see isSandbox in
-// internal/agent/promscrape), so "(uid, cid) both parsed" is not enough — the
-// container segment must be the pod segment's immediate child and the last one.
+// The shape verdict tells a container OF a pod from anything else under the pod slice:
+// cadvisor's sandbox detection folds such a row onto the pod's resource, and a wrong
+// one renames every series of that pod. The container segment must be the pod
+// segment's immediate child and the last one.
 func TestParseReportsAContainerDirectlyUnderThePodSlice(t *testing.T) {
 	systemdPod := "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" +
 		strings.ReplaceAll(uid1, "-", "_") + ".slice"
@@ -112,8 +100,8 @@ func TestParseReportsAContainerDirectlyUnderThePodSlice(t *testing.T) {
 		{"/kubepods/burstable/pod" + uid1 + "/" + appCID, true, "the cgroupfs spelling of the same"},
 		{"/kubepods//burstable//pod" + uid1 + "//" + appCID, true, "empty segments are not segments"},
 		{kubeletRootPod + "/cri-containerd-" + appCID + ".scope", true, "the same under a custom --cgroup-root"},
-		// The shape cannot see the difference and deliberately does not try: the
-		// caller excludes conmon on evidence the path does not carry.
+		// The shape cannot see the difference: the caller excludes conmon on evidence the
+		// path does not carry.
 		{systemdPod + "/crio-conmon-" + appCID + ".scope", true, "CRI-O's conmon scope is shaped exactly like a container's"},
 		{systemdPod, false, "the pod slice itself names no container"},
 		{systemdPod + "/helper.slice/cri-containerd-" + appCID + ".scope", false, "nested below the pod's own children"},
@@ -133,12 +121,10 @@ func TestParseReportsAContainerDirectlyUnderThePodSlice(t *testing.T) {
 	}
 }
 
-// FuzzCgroupIdentity feeds arbitrary strings through the cadvisor cgroup-path
-// parser. Invariants: no panics; a non-empty pod UID is always one of the two
-// forms IsPodUID takes (canonical 8-4-4-4-12, or a static pod's 32 bare hex
-// digits); a non-empty container ID is always 64 hex characters; and a
-// podContainer verdict always carries both ids, since it claims to have placed
-// one segment relative to the other.
+// FuzzCgroupIdentity feeds arbitrary strings through the cgroup-path parser.
+// Invariants: no panics; a non-empty pod UID is one of the two forms IsPodUID takes; a
+// non-empty container ID is 64 hex characters; and a podContainer verdict always
+// carries both ids.
 func FuzzCgroupIdentity(f *testing.F) {
 	seeds := []string{
 		"/kubepods/burstable/pod12345678-1234-1234-1234-123456789012/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",

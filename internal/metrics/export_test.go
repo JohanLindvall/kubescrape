@@ -14,8 +14,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// TestEmptyResourceExport: lines with an EMPTY resource map export under their
-// own ResourceMetrics with zero attributes, distinct from a populated resource.
+// Lines with an EMPTY resource map export under their own ResourceMetrics with zero
+// attributes, distinct from a populated resource.
 func TestEmptyResourceExport(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)
@@ -51,8 +51,6 @@ func TestEmptyResourceExport(t *testing.T) {
 	}
 }
 
-// --- Angle 5: valueRegexp ----------------------------------------------------
-
 // flakyExporter fails the first chunk and records the rest.
 type flakyExporter struct {
 	calls int
@@ -73,11 +71,10 @@ func (f *flakyExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) err
 	return nil
 }
 
-// TestExportContinuesPastFailedChunk: snapshot() has already sealed the
-// aggregation windows and cleared the counters' initial flag by the time the
-// first chunk is sent, so abandoning the remaining chunks on a failure would
-// discard observations that no longer exist in the store. The export must keep
-// going and report the first error.
+// snapshot() has already sealed the aggregation windows and cleared the counters'
+// initial flag when the first chunk is sent, so abandoning the remaining chunks on a
+// failure would lose observations. The export keeps going and reports the first
+// error.
 func TestExportContinuesPastFailedChunk(t *testing.T) {
 	set, err := newTestSet([]Dynamic{{
 		Name:  "test_lines_total",
@@ -104,8 +101,8 @@ func TestExportContinuesPastFailedChunk(t *testing.T) {
 	}
 }
 
-// resourceOf returns the metric's exported resource attributes for the given
-// metric name (the first ResourceMetrics containing it).
+// resourceOf returns the resource attributes of the first ResourceMetrics containing
+// the named metric.
 func resourceOf(t *testing.T, exp *capExporter, name string) map[string]any {
 	t.Helper()
 	for _, md := range exp.md {
@@ -244,9 +241,8 @@ func (c *capExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) error
 	return nil
 }
 
-// find returns the last-exported metric with the given name (searching
-// newest payload first, so multi-export tests see the current value — the
-// first-match order once masked a CounterFunc double-count).
+// find returns the last-exported metric with the given name, searching the newest
+// payload first so multi-export tests see the current value.
 func (c *capExporter) find(name string) (pmetric.Metric, bool) {
 	for _, md := range slices.Backward(c.md) {
 		rms := md.ResourceMetrics()
@@ -316,8 +312,8 @@ func TestDynamicCounter(t *testing.T) {
 	if m.Type() != pmetric.MetricTypeSum || !m.Sum().IsMonotonic() {
 		t.Fatalf("type = %v", m.Type())
 	}
-	// Two distinct series (status 200 and 500), each counted once (synthetic
-	// zero points aside — count real points by value).
+	// Two distinct series (status 200 and 500), each counted once. Real points are
+	// counted by value, past the synthetic zeros.
 	series := map[string]float64{}
 	dps := m.Sum().DataPoints()
 	for i := 0; i < dps.Len(); i++ {
@@ -451,10 +447,8 @@ func TestSharedSeriesByName(t *testing.T) {
 	}
 }
 
-// A snapshot is DESTRUCTIVE — it seals aggregation windows, zeroes idled
-// samples and deletes expired ones — so a failed export used to end those
-// observations' lives: the value was gone from the store and had never left the
-// process. The failed chunk's samples are retained and re-offered instead.
+// A snapshot is DESTRUCTIVE: it seals aggregation windows, zeroes idled samples and
+// deletes expired ones. A failed chunk's samples must be retained and re-offered.
 func TestFailedChunkIsReOfferedNextExport(t *testing.T) {
 	set, err := newTestSet([]Dynamic{{
 		Name:   "test_window_max",
@@ -473,8 +467,7 @@ func TestFailedChunkIsReOfferedNextExport(t *testing.T) {
 	if err := set.Export(context.Background(), fail, 0); err == nil {
 		t.Fatal("Export returned nil for a failing exporter")
 	}
-	// Nothing new is observed; the second export must still carry the window
-	// the first one sealed and could not deliver.
+	// The second export must still carry the window the first one sealed.
 	cap2 := &capExporter{}
 	if err := set.Export(context.Background(), cap2, 0); err != nil {
 		t.Fatalf("second Export failed: %v", err)

@@ -10,28 +10,20 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/pdatacheck"
 )
 
-// A container reaches the export snapshot only when at least one of its two
-// signals has something to say (`if cpu.emit || mem.emit` in the snapshot
-// pass), and build renders each signal's five gauges under its own `emit`.
-// Those two facts are two hundred lines apart. If the first were relaxed, the
-// second would ship a ResourceMetrics carrying this pipeline's full container
-// identity — eighteen attributes, deliberately byte-identical to the cadvisor
-// row's — plus a named scope and NOT ONE MEASUREMENT. Nothing downstream
-// rejects that, so nothing would ever report it.
+// A container may reach the export snapshot only when one of its two signals has
+// something to say. Otherwise build ships a resource with the full container
+// identity and no measurement, which nothing downstream rejects.
 //
-// The MIXED payload is what this has to be tested on. export's own
-// `DataPointCount() == 0` short-circuit covers a payload that is empty in
-// total, so a lone silent container proves nothing: it is a second container
-// with a real window that makes the payload shippable and would carry the
-// silent one's empty envelope out with it.
+// This needs a MIXED payload: export short-circuits one that is empty in total, so
+// a second container with a real window has to make it shippable.
 func TestASilentContainerIsNotExportedBesideATalkingOne(t *testing.T) {
 	h := newHarness(t)
 	talking := systemdContainerDir(h.root, 1, hexID(1))
 	makeContainer(t, talking, 0, 100<<20, 0)
 	h.discover()
 
-	// Two sweeps give the first container a real window (a CPU rate needs two
-	// raw readings), which is what makes the payload shippable at all.
+	// Two sweeps give the first container a real window (a CPU rate needs two raw
+	// readings).
 	setUsage(t, talking, 2_000_000)
 	setMem(t, talking, 200<<20, 0)
 	h.advance(time.Second)
@@ -39,9 +31,8 @@ func TestASilentContainerIsNotExportedBesideATalkingOne(t *testing.T) {
 	setMem(t, talking, 300<<20, 0)
 	h.advance(time.Second)
 
-	// The second container appears now, so its first window holds one memory
-	// reading and no CPU rate at all: neither signal can describe a
-	// distribution and there is no held value to re-state yet.
+	// The second container appears now, so its first window holds one memory reading
+	// and no CPU rate, and there is no held value to re-state.
 	silent := systemdContainerDir(h.root, 2, hexID(2))
 	makeContainer(t, silent, 0, 50<<20, 0)
 	h.discover()

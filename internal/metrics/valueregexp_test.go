@@ -9,12 +9,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// valueRegexp both extracts a value AND filters. For inc/dec/count — the gauge
-// actions that need no value at all — only the MATCH may gate the observation.
-// Gating them on the extraction succeeding meant a regex used as a pure content
-// filter, or one capturing a non-numeric group, rejected every line it matched:
-// the rule compiled without error (those actions need no value source) and then
-// silently reported nothing for the life of the process.
+// valueRegexp both extracts a value AND filters. For inc/dec/count, which need no
+// value, only the MATCH may gate the observation: gating on the extraction would make
+// a pure content filter, or a non-numeric group, silently report nothing.
 func TestValueRegexpFiltersWithoutRequiringANumber(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_500_000, 0))
 	defer testEpoch.Store(0)

@@ -12,13 +12,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// The mean and the sample count are what make the other four readable, and
-// their VALUES have to be the window's own — see the argument above the metric
-// name block.
+// The mean and the sample count must be the window's own.
 //
-// The fixture is arithmetic that can be checked by hand: three CPU intervals at
-// 1, 2 and 3 cores, so mean = 2 exactly and samples = 3, beside max = 3 and
-// min = 1; and four working-set readings whose mean is likewise exact.
+// The fixture is checkable by hand: CPU intervals at 1, 2 and 3 cores (mean 2,
+// three samples) and four working-set readings with an exact mean.
 func TestMeanAndSampleCountDescribeTheWindow(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -57,11 +54,9 @@ func TestMeanAndSampleCountDescribeTheWindow(t *testing.T) {
 	}
 }
 
-// A HELD window re-states the previous distribution, and the sample count is
-// the ONE field that must not be re-stated: it is what tells an operator
-// staring at one container's flat max that they are looking at a re-statement
-// rather than a measurement. (obs.CgroupHeldWindows counts the same event
-// fleet-wide, which cannot answer the question about a single container.)
+// A HELD window re-states the previous distribution but must report its OWN sample
+// count: that is what tells an operator looking at one container's flat max that it
+// is a re-statement and not a measurement.
 func TestAHeldWindowReportsItsOwnSampleCountNotTheHeldOne(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -82,8 +77,7 @@ func TestAHeldWindowReportsItsOwnSampleCountNotTheHeldOne(t *testing.T) {
 		t.Fatalf("the measured window reports %g CPU samples, want 3", first[nameCPUSamples])
 	}
 
-	// A window with a single sweep in it: not a distribution, so the previous
-	// one is re-stated.
+	// A window with a single sweep in it: the previous distribution is re-stated.
 	usec += 2_000_000
 	setUsage(t, dir, usec)
 	h.advance(time.Second)
@@ -100,18 +94,12 @@ func TestAHeldWindowReportsItsOwnSampleCountNotTheHeldOne(t *testing.T) {
 	}
 }
 
-// A RETIRED container's final window is rendered by measured() rather than
-// finish() — a gone container gets no hold — so the two fields that describe
-// the window instead of its extremes are computed in a second place, and that
-// second place is the one no living container ever takes. The mean must be the
-// window's mean and not one of its ends, and the count must be what THIS window
-// counted: an OOM-killed container's last window is the case the package exists
-// for, and both of those numbers are what the burst in _max is read against.
+// A RETIRED container's final window is rendered by measured(), not finish(), so
+// the mean and count are computed in a second place that no living container
+// takes. They must be the window's own there too.
 //
-// The fixture is TestMeanAndSampleCountDescribeTheWindow's, so it is checkable
-// by hand and every expected value is distinct from the extremes beside it: CPU
-// intervals of 1, 2 and 3 cores (mean 2, max 3, three samples) and working sets
-// of 10, 20, 30 and 40 MiB (mean 25, max 40, four samples).
+// Every expected value is distinct from the extremes beside it: CPU intervals of
+// 1, 2 and 3 cores, and working sets of 10, 20, 30 and 40 MiB.
 func TestAGoneContainersFinalWindowCarriesTheWindowsOwnMeanAndCount(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -158,15 +146,9 @@ func TestAGoneContainersFinalWindowCarriesTheWindowsOwnMeanAndCount(t *testing.T
 	}
 }
 
-// A container that lived and died inside roughly one sampling period is the
-// OBSERVABLE half of the short-lived blind spot: everything measured about it
-// is discarded (a single reading is not a distribution, and a gone container
-// gets no hold — its last datapoint has to be real), so it has to be counted.
-//
-// It is a LOWER BOUND on the loss, and a narrow one: measured at the 15s
-// default against a 5s lifetime, 20.0% of containers are described, 13.3% land
-// here and 66.7% are never discovered at all. See DefaultDiscoverInterval for
-// the whole table and for the closed form behind it.
+// A container that lived and died inside roughly one sampling period has everything
+// measured about it discarded, so it must be counted. This is a LOWER BOUND: many
+// such containers are never discovered (see DefaultDiscoverInterval).
 func TestAContainerTooShortLivedToMeasureIsCounted(t *testing.T) {
 	h := newHarness(t)
 	dir := systemdContainerDir(h.root, 1, hexID(1))
@@ -174,8 +156,7 @@ func TestAContainerTooShortLivedToMeasureIsCounted(t *testing.T) {
 	h.discover()
 
 	before := obs.CgroupWindowsDropped.WithLabelValues("too_short").Value()
-	// One sweep only: a CPU rate needs two readings and a working-set
-	// distribution needs two samples, so nothing can be described.
+	// One sweep only: nothing can be described.
 	h.advance(time.Second)
 	if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
 		t.Fatal(err)
@@ -190,8 +171,7 @@ func TestAContainerTooShortLivedToMeasureIsCounted(t *testing.T) {
 			got, before+1)
 	}
 
-	// A container that DID produce a distribution is not counted there — the
-	// counter has to mean something.
+	// A container that DID produce a distribution is not counted there.
 	dir2 := systemdContainerDir(h.root, 2, hexID(2))
 	makeContainer(t, dir2, 0, 1<<20, 0)
 	h.discover()
@@ -213,11 +193,9 @@ func TestAContainerTooShortLivedToMeasureIsCounted(t *testing.T) {
 		t.Errorf("a container that exported a real distribution was counted as too short (%g -> %g)", before, got)
 	}
 
-	// And the case that decides whether the counter is alertable at all: an
-	// ordinary container that has been exporting for its whole life and dies
-	// shortly after an export. Its FINAL window holds one sample and is lost —
-	// but "too short to measure" is not what happened, and at a 1s period
-	// inside a 30s window a few percent of every normal shutdown lands here.
+	// An ordinary container that dies shortly after an export also loses a
+	// one-sample final window, but it was not too short to measure. Counting it
+	// would add a few percent of every normal shutdown to the counter.
 	dir3 := systemdContainerDir(h.root, 3, hexID(3))
 	makeContainer(t, dir3, 0, 1<<20, 0)
 	h.discover()
@@ -245,34 +223,23 @@ func TestAContainerTooShortLivedToMeasureIsCounted(t *testing.T) {
 	}
 }
 
-// THE PROCESS exiting is not the CONTAINER being short-lived.
-//
-// stop() marks every tracked container gone so FinalExport carries one last
-// window, which puts the whole node's set through the too_short branch. A
-// SIGTERM taken before the second sweep — a CrashLooping agent, a rollout that
-// rolls straight back, any node whose agent has been up for less than one
-// sampling period — would then publish "this node loses short-lived containers"
-// once per container on the node, for containers that are all still running.
-// A loss counter that fires hardest when nothing was lost cannot be alerted on,
-// which is the whole reason the too_short verdict exists rather than counting
-// every empty final window.
-//
-// The container that GENUINELY vanished just before the signal keeps its
-// verdict: stop() only marks the ones that were not already gone.
+// THE PROCESS exiting is not the CONTAINER being short-lived. stop() marks every
+// tracked container gone, so a SIGTERM before the second sweep would otherwise
+// charge too_short for every container on the node while all are still running.
+// A container that GENUINELY vanished just before the signal keeps its verdict.
 func TestShutdownDoesNotCountEveryContainerAsTooShortLived(t *testing.T) {
 	h := newHarness(t)
 	const live = 4
 	for i := 1; i <= live; i++ {
 		makeContainer(t, systemdContainerDir(h.root, i, hexID(i)), 0, 1<<20, 0)
 	}
-	// And one that really does die inside a sampling period, so the test proves
-	// the exemption is narrow rather than proving the counter is dead.
+	// One that really does die inside a sampling period: the exemption is narrow.
 	dyingDir := systemdContainerDir(h.root, live+1, hexID(live+1))
 	makeContainer(t, dyingDir, 0, 1<<20, 0)
 	h.discover()
 
-	// ONE sweep: no container has two readings of anything yet, so every one of
-	// them is a too_short candidate the moment it is marked gone.
+	// ONE sweep: no container has two readings of anything yet, so every one is a
+	// too_short candidate the moment it is marked gone.
 	h.advance(time.Second)
 	if err := os.RemoveAll(filepath.Dir(dyingDir)); err != nil {
 		t.Fatal(err)

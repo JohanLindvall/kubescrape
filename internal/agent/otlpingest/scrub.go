@@ -3,8 +3,9 @@
 package otlpingest
 
 // Redaction of pushed log bodies (ServerConfig.Scrub), whatever shape the body has:
-// every string leaf of a structured body is scrubbed, keyed entries probed as
-// "key=value" the way the patterns are written for lines.
+// a scalar under a secret key is replaced whole, and every other string leaf is
+// scrubbed, keyed entries probed as "key=value" the way the patterns are written
+// for lines.
 
 import (
 	"strings"
@@ -44,14 +45,22 @@ func (s *Server) scrubBody(v pcommon.Value, depth int) { s.scrubValue("", v, dep
 
 // scrubValue redacts v, using key for context when v is a map entry.
 //
-// The key matters: the patterns are written for LINES, where a secret appears
-// as `password=hunter2`. Split across a map entry the value alone is an opaque
-// string no pattern can judge, so a keyed entry is probed as "key=value" and
-// only the value replaced. Self-contained secrets (bearer tokens, AWS keys, PEM
-// blocks) still match the value on its own, which is tried first.
+// A key in the secret-kv vocabulary decides alone: the whole scalar goes, since
+// a pattern written for LINES would stop at its first space or delimiter. A
+// nested map under such a key is judged by its own keys; docs/CONFIGURATION.md
+// names that as a residual.
+//
+// Under any other key a string is tried on its own, then as "key=value", which
+// is what the user's own rules may be written for.
 func (s *Server) scrubValue(key string, v pcommon.Value, depth int) {
 	if depth > maxBodyScrubDepth {
 		return
+	}
+	if isNonEmptyScalar(v) {
+		if replacement, ok := s.cfg.Scrub.RedactKeyed(key); ok {
+			v.SetStr(replacement)
+			return
+		}
 	}
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
@@ -93,5 +102,18 @@ func (s *Server) scrubValue(key string, v pcommon.Value, depth int) {
 			// entry holding the slice ("args": ["api_key=sk-1"]).
 			s.scrubValue(key, sl.At(i), depth+1)
 		}
+	}
+}
+
+func isNonEmptyScalar(v pcommon.Value) bool {
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		return v.Str() != ""
+	case pcommon.ValueTypeBytes:
+		return v.Bytes().Len() > 0
+	case pcommon.ValueTypeInt, pcommon.ValueTypeDouble, pcommon.ValueTypeBool:
+		return true
+	default:
+		return false
 	}
 }

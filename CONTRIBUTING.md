@@ -59,7 +59,7 @@ Keep a pull request focused on one problem. Explain the user-visible behavior
 and include a small reproduction or regression test for a bug. Documentation
 changes should be checked for correct commands, links and examples.
 
-Use [AGENTS.md](AGENTS.md) to find the relevant subsystem guide before changing
+Follow the [coding standards](CODING_STANDARDS.md). Use [AGENTS.md](AGENTS.md) to find the relevant subsystem guide before changing
 an implementation. These guides document the architecture, invariants and
 verification requirements for both humans and coding tools. In particular:
 

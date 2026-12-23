@@ -25,24 +25,17 @@ the relevant subsystem guides:
 
 ## Rules that apply everywhere
 
+- Follow [the coding standards](CODING_STANDARDS.md) when writing or reviewing code.
 - Preserve attribution and delivery contracts. Explain and count refusals,
   degradation and data loss; do not turn a failed dependency into silent success.
-- Do not add `recover()`. Fix panics at the parsing or conversion boundary.
-- Reuse the shared primitives listed in the shared guide instead of adding
-  another implementation of the same decision.
-- Public packages under `pkg/` must never import `internal/`.
 - New source files need the MIT SPDX identifier; generated documentation must
   be regenerated through its owning test.
-- Keep hot paths allocation-disciplined. Benchmarks use `b.Loop()`; allocation
-  budgets also need `testing.AllocsPerRun` tests and skip under `-race` through
-  `internal/testrace.Enabled`.
 - Run `make race` for concurrency changes and verify informer, store or HTTP
   API changes against a real cluster.
 - Document accepted security residuals at the code and, when an operator can
   act on them, in [the configuration roster](docs/CONFIGURATION.md#accepted-security-residuals).
-- Write guides and code comments about the current contract: the constraint, and
-  what breaks without it. Put change history in commits and release notes, and
-  trim it from the comments of code you touch.
+- Write guides about the current contract. Put change history in
+  commits and release notes.
 
 The default log-scrubbing set is `bearer`, `basic-auth`, `secret-kv`, `aws-key`,
 `private-key` and `url-userinfo`. `email` and `credit-card` are opt-in.

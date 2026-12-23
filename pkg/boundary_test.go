@@ -30,7 +30,7 @@ const modulePath = "github.com/JohanLindvall/kubescrape"
 // a public package. Nothing in the toolchain objects — the offending import
 // compiles, vets, lints and tests cleanly here and downstream forever.
 //
-// AGENTS.md states the rule ("They must never import internal/"); this is what
+// CODING_STANDARDS.md states the rule ("They must never import internal/"); this is what
 // makes it true rather than remembered.
 func TestPublicPackagesDoNotImportInternal(t *testing.T) {
 	// Pin the directory to THIS file's rather than inheriting the process CWD.

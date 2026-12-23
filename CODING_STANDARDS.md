@@ -1,0 +1,28 @@
+# Coding standards
+
+For writing and reviewing code in this repository. Formatting, lint and license
+headers are enforced by `make check`.
+
+## Comments
+
+- Restructure or rename code until it needs no comment.
+- Comment only what the code cannot show, such as a constraint and what breaks
+  without it, and keep it very brief.
+- Describe the current contract. Change history belongs in the commit message.
+- Delete comments that restate the code, or its history, in code you touch.
+
+## Structure
+
+- Reuse the shared primitives in [the shared guide](docs/AGENTS-SHARED.md)
+  instead of adding another implementation of the same decision.
+- Public packages under `pkg/` must never import `internal/`.
+- Do not add `recover()`. Fix panics at the parsing or conversion boundary.
+
+## Performance
+
+- Keep hot paths allocation-disciplined.
+- Avoid `reflect` in production code, above all on hot paths. Use concrete types,
+  generics or a type switch. Tests may use it.
+- Benchmarks use `b.Loop()`. Allocation budgets also need
+  `testing.AllocsPerRun` tests, which skip under `-race` through
+  `internal/testrace.Enabled`.

@@ -607,35 +607,35 @@ func TestEmptyTLSMaterialIsRefusedWithAWarmClientCache(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		empty []string                     // the refs that resolve to ""
-		unset func(*kubemeta.ScrapeTarget) // shapes both targets
+		shape func(*kubemeta.ScrapeTarget) // shapes both targets
 		warm  func(*kubemeta.ScrapeTarget) // drops the empty refs from the warming target
 		want  string
 	}{
 		{
 			name:  "ca",
 			empty: []string{"ns/tls/ca.crt"},
-			unset: func(tgt *kubemeta.ScrapeTarget) { tgt.InsecureSkipVerify = true },
+			shape: func(tgt *kubemeta.ScrapeTarget) { tgt.InsecureSkipVerify = true },
 			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCA = "" },
 			want:  "scrape tls ca ns/tls/ca.crt: empty",
 		},
 		{
 			name:  "cert and key",
 			empty: []string{"ns/tls/tls.crt", "ns/tls/tls.key"},
-			unset: func(*kubemeta.ScrapeTarget) {},
+			shape: func(*kubemeta.ScrapeTarget) {},
 			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert, tgt.TLSKey = "", "" },
 			want:  "scrape tls cert ns/tls/tls.crt: empty",
 		},
 		{
 			name:  "cert without keySecret",
 			empty: []string{"ns/tls/tls.crt"},
-			unset: func(tgt *kubemeta.ScrapeTarget) { tgt.TLSKey = "" },
+			shape: func(tgt *kubemeta.ScrapeTarget) { tgt.TLSKey = "" },
 			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert = "" },
 			want:  "tlsConfig.cert ns/tls/tls.crt has no tlsConfig.keySecret",
 		},
 		{
 			name:  "keySecret without cert",
 			empty: []string{"ns/tls/tls.key"},
-			unset: func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert = "" },
+			shape: func(tgt *kubemeta.ScrapeTarget) { tgt.TLSCert = "" },
 			warm:  func(tgt *kubemeta.ScrapeTarget) { tgt.TLSKey = "" },
 			want:  "tlsConfig.keySecret ns/tls/tls.key has no tlsConfig.cert",
 		},
@@ -646,7 +646,7 @@ func TestEmptyTLSMaterialIsRefusedWithAWarmClientCache(t *testing.T) {
 				vals[ref] = ""
 			}
 			tgt := mtlsTarget(srv)
-			tc.unset(&tgt)
+			tc.shape(&tgt)
 			warm := tgt
 			tc.warm(&warm)
 			s := New(Config{

@@ -66,7 +66,8 @@ and apply immediately only with an empty batch. A redelivering stream drops
 its retained batch before restarting; preserve cold-start skip-backlog rules.
 
 Modified events are occurrences; Deleted events are TTL expiry. A Pod event
-uses the involved pod's resource after a name lookup and UID check. On failure
+uses the involved pod's resource after a name lookup and a UID check through
+`kubemeta.Pod.AnswersFor`, which also places static pods. On failure
 export the event's own identity, count and throttle the complaint, bound lookup
 time, and memoize failures briefly. Group unresolved and resolved records
 separately; do not attach the reader's node. Graceful shutdown persists a final

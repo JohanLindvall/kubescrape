@@ -39,9 +39,9 @@ func TestPodMonitorTargets(t *testing.T) {
 	ts = PodMonitorTargets(pod, "ns/pm", servicemonitors.Endpoint{
 		Port: "metrics", Scheme: "https",
 		ScrapeAuth: kubemeta.ScrapeAuth{InsecureSkipVerify: true, AuthSecret: "ns/tok/token"},
-		MetricRelabelings: []servicemonitors.RelabelRule{
-			{Action: "drop", SourceLabels: []string{"__name__"}, Regex: "go_.*"},
-		},
+		MetricRelabelings: costed(
+			kubemeta.RelabelRule{Action: "drop", SourceLabels: []string{"__name__"}, Regex: "go_.*"},
+		),
 	})
 	if len(ts) != 1 || !ts[0].InsecureSkipVerify || ts[0].AuthSecret != "ns/tok/token" ||
 		len(ts[0].MetricRelabelings) != 1 || ts[0].Scheme != "https" {

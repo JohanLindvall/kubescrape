@@ -153,6 +153,6 @@ func (e *Endpoint) enforceFieldBounds(preRefused ...string) {
 	}
 	// The chain goes too: this endpoint yields no target, so a retained chain
 	// is bytes the index holds for the life of the CR and filters nothing.
-	e.MetricRelabelings, e.RelabelCosts = nil, nil
+	e.MetricRelabelings = nil
 	e.Port, e.TargetPort = "", nil
 }

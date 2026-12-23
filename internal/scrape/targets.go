@@ -366,12 +366,12 @@ func stampEndpoint(t *kubemeta.ScrapeTarget, ep servicemonitors.Endpoint) {
 	t.ScrapeAuth = ep.ScrapeAuth
 	t.Interval = ep.Interval
 	t.ScrapeTimeout = ep.ScrapeTimeout
-	// servicemonitors.RelabelRule IS kubemeta.RelabelRule (a type alias — the
-	// wire contract owns the shape), so the old field-by-field copy here was a
-	// third place a new relabel field had to be remembered, and forgetting it
-	// compiled clean while silently dropping the field from every served
-	// target.
-	t.MetricRelabelings = append(t.MetricRelabelings, ep.MetricRelabelings...)
+	// Whole rules, never field by field: a field forgotten here would vanish
+	// from every served target.
+	t.MetricRelabelings = slices.Grow(t.MetricRelabelings, len(ep.MetricRelabelings))
+	for _, r := range ep.MetricRelabelings {
+		t.MetricRelabelings = append(t.MetricRelabelings, r.RelabelRule)
+	}
 }
 
 // PodMonitorTargets derives the targets a PodMonitor endpoint declares on a

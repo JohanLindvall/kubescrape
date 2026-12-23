@@ -6,7 +6,8 @@
 
 The comments in the [Makefile](../Makefile) describe every target. `make check` tests
 the default tags and only compiles the other variants' stubs. `make check-all` adds the
-race, tag-less and vulnerability runs. CI also starts both binaries in both images.
+race, tag-less and vulnerability runs. CI also runs
+`hack/check-image.sh` on both images: it starts both binaries and checks their version.
 
 `make e2e` does not deploy the events singleton or the trace tier, and kind's journal is
 volatile, so test those changes another way. It leaves the cluster running for

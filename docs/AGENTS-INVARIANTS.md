@@ -34,19 +34,26 @@ refusal policies stay with the caller.
 
 - **Attribution.** When a lookup fails or is ambiguous, export the data under the identity
   it arrived with and count it. Never borrow another object's identity.
+- **Resources.** Build the attributes of every resource that kubescrape creates or enriches with
+  `attrs.Builder.Build`, and call `FilterResource` if you add attributes afterwards.
+  Otherwise it lacks the operator's static attributes or escapes the global filter.
 - **Hashes.** Where a collision would merge or drop data, use 128-bit `xxh3`. Where it only
-  disperses (sampling, memo keys, body proofs), use 64-bit `rapidhash`. Two exceptions
-  are fixed by what they must match: the trace ring uses Tempo's FNV-1, and tailer file
-  fingerprints use FNV-1a, which is in every positions file.
+  disperses (sampling, memo keys, body proofs), use 64-bit `rapidhash`. FNV
+  stays where a value must keep matching: the trace ring hashes trace ids with Tempo's
+  FNV-1 and seeds its tokens with FNV-1a, on which all shards must agree, and tailer
+  file fingerprints in existing positions files are FNV-1a.
 - **Config.** All agent workloads mount one ConfigMap. Refuse a malformed section on every
-  workload, but report a valid section that only another workload uses as a notice.
+  workload, but report a valid section that only another workload uses as a notice. A
+  check that needs one workload's flags or files runs only there (`serviceGraphShards`,
+  `type: script` policies).
 - **Gauges.** Register an optional feature's gauge only when the feature runs, so that 0 means
   "running and empty" and an absent series means "off".
 - **Shutdown.** Give a final flush `context.WithTimeout(context.WithoutCancel(ctx), ...)`, not
   `context.Background()`: the export markers below travel as context values.
 - **Log levels.** Error: a pipeline is dead and needs action. Warn: unexpected but handled.
   Info: lifecycle. Debug: why one object was treated as it was. Hot paths count, and log
-  throttled aggregates. Keys come from the vocabulary in `internal/cli`'s package comment.
+  throttled aggregates; guard a Debug call whose arguments cost something with
+  `log.Enabled`. Keys come from the vocabulary in `internal/cli`'s package comment.
 - **Error helpers.** A helper that adds a prefix forwards its format verbatim, which keeps
   both `go vet`'s check and the wrapped cause:
   `fmt.Errorf("%s: %w", where, fmt.Errorf(format, args...))`.
@@ -64,7 +71,8 @@ refusal policies stay with the caller.
 
 - Tailer offsets, the journal cursor, the events position and Event Hubs offsets are all
   lower bounds on what was delivered. Advance them only after an acknowledged export or a
-  counted loss; a record dropped by a rule advances them too.
+  counted loss; a record dropped by a rule advances them too. One exception: an Event Hubs
+  partition without a usable commit gets its exact starting offset committed first.
 - Every producer scrubs a body before anything copies from it.
 - Retry an export without running the per-record chain again, or prove the records were
   already observed (`logchain.Input.Observed`); otherwise log metrics count twice.

@@ -123,7 +123,8 @@ func presentSections(cfg agentConfig) []string {
 	return present
 }
 
-// loadAgentConfig reads and strictly parses the unified config file.
+// loadAgentConfig reads and strictly parses the unified config file. No package loads
+// its own section from a file; a standalone loader belongs in that package's tests.
 func loadAgentConfig(path string) (*agentConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {

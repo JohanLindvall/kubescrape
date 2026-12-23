@@ -96,7 +96,11 @@ Starlark transforms run once per batch above buffering, so queued bytes are
 final. A runtime error fails export; an empty result ACKs without a send.
 Keep execution hermetic, step-limited, wall-clock-bounded and predictively
 size-bounded. Bound rendering and regex result size before allocating them;
-check builtin entry deadlines. Regex compilation is bounded by length,
+check the deadline on entry to every builtin. Two exceptions are deliberate. A
+slice is charged after its copy and never reads the clock: it cannot be larger
+than its operand, and the allocation budget bounds a loop of them. An iterable
+without a known length, such as `s.codepoints()`, is read up to the element limit
+and then refused, since nothing can be projected. Regex compilation is bounded by length,
 `regexcost.ParseCost`, captures and `regexcost.Insts`, and caches by entries, bytes and instructions.
 Compile misses outside the lock; cache hits stay lock-free.
 

@@ -2,10 +2,8 @@
 
 package tailer
 
-// Metadata resolution: attributing a file before any of its data is read
-// (containerd lookups under a jittered exponential backoff, plain sources from
-// their static attributes), and the one resource renderer, which re-runs when
-// the node metadata changes.
+// Metadata resolution: attributing a file before any of its data is read, and
+// rendering its resource.
 
 import (
 	"context"
@@ -17,9 +15,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// Metadata resolution backoff bounds: the first retry is quick (a container
-// genuinely racing the API server resolves within a second or two), the cap
-// keeps a permanently unresolvable file down to one blocking call a minute.
+// Metadata resolution backoff bounds. The first retry is quick for a container
+// racing the API server; the cap limits an unresolvable file to about one
+// blocking call a minute.
 const (
 	minMetaBackoff = 2 * time.Second
 	maxMetaBackoff = time.Minute
@@ -35,14 +33,8 @@ func nextMetaBackoff(cur time.Duration) time.Duration {
 	return min(cur*2, maxMetaBackoff)
 }
 
-// jitterMetaBackoff spreads the retry over [d, 1.25d).
-//
-// Every file on a node is resolved by one goroutine against one service, so a
-// metadata-service rollout puts every file on the SAME schedule: they all
-// fail together, double together and hit the recovered service together — a
-// synchronised burst from every node in the fleet at once, which is how a
-// rollout turns into a second outage. The skew is small (the cap stays ~1m)
-// but it is enough to decorrelate.
+// jitterMetaBackoff spreads the retry over [d, 1.25d], so that files which failed
+// together do not hit a recovered metadata service together.
 func jitterMetaBackoff(d time.Duration) time.Duration {
 	if d <= 0 {
 		return d
@@ -50,12 +42,8 @@ func jitterMetaBackoff(d time.Duration) time.Duration {
 	return d + time.Duration(rand.Int64N(int64(d/4)+1))
 }
 
-// resolveMetadata builds the file's resource attributes. Plain files resolve
-// from the source's static attributes plus node metadata (immediately, except
-// while a CONFIGURED node-info provider has not yielded its first value — see
-// resolvePlain); containerd files fetch pod metadata from the service (backing
-// off between attempts), and are not consumed until it is available — the data
-// waits on disk, nothing is lost.
+// resolveMetadata builds the file's resource attributes, reporting whether the
+// file is resolved. Until it is, nothing is read and the data waits on disk.
 func (t *Tailer) resolveMetadata(ctx context.Context, f *file) bool {
 	if !f.source.containerd {
 		return t.resolvePlain(f)
@@ -65,29 +53,16 @@ func (t *Tailer) resolveMetadata(ctx context.Context, f *file) bool {
 	}
 	md, err := t.cfg.Metadata.Container(ctx, f.containerID, t.cfg.MetadataWait)
 	if err != nil {
-		// EXPONENTIAL backoff. The lookup deliberately BLOCKS server-side for
-		// the whole -metadata-wait when the container is unknown, and it runs
-		// on the single sweep goroutine that serves every file on the node, so
-		// a flat retry shorter than the cost of the sweep it spaces out lets a
-		// few permanently unresolvable files (a deleted pod whose tombstone has
-		// expired) monopolise the tailer: nothing is read, no rotation is
-		// noticed, and a file rotating twice inside that window loses the
-		// middle incarnation.
+		// Exponential, because the lookup BLOCKS for -metadata-wait on the one
+		// sweep goroutine: a flat retry would let a few unresolvable files stall
+		// every other file, and rotations would be missed.
 		f.metaBackoff = nextMetaBackoff(f.metaBackoff)
 		f.nextMetaTry = time.Now().Add(jitterMetaBackoff(f.metaBackoff))
 		if metaclient.IsNotFound(err) {
 			t.log.Debug("container metadata not found yet", "path", f.path, "id", f.containerID)
 		} else if t.metaWarn.Allow(metaWarnEvery) {
-			// THROTTLED, and keyless on purpose. This fails per FILE, on each
-			// file's own backoff, so an unreachable metadata service made every
-			// tracked file on the node warn about the same thing once a minute
-			// — a flood proportional to fleet size for one cluster-wide
-			// condition. The condition is the service; one example file plus
-			// how many are waiting is what an operator acts on, and the rate
-			// lives on kubescrape_metadata_requests_total, which metaclient
-			// moves per attempt. The waiting count is computed INSIDE the
-			// allowed branch: slog evaluates its arguments eagerly, and this
-			// walks every tracked file.
+			// unresolvedFiles walks every tracked file, so it stays inside the
+			// throttled branch.
 			t.log.Warn("fetching container metadata failed; these files are tracked but nothing is read from them until it resolves",
 				"path", f.path, "id", f.containerID, "error", err,
 				"files", t.unresolvedFiles(), "backoff", f.metaBackoff)
@@ -95,18 +70,13 @@ func (t *Tailer) resolveMetadata(ctx context.Context, f *file) bool {
 		return false
 	}
 	f.metaBackoff = 0
-	// Retained so the resource can be re-rendered without a second lookup when
-	// the NODE metadata changes (refreshNodeAttrs). It is the value metaclient
-	// already holds in its per-URL cache — the maps are shared under that
-	// cache's treat-as-immutable contract — so this costs one struct per
-	// tracked file, not a copy of the pod.
+	// Retained so refreshNodeAttrs can re-render without a lookup. Shared with
+	// metaclient's cache: treat as immutable.
 	f.meta = md
 	t.buildResource(f, t.nodeInfo())
 	f.resolved = true
 	if !f.source.wantLabels(md.Pod.Labels) {
-		// The source selects pods by label; this one does not match. Labels are
-		// only known now, so the file is tracked — but no data is ever read
-		// from it, unlike a logs.rules drop which pays read+parse+enrich first.
+		// Labels are known only now, so the file stays tracked but is never read.
 		f.excluded = true
 		t.log.Debug("pod does not match the source selector; not collecting",
 			"path", f.path, "source", f.source.name)
@@ -116,10 +86,8 @@ func (t *Tailer) resolveMetadata(ctx context.Context, f *file) bool {
 	return true
 }
 
-// unresolvedFiles counts tracked files that have not been attributed yet — the
-// scale of an attribution outage, which one file's error cannot convey. Walked
-// only from a throttled log branch and from publishStatus, never per file and
-// never per line.
+// unresolvedFiles counts tracked files that have not been attributed yet. It walks
+// every file: never call it per file or per line.
 func (t *Tailer) unresolvedFiles() int {
 	n := 0
 	for _, f := range t.files {
@@ -130,23 +98,13 @@ func (t *Tailer) unresolvedFiles() int {
 	return n
 }
 
-// resolvePlain builds a non-containerd file's resource: node attributes from
-// the builder plus the source's configured static attributes (which win). A
-// source without an explicit service.name defaults it to the source name.
+// resolvePlain resolves a non-containerd file, which needs no lookup.
 func (t *Tailer) resolvePlain(f *file) bool {
 	ni := t.nodeInfo()
 	if t.cfg.NodeInfo != nil && ni == nil {
-		// A provider is CONFIGURED but has not produced anything yet. Defer:
-		// the file stays unresolved (nothing is read before it can be
-		// attributed — the containerd path's rule) and the next sweep retries
-		// at one cheap provider call per sweep. This is a first-value guard
-		// only; it is NOT what keeps the resource current, because it cannot
-		// be — the shipped agent seeds selfmeta.Poll with a placeholder
-		// NodeInfo (the bare node name, no labels), so the provider is non-nil
-		// from the first call and this branch never fires there. What covers
-		// the placeholder — and every later node relabel — is refreshNodeAttrs,
-		// which re-renders the resource whenever the provider yields a
-		// different value.
+		// Configured but nothing produced yet: retry next sweep. Later changes,
+		// including from the agent's label-less placeholder to the real node, are
+		// refreshNodeAttrs's job.
 		return false
 	}
 	t.buildResource(f, ni)
@@ -154,11 +112,9 @@ func (t *Tailer) resolvePlain(f *file) bool {
 	return true
 }
 
-// nodeInfo reads the configured node-metadata provider once, or nil when none
-// is configured. The POINTER it returns is what a file records as "the node
-// metadata my resource was built from": selfmeta.Poll stores a freshly
-// allocated value on every successful resolve, so pointer inequality is exactly
-// "the provider has produced something new since we built".
+// nodeInfo reads the configured node-metadata provider, or nil without one. The
+// provider must return a new pointer for a new value: refreshNodeAttrs compares
+// pointers.
 func (t *Tailer) nodeInfo() *attrs.NodeInfo {
 	if t.cfg.NodeInfo == nil {
 		return nil
@@ -166,18 +122,10 @@ func (t *Tailer) nodeInfo() *attrs.NodeInfo {
 	return t.cfg.NodeInfo()
 }
 
-// buildResource renders f.resource from what is known about the file — the
-// retained container metadata for a containerd file, the source's statics and
-// path captures for a plain one — plus the node metadata passed in, and records
-// which node metadata it used.
-//
-// It is called at resolve time and again whenever the node metadata changes
-// (refreshNodeAttrs), so everything that shapes the resource has to live HERE
-// rather than at the resolve call site: an override applied once, next to the
-// resolve, would be silently dropped by the next re-render. That is why the pod
-// annotation's overrides are re-applied from the vetted copy on the file rather
-// than re-parsed (re-parsing would also re-count obs.LogPodAttrsRefused and
-// re-warn, once per refresh, forever).
+// buildResource renders f.resource from the file's metadata or source statics plus
+// ni. It runs again whenever the node metadata changes, so everything that shapes
+// the resource must live HERE: an override applied at the resolve call site would
+// be dropped by the next render.
 func (t *Tailer) buildResource(f *file, ni *attrs.NodeInfo) {
 	res := pcommon.NewResource()
 	actx := attrs.Context{Node: ni}
@@ -198,19 +146,13 @@ func (t *Tailer) buildResource(f *file, ni *attrs.NodeInfo) {
 		for k, v := range f.source.attributes {
 			a.PutStr(k, v)
 		}
-		// Path-derived attributes land after the statics: a per-file capture is
-		// more specific than the source-wide constant it may share a key with.
+		// After the statics: a per-file capture is more specific.
 		for i := range f.source.pathAttrs {
 			f.source.pathAttrs[i].apply(f.path, a)
 		}
-		// The source's attributes land AFTER Build so they beat templates and
-		// defaults — but the pipeline's guarantees must still close over the
-		// FINAL set. Re-derive identity (fill-if-absent: a source-declared
-		// k8s.namespace.name now yields service.namespace, so tenancy routing
-		// and the Mimir job agree about the namespace) and re-apply the
-		// operator's global attribute filter (resourceAttributes.disable could
-		// not drop a plain source's static attribute while the stamp bypassed
-		// it).
+		// The source's attributes land after Build so they beat its defaults, so
+		// identity must be re-derived and the operator's attribute filter
+		// re-applied over the FINAL set.
 		attrs.Identity(res)
 		t.cfg.Attrs.FilterResource(res)
 	}
@@ -219,43 +161,17 @@ func (t *Tailer) buildResource(f *file, ni *attrs.NodeInfo) {
 	f.applyPodResource(t.cfg.Attrs)
 }
 
-// refreshNodeAttrs re-renders a resolved file's resource when the node-metadata
-// provider has yielded a different value than the one it was built from.
-//
-// The resource used to be LATCHED at first resolve, and that was wrong twice
-// over. The shipped agent seeds selfmeta.Poll with a placeholder NodeInfo
-// carrying the node NAME and no labels, so a file resolved before the first
-// GET /v1/nodes/{name}/metadata landed — deterministically every plain-source
-// file, which resolves on sweep #1 and takes no lookup at all — kept a
-// label-less resource for the whole life of that file while a file discovered a
-// second later carried the real one: ONE node exporting two resource shapes at
-// once, so an operator template over .Node.Labels (k8s.node.zone, the
-// documented example) is missing from half the streams and `sum by
-// (k8s.node.zone)` silently drops them. And with no race at all,
-// -node-metadata-refresh — which exists to propagate a node relabel, and
-// reaches every other pipeline — never reached an already-tailed file.
-//
-// Re-rendering rather than deferring is the shape every other log producer in
-// this repo already has (journald, events, azurediag and ingest rebuild their
-// resource per batch, and so self-heal). Deferring instead would gate log
-// collection on a lookup that can fail forever: a plain source must not stop
-// collecting because the metadata service is unreachable, which is exactly when
-// its logs matter most.
-//
-// It costs one pointer compare per resolved file per sweep, and a re-render
-// only when the provider genuinely produced something new — at most once per
-// -node-metadata-refresh, and never on the per-line path. Records already built
-// are unaffected: flush COPIES f.resource into each ResourceLogs (newScope) and
-// the log-metrics bind cache lives for exactly one flush.
+// refreshNodeAttrs re-renders a resolved file's resource when the node metadata
+// has changed since it was built: the agent starts with a placeholder without
+// labels, and nodes get relabeled. Resolution does not wait for the real value
+// instead, because a plain source must keep collecting while the metadata service
+// is unreachable. Records already flushed are unaffected: flush copies f.resource.
 func (t *Tailer) refreshNodeAttrs(f *file) {
 	if t.cfg.NodeInfo == nil || f.excluded {
 		return
 	}
 	ni := t.cfg.NodeInfo()
-	// nil is a provider that has nothing to say (it cannot happen with
-	// selfmeta.Poll, whose value only ever moves forward). Keep what we have
-	// rather than re-rendering the node attributes away — the same rule as the
-	// resolve-time guard, one direction later.
+	// nil means the provider has nothing to say: keep the attributes we have.
 	if ni == nil || ni == f.nodeInfo {
 		return
 	}

@@ -3,8 +3,7 @@
 package tailer
 
 // Content identity: the head fingerprint that, with the inode, tells one
-// incarnation of a path from another (inode reuse, copytruncate), and its
-// extension as a freshly opened file grows.
+// incarnation of a path from another (inode reuse, copytruncate).
 
 import (
 	"errors"
@@ -20,25 +19,16 @@ type fingerprint struct {
 	Hash uint64
 }
 
-// fingerprintChunk is the stack buffer computeFingerprint hashes through.
-// FNV-1a streams, so a head of any length hashed in pieces yields exactly the
-// hash of the whole head: persisted fingerprints (fpLen/fpHash) are unchanged.
+// fingerprintChunk is the size of computeFingerprint's stack buffer. It does not
+// affect the hash, so persisted fingerprints survive a change.
 const fingerprintChunk = 4096
 
-// fingerprintReadHook, when non-nil, is called once per head read — a TEST
-// seam (TestRotationClassificationReadsTheFingerprintOnce counts reads with
-// it); nil in production.
+// fingerprintReadHook is called once per head read. TEST seam; nil in production.
 var fingerprintReadHook func()
 
-// computeFingerprint hashes the first n bytes of f (independent of the read
-// offset).
-//
-// It takes the concrete *os.File and not an io.ReaderAt so the buffer can live
-// on the STACK: a buffer handed to an interface method escapes. This runs on
-// readFile's pre-read copytruncate re-verify — every read of every file whose
-// mtime moved, i.e. every read of an active file — where a per-call
-// make([]byte, n) was 1 KiB of garbage per read, 1 of a one-line read's 6
-// allocations (TestFingerprintMatchesIsAllocationFree).
+// computeFingerprint hashes the first n bytes of f, independent of the read
+// offset. It takes *os.File, not io.ReaderAt, so the buffer stays on the STACK:
+// this runs on every read of an active file (TestFingerprintMatchesIsAllocationFree).
 func computeFingerprint(f *os.File, n int64) (fingerprint, error) {
 	if n <= 0 {
 		return fingerprint{}, nil
@@ -63,10 +53,8 @@ func computeFingerprint(f *os.File, n int64) (fingerprint, error) {
 	return fingerprint{Len: got, Hash: h.Sum64()}, nil
 }
 
-// identityChanged reports whether the file previously had a recorded identity
-// and the inode or head content at hand no longer matches it — the path (or
-// the held fd) now names a DIFFERENT incarnation. Shared by ensureOpen and
-// openArchive, whose replaced-file decisions must agree.
+// identityChanged reports whether the inode or head content at hand no longer
+// matches the file's recorded identity, if it has one.
 func (f *file) identityChanged(inode uint64, fh *os.File) bool {
 	return f.inode != 0 && (f.inode != inode || !f.fp.matches(fh))
 }
@@ -87,19 +75,12 @@ func (fp fingerprint) matches(f *os.File) bool {
 	return same
 }
 
-// extendFingerprint grows a short fingerprint once the file has grown past
-// the initial hash length, up to the configured size — but ONLY while the
-// head we already hashed is still there. Re-hashing unconditionally adopts
-// whatever the head happens to be now, so a copytruncate landing between a
-// read and this call would rewrite fp to the REPLACEMENT's head and blind
-// the rotation guards (which compare against fp) — silently, and for every
-// file below FingerprintBytes, i.e. every quiet container.
+// extendFingerprint grows a short fingerprint as the file grows, but ONLY while
+// the head already hashed is still there: otherwise a copytruncate landing after
+// the read would adopt the REPLACEMENT's head and blind the rotation guards.
 //
-// Called from saveCheckpoints AND from readFile after a successful read:
-// without the read-path call, a deployment with no checkpoint store never
-// extends at all, so a file first opened at size 0 keeps the
-// matches-anything empty fingerprint forever and every fp-based rotation
-// guard is permanently blind for it.
+// readFile must call it too, not just saveCheckpoints: without a checkpoint store
+// a file opened at size 0 would keep the matches-anything empty fingerprint.
 func (t *Tailer) extendFingerprint(f *file) {
 	if f.f == nil || t.cfg.FingerprintBytes <= 0 || f.fp.Len >= int64(t.cfg.FingerprintBytes) || !f.fp.matches(f.f) {
 		return

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -81,37 +80,44 @@ type agentConfig struct {
 	Export *otlpexport.ExportConfig `json:"export,omitempty"`
 }
 
-// sectionNames is the JSON name of each agentConfig field, by field index ("" for a
-// field that is not a section). The -config help and the startup summary both
-// derive from it.
+// configSectionTable is every agentConfig section, in declaration order. The -config
+// help and the startup summary read it, so a section missing here is reported as
+// not configured. TestConfigSectionTableMatchesTheStruct checks it.
+var configSectionTable = []struct {
+	name    string
+	present func(agentConfig) bool
+}{
+	{"resourceAttributes", func(c agentConfig) bool { return c.ResourceAttributes != nil }},
+	{"logs", func(c agentConfig) bool { return c.Logs != nil }},
+	{"logAttributes", func(c agentConfig) bool { return c.LogAttributes != nil }},
+	{"logMetrics", func(c agentConfig) bool { return c.LogMetrics != nil }},
+	{"metrics", func(c agentConfig) bool { return c.Metrics != nil }},
+	{"traceMetrics", func(c agentConfig) bool { return c.TraceMetrics != nil }},
+	{"routing", func(c agentConfig) bool { return c.Routing != nil }},
+	{"logScrubbing", func(c agentConfig) bool { return c.LogScrubbing != nil }},
+	{"serviceGraph", func(c agentConfig) bool { return c.ServiceGraph != nil }},
+	{"serviceGraphShards", func(c agentConfig) bool { return c.ServiceGraphShards != nil }},
+	{"traceSampling", func(c agentConfig) bool { return c.TraceSampling != nil }},
+	{"tailSampling", func(c agentConfig) bool { return c.TailSampling != nil }},
+	{"export", func(c agentConfig) bool { return c.Export != nil }},
+}
+
 func sectionNames() []string {
-	t := reflect.TypeFor[agentConfig]()
-	names := make([]string, t.NumField())
-	for i := range t.NumField() {
-		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "-" {
-			names[i] = name
-		}
+	names := make([]string, 0, len(configSectionTable))
+	for _, sec := range configSectionTable {
+		names = append(names, sec.name)
 	}
 	return names
 }
 
-func configSections() string {
-	var present []string
-	for _, name := range sectionNames() {
-		if name != "" {
-			present = append(present, name)
-		}
-	}
-	return strings.Join(present, ", ")
-}
+func configSections() string { return strings.Join(sectionNames(), ", ") }
 
 // presentSections lists the sections cfg carries, in declaration order.
 func presentSections(cfg agentConfig) []string {
-	v := reflect.ValueOf(cfg)
 	var present []string
-	for i, name := range sectionNames() {
-		if name != "" && !v.Field(i).IsZero() {
-			present = append(present, name)
+	for _, sec := range configSectionTable {
+		if sec.present(cfg) {
+			present = append(present, sec.name)
 		}
 	}
 	return present

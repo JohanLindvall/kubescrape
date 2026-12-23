@@ -27,6 +27,7 @@ import (
 
 const (
 	testHub   = "insights-logs-audit"
+	otherHub  = "insights-logs-other"
 	testGroup = "kubescrape-position-test"
 	// testWait bounds every wait for a state; it is reached only on failure.
 	testWait = 30 * time.Second
@@ -59,7 +60,12 @@ func (l *syncLog) linesWith(wants ...string) []string {
 
 func newHubCluster(t *testing.T, hubs ...string) *kfake.Cluster {
 	t.Helper()
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, hubs...))
+	return newCluster(t, kfake.SeedTopics(1, hubs...))
+}
+
+func newCluster(t *testing.T, opts ...kfake.Opt) *kfake.Cluster {
+	t.Helper()
+	cluster, err := kfake.NewCluster(append(opts, kfake.NumBrokers(1))...)
 	if err != nil {
 		t.Skipf("kfake unavailable: %v", err)
 	}
@@ -154,20 +160,32 @@ func waitCommitted(t *testing.T, cluster *kfake.Cluster, group, hub string, want
 	}
 }
 
-func waitDelivered(t *testing.T, exp *captureExporter, enough func([]string) bool) []string {
+// waitUntil polls for a state that nothing signals.
+func waitUntil(t *testing.T, what string, reached func() bool) {
 	t.Helper()
 	ctx := testContext(t)
-	for {
-		got := delivered(exp)
-		if enough(got) {
-			return got
-		}
+	for !reached() {
 		select {
 		case <-ctx.Done():
-			t.Fatalf("timed out; delivered %v", got)
+			t.Fatalf("timed out waiting for %s", what)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
+}
+
+func waitDelivered(t *testing.T, exp *captureExporter, enough func([]string) bool) []string {
+	t.Helper()
+	var got []string
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("delivered %v", got)
+		}
+	})
+	waitUntil(t, "the records to be delivered", func() bool {
+		got = delivered(exp)
+		return enough(got)
+	})
+	return got
 }
 
 func contains(name string) func([]string) bool {
@@ -183,7 +201,7 @@ type runningReader struct {
 	stop    func()
 }
 
-func startReader(t *testing.T, cluster *kfake.Cluster, start string, opts ...func(*Config)) *runningReader {
+func startReader(t *testing.T, cluster *kfake.Cluster, start string, opts ...func(*Reader)) *runningReader {
 	t.Helper()
 	rr := &runningReader{exp: &captureExporter{}, log: &syncLog{}, clients: make(chan *kgo.Client, 1), ready: make(chan struct{})}
 	cfg := Config{
@@ -192,10 +210,10 @@ func startReader(t *testing.T, cluster *kfake.Cluster, start string, opts ...fun
 		Logger:   slog.New(slog.NewTextHandler(rr.log, nil)),
 		Ready:    func() { close(rr.ready) },
 	}
-	for _, opt := range opts {
-		opt(&cfg)
-	}
 	r := New(cfg)
+	for _, opt := range opts {
+		opt(r)
+	}
 	open := r.open
 	r.open = func() (source, error) {
 		src, err := open()
@@ -327,11 +345,8 @@ func TestHubCreatedWhileRunningIsReadFromItsFirstRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	produceNamed(t, cluster, newHub, time.Now(), names("n", 0, 5)...)
-	cl := <-rr.clients
-	got := waitDelivered(t, rr.exp, func(got []string) bool {
-		cl.ForceMetadataRefresh() // stands in for the periodic refresh
-		return slices.Contains(got, "n4")
-	})
+	rr.waitDiscovered(t, newHub)
+	got := waitDelivered(t, rr.exp, contains("n4"))
 	if want := names("n", 0, 5); !slices.Equal(got, want) {
 		t.Errorf("delivered %v, want %v", got, want)
 	}
@@ -389,21 +404,20 @@ func TestFinalCommitSucceedsAtShutdown(t *testing.T) {
 // A hub whose position cannot be looked up or committed keeps the group and its
 // other hubs running, and the failure is reported.
 func TestUnfixedStartingPositionIsReportedAndScoped(t *testing.T) {
-	const other = "insights-logs-other"
 	for _, tc := range []struct {
 		name string
 		key  kmsg.Key
 	}{{"lookup refused", kmsg.ListOffsets}, {"commit refused", kmsg.OffsetCommit}} {
 		t.Run(tc.name, func(t *testing.T) {
-			cluster := newHubCluster(t, testHub, other)
+			cluster := newHubCluster(t, testHub, otherHub)
 			produceNamed(t, cluster, testHub, time.Now(), "refused")
-			produceNamed(t, cluster, other, time.Now(), "fine")
+			produceNamed(t, cluster, otherHub, time.Now(), "fine")
 			cluster.Fault(kfake.Fault{Keys: []kmsg.Key{tc.key}, Topic: testHub, Err: kerr.TopicAuthorizationFailed, Count: -1})
 			before := obs.AzureCommitErrors.Value()
 
 			rr := startReader(t, cluster, StartBeginning)
 			waitDelivered(t, rr.exp, contains("fine"))
-			waitCommitted(t, cluster, testGroup, other, 1)
+			waitCommitted(t, cluster, testGroup, otherHub, 1)
 			if got := rr.log.linesWith("level=WARN", "starting position", testHub); len(got) != 1 {
 				t.Errorf("want one warning naming the hub, got %q", got)
 			}
@@ -411,5 +425,134 @@ func TestUnfixedStartingPositionIsReportedAndScoped(t *testing.T) {
 				t.Error("kubescrape_azure_commit_errors_total did not move")
 			}
 		})
+	}
+}
+
+// The client retries such an error for as long as it is allowed to, which must
+// not use up the time of the healthy hubs.
+func TestRetriableErrorOnOneHubLeavesTheOthersCommitted(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  kmsg.Key
+		err  *kerr.Error
+	}{
+		{"lookup", kmsg.ListOffsets, kerr.NotLeaderForPartition},
+		{"commit", kmsg.OffsetCommit, kerr.UnknownTopicOrPartition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := newHubCluster(t, testHub, otherHub)
+			produceNamed(t, cluster, otherHub, time.Now().Add(-time.Hour), names("backlog", 0, 3)...)
+			cluster.Fault(kfake.Fault{Keys: []kmsg.Key{tc.key}, Topic: testHub, Err: tc.err, Count: -1})
+			rr := startReader(t, cluster, StartEnd)
+			waitCommitted(t, cluster, testGroup, otherHub, 3)
+			rr.waitLogged(t, 1, "level=WARN", "starting position", testHub)
+		})
+	}
+}
+
+// waitDiscovered waits until rr was assigned a hub created while it runs.
+func (rr *runningReader) waitDiscovered(t *testing.T, hub string) {
+	t.Helper()
+	cl := <-rr.clients
+	waitUntil(t, "the new hub assigned", func() bool {
+		cl.ForceMetadataRefresh() // stands in for the periodic refresh
+		return len(rr.log.linesWith("partitions assigned", "topics="+hub)) > 0
+	})
+}
+
+// A reader that is ready already still owes a hub it finds later a starting
+// position.
+func TestRefusedStartOfALateHubIsRetried(t *testing.T) {
+	const newHub = "insights-logs-new"
+	cluster := newHubCluster(t, testHub)
+	refused := cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: newHub, Err: kerr.TopicAuthorizationFailed, Count: 1})
+	first := startReader(t, cluster, StartEnd)
+	first.waitReady(t)
+	if err := cluster.CreateTopic(newHub, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	first.waitDiscovered(t, newHub)
+	waitHits(t, refused, 1)
+	waitCommitted(t, cluster, testGroup, newHub, 0)
+	first.waitLogged(t, 1, "level=INFO", "starting positions settled")
+	first.stop()
+
+	produceNamed(t, cluster, newHub, time.Now(), names("gap", 0, 3)...)
+	second := startReader(t, cluster, StartEnd)
+	got := waitDelivered(t, second.exp, contains("gap2"))
+	if want := names("gap", 0, 3); !slices.Equal(got, want) {
+		t.Errorf("delivered %v, want %v", got, want)
+	}
+}
+
+// Nor may the retry move what a ready reader exported from such a hub.
+func TestRetryForALateHubDoesNotRewindIt(t *testing.T) {
+	const newHub = "insights-logs-new"
+	cluster := newHubCluster(t, testHub)
+	refused := cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: newHub, Err: kerr.TopicAuthorizationFailed, Count: -1})
+	rr := startReader(t, cluster, StartEnd)
+	rr.waitReady(t)
+	if err := cluster.CreateTopic(newHub, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	rr.waitDiscovered(t, newHub)
+	waitHits(t, refused, 2)
+	produceNamed(t, cluster, newHub, time.Now(), names("n", 0, 3)...)
+	waitDelivered(t, rr.exp, contains("n2"))
+	refused.Remove()
+	produceNamed(t, cluster, newHub, time.Now(), "n3")
+	waitCommitted(t, cluster, testGroup, newHub, 4)
+	// Settled is logged by a later look at the starting positions.
+	rr.waitLogged(t, 1, "level=INFO", "starting positions settled")
+	rr.stop()
+	if got, _ := committedOffset(cluster.GroupInfo(testGroup), newHub); got != 4 {
+		t.Errorf("committed offset = %d after the reader stopped, want 4", got)
+	}
+}
+
+// The client resets a reader that has consumed nothing yet without telling the
+// poll.
+func TestEachResetBeforeTheFirstRecordIsReported(t *testing.T) {
+	cluster := newHubCluster(t, testHub)
+	commitAs(t, cluster, testHub, 0, 0)
+	resets := obs.AzureOffsetResets.Value()
+	rr := startReader(t, cluster, StartEnd)
+	rr.waitReady(t)
+	for n := 1; n <= 2; n++ {
+		waitHits(t, cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Topic: testHub, Err: kerr.OffsetOutOfRange}), 1)
+		rr.waitLogged(t, n, "level=WARN", "position was reset", "topic="+testHub, "partition=0")
+	}
+	produceNamed(t, cluster, testHub, time.Now(), "r0")
+	waitDelivered(t, rr.exp, contains("r0"))
+	if got := rr.log.linesWith("level=WARN"); len(got) != 2 {
+		t.Errorf("want one warning per reset, got %q", got)
+	}
+	if n := obs.AzureOffsetResets.Value() - resets; n != 2 {
+		t.Errorf("kubescrape_azure_offset_resets_total moved by %v, want 2", n)
+	}
+}
+
+// When the lookup on assignment fails, the client finds the expired commit
+// itself; the retry must not report the same reset again.
+func TestExpiredCommitWithAFailedLookupIsReportedOnce(t *testing.T) {
+	cluster := newHubCluster(t, testHub)
+	produceNamed(t, cluster, testHub, time.Now(), names("r", 0, 10)...)
+	commitAs(t, cluster, testHub, 2, -1)
+	if err := cluster.DeleteRecords(testHub, 0, 5); err != nil {
+		t.Fatal(err)
+	}
+	fault := cluster.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.ListOffsets}, Topic: testHub, Err: kerr.NotLeaderForPartition, Count: -1})
+	resets := obs.AzureOffsetResets.Value()
+	rr := startReader(t, cluster, StartEnd)
+	rr.waitLogged(t, 1, "level=WARN", "starting position", testHub)
+	fault.Remove()
+	got := waitDelivered(t, rr.exp, contains("r9"))
+	if want := names("r", 5, 10); !slices.Equal(got, want) {
+		t.Errorf("delivered %v, want %v", got, want)
+	}
+	waitCommitted(t, cluster, testGroup, testHub, 10)
+	rr.wantOneResetWarning(t, testHub)
+	if n := obs.AzureOffsetResets.Value() - resets; n != 1 {
+		t.Errorf("kubescrape_azure_offset_resets_total moved by %v, want 1", n)
 	}
 }

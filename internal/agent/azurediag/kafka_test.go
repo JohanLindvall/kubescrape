@@ -247,13 +247,13 @@ func TestGroupAuthorizationRefusalFailsThePoll(t *testing.T) {
 	}
 	defer cluster.Close()
 
-	src, err := newKafkaSource(&Config{
+	src, err := New(Config{
 		Kafka: KafkaConfig{
 			Brokers: cluster.ListenAddrs(), Group: "kubescrape-test", Topics: []string{hub},
 			Mechanism: plain.Auth{User: "reader", Pass: "reader-pw"}.AsMechanism(),
 		},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	}).open()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,13 +287,13 @@ func TestRejectedCredentialFailsThePoll(t *testing.T) {
 	}
 	defer cluster.Close()
 
-	src, err := newKafkaSource(&Config{
+	src, err := New(Config{
 		Kafka: KafkaConfig{
 			Brokers: cluster.ListenAddrs(), Group: testGroup,
 			Mechanism: plain.Auth{User: "reader", Pass: "wrong"}.AsMechanism(),
 		},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	}).open()
 	if err != nil {
 		t.Fatal(err)
 	}

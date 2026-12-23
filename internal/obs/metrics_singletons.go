@@ -72,12 +72,14 @@ var (
 	AzureFetchErrors = Registry.Counter("kubescrape_azure_fetch_errors_total",
 		"Kafka fetch errors from the Event Hubs consumer (retried; partial fetches are still processed).")
 	AzureCommitErrors = Registry.Counter("kubescrape_azure_commit_errors_total",
-		"Offset commit failures. After an export the records were delivered, and a redelivery produces at-least-once "+
-			"duplicates. For a starting position, records that arrive during a restart before the first export are skipped.")
+		"Failed attempts to commit offsets. After an export the records were delivered, and a redelivery produces "+
+			"at-least-once duplicates. A starting position counts here too when it could not be looked up and so not be "+
+			"committed; it is retried, and until that succeeds or a record arrives, records that arrive during a restart "+
+			"are skipped.")
 	AzureOffsetResets = Registry.Counter("kubescrape_azure_offset_resets_total",
 		"Event Hubs partitions whose position was reset because the committed offset is not in the log (expired, or the "+
-			"hub was truncated or recreated), or because the client reported data loss. A running consumer overtaken by "+
-			"retention resumes at the oldest record and is only logged.")
+			"hub was truncated or recreated), or because the client reported data loss. A consumer overtaken by "+
+			"retention while it reads resumes at the oldest record and is only logged.")
 	AzureTokenRefreshes = Registry.CounterVec("kubescrape_azure_token_refreshes_total",
 		"Microsoft Entra token refreshes for the Event Hubs connection, by outcome (ok, error).", "outcome")
 )

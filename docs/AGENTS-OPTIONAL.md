@@ -106,9 +106,11 @@ The client's poll does not return for an empty fetch, and neither an assignment,
 a successful fetch nor an error-free poll proves read permission. The reader is
 ready once a record is received, the broker accepted a commit for every
 assigned partition (check each partition's code), or the group settled with no
-partition for this member. Re-commit an existing commit unchanged. Retry failed
-starting positions only on the exporting goroutine, only before the first
-record and only for partitions still owned, so that no newer commit is rewound.
+partition for this member. Re-commit an existing commit unchanged. Retry each
+failed starting position, also when the reader is ready, but only on the polling
+goroutine, only before that partition's first record and only while it is owned,
+so that no newer commit is rewound. Bound each lookup and the commit on their own:
+one hub's error must not cost the others their commit.
 Readiness latches: a rebalance or rebuilt consumer does not clear it, while an
 unproven consumer starts over.
 

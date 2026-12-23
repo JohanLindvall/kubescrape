@@ -82,12 +82,6 @@ type Config struct {
 	// RetryBackoff is the initial delay before retrying a failed export or
 	// poll, doubled to a 30s cap.
 	RetryBackoff time.Duration
-
-	// started is when the reader was created. It outlives a rebuilt consumer,
-	// so that a rebuild does not move where a new hub begins.
-	started time.Time
-	// emptySettle overrides defaultEmptySettle in tests.
-	emptySettle time.Duration
 }
 
 // source is the Kafka consumer, decoupled so the reader logic is fully
@@ -109,6 +103,8 @@ type Reader struct {
 	log *slog.Logger
 	// open creates the source; a var so tests inject a fake.
 	open func() (source, error)
+	// emptySettle is a field so tests can change it.
+	emptySettle time.Duration
 	// decodeWarn throttles the undecodable-data warning (see reportDecodeError),
 	// commitWarn the offset-commit failure (once per poll otherwise).
 	decodeWarn logdedupe.Throttle
@@ -133,9 +129,9 @@ func New(cfg Config) *Reader {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	cfg.started = time.Now()
-	r := &Reader{cfg: cfg, log: cfg.Logger}
-	r.open = func() (source, error) { return newKafkaSource(&r.cfg) }
+	r := &Reader{cfg: cfg, log: cfg.Logger, emptySettle: defaultEmptySettle}
+	started := time.Now()
+	r.open = func() (source, error) { return newKafkaSource(&r.cfg, started, r.emptySettle) }
 	return r
 }
 

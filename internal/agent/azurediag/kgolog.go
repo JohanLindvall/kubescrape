@@ -33,11 +33,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
 // THROTTLING. kgo's Error and Warn are per CONNECTION ATTEMPT on exactly the
@@ -79,8 +81,13 @@ func (k kgoLogger) Level() kgo.LogLevel {
 	if k.log.Enabled(context.Background(), slog.LevelDebug) {
 		return kgo.LogLevelDebug
 	}
-	return kgo.LogLevelWarn
+	return kgo.LogLevelInfo // for firstFetchReset
 }
+
+// firstFetchReset starts the only report of a position that the client reset
+// before it consumed anything. The client logs it at Info and tells the poll
+// nothing. TestEachResetBeforeTheFirstRecordIsReported notices a changed text.
+const firstFetchReset = "received OFFSET_OUT_OF_RANGE on the first fetch"
 
 // Log forwards one kgo record. kgo passes alternating key/value pairs, exactly
 // slog's own shape, so they are handed over untouched — a key kgo spells its
@@ -88,6 +95,13 @@ func (k kgoLogger) Level() kgo.LogLevel {
 // would break logfmt.
 func (k kgoLogger) Log(level kgo.LogLevel, msg string, keyvals ...any) {
 	lvl := slog.LevelDebug
+	if strings.HasPrefix(msg, firstFetchReset) {
+		// Not throttled: each one is a reset of its own.
+		obs.AzureOffsetResets.Inc()
+		k.log.Warn("event hubs offset is not in the log: it expired, or the hub was truncated or recreated; the position was reset "+
+			"to the oldest retained record, so a gap or duplicates are possible", keyvals...)
+		return
+	}
 	if level == kgo.LogLevelError || level == kgo.LogLevelWarn {
 		lvl = slog.LevelWarn
 		allow, saturated := k.warns.Allow(warnKey(msg, keyvals))

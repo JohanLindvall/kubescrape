@@ -23,6 +23,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/sasl"
 
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
@@ -224,7 +225,10 @@ func topicList(m map[string][]int32) string {
 	return strings.Join(slices.Sorted(maps.Keys(m)), ",")
 }
 
-func newKafkaSource(cfg *Config) (source, error) {
+// newKafkaSource opens a consumer. started is when the reader was created: a
+// rebuilt consumer must not move where a new hub begins. emptySettle is how long
+// owning no partition must last to count as ready.
+func newKafkaSource(cfg *Config, started time.Time, emptySettle time.Duration) (source, error) {
 	k := &cfg.Kafka
 	log := cfg.Logger
 	if log == nil {
@@ -243,21 +247,15 @@ func newKafkaSource(cfg *Config) (source, error) {
 		// Event Hubs closes idle Kafka connections aggressively; an
 		// explicit session timeout inside its accepted window keeps group
 		// membership stable across quiet hubs.
-		kgo.SessionTimeout(30 * time.Second),
+		kgo.SessionTimeout(sessionTimeout),
+		kgo.RetryTimeoutFn(retryTimeout),
 	}
 	if len(k.Topics) > 0 {
 		opts = append(opts, kgo.ConsumeTopics(k.Topics...))
 	} else {
 		opts = append(opts, kgo.ConsumeTopics(defaultTopicPattern), kgo.ConsumeRegex())
 	}
-	started := cfg.started
-	if started.IsZero() {
-		started = time.Now()
-	}
-	start := &starter{log: log, start: startOffset(k.Start, started), mode: k.Start, started: started, emptySettle: cfg.emptySettle}
-	if start.emptySettle == 0 {
-		start.emptySettle = defaultEmptySettle
-	}
+	start := newStarter(log, k.Start, started, emptySettle)
 	// The group is joined before NewClient has returned the client that the
 	// callback needs.
 	opened := make(chan *kgo.Client, 1)
@@ -333,31 +331,42 @@ func newKafkaSource(cfg *Config) (source, error) {
 	return &kafkaSource{cl: cl, log: log, start: start, fetchWarn: logdedupe.New(fetchWarnKeys, fetchWarnEvery)}, nil
 }
 
+const sessionTimeout = 30 * time.Second
+
+// retryTimeout is how long the client retries a request by itself: its defaults,
+// except for lookups (lookupRetry).
+func retryTimeout(key int16) time.Duration {
+	switch kmsg.Key(key) {
+	case kmsg.ListOffsets:
+		return lookupRetry
+	case kmsg.JoinGroup, kmsg.SyncGroup, kmsg.Heartbeat, kmsg.ConsumerGroupHeartbeat:
+		return sessionTimeout
+	}
+	return 30 * time.Second
+}
+
 func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
-	for !s.proven {
-		// The client does not return for an empty fetch, so a quiet hub is
-		// polled for a limited time.
-		pctx, cancel := context.WithTimeout(ctx, proveEvery)
+	for {
+		if s.start.settle(ctx, s.cl) && !s.proven {
+			s.proven = true
+			return nil, true, nil
+		}
+		// The client does not return for an empty fetch, so a quiet namespace is
+		// polled for a limited time between looks at the starting positions.
+		pctx, cancel := context.WithTimeout(ctx, settleEvery)
 		fetches := s.cl.PollFetches(pctx)
 		cancel()
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		s.proven = fetches.NumRecords() > 0 || s.start.prove(ctx, s.cl)
-		if !timedOut(fetches) {
-			msgs, err := pollResult(fetches, s.log, s.fetchWarn)
-			return msgs, s.proven && err == nil, err
+		if timedOut(fetches) {
+			continue
 		}
-		if s.proven {
-			return nil, true, nil
-		}
+		s.start.received(fetches)
+		s.proven = s.proven || fetches.NumRecords() > 0
+		msgs, err := pollResult(fetches, s.log, s.fetchWarn)
+		return msgs, s.proven && err == nil, err
 	}
-	fetches := s.cl.PollFetches(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
-	}
-	msgs, err := pollResult(fetches, s.log, s.fetchWarn)
-	return msgs, err == nil, err
 }
 
 // timedOut reports whether a poll ended because its context expired, which the
@@ -455,16 +464,11 @@ func warnAllow(t *logdedupe.Table, fe kgo.FetchError) (allow, saturated bool) {
 // (credentialRefusal).
 //
 // kgo reports every group-management failure unscoped, as *kgo.ErrGroupSession
-// wrapping the broker's error (consumer_group.go's manageFailWait), and a
-// persistent metadata failure unscoped as it is. This function used to exempt ErrGroupSession wholesale and look
-// for a RAW non-retriable kerr instead — a shape kgo never produces — so a
-// group authorization refusal was logged as "kgo retries it and the rest of the
-// namespace keeps streaming" while nothing streamed, and the rebuild with fresh
-// credentials never happened. The session is unwrapped now, and matched
-// against an ALLOW-list rather than !Retriable: RebalanceInProgress,
-// IllegalGeneration and UnknownMemberID are Retriable=false too, and kgo heals
-// each of them by rejoining — a rebuild there only adds a LeaveGroup to a
-// rebalance already under way.
+// wrapping the broker's error, and a persistent metadata failure unscoped as it
+// is. Both are matched against an ALLOW-list rather than !Retriable:
+// RebalanceInProgress, IllegalGeneration and UnknownMemberID are Retriable=false
+// too, and kgo heals each of them by rejoining — a rebuild there only adds a
+// LeaveGroup to a rebalance already under way.
 func fatalFetchErr(fe kgo.FetchError) bool {
 	if errors.Is(fe.Err, kgo.ErrClientClosed) {
 		return true

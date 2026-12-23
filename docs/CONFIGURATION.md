@@ -1550,13 +1550,19 @@ assigned, before anything is exported: the oldest retained record with
 restart therefore resumes there, and a hub created while the agent runs is read
 from its first record. `end` compares record timestamps with the agent's clock,
 so a clock that runs ahead of the producers' skips records from that interval.
+The agent's start also decides for a hub that was created, but not yet
+discovered, when the agent restarted: with `end`, the records it received before
+the restart are skipped.
 An existing commit always wins over `-azure-start`. If its offset is no longer
 in the log (it expired, or the hub was truncated or recreated), reading resumes
-at the oldest retained record. A hub truncated while the agent reads it is re-read from one minute before the
-last record. Each reset logs a warning naming the hub and partition, and
-`kubescrape_azure_offset_resets_total` counts it; a running reader overtaken by
-retention is only logged. If the starting position cannot be committed, a
-warning says so and `kubescrape_azure_commit_errors_total` counts it.
+at the oldest retained record. So does a running reader that has received nothing
+yet; one that has re-reads a truncated hub from one minute before the last
+record. Each reset logs a warning naming the
+hub and partition, and `kubescrape_azure_offset_resets_total` counts it; a reader
+that retention overtakes while it consumes is only logged. If a starting position
+cannot be looked up or committed, a warning says so,
+`kubescrape_azure_commit_errors_total` counts each attempt, and it is retried, at
+most 30 seconds apart, until it is committed or a record arrives.
 
 **Readiness.** The `azure-eventhub` gate opens once a client has proved that it
 can work:
@@ -3998,7 +4004,8 @@ a route fails transiently, **holds the default share back** for the retry
 instead of spooling a duplicate: the default tenant's records from that batch
 are delayed with the route, not copied. (A first run that restarts before its
 first successful export cannot re-read what it held for events and Azure
-diagnostics, which resume from a committed position and have none yet.) The
+diagnostics: events save no position before that export, and Azure diagnostics
+only lack one while the commit of the starting position fails.) The
 scrape, ingest and self-metrics paths never re-send a failed payload, so their
 default share still goes out on every attempt. Per-route destinations are **direct
 (unbuffered) by design** — only the default chain keeps the `-buffer-dir`

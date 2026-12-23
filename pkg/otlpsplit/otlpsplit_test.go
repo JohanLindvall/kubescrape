@@ -13,8 +13,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// buildLogs makes a Logs with resources resources, each with recordsPer records
-// whose body is bodyLen bytes and which carry a fat attribute set.
+// buildLogs makes resources with recordsPer records each, whose bodies are
+// bodyLen bytes, plus a wide attribute set.
 func buildLogs(resources, recordsPer, bodyLen int) plog.Logs {
 	ld := plog.NewLogs()
 	for r := range resources {
@@ -36,7 +36,6 @@ func buildLogs(resources, recordsPer, bodyLen int) plog.Logs {
 	return ld
 }
 
-// collectBodies returns every record body across a slice of Logs, in order.
 func collectBodies(parts []plog.Logs) []string {
 	var out []string
 	for _, ld := range parts {
@@ -72,8 +71,8 @@ func TestSplitLogsBounds(t *testing.T) {
 			want := collectBodies([]plog.Logs{ld})
 			parts := Logs(ld, tc.max)
 
-			// Every part is within the cap, except a part holding a single
-			// record that alone exceeds it (nothing can shrink that).
+			// A single record that alone exceeds the cap is the only over-cap
+			// part.
 			for i, p := range parts {
 				sz := m.LogsSize(p)
 				single := p.ResourceLogs().Len() == 1 &&
@@ -83,7 +82,6 @@ func TestSplitLogsBounds(t *testing.T) {
 					t.Errorf("part %d is %d bytes, over the %d cap", i, sz, tc.max)
 				}
 			}
-			// No record lost or duplicated, order preserved.
 			got := collectBodies(parts)
 			if len(got) != len(want) {
 				t.Fatalf("record count changed: got %d, want %d", len(got), len(want))
@@ -118,7 +116,7 @@ func TestSplitMetricsBounds(t *testing.T) {
 	got := 0
 	for _, p := range parts {
 		if sz := m.MetricsSize(p); sz > 16<<10 {
-			// only acceptable if the part is a single metric
+			// Only a part holding a single metric may exceed the cap.
 			if p.ResourceMetrics().Len() != 1 || p.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().Len() != 1 {
 				t.Errorf("metrics part is %d bytes, over cap", sz)
 			}
@@ -170,25 +168,20 @@ func TestSplitTracesBounds(t *testing.T) {
 	}
 }
 
-// A payload already within the cap is returned as the same single value.
 func TestSplitNoOpWithinCap(t *testing.T) {
 	ld := buildLogs(2, 2, 10)
 	parts := Logs(ld, 1<<20)
 	if len(parts) != 1 {
 		t.Fatalf("in-cap payload split into %d parts", len(parts))
 	}
-	// Disabled (<=0) also returns unchanged.
 	if got := Logs(buildLogs(500, 10, 100), -1); len(got) != 1 {
 		t.Fatalf("negative cap should disable splitting, got %d parts", len(got))
 	}
 }
 
-// buildOneBigMetric returns a payload holding ONE resource/scope/metric of the
-// given type with points data points, each carrying a unique "idx" attribute
-// and enough padding that the family alone dwarfs a small cap. Type-level and
-// point-level detail (temporality, monotonicity, exemplars, exponential
-// scale/zero-count/offsets, quantiles, timestamps) is populated so the split
-// can be checked for preserving it.
+// buildOneBigMetric returns one metric of the given type whose points, each
+// with a unique "idx" attribute, dwarf a small cap. Type-level and point-level
+// details are populated so the split can be checked for preserving them.
 func buildOneBigMetric(typ pmetric.MetricType, points int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -280,7 +273,7 @@ func buildOneBigMetric(typ pmetric.MetricType, points int) pmetric.Metrics {
 }
 
 // eachPoint calls fn with every data point's attributes and a per-type detail
-// string that must survive the split verbatim.
+// string that must survive the split.
 func eachPoint(md pmetric.Metrics, fn func(a pcommon.Map, detail string)) {
 	for i := 0; i < md.ResourceMetrics().Len(); i++ {
 		rm := md.ResourceMetrics().At(i)
@@ -337,14 +330,14 @@ func eachPoint(md pmetric.Metrics, fn func(a pcommon.Map, detail string)) {
 	}
 }
 
-// singleLeaf reports whether p holds exactly one data point — the only part
-// allowed to exceed the cap (nothing can shrink it).
+// singleLeaf reports whether p holds exactly one data point, the only part
+// allowed to exceed the cap.
 func singleLeaf(p pmetric.Metrics) bool {
 	return p.DataPointCount() == 1
 }
 
-// A single metric FAMILY larger than the cap must split by data point: stopping
-// at the family hands the collector a part it rejects wholesale.
+// A single metric larger than the cap must split by data point, or the
+// collector rejects the whole part.
 func TestSplitMetricsByDataPoint(t *testing.T) {
 	var mar pmetric.ProtoMarshaler
 	const maxBytes = 16 << 10
@@ -381,7 +374,6 @@ func TestSplitMetricsByDataPoint(t *testing.T) {
 				if sz := mar.MetricsSize(p); sz > maxBytes && !singleLeaf(p) {
 					t.Errorf("part %d is %d bytes, over the %d cap with %d points", i, sz, maxBytes, p.DataPointCount())
 				}
-				// Every part carries the full metric identity and type.
 				if p.ResourceMetrics().Len() != 1 || p.ResourceMetrics().At(0).ScopeMetrics().Len() != 1 {
 					t.Fatalf("part %d has unexpected shape", i)
 				}
@@ -443,7 +435,6 @@ func TestSplitMetricsByDataPoint(t *testing.T) {
 					t.Fatalf("point %d appears %d times across the parts, want exactly 1", idx, n)
 				}
 			}
-			// The input is never mutated.
 			if got := md.DataPointCount(); got != points {
 				t.Fatalf("input mutated: %d points left, want %d", got, points)
 			}
@@ -454,8 +445,8 @@ func TestSplitMetricsByDataPoint(t *testing.T) {
 	}
 }
 
-// A data point that alone exceeds the cap is emitted alone — never dropped, and
-// never bundled with another point.
+// A data point that alone exceeds the cap is emitted alone, never dropped or
+// bundled.
 func TestSplitMetricsSinglePointOverCapGoesAlone(t *testing.T) {
 	var mar pmetric.ProtoMarshaler
 	const maxBytes = 8 << 10
@@ -496,9 +487,8 @@ func TestSplitMetricsSinglePointOverCapGoesAlone(t *testing.T) {
 	}
 }
 
-// DataPointCount is exported for every in-module caller that used to carry its
-// own five-arm switch, so it must count every kind — and an untyped metric as
-// zero, which is what the empty-metric prunes turn on.
+// DataPointCount must count every kind, and an untyped metric as zero, which
+// the empty-metric prunes rely on.
 func TestDataPointCountCountsEveryKind(t *testing.T) {
 	for _, tc := range []struct {
 		name string

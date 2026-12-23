@@ -23,15 +23,14 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// exporterFunc adapts a func to the Exporter interface (logs only).
 type exporterFunc func(plog.Logs) error
 
 func (f exporterFunc) ExportLogs(_ context.Context, ld plog.Logs) error { return f(ld) }
 
 func (f exporterFunc) ExportMetrics(_ context.Context, _ pmetric.Metrics) error { return nil }
 
-// bigLogsPayload builds a serialized OTLP logs request whose protobuf size is
-// close to (but under) target bytes.
+// bigLogsPayload builds a serialized OTLP logs request just under target
+// bytes.
 func bigLogsPayload(t *testing.T, target int) []byte {
 	t.Helper()
 	ld := plog.NewLogs()
@@ -78,13 +77,9 @@ func waitGoroutines(t *testing.T, want int) {
 	t.Fatalf("goroutines did not settle: %d > %d", runtime.NumGoroutine(), want)
 }
 
-// Concurrent near-cap gzip bodies must all be handled consistently — accepted,
-// or refused RETRYABLY once they no longer fit the buffer budget, never
-// accepted-and-lost and never 400 — with no goroutine left behind afterwards.
-// Eight 16 MiB bodies at once is 128 MiB the receiver must not hold, so the
-// budget legitimately sheds most of this wave; what matters is that every
-// answer is one a sender can act on and that the accepted ones are the ones
-// that were exported.
+// Near-cap gzip bodies at once exceed the buffer budget, so most of the wave
+// is shed. Every answer must be an accept or a retryable refusal, the accepted
+// ones must be exactly those exported, and no goroutine may be left behind.
 func TestConcurrentGzipBodiesAtCap(t *testing.T) {
 	var exported atomic.Int64
 	srv := httpTestServer(t, exporterFunc(func(ld plog.Logs) error {
@@ -132,9 +127,8 @@ func TestConcurrentGzipBodiesAtCap(t *testing.T) {
 	for w, st := range statuses {
 		switch {
 		case w == workers-1:
-			// The over-cap body is 413 unless the budget refused it first —
-			// both are correct answers, and the deterministic 413 is asserted
-			// on its own below.
+			// 413 unless the budget refused it first; the deterministic 413 is
+			// asserted below.
 			if st != http.StatusRequestEntityTooLarge && st != http.StatusTooManyRequests {
 				t.Errorf("over-cap worker: status %d, want 413 (or a 429 shed)", st)
 			}
@@ -153,7 +147,7 @@ func TestConcurrentGzipBodiesAtCap(t *testing.T) {
 	http.DefaultClient.CloseIdleConnections()
 	waitGoroutines(t, before+3)
 
-	// Alone, with the budget free, the over-cap body is unambiguously 413.
+	// Alone, the over-cap body is always 413.
 	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/logs", bytes.NewReader(overGz))
 	if err != nil {
 		t.Fatal(err)
@@ -171,8 +165,8 @@ func TestConcurrentGzipBodiesAtCap(t *testing.T) {
 	}
 }
 
-// An abrupt client disconnect mid-body must fail the read, never wedge the
-// handler; the server keeps serving and no goroutine leaks.
+// A client disconnect mid-body must fail the read, not wedge the handler or
+// leak a goroutine.
 func TestClientDisconnectMidBody(t *testing.T) {
 	var exported atomic.Int64
 	srv := httpTestServer(t, exporterFunc(func(plog.Logs) error {
@@ -197,7 +191,6 @@ func TestClientDisconnectMidBody(t *testing.T) {
 		t.Errorf("truncated bodies were exported: %d", exported.Load())
 	}
 
-	// The server still works.
 	ld := plog.NewLogs()
 	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("alive")
 	body, err := plogotlp.NewExportRequestFromLogs(ld).MarshalProto()
@@ -214,9 +207,9 @@ func TestClientDisconnectMidBody(t *testing.T) {
 	}
 }
 
-// Content-Length lies: a shorter-than-body length truncates the payload at
-// CL (a malformed proto → 400, never a silent partial ACK); a longer-than-
-// body length starves the read (error, never a hang once the client is gone).
+// A Content-Length shorter than the body truncates the payload, which must be
+// a 400 and never a partial ack. A longer one starves the read, which must end
+// once the client is gone.
 func TestContentLengthLies(t *testing.T) {
 	var exported atomic.Int64
 	srv := httpTestServer(t, exporterFunc(func(plog.Logs) error {
@@ -256,8 +249,7 @@ func TestContentLengthLies(t *testing.T) {
 	})
 
 	t.Run("longer", func(t *testing.T) {
-		// A server of its own, so the one handler its probe counts is this
-		// request's.
+		// Its own server, so the probe counts only this request's handler.
 		srv, probe := probedHTTPTestServer(t, exporterFunc(func(plog.Logs) error {
 			exported.Add(1)
 			return nil
@@ -270,9 +262,7 @@ func TestContentLengthLies(t *testing.T) {
 			"POST /v1/logs HTTP/1.1\r\nHost: x\r\nContent-Type: application/x-protobuf\r\nContent-Length: %d\r\n\r\n", len(body)*2)
 		_, _ = conn.Write(body) // fewer bytes than promised
 		_ = conn.Close()        // and hang up
-		// The handler's read fails with unexpected EOF; nothing to assert on
-		// the wire, but nothing may be exported and nothing may leak — asserted
-		// once the handler has RETURNED, not after a sleep it may outlast.
+		// Nothing may be exported, checked once the handler has returned.
 		probe.await(t, "the starved handler", &probe.returned, 1)
 		if exported.Load() != 0 {
 			t.Errorf("starved payload was exported")

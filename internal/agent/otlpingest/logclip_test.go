@@ -12,16 +12,9 @@ import (
 	"unicode/utf8"
 )
 
-// The OTLP/HTTP ingest listener is unauthenticated by design, and net/http
-// admits a request line plus header block up to Server.MaxHeaderBytes — 64 KiB
-// on NewPushHTTPServer, 1 MiB on a server that forgets to set it (the probe
-// below uses the larger shape, since noteRejected cannot know which it runs
-// behind). Every value this refusal line carries from the request is therefore
-// sender-chosen and sender-sized, and the throttle around it bounds only how
-// OFTEN the line is written, never how big it is.
-//
-// Reverse-patch check: drop the clipForLog calls in noteRejected and this
-// fails on the line length.
+// The listener is unauthenticated, so every request value on the refusal line
+// is sender-sized, up to the server's header bound. The throttle bounds how
+// often the line is written, not how long it is.
 func TestRefusalLineClipsSenderSuppliedValues(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -38,15 +31,14 @@ func TestRefusalLineClipsSenderSuppliedValues(t *testing.T) {
 	if out == "" {
 		t.Fatal("the refusal was not reported at all")
 	}
-	// Generous: the message and the fixed fields are a few hundred bytes, and
-	// three clipped values add ~300 more. A megabyte is what this rejects.
+	// Generous: the message, the fixed fields and three clipped values come to
+	// well under 1 KiB.
 	if len(out) > 4096 {
 		t.Errorf("one refusal produced %d bytes of log; the sender is choosing the line length", len(out))
 	}
 	if strings.Contains(out, strings.Repeat("A", maxLoggedValueBytes+1)) {
 		t.Error("a sender-supplied value reached the line unclipped")
 	}
-	// The value must still be recognisable — clipping is not dropping.
 	for _, want := range []string{"path=", "contentType=", "contentEncoding="} {
 		if !strings.Contains(out, want) {
 			t.Errorf("the line lost %q, so the clip dropped the diagnosis instead of bounding it", want)
@@ -54,8 +46,8 @@ func TestRefusalLineClipsSenderSuppliedValues(t *testing.T) {
 	}
 }
 
-// A clip that lands mid-rune would put a replacement character into whatever
-// reads the line, so the cut walks back to a rune start.
+// A cut inside a rune would put a replacement character in the log, so it
+// walks back to a rune start.
 func TestClipForLogCutsOnARuneBoundary(t *testing.T) {
 	for _, in := range []string{
 		strings.Repeat("é", 200),          // 2-byte runes: every odd cut is mid-rune

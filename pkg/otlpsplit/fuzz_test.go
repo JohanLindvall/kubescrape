@@ -2,23 +2,16 @@
 
 package otlpsplit
 
-// The splitter's contract was pinned by fixed shape tables, and a shape table
-// is only as good as its author's imagination: the alternating-leaf shape that
-// broke the documented amplification bound sat outside every table while a test
-// asserted the (wrong) bound. FuzzSplitInvariants decodes arbitrary bytes into
-// a bounded payload SHAPE — resources x scopes x leaves, with every size drawn
-// from tiny through cap-sized, and a cap from 1 KiB to 64 KiB — builds it for
-// all three signals, and asserts the properties every caller relies on:
+// FuzzSplitInvariants decodes arbitrary bytes into a bounded payload shape
+// (resources x scopes x leaves, sizes from tiny to cap-sized, caps from 1 KiB
+// to 64 KiB), builds it for all three signals, and asserts:
 //
 //   - every leaf ships exactly once, in order, under its own resource and scope;
-//   - every resource and every scope (empty ones included) ships at least once;
+//   - every resource and every scope, empty ones included, ships at least once;
 //   - a non-empty input never yields zero parts;
-//   - the report counts EXACTLY the parts over the cap;
+//   - the report counts exactly the parts over the cap;
 //   - an over-cap part is a single leaf unless a split was abandoned;
 //   - the parts cost at most the documented constant multiple of the input.
-//
-// `go test` runs the seed corpus; `go test -run '^$' -fuzz FuzzSplitInvariants`
-// explores.
 
 import (
 	"strconv"
@@ -31,8 +24,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// fuzzBytes hands out the fuzz input one byte at a time, zero once exhausted,
-// so every input — however short — decodes to a well-formed shape.
+// fuzzBytes hands out the fuzz input one byte at a time, then zeros, so every
+// input decodes to a well-formed shape.
 type fuzzBytes struct {
 	b []byte
 	i int
@@ -48,7 +41,7 @@ func (f *fuzzBytes) next() int {
 }
 
 // size draws a byte count relative to the cap: tiny, small, a fraction of the
-// cap, or near (possibly over) it — the last two are where the edges are.
+// cap, or near (possibly over) it.
 func (f *fuzzBytes) size(capBytes int) int {
 	switch f.next() % 4 {
 	case 0:
@@ -62,11 +55,10 @@ func (f *fuzzBytes) size(capBytes int) int {
 	}
 }
 
-// fuzzLeaf is one leaf in input order, with the resource and scope it belongs to.
 type fuzzLeaf struct{ rid, sid int }
 
 // fuzzShape is the decoded shape: per resource, per scope, the leaf sizes. For
-// metrics a "leaf" is a metric, and its data points are points[].
+// metrics a leaf is a metric, and its data points are points[].
 type fuzzShape struct {
 	capBytes int
 	res      []fuzzResource
@@ -103,7 +95,7 @@ func decodeShape(data []byte) fuzzShape {
 				if leaf.kind != 0 {
 					np := f.next() % 6
 					if f.next()%8 == 0 {
-						np = f.next() // occasionally many points: the data-point split
+						np = f.next() // occasionally many, to reach the data-point split
 					}
 					for p := 0; p < np; p++ {
 						leaf.points = append(leaf.points, f.size(sh.capBytes)/4)
@@ -141,9 +133,8 @@ func FuzzSplitInvariants(f *testing.F) {
 	})
 }
 
-// checkReport asserts the two properties every signal shares: exactly the
-// over-cap parts are reported, and one is a single leaf unless a split was
-// abandoned.
+// checkReport asserts that exactly the over-cap parts are reported, and that
+// each is a single leaf unless a split was abandoned.
 func checkReport(t *testing.T, signal string, sizes, leaves []int, capBytes int, rep Report) {
 	t.Helper()
 	over := 0
@@ -173,7 +164,7 @@ func checkAmplification(t *testing.T, signal string, sizes []int, in, bound int)
 	}
 }
 
-// ids reads the leaf ids and resource/scope identity back out of a part.
+// idOf reads a leaf, resource or scope id back out of a part.
 func idOf(m pcommon.Map, key string) int {
 	v, ok := m.Get(key)
 	if !ok {
@@ -335,8 +326,8 @@ func checkMetricsShape(t *testing.T, sh fuzzShape) {
 	seenMetric := map[int]bool{}
 	for _, p := range parts {
 		sizes = append(sizes, metricMarshaler.MetricsSize(p))
-		// A leaf here is a metric AND its points: an over-cap part may carry
-		// one metric with at most one point.
+		// A leaf here is a metric and its points: an over-cap part may carry one
+		// metric with at most one point.
 		leaf := max(p.MetricCount(), p.DataPointCount())
 		leaves = append(leaves, leaf)
 		for i := 0; i < p.ResourceMetrics().Len(); i++ {
@@ -371,8 +362,8 @@ func checkMetricsShape(t *testing.T, sh fuzzShape) {
 	checkAmplification(t, "metrics", sizes, metricMarshaler.MetricsSize(md), metricsAmplificationBound)
 }
 
-// appendFuzzPoint adds one data point of the metric's kind (setting the kind on
-// first use) and returns its attributes.
+// appendFuzzPoint adds one data point of the given kind, setting the kind on
+// first use, and returns its attributes.
 func appendFuzzPoint(m pmetric.Metric, kind int) pcommon.Map {
 	switch kind {
 	case 1:
@@ -414,7 +405,6 @@ func appendFuzzPoint(m pmetric.Metric, kind int) pcommon.Map {
 	}
 }
 
-// eachFuzzPoint visits a metric's data points' attributes, whatever its kind.
 func eachFuzzPoint(m pmetric.Metric, fn func(pcommon.Map)) {
 	switch m.Type() {
 	case pmetric.MetricTypeGauge:

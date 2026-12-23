@@ -2,12 +2,10 @@
 
 package otlpingest
 
-// Regression tests bounding the serial in-handler metadata lookups one push
-// may trigger (maxLookupsPerRequest) and pinning that resolvability PROBES
-// never carry the configured wait: the metadata service parks each waited
-// container lookup in its waiter map for the full -ingest-metadata-wait, so a
-// push of invented ids used to hold an in-flight slot here AND a waiter slot
-// there, once per distinct id, from the unauthenticated listener.
+// maxLookupsPerRequest bounds the serial metadata lookups one push may
+// trigger, and resolvability probes never carry the configured wait: a waited
+// lookup parks in the metadata service's waiter map, so invented ids would
+// hold a slot in both processes.
 
 import (
 	"context"
@@ -24,7 +22,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// recordingMeta counts every lookup and records each container lookup's wait.
 type recordingMeta struct {
 	*fakeMeta
 	mu    sync.Mutex
@@ -50,10 +47,8 @@ func (r *recordingMeta) PodByUID(ctx context.Context, uid string) (*kubemeta.Pod
 	return r.fakeMeta.PodByUID(ctx, uid)
 }
 
-// Auto mode's foreign-point walk probes every distinct data-point id, an
-// unresolvable id is "not foreign" so the walk continues, and metaclient never
-// caches a 404 — one live GET per invented id, unbounded, each carrying the
-// configured wait.
+// An unresolvable point id does not stop auto mode's walk, and metaclient
+// never caches a 404, so without the bound each invented id costs a live GET.
 func TestAutoModeProbeLookupsAreBoundedAndWaitFree(t *testing.T) {
 	meta := &recordingMeta{fakeMeta: newMeta()}
 	e := NewEnricher(Config{Meta: meta, MetricsMode: MetricsAuto, Wait: 3 * time.Second})
@@ -87,9 +82,9 @@ func TestAutoModeProbeLookupsAreBoundedAndWaitFree(t *testing.T) {
 	}
 }
 
-// Choosing between a point's two id kinds spends ATTRIBUTION lookups, so invented
-// pairs can exhaust the request's budget during the auto-mode walk. No resource
-// of the push may lose its own attribution to that.
+// Choosing between a point's two id kinds spends attribution lookups, so
+// invented pairs can exhaust the budget. No resource of the push may lose its
+// own attribution to that.
 func TestInventedPointIDPairsDoNotCostTheSendersTheirAttribution(t *testing.T) {
 	meta := &recordingMeta{fakeMeta: newMeta()}
 	e := NewEnricher(Config{Meta: meta, MetricsMode: MetricsAuto})
@@ -115,11 +110,9 @@ func TestInventedPointIDPairsDoNotCostTheSendersTheirAttribution(t *testing.T) {
 	}
 }
 
-// Split mode with BOTH id kinds on every point resolves the container id per
-// distinct pair (resolvableToken's lookup, the one every mode shares) before the
-// group cap can short-circuit, then builds the admitted groups' attributions;
-// all of it draws on the one request budget, so the total stays bounded
-// whatever the payload's shape.
+// With both id kinds on every point, resolvableToken looks up each distinct
+// container id before the group cap applies, and the admitted groups are then
+// built. All of it must draw on the one request budget.
 func TestSplitModeLookupsAreBoundedPerPush(t *testing.T) {
 	meta := &recordingMeta{fakeMeta: &fakeMeta{}}
 	e := NewEnricher(Config{Meta: meta, MetricsMode: MetricsDatapoint})
@@ -127,7 +120,7 @@ func TestSplitModeLookupsAreBoundedPerPush(t *testing.T) {
 	md := pmetric.NewMetrics()
 	dps := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().
 		Metrics().AppendEmpty().SetEmptyGauge().DataPoints()
-	// Sized so probes alone stay under the budget but probes + builds do not.
+	// Probes alone stay under the budget; probes plus builds do not.
 	points := maxLookupsPerRequest - maxSplitGroups + 1000
 	for i := range points {
 		dp := dps.AppendEmpty()
@@ -153,11 +146,10 @@ func TestSplitModeLookupsAreBoundedPerPush(t *testing.T) {
 	}
 }
 
-// A sender-supplied id has no length bound on the wire, and a lookup for it is
-// a URL path segment the metadata service refuses past its 8 KiB header bound —
-// while the failure is logged with that URL in it. An over-long id is therefore
-// unresolvable without a lookup: no request, no budget spent, no log line
-// carrying megabytes of it; the resource is forwarded unenriched and counted.
+// An id has no length bound on the wire, and a lookup would put it in a URL
+// that the metadata service refuses and the failure log repeats. An over-long
+// id is therefore unresolvable without a lookup: the resource is forwarded
+// unenriched and counted.
 func TestOverlongLookupIDIssuesNoMetadataRequest(t *testing.T) {
 	meta := &recordingMeta{fakeMeta: newMeta()}
 	log, logged := capturedLogger()
@@ -168,8 +160,7 @@ func TestOverlongLookupIDIssuesNoMetadataRequest(t *testing.T) {
 	ld.ResourceLogs().AppendEmpty().Resource().Attributes().PutStr("container.id", huge)
 	pod := ld.ResourceLogs().AppendEmpty()
 	pod.Resource().Attributes().PutStr("k8s.pod.uid", huge)
-	// An ordinary id in the same push still resolves: the bound refuses the one
-	// id, not the request.
+	// The bound refuses the one id, not the whole push.
 	ld.ResourceLogs().AppendEmpty().Resource().Attributes().PutStr("container.id", "cafe01")
 	before := obs.Ingested.WithLabelValues("unresolved").Value()
 

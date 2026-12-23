@@ -2,11 +2,9 @@
 
 package debugtap
 
-// A stream with no filter and no sampling — the default GET /debug/otlp and
-// the UI's — kept every resource and still deep-copied the whole payload
-// before marshalling the copy, on the EXPORTING goroutine: ~70% of the render's
-// allocations and bytes bought nothing, since the JSON marshaler only reads
-// and offer renders while the exporter's caller still holds the payload.
+// A stream with no filter and no sampling keeps every resource, so the render
+// must marshal the payload directly: the marshaler only reads it, and a deep
+// copy would be wasted on the exporting goroutine.
 
 import (
 	"bytes"
@@ -23,8 +21,7 @@ func TestUnfilteredStreamRendersThePayloadWithoutCopyingIt(t *testing.T) {
 	all := &subscriber{signals: sigAll, sample: 100}
 	ld := benchLogs(64, 16)
 
-	// Byte-identical to marshalling the payload itself: the shortcut changes
-	// what it costs, never what the stream shows.
+	// The shortcut changes the cost, never what the stream shows.
 	got, fail := tap.renderLogs(ld, all)
 	want, err := logsMarshaler.MarshalLogs(ld)
 	if fail != nil || err != nil {
@@ -44,7 +41,6 @@ func TestUnfilteredStreamRendersThePayloadWithoutCopyingIt(t *testing.T) {
 	if got, _ := tap.renderTraces(td, all); !bytes.Equal(got, mustMarshal(tracesMarshaler.MarshalTraces(td))) {
 		t.Error("the unfiltered traces render differs from the payload's own rendering")
 	}
-	// An empty payload still renders to nothing.
 	if got, fail := tap.renderMetrics(pmetric.NewMetrics(), all); got != nil || fail != nil {
 		t.Errorf("an empty payload rendered to (%q, %v), want nothing", got, fail)
 	}
@@ -52,7 +48,6 @@ func TestUnfilteredStreamRendersThePayloadWithoutCopyingIt(t *testing.T) {
 	if testrace.Enabled {
 		return // the detector changes escape analysis and adds bookkeeping allocations
 	}
-	// And it costs what the marshal costs, with no copy in front of it.
 	marshal := testing.AllocsPerRun(5, func() { _, _ = logsMarshaler.MarshalLogs(ld) })
 	render := testing.AllocsPerRun(5, func() { _, _ = tap.renderLogs(ld, all) })
 	if render > marshal+2 {

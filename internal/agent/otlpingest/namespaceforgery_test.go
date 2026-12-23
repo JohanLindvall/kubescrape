@@ -2,11 +2,9 @@
 
 package otlpingest
 
-// k8s.namespace.name is what internal/agent/route keys TENANCY on, so on a
-// listener nothing authenticates it is not an attribute — it is a credential.
-// These pin the two halves of the answer: enrichment OWNS the key for a
-// resource it resolved, and the receipt-time strip list names the keys an
-// application-facing receiver must not let a sender decide at all.
+// internal/agent/route keys tenancy on k8s.namespace.name, so an
+// unauthenticated sender must not decide it. The receipt-time strip removes the
+// sender's claim, and enrichment owns the key for a resource it resolved.
 
 import (
 	"bytes"
@@ -25,7 +23,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// routeCapture is one tenant destination.
 type routeCapture struct{ logs []plog.Logs }
 
 func (c *routeCapture) ExportLogs(_ context.Context, ld plog.Logs) error {
@@ -34,11 +31,8 @@ func (c *routeCapture) ExportLogs(_ context.Context, ld plog.Logs) error {
 }
 func (c *routeCapture) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// The A/B: the same push, differing only in a sender-set k8s.namespace.name,
-// must not change which tenant's endpoint it lands on. Enrichment resolved the
-// pod's REAL namespace and wrote it under service.namespace while the router
-// keyed on the forgery — one resource, two answers, and the router read the
-// sender's.
+// A sender-set k8s.namespace.name must not change which tenant's endpoint a
+// push lands on.
 func TestResolvedNamespaceBeatsASenderSClaimForRouting(t *testing.T) {
 	def, victim := &routeCapture{}, &routeCapture{}
 	router := route.New(def, []route.Destination{
@@ -80,8 +74,7 @@ func TestResolvedNamespaceBeatsASenderSClaimForRouting(t *testing.T) {
 			v.Str())
 	}
 
-	// CONTROL: the unforged push routes identically, so the fix is a
-	// correction and not a blanket refusal.
+	// The unforged push routes identically.
 	if err := grpcExportLogs(s, push(false)); err != nil {
 		t.Fatal(err)
 	}
@@ -90,10 +83,9 @@ func TestResolvedNamespaceBeatsASenderSClaimForRouting(t *testing.T) {
 	}
 }
 
-// The strip list an application-facing receiver wires. It has to name the
-// routing key and its identity siblings, and it must NOT name the keys the
-// attribution is made by — the strip runs before enrichment, so stripping those
-// turns the receiver into one that resolves nothing.
+// The strip must name the routing key and its identity siblings but not the
+// lookup keys: it runs before enrichment, so stripping those would leave
+// nothing resolvable.
 func TestSenderIdentityStripNamesTheForgeableKeysAndNotTheLookupKeys(t *testing.T) {
 	e := NewEnricher(Config{Meta: newMeta()})
 	strip := e.SenderIdentityStrip()
@@ -106,12 +98,9 @@ func TestSenderIdentityStripNamesTheForgeableKeysAndNotTheLookupKeys(t *testing.
 			t.Errorf("%q is not stripped: a sender may still declare it", k)
 		}
 	}
-	// The OTLP service triple is the sender's to name. service.name is
-	// sender-controlled by design, so a sender that wants to masquerade as
-	// another workload's series just declares that workload's service.name —
-	// deleting the two dimensions beside it stops no attack and costs an honest
-	// plain-SDK sender (no k8s attributes, nothing to resolve BY) half of its
-	// job+instance pair permanently.
+	// The service triple is the sender's to name. Stripping these two stops no
+	// attack, since service.name is sender-controlled anyway, and costs a
+	// sender that cannot be resolved half its job and instance pair.
 	for _, k := range []string{"service.namespace", "service.instance.id"} {
 		if slices.Contains(strip, k) {
 			t.Errorf("%q is stripped: nothing in kubescrape reads it, an attacker walks around it via "+
@@ -127,11 +116,8 @@ func TestSenderIdentityStripNamesTheForgeableKeysAndNotTheLookupKeys(t *testing.
 	if slices.Contains(strip, "service.name") {
 		t.Error("service.name is stripped: naming its own service is the sender's business")
 	}
-	// Every reserved-identity key is accounted for: stripped, or excluded
-	// because it is a lookup key, or excluded because it is sender-controlled.
-	// Nothing may fall between the three — the strip is derived from
-	// attrs.ReservedIdentityKeys, so a new reserved key lands here by default
-	// and an exemption has to be argued into one of the two lists.
+	// Every reserved-identity key must be stripped, a lookup key, or
+	// sender-controlled, so a new reserved key cannot fall between the three.
 	lookups := append(slices.Clone(DefaultContainerIDKeys), DefaultPodUIDKeys...)
 	for _, k := range attrs.ReservedIdentityKeys() {
 		if slices.Contains(strip, k) || slices.Contains(lookups, k) ||
@@ -142,9 +128,8 @@ func TestSenderIdentityStripNamesTheForgeableKeysAndNotTheLookupKeys(t *testing.
 	}
 }
 
-// A custom -ingest-container-id-keys moves which keys are the lookup input, and
-// the strip list has to follow it — otherwise the operator who renames the key
-// gets a receiver that strips its own attribution input.
+// With custom lookup keys the strip list must follow, or the receiver strips
+// its own attribution input.
 func TestSenderIdentityStripFollowsTheConfiguredLookupKeys(t *testing.T) {
 	e := NewEnricher(Config{Meta: newMeta(), ContainerIDKeys: []string{"k8s.container.name"}})
 	strip := e.SenderIdentityStrip()
@@ -156,13 +141,8 @@ func TestSenderIdentityStripFollowsTheConfiguredLookupKeys(t *testing.T) {
 	}
 }
 
-// The behaviour behind the list, on the path a plain-SDK sender actually takes:
-// nothing resolves (no container id, no pod uid, no peer-IP fallback), so the
-// strip is the only thing that touches the resource. The routing key must be
-// gone and the sender's own service triple must survive whole — an application
-// pointing an SDK at the trace tier's Service names itself with exactly those
-// three keys, and losing service.instance.id costs it half of the job+instance
-// pair for good.
+// Nothing resolves here, so only the strip touches the resource: the routing
+// key must go, and the sender's service triple must survive whole.
 func TestUnresolvableSenderKeepsItsServiceTripleAndLosesTheRoutingKey(t *testing.T) {
 	e := NewEnricher(Config{Meta: newMeta()})
 	s := NewServer(ServerConfig{
@@ -194,12 +174,9 @@ func TestUnresolvableSenderKeepsItsServiceTripleAndLosesTheRoutingKey(t *testing
 	}
 }
 
-// The identity strip and the plumbing strip are two DIFFERENT events, and
-// conflating them is what made a healthy cluster look sick: the identity keys
-// fire for every conformant sender (an OpenTelemetry-Operator-instrumented pod
-// ships five of them per push), so sharing the plumbing counter climbs forever
-// under a help text that says "reserved for kubescrape's own plumbing", and
-// sharing the Warn accuses honest senders once a minute per key.
+// Honest senders ship identity keys on every push, so the identity strip needs
+// its own counter and no Warn. Sharing the plumbing marker's would make a
+// healthy cluster look like it is under attack.
 func TestIdentityStripIsReportedApartFromThePlumbingMarkers(t *testing.T) {
 	var buf bytes.Buffer
 	log := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
@@ -238,12 +215,10 @@ func TestIdentityStripIsReportedApartFromThePlumbingMarkers(t *testing.T) {
 	}
 }
 
-// The receipt strip is RESOURCE-only (a record's attributes are the sender's
-// content), so a pushed RECORD may still carry k8s.namespace.name. Rules and
-// log-metric labels must not read it as the record's identity: the resolver
-// ranks the resolved-identity keys resource-first, so a namespace allowlist
-// selects on the namespace the resource resolved to — the one routing reads —
-// and a record declaring another tenant's namespace does not get past it.
+// The strip covers resources only, so a pushed record may still carry
+// k8s.namespace.name. The resolver ranks resolved-identity keys
+// resource-first, so rules and metric labels must not read the record's claim
+// as its identity.
 func TestRecordNamespaceCannotSatisfyANamespaceAllowlist(t *testing.T) {
 	allow := func(ns string) *logline.LineFilter {
 		t.Helper()
@@ -276,9 +251,7 @@ func TestRecordNamespaceCannotSatisfyANamespaceAllowlist(t *testing.T) {
 			"the payments allowlist (%d export(s))", n)
 	}
 
-	// CONTROL: the same push under the allowlist for the namespace it really
-	// resolved to is kept, so the rule reads the resolved value rather than
-	// matching nothing.
+	// Under the allowlist for the namespace it resolved to, the push is kept.
 	exp = &captureExporter{}
 	s = NewServer(ServerConfig{Enricher: newEnricher(newMeta(), MetricsAuto), Exporter: exp, Rules: allow("default")})
 	if err := grpcExportLogs(s, push()); err != nil {

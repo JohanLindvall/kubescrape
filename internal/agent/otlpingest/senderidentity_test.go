@@ -13,17 +13,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// senderIdentityAttrs must never be NARROWER than what the attrs builder can
-// emit. stripSenderIdentity runs before overwriteAttrs, whose keys come from
-// the builder — so the strip matters exactly for keys the described object
-// LACKS, and any builder-emittable key missing from the list survives from the
-// EXPORTER onto the object it describes. The list is derived from
-// attrs.SenderIdentityKeys() (split.go) precisely so it cannot drift again (a
-// hand-copied list already had: attrs.Service's k8s.service.name/uid were
-// absent, so a sender's service identity leaked onto every split-described
-// object); this asserts, against attrs.IdentityKeys() — the builder's emission
-// set, an oracle independent of the list under test — that the derivation
-// stays a superset through the exported surface.
+// stripSenderIdentity runs before overwriteAttrs, so any key the attrs builder
+// can emit that senderIdentityAttrs lacks would survive from the exporter onto
+// a described object without that key. attrs.IdentityKeys() is the builder's
+// emission set, independent of the list under test.
 func TestSenderIdentityAttrsCoverEveryBuilderIdentityKey(t *testing.T) {
 	for _, k := range attrs.IdentityKeys() {
 		if !slices.Contains(senderIdentityAttrs, k) {
@@ -32,9 +25,8 @@ func TestSenderIdentityAttrsCoverEveryBuilderIdentityKey(t *testing.T) {
 	}
 }
 
-// The leak the drift caused, as behavior: a sender's k8s.service.name/uid must
-// not survive onto a split-described object's resource, while non-identity
-// sender attributes (a cluster name, custom keys) must.
+// A sender's k8s.service.name and uid must not survive onto a described
+// object's resource, while its non-identity attributes must.
 func TestSplitStripsSenderServiceIdentity(t *testing.T) {
 	meta := &fakeMeta{pods: map[string]*kubemeta.Pod{
 		"ksm-uid": {Name: "ksm-0", Namespace: "monitoring", UID: "ksm-uid", NodeName: "node1"},
@@ -45,11 +37,11 @@ func TestSplitStripsSenderServiceIdentity(t *testing.T) {
 	a := rm.Resource().Attributes()
 	a.PutStr("k8s.pod.uid", "ksm-uid")
 	a.PutStr("service.name", "kube-state-metrics")
-	// The sender was discovered through a Service: attrs.Service stamps these
-	// on scrape resources, and a collector-relayed payload can carry them.
+	// attrs.Service stamps these on scrape resources, and a collector can relay
+	// them.
 	a.PutStr("k8s.service.name", "ksm-service")
 	a.PutStr("k8s.service.uid", "ksm-service-uid")
-	a.PutStr("cluster.name", "prod-eu") // non-identity: the sender's to keep
+	a.PutStr("cluster.name", "prod-eu") // the sender's to keep
 	m := rm.ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	m.SetName("kube_pod_info")
 	dp := m.SetEmptyGauge().DataPoints().AppendEmpty()

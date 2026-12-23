@@ -15,10 +15,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/pdatacheck"
 )
 
-// emptyOfEveryKind builds a payload holding one legitimate metric beside an
-// empty one of every metric type the wire can carry, INCLUDING an untyped one
-// (a name and nothing else, which is what a sender sends when it creates a
-// descriptor and never records into it).
+// emptyOfEveryKind holds one legitimate metric beside an empty one of every
+// metric type, including an untyped one (a name and nothing else).
 func emptyOfEveryKind() pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -48,10 +46,9 @@ func emptyOfEveryKind() pmetric.Metrics {
 	return md
 }
 
-// A metric with no data points is legal OTLP and nothing downstream rejects
-// one, so it would ride every hop to the collector and deliver no
-// measurement. It must not leave the receipt seam — on EITHER transport, for
-// every metric type, while the payload's real metric is forwarded untouched.
+// A metric with no data points is legal OTLP that nothing downstream rejects,
+// so it must be dropped at receipt, on both transports, while the payload's
+// real metric is forwarded.
 func TestPushedEmptyMetricsAreDroppedAtReceipt(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -91,7 +88,6 @@ func TestPushedEmptyMetricsAreDroppedAtReceipt(t *testing.T) {
 			if bad := pdatacheck.EmptyMetrics(out); len(bad) > 0 {
 				t.Errorf("empty metrics reached the collector: %v", bad)
 			}
-			// The real metric must survive the prune untouched.
 			got := map[string]bool{}
 			rms := out.ResourceMetrics()
 			for i := 0; i < rms.Len(); i++ {
@@ -110,10 +106,8 @@ func TestPushedEmptyMetricsAreDroppedAtReceipt(t *testing.T) {
 	}
 }
 
-// A push holding nothing but empty metrics is acked without a send: forwarding
-// an envelope with no measurement in it is the waste the prune exists to
-// prevent, and refusing it would make a sender retry a payload that will never
-// become deliverable.
+// A push of only empty metrics is acked without a send: refusing it would make
+// the sender retry a payload that never becomes deliverable.
 func TestPushOfOnlyEmptyMetricsIsAckedWithoutASend(t *testing.T) {
 	exp := &captureExporter{}
 	s := NewServer(ServerConfig{Enricher: newEnricher(newMeta(), MetricsAuto), Exporter: exp})
@@ -134,9 +128,8 @@ func TestPushOfOnlyEmptyMetricsIsAckedWithoutASend(t *testing.T) {
 	}
 }
 
-// Emptied scopes and resources go with the metrics that were under them, and
-// so do ones that arrived that way: an envelope carrying no metric is the same
-// zero-information framing.
+// Scopes and resources left without metrics are pruned, including ones that
+// arrived that way.
 func TestEmptiedAndEmptyEnvelopesArePruned(t *testing.T) {
 	md := pmetric.NewMetrics()
 	// A resource whose only scope holds only an empty metric.
@@ -165,9 +158,7 @@ func TestEmptiedAndEmptyEnvelopesArePruned(t *testing.T) {
 	}
 }
 
-// The prune is COUNTED. An empty metric is invisible by nature — nothing
-// downstream rejects it and no other counter moves — so this series is the
-// only report a sender's instrumentation bug ever gets.
+// This counter is the only report of a sender's empty metrics.
 func TestEmptyMetricPruneIsCounted(t *testing.T) {
 	before := obs.IngestEmptyMetricsDropped.Value()
 
@@ -184,11 +175,8 @@ func TestEmptyMetricPruneIsCounted(t *testing.T) {
 	}
 }
 
-// The prune runs BEFORE enrichment, so the datapoint-mode splitter never sees
-// an empty metric. That matters because the splitter deliberately PRESERVES
-// one (metricGrouper.route keeps a point-less descriptor under the
-// resource-level id rather than dropping it), which is the right call for a
-// regrouper and the wrong outcome for the wire.
+// The prune runs before enrichment because the datapoint splitter deliberately
+// preserves an empty metric (metricGrouper.route).
 func TestSplitterNeverSeesAnEmptyMetric(t *testing.T) {
 	exp := &captureExporter{}
 	s := NewServer(ServerConfig{

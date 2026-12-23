@@ -13,12 +13,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// ---------------------------------------------------------------------------
-// Angle 1: byte-accounting upper bound under adversarial framing.
-// Long keys, deeply nested map/slice attribute values so length-prefix varints
-// are multi-byte. Every emitted part (except a lone over-cap leaf) must marshal
-// to <= maxBytes.
-// ---------------------------------------------------------------------------
+// Byte accounting under adversarial framing: long keys and nested values make
+// the length prefixes multi-byte. Every part must marshal to <= maxBytes, except
+// a lone over-cap leaf or the remainder of an abandoned split.
 
 func fatAttrs(m pcommon.Map, seed, depth int) {
 	m.PutStr(fmt.Sprintf("very.long.attribute.key.number.%d.with.dots.and.more", seed), strings.Repeat("V", 137))
@@ -76,26 +73,20 @@ func TestAuditLogsUpperBoundStress(t *testing.T) {
 				single := p.ResourceLogs().Len() == 1 &&
 					p.ResourceLogs().At(0).ScopeLogs().Len() == 1 &&
 					p.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().Len() == 1
-				// A part may exceed the cap for exactly two reasons, and BOTH
-				// have to be accounted: one leaf nothing can shrink, or a
-				// split abandoned because the re-copied framing left no useful
-				// room (splitPaysOff). An unreported over-cap part is the bug.
+				// A part may exceed the cap only as a single leaf or as an
+				// abandoned split (splitPaysOff), and either must be reported.
 				if sz > cp && !single && rep.Abandoned == 0 {
 					t.Errorf("cap=%d shape=%v part %d = %d bytes, OVER cap and unaccounted (framing undercounted)", cp, sh, i, sz)
 				}
 			}
-			// And every over-cap part is COUNTED, whichever of the two it is:
-			// the report is what kubescrape_export_oversize_parts_total and its
-			// "the collector will reject that part" warning are made of.
+			// kubescrape_export_oversize_parts_total and its warning are made
+			// from this report.
 			if got := rep.Oversize + rep.Abandoned; got != over {
 				t.Errorf("cap=%d shape=%v: %d parts over the cap, report counts %d (%+v)", cp, sh, over, got, rep)
 			}
-			// The amplification bound: the parts together may not cost more
-			// than the logs bound times the input, whatever the shape (see
-			// minChunkRoomDiv for why that is 2d-1 and not d). This is the
-			// invariant an attacker tests — a framing just under the cap used
-			// to turn one push into a part per record, each re-carrying that
-			// framing.
+			// The parts together may not cost more than the logs bound times the
+			// input, whatever the shape (see minChunkRoomDiv for why that is
+			// 2d-1).
 			var total int
 			for _, p := range parts {
 				total += m.LogsSize(p)
@@ -108,11 +99,9 @@ func TestAuditLogsUpperBoundStress(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Angle 2: data preservation — metrics (all 5 datapoint types) and traces
-// (events/links). No point lost/duplicated; resource+scope attrs and SchemaUrl
-// copied onto every chunk.
-// ---------------------------------------------------------------------------
+// No data point or span is lost or duplicated, spans keep their events and
+// links, and every chunk carries the resource and scope attributes and the
+// SchemaUrl.
 
 func buildAllTypeMetrics(resources, perType int) pmetric.Metrics {
 	md := pmetric.NewMetrics()
@@ -291,10 +280,8 @@ func TestAuditTracesPreservationEventsLinks(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Angle 2/4: scope attributes preserved on every chunk of a within-resource
-// split (a dropped scope attr changes stream identity).
-// ---------------------------------------------------------------------------
+// Every chunk of a within-resource split keeps the scope attributes: a dropped
+// one changes stream identity.
 
 func TestAuditScopeAttrsPreservedOnBigSplit(t *testing.T) {
 	ld := plog.NewLogs()
@@ -326,24 +313,18 @@ func TestAuditScopeAttrsPreservedOnBigSplit(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Angle 4: degenerate inputs.
-// ---------------------------------------------------------------------------
-
 func TestAuditDegenerateInputs(t *testing.T) {
-	// Empty logs, over-cap disabled? within cap → single value.
 	if got := Logs(plog.NewLogs(), 4096); len(got) != 1 || got[0].ResourceLogs().Len() != 0 {
 		t.Fatalf("empty logs: got %d parts", len(got))
 	}
-	// ResourceLogs with zero ScopeLogs (small) survives as one part.
+	// A small resource with no scopes survives as one part.
 	ld := plog.NewLogs()
 	ld.ResourceLogs().AppendEmpty().Resource().Attributes().PutStr("k", "v")
 	if got := Logs(ld, 4096); len(got) != 1 || got[0].ResourceLogs().Len() != 1 {
 		t.Fatalf("zero-scope resource dropped: %d parts", len(got))
 	}
-	// maxBytes=1: no part can ever fit, so splitting is futile — the payload
-	// ships whole per resource, ACCOUNTED (rep.Abandoned), rather than as one
-	// over-cap part per record. Nothing is lost or duplicated either way.
+	// No part can ever fit, so the payload ships whole per resource, reported
+	// as abandoned, not as one over-cap part per record.
 	big := buildLogs(2, 20, 40)
 	parts, rep := LogsWithReport(big, 1)
 	if len(parts) != 2 {
@@ -357,9 +338,7 @@ func TestAuditDegenerateInputs(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Angle 6: fast path returns the SAME value (no copy) when within cap.
-// ---------------------------------------------------------------------------
+// Within the cap the same value is returned, not a copy.
 
 func TestAuditFastPathNoCopy(t *testing.T) {
 	ld := buildLogs(3, 3, 10)
@@ -367,58 +346,46 @@ func TestAuditFastPathNoCopy(t *testing.T) {
 	if len(parts) != 1 {
 		t.Fatalf("within-cap split into %d parts", len(parts))
 	}
-	// Same underlying value: mutating the returned part is visible on the input.
+	// Mutating the returned part is visible on the input.
 	parts[0].ResourceLogs().At(0).Resource().Attributes().PutStr("mutated", "yes")
 	if _, ok := ld.ResourceLogs().At(0).Resource().Attributes().Get("mutated"); !ok {
 		t.Fatalf("fast path copied instead of returning the same value")
 	}
 }
 
-// ---------------------------------------------------------------------------
-// BUG angle 4: a byte-oversized Logs whose only content is record-less scopes
-// splits to ZERO parts, so exportLogsOnce reports success without sending
-// anything (the value is silently "accepted"). Contrast with the under-cap
-// path, which copies the whole ResourceLogs (empty scopes included).
-// ---------------------------------------------------------------------------
+// An over-cap payload whose only content is a scope without records must not
+// split to zero parts: the export would report success without sending
+// anything.
 
 func TestOverCapRecordlessResourceSentWhole(t *testing.T) {
 	const maxBytes = 4 << 10
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
-	// One giant resource attribute pushes the resource over the cap.
 	rl.Resource().Attributes().PutStr("huge", strings.Repeat("H", 8<<10))
 	rl.ScopeLogs().AppendEmpty().Scope().SetName("record-less-scope")
 
 	if (&plog.ProtoMarshaler{}).LogsSize(ld) <= maxBytes {
 		t.Fatalf("test precondition: payload must exceed cap")
 	}
-	// A non-empty input must never yield zero parts (that would report the
-	// export delivered while sending nothing): the over-cap record-less resource
-	// is sent whole — rejected and counted at the collector, never dropped.
+	// Sent whole, so the collector rejects and counts it.
 	parts := Logs(ld, maxBytes)
 	if len(parts) != 1 {
 		t.Fatalf("over-cap record-less resource produced %d parts, want 1 (sent whole, never silently dropped)", len(parts))
 	}
 }
 
-// ---------------------------------------------------------------------------
-// BUG angle 2/4: within the big-resource split, a record-less ScopeLogs that
-// sits among non-empty scopes is dropped entirely (scope + its attrs), whereas
-// the under-cap path preserves it. Identity-bearing empty scopes vanish only
-// when their resource happens to exceed the cap.
-// ---------------------------------------------------------------------------
+// A record-less scope beside non-empty ones must survive the big-resource
+// split, as it does under the cap: its name and attributes are identity.
 
 func TestBigSplitPreservesEmptyScope(t *testing.T) {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
 	rl.Resource().Attributes().PutStr("service.name", "svc")
 
-	// scope A: record-less but identity-bearing.
 	sa := rl.ScopeLogs().AppendEmpty()
 	sa.Scope().SetName("scope-A-empty-but-meaningful")
 	sa.Scope().Attributes().PutStr("marker", "A")
 
-	// scope B: enough records to push the resource over the cap.
 	sb := rl.ScopeLogs().AppendEmpty()
 	sb.Scope().SetName("scope-B")
 	for range 3000 {
@@ -440,26 +407,21 @@ func TestBigSplitPreservesEmptyScope(t *testing.T) {
 		return n
 	}
 
-	// Under cap: scope A survives.
 	if got := countScopeA(Logs(ld, 1<<20)); got != 1 {
 		t.Fatalf("under-cap path unexpectedly dropped empty scope A (%d)", got)
 	}
-	// Over cap: scope A is dropped by splitBigResourceLogs.
 	if got := countScopeA(Logs(ld, 8<<10)); got == 0 {
 		t.Fatalf("BUG: over-cap split dropped record-less scope A (its scope attrs/identity); under-cap path keeps it")
 	}
 }
 
-// A scope-less resource whose attributes alone exceed the cap must still ship
-// (as its own part) when OTHER resources share the payload — the len(out)==0
-// guard only covers the single-resource case.
+// A scope-less over-cap resource must also ship when other resources share the
+// payload, where the zero-parts guard does not apply.
 func TestSplitScopelessOverCapResourceInMixedPayloadShips(t *testing.T) {
 	ld := plog.NewLogs()
-	// Normal resource with a record.
 	rl := ld.ResourceLogs().AppendEmpty()
 	rl.Resource().Attributes().PutStr("service.name", "ok")
 	rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("hello")
-	// Scope-less resource with attributes far past the cap.
 	big := ld.ResourceLogs().AppendEmpty()
 	big.Resource().Attributes().PutStr("huge", strings.Repeat("x", 4096))
 

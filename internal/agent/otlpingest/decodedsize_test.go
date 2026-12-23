@@ -2,16 +2,10 @@
 
 package otlpingest
 
-// The decoded-structure ESTIMATE (decodedsize.go) and the two doors that charge
-// it BEFORE the decode: servePush on HTTP, the codec + decodedClaims on gRPC.
-//
-// Two properties, and the tests below are split along them. The estimate must
-// COVER what a decode retains, for every repeated sub-message pdata
-// materialises — not only the resources, scopes and items it used to count,
-// which left a KeyValue (2 wire bytes, a 40-byte struct), an exemplar, a span
-// event or link (~40x their wire bytes) entirely uncharged. And the charge must
-// be taken on the near side of the decode, or it bounds how long a payload is
-// retained and nothing about its peak.
+// The decoded-structure estimate (decodedsize.go) and the two doors that
+// charge it. The estimate must cover what a decode retains for every repeated
+// sub-message pdata materialises, and the charge must be taken before the
+// decode, or it does not bound the peak.
 
 import (
 	"bytes"
@@ -53,10 +47,9 @@ const (
 	tracesExportMethod  = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
 )
 
-// wf is one length-delimited field; wrep is n copies of it. The amplifier shapes
-// below are built from raw wire bytes because the shape that amplifies most —
-// an EMPTY KeyValue, two bytes on the wire — is one pdata's own Map API cannot
-// produce (it dedupes keys).
+// wf is one length-delimited field; wrep is n copies of it. Shapes are raw
+// wire bytes because pdata's Map API dedupes keys and so cannot produce
+// repeated empty KeyValues, the shape that amplifies most.
 func wf(num int, payload []byte) []byte { return protoField(nil, num, payload) }
 
 func wrep(num int, payload []byte, n int) []byte {
@@ -68,8 +61,7 @@ func wrep(num int, payload []byte, n int) []byte {
 	return out
 }
 
-// amplifierShape is one wire payload of a single repeated sub-message, with the
-// signal's estimator, decoder and gRPC method.
+// amplifierShape is one wire payload of a single repeated sub-message.
 type amplifierShape struct {
 	name   string
 	signal string
@@ -86,8 +78,7 @@ func (a amplifierShape) size() int64 {
 	return decodedLogsSize(a.body)
 }
 
-// decode unmarshals the body the way the receiver does and returns the result,
-// which the caller keeps alive for the heap measurement.
+// decode unmarshals the body the way the receiver does.
 func (a amplifierShape) decode() (any, error) {
 	switch a.signal {
 	case "metrics":
@@ -113,10 +104,8 @@ func (a amplifierShape) method() string {
 
 func (a amplifierShape) path() string { return "/v1/" + a.signal }
 
-// oldModelSize is what the estimate charged before it read the wire: resources,
-// scopes and items (records / metric shells + points / spans) and nothing
-// below them. Every amplifier shape below is chosen so that this stays tiny
-// while the real decode does not — which is the gap being pinned.
+// oldModelSize counts only resources, scopes and items. It stays tiny for the
+// uncounted amplifier shapes, whose decode does not.
 func (a amplifierShape) oldModelSize(t *testing.T) int64 {
 	t.Helper()
 	v, err := a.decode()
@@ -164,8 +153,7 @@ func (a amplifierShape) oldModelSize(t *testing.T) int64 {
 }
 
 // amplifierShapes is every repeated sub-message the decode materialises, at n
-// elements each. The first group is the one the old model already counted
-// (resources, scopes, items); the rest are the ones it did not.
+// elements each, split by whether oldModelSize counts it.
 func amplifierShapes(n int) (counted, uncounted []amplifierShape) {
 	logs := func(name string, body []byte) amplifierShape { return amplifierShape{name, "logs", body} }
 	metrics := func(name string, body []byte) amplifierShape { return amplifierShape{name, "metrics", body} }
@@ -205,8 +193,8 @@ func amplifierShapes(n int) (counted, uncounted []amplifierShape) {
 	return counted, uncounted
 }
 
-// liveHeapOf is the heap a decode RETAINS: the live-heap delta across it, with
-// the result kept alive past the second measurement.
+// liveHeapOf is the live-heap delta across a decode, with the result kept
+// alive past the second measurement.
 func liveHeapOf(t *testing.T, decode func() (any, error)) int64 {
 	t.Helper()
 	var before, after runtime.MemStats
@@ -224,25 +212,18 @@ func liveHeapOf(t *testing.T, decode func() (any, error)) int64 {
 	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
 }
 
-// The estimate must COVER what the decode retains, shape by shape. This is what
-// makes the coefficients a bound rather than a guess, and what fails when a
-// pdata upgrade grows a struct: the coefficients are generous — measured
-// est/live runs 1.2-2.5x on these shapes — so a real gap shows up as a ratio
-// below the floor, not as noise around it.
-//
-// The shapes are STRUCTURE only (empty elements), because that is all the
-// estimate charges: content — the strings a decode copies — is the raw
-// budget's, and a content-heavy payload legitimately retains more than this
-// estimate (admit.go says why that is bounded elsewhere).
+// The estimate must cover what the decode retains, shape by shape; this fails
+// when a pdata upgrade grows a struct. The shapes are structure only (empty
+// elements) because that is all the estimate charges: string content is the
+// raw budget's.
 func TestWireEstimateCoversTheDecodedHeap(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping shifts heap measurements")
 	}
 	const n = 1 << 15
-	// Measured est/live bottoms out around 1.2 on these shapes; a list whose
-	// length sits just past a doubling retains up to 2x its elements, which is
-	// the one way a sender can push the ratio down, and decodedAttrBytes'
-	// comment prices that at ~1.2x on its one term.
+	// Measured est/live bottoms out around 1.2. A list just past a doubling
+	// retains up to 2x its elements, which is the one way a sender can push the
+	// ratio down.
 	const floor = 0.85
 	counted, uncounted := amplifierShapes(n)
 	for _, sh := range append(counted, uncounted...) {
@@ -294,11 +275,8 @@ func TestEstimateTruncatesFieldNumbersAsTheDecoderDoes(t *testing.T) {
 	}
 }
 
-// And the other direction, which is what keeps the bound honest rather than
-// merely safe: a FULL-SIZE push of ordinary shape must fit the production
-// budget on its own, or every such sender is answered 429 forever. Ten labels
-// per point is a label-rich Prometheus series; four attributes and a 200-byte
-// body is an ordinary structured log line.
+// A full-size push of ordinary shape must fit the production budget on its
+// own, or its sender is answered 429 forever.
 func TestDecodedEstimateAdmitsAnHonestFullSizePush(t *testing.T) {
 	limit := NewServer(ServerConfig{}).decoded.limit
 
@@ -351,8 +329,8 @@ func TestDecodedEstimateAdmitsAnHonestFullSizePush(t *testing.T) {
 	}
 }
 
-// ampServer is a Server for all three signals whose decoded budget is lowered
-// to bind on test-sized payloads; forwards counts what got past the door.
+// ampServer is a Server for all three signals with a lowered decoded budget;
+// forwards counts what got past the door.
 func ampServer(t *testing.T, limit int64) (*Server, *atomic.Int64) {
 	t.Helper()
 	var forwards atomic.Int64
@@ -388,9 +366,8 @@ func serveHTTP(s *Server, sh amplifierShape, body []byte, gzipped bool) *httptes
 	return rec
 }
 
-// Every repeated sub-message the old estimate did not count is now REFUSED,
-// retryably, on both doors — at a budget the old model's charge for the same
-// payload fits a thousand times over.
+// Every repeated sub-message below the item level is refused, retryably, on
+// both doors, at a budget that a count of items alone would fit easily.
 func TestDecodedBudgetRefusesEveryAmplifierShape(t *testing.T) {
 	const n = 1 << 16
 	const limit = 512 << 10
@@ -444,11 +421,8 @@ func TestDecodedBudgetRefusesEveryAmplifierShape(t *testing.T) {
 	}
 }
 
-// The finding's own shape, at the PRODUCTION budget: a full 16 MiB body of
-// empty attributes — about 16 KB once gzipped — which decoded to 385 MiB of live
-// heap (2 GB allocated) and was charged 512 bytes. It must be refused, and
-// refused WITHOUT being decoded: the allocation across the whole push is
-// bounded by the body itself.
+// At the production budget: 16 MiB of empty attributes gzips to ~16 KB and
+// decodes to hundreds of MiB, so it must be refused without being decoded.
 func TestFullSizeEmptyAttributePushIsRefusedBeforeItIsDecoded(t *testing.T) {
 	attrs := (maxIngestBody - 64) / 2
 	sh := amplifierShape{"record attributes", "logs", wf(1, wf(2, wf(2, wrep(6, nil, attrs))))}
@@ -476,18 +450,17 @@ func TestFullSizeEmptyAttributePushIsRefusedBeforeItIsDecoded(t *testing.T) {
 	if forwards.Load() != 0 {
 		t.Error("the push was forwarded")
 	}
-	// The body is read (and gunzipped) into memory — that is the raw budget's
-	// charge — and nothing else of size may be allocated. The decode alone
-	// allocates ~240 bytes per attribute.
+	// Reading the body is the raw budget's charge; nothing else of size may be
+	// allocated. The decode alone allocates ~240 bytes per attribute.
 	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 4*maxIngestBody {
 		t.Errorf("the refused push allocated %d bytes; a push refused before its decode allocates "+
 			"little more than its %d-byte body", alloc, len(sh.body))
 	}
 }
 
-// The same property on the gRPC door, where the refusal cannot be an error
-// from the codec (grpc-go rewrites those to a PERMANENT Internal): the message
-// is left UNDECODED and the verdict is collected by the interceptor.
+// On gRPC the refusal cannot be a codec error, which grpc-go rewrites to a
+// permanent Internal. The message is left undecoded and the interceptor
+// collects the verdict.
 func TestGRPCRefusedPushIsNeverDecoded(t *testing.T) {
 	const n = 1 << 16
 	s, _ := ampServer(t, 1<<10)
@@ -510,10 +483,9 @@ func TestGRPCRefusedPushIsNeverDecoded(t *testing.T) {
 	}
 }
 
-// grpcLogsRequest and its siblings are how the codec tells the signals apart
-// without naming pdata's internal types. They must be EXACTLY what grpc-go's
-// generated handlers decode into, or every gRPC push is estimated through the
-// fallback arm — and a pdata upgrade that moved them would do that silently.
+// The codec tells signals apart by these types. They must be exactly what
+// grpc-go's generated handlers decode into, or every push is silently
+// estimated through the fallback arm.
 func TestGRPCRequestTypesAreResolved(t *testing.T) {
 	want := map[string]reflect.Type{
 		logsExportMethod:    grpcLogsRequest,
@@ -578,11 +550,9 @@ func TestGRPCRequestTypesAreResolved(t *testing.T) {
 	}
 }
 
-// Every claim the codec files is collected, whatever becomes of the push —
-// admitted, refused by the budget, refused by the in-flight count after the
-// budget admitted it, failed in the forward, or malformed (the decode fails and
-// grpc-go never reaches the interceptor). A claim that outlived its push would
-// hold decoded budget for the process' life and grow the table without bound.
+// Every claim the codec files is collected, however the push ends. A claim
+// that outlived its push would hold decoded budget for good and grow the table
+// without bound.
 func TestGRPCDecodedClaimsNeverOutliveTheirPush(t *testing.T) {
 	var failing atomic.Bool
 	sink := &countingSink{count: func() error {
@@ -638,8 +608,8 @@ func TestGRPCDecodedClaimsNeverOutliveTheirPush(t *testing.T) {
 		<-s.inFlight
 	}
 
-	// Estimated (one resource, so a claim IS filed) and then undecodable: the
-	// resource's own payload claims five bytes it does not carry.
+	// One resource, so a claim is filed, but its payload claims five bytes it
+	// does not carry.
 	malformed := wf(1, []byte{1<<3 | 2, 5})
 	if decodedLogsSize(malformed) == 0 {
 		t.Fatal("fixture: the malformed push must still file a claim")
@@ -649,16 +619,11 @@ func TestGRPCDecodedClaimsNeverOutliveTheirPush(t *testing.T) {
 	check("admitted after all of the above", push(ordinary), codes.OK)
 }
 
-// A unary RPC can end without ever reaching the interceptor that collects its
-// claim. grpc-go's RecvMsg receives the message and then a cardinality probe
-// expecting end-of-stream; when the peer cancels (or is reaped by the decode
-// window) instead of half-closing, or sends a second message into the same
-// request, the probe fails and the generated handler returns before the
-// interceptor. conn.Invoke always half-closes, so only a client STREAM on the
-// unary method reaches these paths. Each used to leak the claim, its
-// decoded-budget charge and the decoded request for the process' life — a few
-// unauthenticated streams shed BOTH transports until restart — and a second
-// message overwrote the first message's charge, which nothing could then return.
+// After the message grpc-go's RecvMsg probes for end-of-stream. A peer that
+// cancels or sends a second message fails that probe, so the handler returns
+// before the interceptor that collects the claim. A leaked claim sheds both
+// transports until restart. conn.Invoke always half-closes, so only a client
+// stream on the unary method gets here.
 func TestGRPCDecodedClaimsDoNotOutliveAnAbortedUnaryStream(t *testing.T) {
 	ordinary, err := plogotlp.NewExportRequestFromLogs(manyResources(4)).MarshalProto()
 	if err != nil {
@@ -726,7 +691,7 @@ func TestGRPCDecodedClaimsDoNotOutliveAnAbortedUnaryStream(t *testing.T) {
 				return claims(s) == 0 && s.decoded.used.Load() == 0
 			})
 
-			// And the receiver is not left denying the next honest push.
+			// The receiver still serves the next honest push.
 			ctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel2()
 			if err := conn.Invoke(ctx2, logsExportMethod, &rawProto{b: ordinary}, &rawProto{}); err != nil {
@@ -739,9 +704,9 @@ func TestGRPCDecodedClaimsDoNotOutliveAnAbortedUnaryStream(t *testing.T) {
 	}
 }
 
-// secondMessage sends msg as a SECOND message on a unary stream and asserts
-// grpc-go answers the cardinality violation — the path on which the codec
-// decodes into a request whose claim is already filed.
+// secondMessage sends msg as a second message on a unary stream and asserts
+// grpc-go answers the cardinality violation. On that path the codec decodes
+// into a request whose claim is already filed.
 func secondMessage(msg []byte) func(t *testing.T, cs grpc.ClientStream, _ context.CancelFunc) {
 	return func(t *testing.T, cs grpc.ClientStream, _ context.CancelFunc) {
 		t.Helper()

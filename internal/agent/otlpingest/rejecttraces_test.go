@@ -2,14 +2,10 @@
 
 package otlpingest
 
-// The receive-path refusal seam (ServerConfig.RejectTraces).
-//
-// What is under test is an ORDERING, not a verdict: the guard's answer is the
-// same either way, and the whole value of taking it above EnrichTraces is that
-// a refused payload costs no metadata lookup and moves no ingest counter. So
-// every test here watches the MetadataSource — a lookup on a refused push is
-// the regression, and the accepted push that follows is what makes the zero
-// mean something.
+// ServerConfig.RejectTraces must run before EnrichTraces, so that a refused
+// payload costs no metadata lookup and moves no ingest counter. The tests
+// watch the MetadataSource, and an accepted push then shows the zero means
+// something.
 
 import (
 	"bytes"
@@ -29,20 +25,19 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// n reads countingMeta's lookup count (enrich_test.go) under its lock: here it
-// is written by a handler goroutine and read by the test's.
+// n reads the lookup count under its lock: a handler goroutine writes it.
 func (c *countingMeta) n() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.calls
 }
 
-// refuseAttr marks the payload this test's guard turns away. The real one keys
-// on servicegraph.ForwardedMarker; this package must not know that.
+// refuseAttr marks the payload the guard turns away. The real guard keys on
+// servicegraph.ForwardedMarker, which this package must not know.
 const refuseAttr = "test.refuse"
 
-// refuseMarked is a guard shaped like the trace tier's: it refuses PERMANENTLY,
-// which is what keeps the sender from re-pushing a payload nothing will accept.
+// refuseMarked refuses permanently, like the trace tier's guard, so the sender
+// does not re-push.
 func refuseMarked(_ context.Context, td ptrace.Traces) error {
 	rss := td.ResourceSpans()
 	for i := 0; i < rss.Len(); i++ {
@@ -53,8 +48,8 @@ func refuseMarked(_ context.Context, td ptrace.Traces) error {
 	return nil
 }
 
-// guardedServer is a traces-only receiver with the guard wired and one in-flight
-// slot: a slot the refusal failed to release would shed the push that follows.
+// guardedServer has one in-flight slot, so a refusal that failed to release it
+// would shed the next push.
 func guardedServer(cfg ServerConfig) (*Server, *countingMeta, *captureTraces) {
 	meta := &countingMeta{fakeMeta: newMeta()}
 	texp := &captureTraces{}
@@ -65,8 +60,8 @@ func guardedServer(cfg ServerConfig) (*Server, *countingMeta, *captureTraces) {
 	return NewServer(cfg), meta, texp
 }
 
-// drained waits for the admission accounting to settle. A handler's releases run
-// in defers, i.e. after the response the client is already reading.
+// drained waits for the admission accounting to settle: a handler's releases
+// run in defers, after the client can already read the response.
 func drained(t *testing.T, s *Server) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -80,8 +75,7 @@ func drained(t *testing.T, s *Server) {
 		s.buffer.used.Load(), len(s.inFlight))
 }
 
-// The HTTP arm: refused with 400 — which otlpexport.IsPermanent reads as
-// do-not-retry — and refused without the enricher being consulted at all.
+// Refused with 400, which otlpexport.IsPermanent reads as do-not-retry.
 func TestRejectTracesRefusesBeforeEnrichmentHTTP(t *testing.T) {
 	s, meta, texp := guardedServer(ServerConfig{})
 	mux := http.NewServeMux()
@@ -115,8 +109,7 @@ func TestRejectTracesRefusesBeforeEnrichmentHTTP(t *testing.T) {
 	}
 	drained(t, s)
 
-	// The same payload without the marker: enriched and forwarded as before, so
-	// the zero above is an ordering result and not a broken enricher.
+	// The same payload without the marker is enriched and forwarded.
 	if code := post(t, tracesWith(map[string]string{"container.id": "cafe01"})); code != http.StatusOK {
 		t.Fatalf("an ordinary push answered %d", code)
 	}
@@ -131,8 +124,7 @@ func TestRejectTracesRefusesBeforeEnrichmentHTTP(t *testing.T) {
 	}
 }
 
-// The gRPC arm, wired through Server.Run: the same refusal, the same permanence
-// (InvalidArgument), the same untouched enricher.
+// The gRPC arm, wired through Server.Run, refuses with InvalidArgument.
 func TestRejectTracesRefusesBeforeEnrichmentGRPC(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -160,7 +152,7 @@ func TestRejectTracesRefusesBeforeEnrichmentGRPC(t *testing.T) {
 		for range 100 {
 			_, lastErr = client.Export(context.Background(), ptraceotlp.NewExportRequestFromTraces(td))
 			if status.Code(lastErr) != codes.Unavailable {
-				return lastErr // the listener is up; this is the server's answer
+				return lastErr // the listener is up
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -190,11 +182,8 @@ func TestRejectTracesRefusesBeforeEnrichmentGRPC(t *testing.T) {
 	}
 }
 
-// The refusal a guard returns is ALREADY a gRPC status, and already the code
-// this receiver's classifier would choose. Re-wrapping it rendered the sender
-// `code = InvalidArgument desc = rpc error: code = InvalidArgument desc = …`,
-// which buries the reason it needs one nesting deep inside the field it reads
-// first — and every test here asserted only the code, so nothing held it.
+// The guard's refusal is already a gRPC status. Re-wrapping it would bury the
+// reason in a nested "rpc error" text.
 func TestPermanentStatusRefusalIsRelayedVerbatim(t *testing.T) {
 	const msg = "refused on the receive path"
 	err := grpcForwardStatus(status.Error(codes.InvalidArgument, msg))
@@ -211,8 +200,7 @@ func TestPermanentStatusRefusalIsRelayedVerbatim(t *testing.T) {
 	}
 }
 
-// An unset guard is the DaemonSet's -ingest server, and it must change nothing:
-// the field is opt-in, and a nil hook is not a refusal.
+// The hook is optional: unset, it refuses nothing.
 func TestNoRejectTracesHookAcceptsEverything(t *testing.T) {
 	meta := &countingMeta{fakeMeta: newMeta()}
 	texp := &captureTraces{}

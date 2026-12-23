@@ -12,10 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// A filter's two halves are attribute keys and values, not paths: the wildcard
-// has to cross '/', or the two commonest slash-bearing attributes the agent
-// stamps — a full image reference and a prefixed Kubernetes label key — are
-// unreachable and the stream looks like "nothing is being exported".
+// The wildcard has to cross '/', or filters cannot reach image references and
+// prefixed Kubernetes label keys.
 func TestAttrFilterWildcardsCrossSlashes(t *testing.T) {
 	attrs := pcommon.NewMap()
 	attrs.PutStr("container.image.name", "docker.io/library/nginx:1.25")
@@ -30,7 +28,7 @@ func TestAttrFilterWildcardsCrossSlashes(t *testing.T) {
 		{"container.image.name", "*/library/*", true},
 		{"k8s.pod.label.*", "web", true},
 		{"k8s.pod.label.*/name", "*", true},
-		{"k8s.namespace.name", "team-*", true}, // slash-free operands are unchanged
+		{"k8s.namespace.name", "team-*", true},
 		{"container.image.name", "*redis*", false},
 		{"k8s.pod.label.*", "api", false},
 		{"k8s.node.*", "*", false},
@@ -42,8 +40,7 @@ func TestAttrFilterWildcardsCrossSlashes(t *testing.T) {
 	}
 }
 
-// The neutralization must not change how a pattern is PARSED: character
-// classes and escapes still mean what path.Match says they mean.
+// Character classes and escapes still mean what path.Match says they mean.
 func TestGlobMatchKeepsPatternSyntax(t *testing.T) {
 	for _, tc := range []struct {
 		pat, s string
@@ -62,13 +59,9 @@ func TestGlobMatchKeepsPatternSyntax(t *testing.T) {
 	}
 }
 
-// The VALUE half of a filter is rendered on the exporting goroutine, once per
-// key-matching filter per resource per export, and pcommon.Value.AsString
-// JSON-marshals a Map or Slice in full (base64 for Bytes) — a cost the pattern
-// ceilings (maxAttrFilters, maxAttrFilterBytes) cannot bound, because the
-// PAYLOAD chooses it. Such a resource attribute can only come from a push on
-// the unauthenticated ingest listeners, so those kinds never match and are
-// never rendered.
+// A sender chooses the size of a Map, Slice or Bytes value, and rendering one
+// runs on the exporting goroutine, so those kinds never match and are never
+// rendered.
 func TestFilterValueRefusesUnboundedAttributeKinds(t *testing.T) {
 	attrs := pcommon.NewMap()
 	attrs.PutStr("k8s.namespace.name", "team-a")
@@ -84,15 +77,13 @@ func TestFilterValueRefusesUnboundedAttributeKinds(t *testing.T) {
 		key, value string
 		want       bool
 	}{
-		// Scalars still match, in every kind the agent's own resources use.
 		{"k8s.namespace.name", "team-*", true},
 		{"k8s.pod.restart_count", "3", true},
 		{"sender.ready", "true", true},
 		{"sender.ratio", "0.5", true},
 		{"sender.empty", "", true},
-		// The structured kinds are never rendered, so nothing their CONTENT
-		// would satisfy can match — including a filter whose key selects only
-		// them, which is what makes this a bound rather than a coincidence.
+		// Never rendered, so nothing in their content can match, even when the
+		// key selects only them.
 		{"sender.blob", "*nginx*", false},
 		{"sender.list", "*nginx*", false},
 		{"sender.bytes", "*", false},
@@ -105,25 +96,20 @@ func TestFilterValueRefusesUnboundedAttributeKinds(t *testing.T) {
 	}
 }
 
-// The bound, measured rather than asserted from the switch: a filter whose key
-// matches a structured attribute must cost the same however large the sender
-// made it. Before the skip, the wide-key filter below JSON-marshalled the whole
-// map on every call.
+// A filter whose key matches a structured attribute must cost the same however
+// large the sender made it.
 func TestWideFilterDoesNotRenderStructuredValues(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
 	}
 	attrs := pcommon.NewMap()
-	// The map FIRST: Range stops at the first match, so a scalar in front of it
-	// would make this pass without the skip ever being reached.
+	// The map first: Range stops at the first match, so a scalar in front of it
+	// would hide the map from the filter.
 	blob := attrs.PutEmptyMap("sender.blob")
 	for i := range 4096 {
 		blob.PutStr(fmt.Sprintf("k%d", i), strings.Repeat("v", 64))
 	}
 	attrs.PutStr("k8s.namespace.name", "team-a")
-	// A key glob that matches everything and a value glob that matches
-	// everything: the shape maxAttrFilters was written against, reached through
-	// the value side. It must not walk into the map at all.
 	f := newAttrFilter("*", "*")
 	if got := testing.AllocsPerRun(20, func() {
 		if !f.matches(attrs) {

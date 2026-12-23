@@ -38,9 +38,8 @@ func pushLogs(bodies map[string][]string) plog.Logs {
 	return ld
 }
 
-// The operator's logs.rules reach pushed logs: the same compiled chain the
-// producers run drops records from an ingested payload after enrichment, the
-// drop is counted, the empty groups are pruned, and the push is still acked.
+// Pushed logs run the operator's rules after enrichment: drops are counted,
+// emptied groups are pruned, and the push is still acked.
 func TestIngestedLogsRunTheRules(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", MatchRegexp: []string{"__line__=level=debug"}},
@@ -70,7 +69,6 @@ func TestIngestedLogsRunTheRules(t *testing.T) {
 	if got.LogRecordCount() != 1 {
 		t.Fatalf("records forwarded = %d, want 1", got.LogRecordCount())
 	}
-	// The all-dropped resource is pruned, not forwarded empty.
 	if got.ResourceLogs().Len() != 1 {
 		t.Fatalf("resources forwarded = %d, want 1 (noisy pruned)", got.ResourceLogs().Len())
 	}
@@ -78,7 +76,6 @@ func TestIngestedLogsRunTheRules(t *testing.T) {
 		t.Errorf("LogRulesDropped moved %v, want 3", obs.LogRulesDropped.Value()-before)
 	}
 
-	// A payload the rules empty entirely is ACKED without a send.
 	if err := grpcExportLogs(s, pushLogs(map[string][]string{"noisy": {"level=debug x"}})); err != nil {
 		t.Fatalf("all-dropped push must still ack: %v", err)
 	}
@@ -87,8 +84,8 @@ func TestIngestedLogsRunTheRules(t *testing.T) {
 	}
 }
 
-// logMetrics observe EVERY ingested record — including ones the rules then
-// drop — keyed by the sender's (enriched) resource.
+// logMetrics observe every ingested record, including ones the rules then
+// drop, keyed by the sender's enriched resource.
 func TestIngestedLogsFeedLogMetrics(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name:        "ingested_errors",
@@ -133,8 +130,8 @@ func TestIngestedLogsFeedLogMetrics(t *testing.T) {
 	if m.Name() != "ingested_errors" {
 		t.Fatalf("metric = %q", m.Name())
 	}
-	// Both records observed, the dropped one included. Summed across the
-	// series' data points (the renderer may emit several).
+	// The dropped record is observed too. Summed, because the renderer may emit
+	// several data points.
 	var got float64
 	labelled := false
 	dps := m.Sum().DataPoints()
@@ -153,7 +150,7 @@ func TestIngestedLogsFeedLogMetrics(t *testing.T) {
 	}
 }
 
-// grpcExportLogs pushes through the real gRPC handler path (interceptor-free).
+// grpcExportLogs pushes through the gRPC handler, without the interceptor.
 func grpcExportLogs(s *Server, ld plog.Logs) error {
 	g := &logsGRPC{s: s}
 	req := plogotlp.NewExportRequestFromLogs(ld)
@@ -162,7 +159,7 @@ func grpcExportLogs(s *Server, ld plog.Logs) error {
 }
 
 // copyMetricsExporter deep-copies what it captures: DynamicMetricSet.Export
-// reuses and clears its payload after each ExportMetrics call.
+// reuses its payload after each ExportMetrics call.
 type copyMetricsExporter struct{ md []pmetric.Metrics }
 
 func (c *copyMetricsExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
@@ -172,10 +169,8 @@ func (c *copyMetricsExporter) ExportMetrics(_ context.Context, md pmetric.Metric
 	return nil
 }
 
-// The two severity edges the adversarial review confirmed: a record whose
-// sender set only SeverityNumber, and a STRUCTURED (map) body whose level
-// field only enrichment can surface. Both must select identically to the
-// tailed form of the same logical line.
+// A record with only SeverityNumber set, and a map body whose level only
+// enrichment can surface, must select like the tailed form of the same line.
 func TestIngestedSeverityEdges(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", Match: []string{"__severity__=error"}},
@@ -194,18 +189,17 @@ func TestIngestedSeverityEdges(t *testing.T) {
 	ld := plog.NewLogs()
 	lrs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
 
-	// SeverityNumber-only (an SDK's legal shape): __severity__ resolves from
-	// the number band.
+	// SeverityNumber only, which is legal: __severity__ resolves from the
+	// number band.
 	numberOnly := lrs.AppendEmpty()
 	numberOnly.Body().SetStr("boom")
 	numberOnly.SetSeverityNumber(plog.SeverityNumberError2) // 18: error band
 
-	// A structured body carrying the level: enrichment must read the JSON
-	// rendering (Str() is empty for a map body) or the rule misses.
+	// Str() is empty for a map body, so enrichment must read its JSON
+	// rendering.
 	structured := lrs.AppendEmpty()
 	structured.Body().SetEmptyMap().PutStr("level", "error")
 
-	// The survivor.
 	keep := lrs.AppendEmpty()
 	keep.Body().SetStr("all fine")
 	keep.SetSeverityText("info")
@@ -225,11 +219,10 @@ func TestIngestedSeverityEdges(t *testing.T) {
 	}
 }
 
-// The unauthenticated-sender bounds the adversarial review measured: a body
-// over 1 MiB skips line-derived processing (attribute rules still apply), a
-// resource wider than 64 attributes or past the first 256 of a push is not
-// observed into the metric set — and every skip is counted while the data
-// itself still forwards.
+// An unauthenticated sender's oversize shapes: a body over maxChainBodyBytes
+// skips line-derived processing, and a resource too wide or past the per-push
+// count is not observed into the metric set. Every skip is counted and the
+// data still forwards.
 func TestIngestChainBounds(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "seen", Type: "counter", Value: "1",
@@ -249,21 +242,19 @@ func TestIngestChainBounds(t *testing.T) {
 	capped := obs.IngestChainSkipped.WithLabelValues("resources_capped").Value()
 
 	ld := plog.NewLogs()
-	// A resource wider than the bound.
 	wide := ld.ResourceLogs().AppendEmpty()
 	for i := range maxObservedResourceAttrs + 1 {
 		wide.Resource().Attributes().PutStr(fmt.Sprintf("k%03d", i), "v")
 	}
 	wide.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("wide")
-	// A record whose STRING body is over the cap, and a structured body over
-	// the cap (estimated without materializing).
+	// A string body over the cap, and a structured one, whose size is estimated
+	// without rendering it.
 	normal := ld.ResourceLogs().AppendEmpty()
 	lrs := normal.ScopeLogs().AppendEmpty().LogRecords()
 	lrs.AppendEmpty().Body().SetStr(strings.Repeat("x", maxChainBodyBytes+1))
 	bigMap := lrs.AppendEmpty().Body().SetEmptyMap()
 	bigMap.PutStr("payload", strings.Repeat("y", maxChainBodyBytes+1))
 	lrs.AppendEmpty().Body().SetStr("small and fine")
-	// More resources than one push may observe.
 	for i := range maxObservedResources {
 		rl := ld.ResourceLogs().AppendEmpty()
 		rl.Resource().Attributes().PutStr("service.name", fmt.Sprintf("svc-%d", i))
@@ -273,7 +264,6 @@ func TestIngestChainBounds(t *testing.T) {
 	if err := grpcExportLogs(s, ld); err != nil {
 		t.Fatal(err)
 	}
-	// Everything still forwards.
 	if len(exp.logs) != 1 || exp.logs[0].LogRecordCount() != 4+maxObservedResources {
 		t.Fatalf("forwarded %d records, want %d", exp.logs[0].LogRecordCount(), 4+maxObservedResources)
 	}
@@ -283,19 +273,16 @@ func TestIngestChainBounds(t *testing.T) {
 	if got := obs.IngestChainSkipped.WithLabelValues("resource_too_wide").Value() - tooWide; got != 1 {
 		t.Errorf("resource_too_wide moved %v, want 1", got)
 	}
-	// 2 + maxObservedResources resources total; the wide one was refused for
-	// width (index 0), so indexes >= maxObservedResources are capped: 2.
+	// There are 2 + maxObservedResources resources, so the last two are past
+	// the count.
 	if got := obs.IngestChainSkipped.WithLabelValues("resources_capped").Value() - capped; got != 2 {
 		t.Errorf("resources_capped moved %v, want 2", got)
 	}
 }
 
-// The observe bounds turn off log-metric OBSERVATION and nothing else: the rules
-// run on every record under every one of them, so a drop rule still drops a
-// record on a resource past the first maxObservedResources of a push and on one
-// wider than maxObservedResourceAttrs. The skip warnings once said the opposite
-// ("forwarded WITHOUT being observed or rule-evaluated"), and TestIngestChainBounds
-// configures no rules, so nothing pinned which of the two was true.
+// The observation bounds turn off log-metric observation only: the rules still
+// run on resources past maxObservedResources or wider than
+// maxObservedResourceAttrs.
 func TestRulesStillRunPastTheObservationBounds(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "seen", Type: "counter", Value: "1",
@@ -362,14 +349,10 @@ func TestRulesStillRunPastTheObservationBounds(t *testing.T) {
 	}
 }
 
-// Duplicate resource keys — legal on the OTLP wire, impossible in every
-// agent-built resource — are normalized last-wins at this boundary. The metric
-// store's own identity no longer depends on it (metrics.resourceAccum proves
-// key-uniqueness before it takes its one-pass shortcut), but this chain reads
-// the resource through logchain.Resolver, whose Get is FIRST-wins against that
-// last-wins identity — so the "winner" label asserted below is what the dedupe
-// still buys — and the payload forwarded on would otherwise carry the
-// ambiguity to the collector.
+// Duplicate resource keys are legal on the wire and are normalized last-wins
+// here. logchain.Resolver reads first-wins while the metric store's identity
+// is last-wins, so without the dedupe the two disagree and the ambiguity
+// reaches the collector.
 func TestIngestDedupesDuplicateResourceKeys(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "dup", Type: "counter", Value: "1",
@@ -384,9 +367,8 @@ func TestIngestDedupesDuplicateResourceKeys(t *testing.T) {
 		LogMetrics: set,
 	})
 
-	// Raw OTLP allows repeated keys; build them via FromRaw-then-append on the
-	// wire shape: pdata's Map has no public duplicate-insert, so go through
-	// the JSON unmarshaler like a hostile sender would.
+	// Built through the JSON unmarshaler, since pdata's Map cannot insert a
+	// duplicate key.
 	raw := []byte(`{"resourceLogs":[{"resource":{"attributes":[
 		{"key":"service.name","value":{"stringValue":"loser"}},
 		{"key":"service.name","value":{"stringValue":"winner"}}
@@ -429,11 +411,8 @@ func TestIngestDedupesDuplicateResourceKeys(t *testing.T) {
 	}
 }
 
-// --- a structured RESOURCE value is rendered once per resource, never per record ---
-
-// arrayResourcePush is one resource whose service.name is an ARRAY of elems
-// one-byte strings — legal OTLP, and a map/array/bytes value is what AsString
-// has to render rather than return — carrying `records` records.
+// arrayResourcePush is one resource whose service.name is an array of elems
+// one-byte strings, which AsString has to render, carrying `records` records.
 func arrayResourcePush(elems, records int) plog.Logs {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
@@ -449,8 +428,7 @@ func arrayResourcePush(elems, records int) plog.Logs {
 	return ld
 }
 
-// allocatedBy is the heap f allocates, garbage included — the transient cost an
-// amplification is made of, which a live-heap delta would not show.
+// allocatedBy is the heap f allocates, garbage included.
 func allocatedBy(f func()) uint64 {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -459,12 +437,9 @@ func allocatedBy(f func()) uint64 {
 	return after.TotalAlloc - before.TotalAlloc
 }
 
-// The rules resolve a resource key once PER RECORD, and for an array value that
-// read used to RENDER it (AsString boxes the whole value and marshals it): a
-// sender's structure multiplied by its own record count — measured at ~3 GB for
-// a 100k-element array and 1000 records. The value is now rendered once, into
-// the view the chain reads, and the rules still see exactly what AsString
-// renders.
+// The rules resolve a resource key once per record, so a structured value must
+// be rendered once per resource, or its size is multiplied by the sender's
+// record count. The rules must still see what AsString renders.
 func TestStructuredResourceValueRendersOncePerResource(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", MatchRegexp: []string{`service.name=^\["x","x"`}},
@@ -478,8 +453,8 @@ func TestStructuredResourceValueRendersOncePerResource(t *testing.T) {
 		Rules:    rules,
 	})
 
-	// Within the bound: ~8 KB of rendered text, rendered once rather than
-	// 2000 times (~100 KB of transient heap per render).
+	// Within the bound: ~100 KB of transient heap per render, once rather than
+	// 2000 times.
 	const elems, records = 2000, 2000
 	ld := arrayResourcePush(elems, records)
 	var forward bool
@@ -488,17 +463,15 @@ func TestStructuredResourceValueRendersOncePerResource(t *testing.T) {
 		t.Errorf("the chain allocated %d bytes for %d records under one %d-element resource value: "+
 			"the value is being rendered per record", alloc, records, elems)
 	}
-	// And rendered FAITHFULLY: the drop rule matches the value's AsString, so
-	// every record is dropped, exactly as before the view existed.
+	// The drop rule matches the value's AsString, so every record is dropped.
 	if forward {
 		t.Errorf("records survived a drop rule matching the rendered resource value")
 	}
 }
 
-// A value whose text would exceed the bound is not rendered at all: it resolves
-// empty for the chain, the skip is counted, and the FORWARDED payload keeps it
-// verbatim — the view is a copy, and the park/restore that avoids deep-copying
-// the value must put it back.
+// A value whose text would exceed the bound resolves empty for the chain and
+// is counted, and the forwarded payload keeps it verbatim: the value is parked
+// rather than copied, so it must be put back.
 func TestOversizedStructuredResourceValueResolvesEmptyAndIsForwardedIntact(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", MatchRegexp: []string{`service.name=x`}},
@@ -537,15 +510,13 @@ func TestOversizedStructuredResourceValueResolvesEmptyAndIsForwardedIntact(t *te
 	if env, _ := res.Get("deployment.environment"); env.Str() != "prod" || res.Len() != 2 {
 		t.Errorf("the forwarded resource changed: %v", res.AsRaw())
 	}
-	// Nothing rendered it: a render of this value alone is ~1 MB of transient
-	// heap, a per-record one ~100 MB.
+	// Rendering this value once allocates ~1 MB, once per record ~100 MB.
 	if alloc > 4<<20 {
 		t.Errorf("the push allocated %d bytes; the oversized value was rendered", alloc)
 	}
 }
 
-// Binding the VIEW rather than the resource must not move a series: a rendered
-// map/array labels exactly as AsString would have rendered it.
+// A structured value labels a series exactly as AsString renders it.
 func TestStructuredResourceValueLabelsAsItRenders(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "seen", Type: "counter", Value: "1",
@@ -584,10 +555,8 @@ func TestStructuredResourceValueLabelsAsItRenders(t *testing.T) {
 	}
 }
 
-// The dedupe used to round-trip the resource through AsRaw/FromRaw, boxing
-// every value — a sender's structure allocated again in full for one repeated
-// key — and re-emitting the attributes in Go's randomised map order. It now
-// removes the earlier occurrences in place.
+// The dedupe removes earlier occurrences in place: a round trip through AsRaw
+// would box every value and randomise the attribute order.
 func TestDedupeResourceKeysCompactsWithoutBoxing(t *testing.T) {
 	raw := []byte(`{"resourceLogs":[{"resource":{"attributes":[
 		{"key":"service.name","value":{"stringValue":"loser"}},
@@ -623,10 +592,9 @@ func TestDedupeResourceKeysCompactsWithoutBoxing(t *testing.T) {
 	}
 }
 
-// The dedupe runs BEFORE enrichment, because enrichment reads the resource too:
-// its lookup takes the FIRST value under an id key. Deduped afterwards, a
-// resource repeating container.id [A, B] was resolved as A and forwarded
-// carrying B beside A's Kubernetes identity.
+// Enrichment looks up the first value under an id key, so the dedupe must run
+// before it. Otherwise a resource repeating container.id [A, B] resolves as A
+// and is forwarded carrying B.
 func TestRepeatedLookupKeyResolvesTheValueTheResourceKeeps(t *testing.T) {
 	meta := newMeta()
 	meta.containers["cafe02"] = &kubemeta.ContainerMetadata{
@@ -676,12 +644,9 @@ func TestRepeatedLookupKeyResolvesTheValueTheResourceKeeps(t *testing.T) {
 	}
 }
 
-// --- an over-cap STRING body is rule-evaluated on its prefix ---
-
-// Under an allowlist ruleset — keep what matches, drop the rest — a record whose
-// text matches the keep rule must be KEPT however long its body is. The over-cap
-// view used to be "", so the catch-all drop took it, under a warning claiming
-// such records were not rule-evaluated at all.
+// Under an allowlist ruleset, a record whose text matches the keep rule must
+// be kept however long its body is: an empty view would let the catch-all drop
+// take it.
 func TestOverCapStringBodyIsRuleEvaluatedOnItsPrefix(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "keep", MatchRegexp: []string{"__line__=^important"}},
@@ -715,12 +680,10 @@ func TestOverCapStringBodyIsRuleEvaluatedOnItsPrefix(t *testing.T) {
 	}
 }
 
-// logs.rules over a WIDE resource cost O(records x width): the resolver reads a
-// resource key with pcommon.Map.Get, a linear walk, once per record, and a rule
-// key the record does not carry falls through to it every time. Both factors
-// are the sender's, and the width bound that exists (maxObservedResourceAttrs)
-// only turns observation off — the rules deliberately still run. Measured
-// before the fix at 2.17 s for 40k attributes and 40k records, a ~400 KB push.
+// The resolver reads a resource key per record, and pcommon.Map.Get is a
+// linear walk, so without a projection the cost is records x width, both the
+// sender's choice. maxObservedResourceAttrs does not help, since the rules
+// still run past it.
 func TestRuleEvaluationIsLinearInResourceWidth(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's slowdown makes a wall-clock ceiling meaningless")
@@ -752,17 +715,17 @@ func TestRuleEvaluationIsLinearInResourceWidth(t *testing.T) {
 	if got := ld.LogRecordCount(); got != records {
 		t.Fatalf("%d records left, want all %d: the rule's key is on nothing, so nothing may drop", got, records)
 	}
-	// Generous: the per-record walk took seconds on this shape and the
-	// projection takes tens of milliseconds, so load cannot blur the two.
+	// Generous: a per-record walk takes seconds on this shape, the projection
+	// tens of milliseconds.
 	if limit := time.Second; took > limit {
 		t.Errorf("rules over a %d-attribute resource and %d records took %v, want < %v: rule evaluation is "+
 			"O(records x resource width)", width, records, took, limit)
 	}
 }
 
-// The wide-resource projection must select EXACTLY as the full resource does:
-// the resolver's ranking (record, then line-lifted, then resource) and the
-// synthetic __severity__ key, read through the lazily filled map.
+// The wide-resource projection must select exactly as the full resource does:
+// same ranking (record, line-lifted, resource) and the synthetic __severity__
+// key.
 func TestWideResourceRulesSelectLikeANarrowOne(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", Match: []string{"team=payments"}},
@@ -785,7 +748,7 @@ func TestWideResourceRulesSelectLikeANarrowOne(t *testing.T) {
 				for i := 0; i < width-1; i++ {
 					a.PutStr("attr."+strconv.Itoa(i), "v")
 				}
-				a.PutStr("team", team) // LAST, so a truncated walk would miss it
+				a.PutStr("team", team) // last, so a truncated walk would miss it
 				lrs := rl.ScopeLogs().AppendEmpty().LogRecords()
 				plain := lrs.AppendEmpty() // resolves team from the resource
 				plain.Body().SetStr(team + " plain")

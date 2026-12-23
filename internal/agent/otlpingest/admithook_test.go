@@ -2,10 +2,8 @@
 
 package otlpingest
 
-// The ingest: admission hook (ServerConfig.Admit) on the TRACES arm. The
-// contract covers all three signals; the trace-push seam is the one the trace
-// tier's application listeners wire (cmd/kubescrape-agent/servicegraph.go),
-// and it had no test at all — admitTraces existed, nothing exercised it.
+// ServerConfig.Admit on the traces arm, which the trace tier's application
+// listeners use.
 
 import (
 	"bytes"
@@ -21,14 +19,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// admitAllButBanned is the test's per-sender policy: reject any resource whose
-// team attribute is "banned", admit everything else (including no attribute).
+// admitAllButBanned rejects any resource whose team attribute is "banned".
 func admitAllButBanned(attrs pcommon.Map) bool {
 	v, ok := attrs.Get("team")
 	return !ok || v.Str() != "banned"
 }
 
-// tracesTeams builds one span per team, each under its own resource.
 func tracesTeams(teams ...string) ptrace.Traces {
 	td := ptrace.NewTraces()
 	for _, team := range teams {
@@ -39,7 +35,6 @@ func tracesTeams(teams ...string) ptrace.Traces {
 	return td
 }
 
-// postTraces pushes td over OTLP/HTTP and returns the status code.
 func postTraces(t *testing.T, url string, td ptrace.Traces) int {
 	t.Helper()
 	body, err := ptraceotlp.NewExportRequestFromTraces(td).MarshalProto()
@@ -54,8 +49,8 @@ func postTraces(t *testing.T, url string, td ptrace.Traces) int {
 	return resp.StatusCode
 }
 
-// A rejected resource is removed pre-forward and counted; the admitted one
-// still ships. An ALL-rejected push acks (200) without a forward.
+// A rejected resource is removed before the forward and counted; a push with
+// every resource rejected is acked (200) without a forward.
 func TestAdmitTracesHTTP(t *testing.T) {
 	texp := &captureTraces{}
 	s := NewServer(ServerConfig{
@@ -70,7 +65,6 @@ func TestAdmitTracesHTTP(t *testing.T) {
 
 	before := obs.IngestAdmissionRejected.Value()
 
-	// One banned resource of two: the forward sees exactly the survivor.
 	if code := postTraces(t, srv.URL, tracesTeams("banned", "good")); code != http.StatusOK {
 		t.Fatalf("status = %d", code)
 	}
@@ -88,7 +82,6 @@ func TestAdmitTracesHTTP(t *testing.T) {
 		t.Fatalf("IngestAdmissionRejected moved %v, want 1", moved)
 	}
 
-	// Every resource rejected: acked without a send.
 	if code := postTraces(t, srv.URL, tracesTeams("banned", "banned")); code != http.StatusOK {
 		t.Fatalf("all-rejected status = %d, want 200 (acked)", code)
 	}
@@ -100,8 +93,6 @@ func TestAdmitTracesHTTP(t *testing.T) {
 	}
 }
 
-// The gRPC arm runs the same admitTraces (after the loop guard, before
-// enrichment); exercised at the handler level like the HTTP arm.
 func TestAdmitTracesGRPC(t *testing.T) {
 	texp := &captureTraces{}
 	s := NewServer(ServerConfig{
@@ -120,7 +111,6 @@ func TestAdmitTracesGRPC(t *testing.T) {
 		t.Fatalf("forward after admission: %d pushes", len(texp.traces))
 	}
 
-	// All rejected: the RPC still acks, nothing forwarded.
 	if _, err := g.Export(context.Background(),
 		ptraceotlp.NewExportRequestFromTraces(tracesTeams("banned"))); err != nil {
 		t.Fatalf("all-rejected push must ack, got %v", err)

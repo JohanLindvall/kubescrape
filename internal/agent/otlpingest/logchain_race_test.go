@@ -10,11 +10,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 )
 
-// Empirical probe: does the metric store retain a reference into the pushed
-// payload's resource map? The ingest path is transform.Handoff-marked, so a
-// Starlark transform may mutate that pdata IN PLACE during ExportLogs — after
-// applyLogChain bound the resource. If Bind retains the map, this mutation
-// races a concurrent metric-set Export render.
+// A Starlark transform may mutate the pushed pdata in place during ExportLogs,
+// after applyLogChain bound its resource. If the metric store kept a reference
+// into that map, the mutation would race a concurrent render.
 func TestLogChainExportVsInPlaceTransformIsRaceFree(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "probe", Type: "counter", Value: "1",
@@ -33,7 +31,6 @@ func TestLogChainExportVsInPlaceTransformIsRaceFree(t *testing.T) {
 	var pushers sync.WaitGroup
 	stop := make(chan struct{})
 	var exporter sync.WaitGroup
-	// Exporter goroutine: renders the set continuously while pushers run.
 	exporter.Go(func() {
 		for {
 			select {
@@ -44,8 +41,6 @@ func TestLogChainExportVsInPlaceTransformIsRaceFree(t *testing.T) {
 			}
 		}
 	})
-	// Pusher goroutines: push, then mutate the payload's resource in place —
-	// what an in-place transform does during ExportLogs.
 	for range 4 {
 		pushers.Go(func() {
 			for range 200 {
@@ -54,7 +49,7 @@ func TestLogChainExportVsInPlaceTransformIsRaceFree(t *testing.T) {
 					t.Error("payload unexpectedly emptied")
 					return
 				}
-				// The in-place transform mutating resource attributes.
+				// What an in-place transform does during ExportLogs.
 				rl := ld.ResourceLogs().At(0)
 				rl.Resource().Attributes().PutStr("service.name", "transformed")
 				rl.Resource().Attributes().PutStr("extra", "attr")

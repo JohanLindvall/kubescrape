@@ -9,8 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestPositionsStoreResume(t *testing.T) {
@@ -24,7 +27,7 @@ func TestPositionsStoreResume(t *testing.T) {
 		"2026-07-05T10:00:00Z stdout F one",
 		"2026-07-05T10:00:01Z stdout F two",
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 records")
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.get()) == 2 })
 	stop() // shutdown persists offsets to the positions store
 
 	if st, _ := positions.Open(posPath); len(st.Logs()) == 0 {
@@ -37,7 +40,7 @@ func TestPositionsStoreResume(t *testing.T) {
 	stop2 := startTailer(t, tl2)
 	defer stop2()
 	writeLog(t, dir, "2026-07-05T10:00:02Z stdout F three")
-	waitFor(t, func() bool { return len(exp2.get()) == 1 }, "only the new record")
+	testsupport.WaitFor(t, "only the new record", func() bool { return len(exp2.get()) == 1 })
 	if got := exp2.get(); got[0] != "three" {
 		t.Fatalf("resumed tailer re-read: %v", got)
 	}
@@ -54,7 +57,7 @@ func TestCheckpointResume(t *testing.T) {
 		"2026-07-05T10:00:00Z stdout F one",
 		"2026-07-05T10:00:01Z stdout F two",
 	)
-	waitFor(t, func() bool { return len(exp1.get()) == 2 }, "first run records")
+	testsupport.WaitFor(t, "first run records", func() bool { return len(exp1.get()) == 2 })
 	stop1()
 
 	// Written while the agent is down.
@@ -64,7 +67,7 @@ func TestCheckpointResume(t *testing.T) {
 	tl2 := newTestTailer(dir, cp, exp2)
 	stop2 := startTailer(t, tl2)
 	defer stop2()
-	waitFor(t, func() bool { return len(exp2.get()) == 1 }, "resumed record")
+	testsupport.WaitFor(t, "resumed record", func() bool { return len(exp2.get()) == 1 })
 	if exp2.get()[0] != "three" {
 		t.Fatalf("records = %v (history re-ingested?)", exp2.get())
 	}
@@ -73,21 +76,24 @@ func TestCheckpointResume(t *testing.T) {
 // A new file needs its checkpoint entry at once: killed before the periodic save, a
 // restart would treat it as history and skip its unread lines.
 func TestNewFileCheckpointedOnDiscovery(t *testing.T) {
-	dir := t.TempDir()
-	chk := filepath.Join(t.TempDir(), "chk")
-	exp := &fakeExporter{}
-	tl := newTestTailer(dir, chk, exp)
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		chk := filepath.Join(t.TempDir(), "chk")
+		exp := &fakeExporter{}
+		tl := newTestTailer(dir, chk, exp)
+		stop := startTailer(t, tl)
+		defer stop()
 
-	writeLog(t, dir, timeNowCRI()+" stdout F hello")
-	waitFor(t, func() bool {
+		// Past the first housekeeping, so the next periodic save is about 10s away.
+		time.Sleep(time.Second)
+		writeLog(t, dir, timeNowCRI()+" stdout F hello")
+		time.Sleep(time.Second)
+		synctest.Wait()
 		data, err := os.ReadFile(chk)
-		if err != nil {
-			return false
+		if err != nil || !strings.Contains(string(data), logName) {
+			t.Fatalf("no checkpoint entry a second after discovery, before the periodic save: %q, %v", data, err)
 		}
-		return strings.Contains(string(data), logName)
-	}, "checkpoint entry persisted at discovery, before the periodic save")
+	})
 }
 
 // A stat failure other than ENOENT does not prove absence, so a stored entry not yet

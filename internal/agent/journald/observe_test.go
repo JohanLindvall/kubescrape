@@ -9,12 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/plog"
+
 	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
-	"go.opentelemetry.io/collector/pdata/plog"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // feeder replays by cursor like fakeOpener, but shows entries only once released, so a
@@ -129,10 +131,10 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 
 	// Land one entry first, so the reader has a committed cursor to re-read from.
 	fd.release(1)
-	waitFor(t, "the first entry exported", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "the first entry exported", func() bool { return len(exp.records()) == 1 })
 	// Read through the positions store, whose accessor is locked: r.pos.cursor
 	// belongs to the Run goroutine.
-	waitFor(t, "the cursor committed", func() bool { return pos.JournalCursor() != "" })
+	testsupport.WaitFor(t, "the cursor committed", func() bool { return pos.JournalCursor() != "" })
 	dropped := obs.LogRulesDropped.Value()
 	failures := obs.JournalExportFailures.Value()
 	rewinds := obs.LogExportFailures.Value()
@@ -142,7 +144,7 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 	exp.failures = 8
 	exp.mu.Unlock()
 	fd.release(5)
-	waitFor(t, "the batch delivered once the collector returns",
+	testsupport.WaitFor(t, "the batch delivered once the collector returns",
 		func() bool { return len(exp.records()) == 5 })
 	time.Sleep(60 * time.Millisecond) // nothing further may arrive
 
@@ -265,13 +267,13 @@ func TestFlushTickerRestartsFromTheLastFlush(t *testing.T) {
 
 	// Releasing at half a period puts the two wrong answers on opposite sides of the
 	// right one.
-	waitFor(t, "the journal source opened", func() bool { return fd.openCount() == 1 })
+	testsupport.WaitFor(t, "the journal source opened", func() bool { return fd.openCount() == 1 })
 	time.Sleep(time.Until(fd.openedAt().Add(interval / 2)))
 	// The second entry triggers the batch flush and the third lands in the batch
 	// behind it.
 	fd.release(3)
 
-	waitFor(t, "the batch-size flush and the ticker flush behind it",
+	testsupport.WaitFor(t, "the batch-size flush and the ticker flush behind it",
 		func() bool { return len(exp.stamps()) >= 2 })
 	stamps := exp.stamps()
 	gap := stamps[1].Sub(stamps[0])
@@ -338,7 +340,7 @@ func TestJournaldFlushCadenceHonoursTheInterval(t *testing.T) {
 		}
 	}()
 
-	waitFor(t, "eight flushes", func() bool { return len(exp.stamps()) >= flushes })
+	testsupport.WaitFor(t, "eight flushes", func() bool { return len(exp.stamps()) >= flushes })
 	stamps := exp.stamps()[:flushes]
 
 	// From the first stamp: the delay before the first flush is not a gap.
@@ -373,7 +375,7 @@ func TestShutdownDoesNotSpendAnotherExportAttempt(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 
 	fd.release(1)
-	waitFor(t, "the first export attempt", func() bool { return exp.attempts() >= 1 })
+	testsupport.WaitFor(t, "the first export attempt", func() bool { return exp.attempts() >= 1 })
 	cancel()
 	<-done
 

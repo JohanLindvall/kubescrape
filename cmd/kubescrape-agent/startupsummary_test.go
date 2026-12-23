@@ -7,7 +7,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +14,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
 	"github.com/JohanLindvall/kubescrape/internal/cli"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // summaryLines renders the configuration summary through the production handler
@@ -265,24 +265,6 @@ func TestServiceGraphForwardingIsReportedOnlyOnTheTier(t *testing.T) {
 	}
 }
 
-// syncBuffer is a bytes.Buffer the watchdog writes while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // A gate that never clears stops the rollout silently, so the watchdog must name
 // it.
 func TestReadinessWatchWarnsAboutAGateThatWillNotClear(t *testing.T) {
@@ -292,7 +274,7 @@ func TestReadinessWatchWarnsAboutAGateThatWillNotClear(t *testing.T) {
 
 	r := newReadiness()
 	r.require(gateMetadata)
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -326,7 +308,7 @@ func TestReadinessWatchReportsReadyOnceAndReturns(t *testing.T) {
 	r := newReadiness()
 	done := r.gate(gateMetadata)
 	done()
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)

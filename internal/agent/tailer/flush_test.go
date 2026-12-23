@@ -13,14 +13,16 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
+	"go.opentelemetry.io/collector/pdata/plog"
+	"go.opentelemetry.io/collector/pdata/pmetric"
+
 	"github.com/JohanLindvall/kubescrape/internal/agent/logscrub"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
-	"go.opentelemetry.io/collector/pdata/pcommon"
-	"go.opentelemetry.io/collector/pdata/plog"
-	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
 func TestEnrichedRecords(t *testing.T) {
@@ -35,7 +37,7 @@ func TestEnrichedRecords(t *testing.T) {
 		`2026-07-05T10:00:00Z stdout F {"@t":"2026-01-02T03:04:05Z","level":"error","traceid":"0af7651916cd43dd8448eb211c80319c","msg":"boom"}`,
 		"2026-07-05T10:00:01Z stdout F plain line",
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 log records")
+	testsupport.WaitFor(t, "2 log records", func() bool { return len(exp.get()) == 2 })
 
 	lr, ok := exp.record(0)
 	if !ok {
@@ -73,7 +75,7 @@ func TestFileAttributes(t *testing.T) {
 
 	line0 := `2026-07-05T10:00:00Z stdout F hello`
 	writeLog(t, dir, line0, `2026-07-05T10:00:01Z stdout F world`)
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 records")
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.get()) == 2 })
 
 	// log.file.position is where the record's first physical line starts.
 	for i, want := range []int64{0, int64(len(line0) + 1)} {
@@ -112,7 +114,7 @@ func TestLogAttrsGrouping(t *testing.T) {
 		`2026-07-05T10:00:02Z stdout F {"tenant":"a","req":"r3"}`,
 		`2026-07-05T10:00:03Z stdout F plain line`,
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 4 }, "4 records")
+	testsupport.WaitFor(t, "4 records", func() bool { return len(exp.get()) == 4 })
 
 	exp.mu.Lock()
 	tenantCounts := map[string]int{}
@@ -182,11 +184,11 @@ func TestMetricResolverRecordAndResourceAttrs(t *testing.T) {
 		timeNowCRI()+` stdout F {"dur": 13, "msg": "unlucky"}`,
 		timeNowCRI()+` stdout F {"dur": 2, "msg": "b"}`,
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 kept records")
-	waitFor(t, func() bool { return obs.LogRulesDropped.Value()-dropped == 1 }, "1 rule-dropped record")
+	testsupport.WaitFor(t, "2 kept records", func() bool { return len(exp.get()) == 2 })
+	testsupport.WaitFor(t, "1 rule-dropped record", func() bool { return obs.LogRulesDropped.Value()-dropped == 1 })
 
 	// Metrics run before the rules, so all three lines count: 40+13+2.
-	waitFor(t, func() bool { return countMetric(t, set, "req_ms_total") == 55 }, "metric sum 55")
+	testsupport.WaitFor(t, "metric sum 55", func() bool { return countMetric(t, set, "req_ms_total") == 55 })
 
 	expm := &capMetricsExporter{}
 	if err := set.Export(t.Context(), expm, 0); err != nil {
@@ -259,23 +261,23 @@ func TestRulesDrop(t *testing.T) {
 		timeNowCRI()+" stdout F level=debug more noise",
 		timeNowCRI()+" stdout F level=error kept two",
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 kept records")
+	testsupport.WaitFor(t, "2 kept records", func() bool { return len(exp.get()) == 2 })
 	got := exp.get()
 	if got[0] != "level=info kept one" || got[1] != "level=error kept two" {
 		t.Fatalf("kept records = %q", got)
 	}
 
-	waitFor(t, func() bool { return countMetric(t, set, "lines_total") == 4 }, "metric count 4")
+	testsupport.WaitFor(t, "metric count 4", func() bool { return countMetric(t, set, "lines_total") == 4 })
 
 	tl2 := tl // status is published by the running tailer
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "offsets committed past dropped lines", func() bool {
 		for _, fs := range tl2.Status() {
 			if fs.Lag == 0 && fs.Committed > 0 {
 				return true
 			}
 		}
 		return false
-	}, "offsets committed past dropped lines")
+	})
 }
 
 // A batch whose every record is dropped exports nothing but still commits.
@@ -291,14 +293,14 @@ func TestRulesAllDropped(t *testing.T) {
 	defer stop()
 
 	rateLines(t, dir, 0, 5)
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "offsets committed with everything dropped", func() bool {
 		for _, fs := range tl.Status() {
 			if fs.Committed > 0 && fs.Lag == 0 {
 				return true
 			}
 		}
 		return false
-	}, "offsets committed with everything dropped")
+	})
 	if n := len(exp.get()); n != 0 {
 		t.Fatalf("exported %d records, want 0", n)
 	}
@@ -321,7 +323,7 @@ func TestRulesSample(t *testing.T) {
 	lines = append(lines, timeNowCRI()+" stdout F normal line")
 	writeLog(t, dir, lines...)
 
-	waitFor(t, func() bool { return len(exp.get()) == 11 }, "10 sampled + 1 unmatched")
+	testsupport.WaitFor(t, "10 sampled + 1 unmatched", func() bool { return len(exp.get()) == 11 })
 	got := exp.get()
 	if got[len(got)-1] != "normal line" {
 		t.Fatalf("unmatched line missing: %q", got)
@@ -529,13 +531,12 @@ func TestPermanentRejectionDropsAndKeepsShipping(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, `2026-07-05T10:00:00Z stdout F poison`)
-	waitFor(t, func() bool { return obs.LogPermanentDropped.Value() > before },
-		"the permanently rejected batch to be dropped and counted")
+	testsupport.WaitFor(t, "the permanently rejected batch to be dropped and counted", func() bool { return obs.LogPermanentDropped.Value() > before })
 
 	writeLines(t, filepath.Join(dir, logName), `2026-07-05T10:00:01Z stdout F after`)
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "later lines to ship after the drop", func() bool {
 		return slices.Contains(exp.get(), "after")
-	}, "later lines to ship after the drop")
+	})
 
 	// Its offsets advanced, so it was not sent again.
 	for _, r := range exp.get() {
@@ -651,8 +652,8 @@ func TestLogMetricResourceCarriesLiftedResourceAttrs(t *testing.T) {
 		timeNowCRI()+` stdout F {"tenant": "acme", "msg": "a"}`,
 		timeNowCRI()+` stdout F {"tenant": "globex", "msg": "b"}`,
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "both records exported")
-	waitFor(t, func() bool { return countMetric(t, set, "lines_total") == 2 }, "both lines counted")
+	testsupport.WaitFor(t, "both records exported", func() bool { return len(exp.get()) == 2 })
+	testsupport.WaitFor(t, "both lines counted", func() bool { return countMetric(t, set, "lines_total") == 2 })
 
 	expm := &capMetricsExporter{}
 	if err := set.Export(t.Context(), expm, 0); err != nil {

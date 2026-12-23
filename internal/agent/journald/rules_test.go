@@ -7,10 +7,12 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/pmetric"
+
 	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
-	"go.opentelemetry.io/collector/pdata/pmetric"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestJournaldRulesDropEntries(t *testing.T) {
@@ -34,7 +36,7 @@ func TestJournaldRulesDropEntries(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
 	time.Sleep(60 * time.Millisecond)
 	got := exp.records()
 	if len(got) != 1 || got[0] != "pod started" {
@@ -70,7 +72,7 @@ func TestJournaldLogMetricsSeeDroppedEntries(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
 	time.Sleep(60 * time.Millisecond)
 
 	mexp := &metricCapture{}
@@ -137,7 +139,7 @@ func TestJournaldLogMetricsCountOncePerRecordNotPerAttempt(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "the entry exported after the retries", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "the entry exported after the retries", func() bool { return len(exp.records()) == 1 })
 	time.Sleep(60 * time.Millisecond)
 
 	mexp := &metricCapture{}

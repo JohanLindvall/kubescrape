@@ -15,6 +15,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestCompressedSourceReadWhole(t *testing.T) {
@@ -36,7 +37,7 @@ func TestCompressedSourceReadWhole(t *testing.T) {
 		"    raise RuntimeError('boom')",
 		"line after")
 
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 records (line + joined traceback + line)")
+	testsupport.WaitFor(t, "3 records (line + joined traceback + line)", func() bool { return len(exp.get()) == 3 })
 	got := exp.get()
 	if got[0] != "line one" || got[2] != "line after" {
 		t.Fatalf("records = %q", got)

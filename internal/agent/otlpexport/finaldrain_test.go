@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // Run returns when its context is cancelled, so exports made during shutdown
@@ -28,7 +30,7 @@ func TestFinalDrainShipsPostShutdownExports(t *testing.T) {
 	if err := b.ExportMetrics(context.Background(), metricsWith("live")); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return len(send.gotMetrics()) == 1 }, "the pre-shutdown export")
+	testsupport.WaitFor(t, "the pre-shutdown export", func() bool { return len(send.gotMetrics()) == 1 })
 
 	cancel()
 	<-done

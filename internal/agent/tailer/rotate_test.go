@@ -15,6 +15,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestMultilineJoinsAcrossRotation(t *testing.T) {
@@ -28,7 +29,7 @@ func TestMultilineJoinsAcrossRotation(t *testing.T) {
 	path := filepath.Join(dir, logName)
 	// Warm up so the file is open: its fd survives the rename below.
 	writeLog(t, dir, timeNowCRI()+" stdout F first")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "warmup record")
+	testsupport.WaitFor(t, "warmup record", func() bool { return len(exp.get()) == 1 })
 
 	// The trace begins in this inode and continues in the next.
 	start, rest := panicLines()
@@ -36,7 +37,7 @@ func TestMultilineJoinsAcrossRotation(t *testing.T) {
 	rotateAway(t, dir, 1)
 	writeLines(t, path, rest...)
 
-	waitFor(t, func() bool { return hasRecord(exp.get(), "normal line") }, "the line after the trace")
+	testsupport.WaitFor(t, "the line after the trace", func() bool { return hasRecord(exp.get(), "normal line") })
 	if j, n := panicRecords(exp); j != 1 || n != 1 {
 		t.Fatalf("panic joined=%d count=%d (want 1/1 — not split): %q", j, n, exp.get())
 	}
@@ -85,8 +86,7 @@ func TestMultilineRecoversPrefixAfterRestart(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	waitFor(t, func() bool { j, _ := panicRecords(exp); return j == 1 },
-		"trace reconstructed from rotated prefix + new inode")
+	testsupport.WaitFor(t, "trace reconstructed from rotated prefix + new inode", func() bool { j, _ := panicRecords(exp); return j == 1 })
 	if j, n := panicRecords(exp); j != 1 || n != 1 {
 		t.Fatalf("prefix recovery joined=%d count=%d (want 1/1): %q", j, n, exp.get())
 	}
@@ -103,7 +103,7 @@ func TestMultilineJoinsAcrossDoubleRotation(t *testing.T) {
 
 	path := filepath.Join(dir, logName)
 	writeLog(t, dir, timeNowCRI()+" stdout F first")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "warmup record")
+	testsupport.WaitFor(t, "warmup record", func() bool { return len(exp.get()) == 1 })
 
 	// Part A in inode0, B in inode1, C (with the terminator) in inode2.
 	a, b, c := panicLines3()
@@ -113,19 +113,19 @@ func TestMultilineJoinsAcrossDoubleRotation(t *testing.T) {
 	writeLines(t, path, b...)
 	// The join only works across rotations the tailer observes, so wait until it has read
 	// B from inode1 before rotating again.
-	waitFor(t, func() bool { return obs.LogRotations.Value() >= base+1 }, "first rotation observed")
+	testsupport.WaitFor(t, "first rotation observed", func() bool { return obs.LogRotations.Value() >= base+1 })
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "part B read from the second inode", func() bool {
 		fs := tl.Status()
 		return len(fs) == 1 && fs[0].ReadPos == st.Size()
-	}, "part B read from the second inode")
+	})
 	rotateAway(t, dir, 2)
 	writeLines(t, path, c...)
 
-	waitFor(t, func() bool { return hasRecord(exp.get(), "normal line") }, "the line after the trace")
+	testsupport.WaitFor(t, "the line after the trace", func() bool { return hasRecord(exp.get(), "normal line") })
 	if j, n := panicRecords(exp); j != 1 || n != 1 {
 		t.Fatalf("panic joined=%d count=%d (want 1/1 across two rotations): %q", j, n, exp.get())
 	}
@@ -174,8 +174,7 @@ func TestMultilineRecoversAcrossDoubleRotation(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	waitFor(t, func() bool { j, _ := panicRecords(exp); return j == 1 },
-		"trace reconstructed from two rotated prefixes + new inode")
+	testsupport.WaitFor(t, "trace reconstructed from two rotated prefixes + new inode", func() bool { j, _ := panicRecords(exp); return j == 1 })
 	if j, n := panicRecords(exp); j != 1 || n != 1 {
 		t.Fatalf("double-rotation recovery joined=%d count=%d (want 1/1): %q", j, n, exp.get())
 	}
@@ -190,7 +189,7 @@ func TestExportFailureRewinds(t *testing.T) {
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F precious")
 	// The file is rewound and read again, and the next export succeeds.
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "record after retry")
+	testsupport.WaitFor(t, "record after retry", func() bool { return len(exp.get()) == 1 })
 	if exp.get()[0] != "precious" {
 		t.Fatalf("records = %v", exp.get())
 	}
@@ -204,11 +203,11 @@ func TestRotation(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F before")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "pre-rotation record")
+	testsupport.WaitFor(t, "pre-rotation record", func() bool { return len(exp.get()) == 1 })
 
 	rotateAway(t, dir, 1)
 	writeLog(t, dir, "2026-07-05T10:00:01Z stdout F after")
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "post-rotation record")
+	testsupport.WaitFor(t, "post-rotation record", func() bool { return len(exp.get()) == 2 })
 	if got := exp.get(); got[1] != "after" {
 		t.Fatalf("records = %v", got)
 	}
@@ -223,7 +222,7 @@ func TestRotationDrainsOldFile(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F before")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "pre-rotation record")
+	testsupport.WaitFor(t, "pre-rotation record", func() bool { return len(exp.get()) == 1 })
 
 	// A late line reaches the renamed file, from a writer that has not reopened yet. It
 	// must not be lost.
@@ -237,7 +236,7 @@ func TestRotationDrainsOldFile(t *testing.T) {
 	_ = old.Close()
 	writeLog(t, dir, "2026-07-05T10:00:02Z stdout F after")
 
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "all records across rotation")
+	testsupport.WaitFor(t, "all records across rotation", func() bool { return len(exp.get()) == 3 })
 	got := exp.get()
 	if got[1] != "late" || got[2] != "after" {
 		t.Fatalf("records = %v", got)
@@ -252,7 +251,7 @@ func TestDeletionDrainsRemainder(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F first")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "first record")
+	testsupport.WaitFor(t, "first record", func() bool { return len(exp.get()) == 1 })
 
 	// Append and remove back to back: whichever sweep sees it, the final drain must
 	// deliver the line.
@@ -260,7 +259,7 @@ func TestDeletionDrainsRemainder(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, logName)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "record drained on deletion")
+	testsupport.WaitFor(t, "record drained on deletion", func() bool { return len(exp.get()) == 2 })
 	if got := exp.get(); got[1] != "last" {
 		t.Fatalf("records = %v", got)
 	}
@@ -275,7 +274,7 @@ func TestFileDeletionDrainsAndDrops(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, timeNowCRI()+" stdout F before-delete")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "first record")
+	testsupport.WaitFor(t, "first record", func() bool { return len(exp.get()) == 1 })
 
 	// The sweep may not have read this line before the file is removed, so the drop path
 	// must drain the fd.
@@ -283,9 +282,9 @@ func TestFileDeletionDrainsAndDrops(t *testing.T) {
 	if err := os.Remove(filepath.Join(dir, logName)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "final line drained after deletion", func() bool {
 		return slices.Contains(exp.get(), "final-words")
-	}, "final line drained after deletion")
+	})
 
 	// The drain adds no duplicates.
 	got := exp.get()
@@ -305,7 +304,7 @@ func TestRotationDrainsFullBacklog(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, timeNowCRI()+" stdout F first")
-	waitFor(t, func() bool { return len(exp.get()) >= 1 }, "first line exported")
+	testsupport.WaitFor(t, "first line exported", func() bool { return len(exp.get()) >= 1 })
 
 	// Far over MaxBytesPerSweep, and rotated before the tailer can catch up.
 	var lines []string
@@ -316,7 +315,7 @@ func TestRotationDrainsFullBacklog(t *testing.T) {
 	rotateAway(t, dir, 1)
 	writeLog(t, dir, timeNowCRI()+" stdout F post-rotate")
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "all 120 backlog lines exported", func() bool {
 		recs := exp.get()
 		n := 0
 		for _, r := range recs {
@@ -325,7 +324,7 @@ func TestRotationDrainsFullBacklog(t *testing.T) {
 			}
 		}
 		return n == 120
-	}, "all 120 backlog lines exported")
+	})
 }
 
 // A rotation during an outage: the flush after it fails with no fd open for the new inode.
@@ -1009,7 +1008,7 @@ func TestMissingRotatedPrefixCountedAndSkipped(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	waitFor(t, func() bool { return len(exp.get()) > 0 }, "new inode's lines despite the lost prefix")
+	testsupport.WaitFor(t, "new inode's lines despite the lost prefix", func() bool { return len(exp.get()) > 0 })
 	if got := obs.LogPrefixLost.Value(); got != lostBefore+1 {
 		t.Fatalf("LogPrefixLost = %v, want %v (the pruned prefix must be counted)", got, lostBefore+1)
 	}

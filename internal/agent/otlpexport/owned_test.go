@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/ptrace"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // traceSender is a fakeSender that also takes traces and can be set down: a
@@ -91,7 +93,7 @@ func TestOwnedTracesAreSpooled(t *testing.T) {
 	defer cancel() // stop Run BEFORE the spool Close deferred above; t.Context() alone ends after them
 	go b.Run(ctx)
 	send.setDown(false)
-	waitFor(t, func() bool { return len(send.got()) == 1 }, "the spooled trace to be delivered")
+	testsupport.WaitFor(t, "the spooled trace to be delivered", func() bool { return len(send.got()) == 1 })
 }
 
 // A forwarded trace is passed through, so a failed send reaches the pushing
@@ -138,7 +140,7 @@ func TestOwnedTracesSurviveARestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel() // stop Run BEFORE the spool Close deferred above; t.Context() alone ends after them
 	go b2.Run(ctx)
-	waitFor(t, func() bool { return len(send2.got()) == 1 }, "the trace spooled by the previous process to be delivered")
+	testsupport.WaitFor(t, "the trace spooled by the previous process to be delivered", func() bool { return len(send2.got()) == 1 })
 	if got := send2.got(); got[0] != "checkout" {
 		t.Fatalf("redelivered the wrong span: %v", got)
 	}

@@ -6,14 +6,12 @@ package journald
 // each needs a counter for the rate and a throttled line naming the unit.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -21,27 +19,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-type journalCapture struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (c *journalCapture) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.Write(p)
-}
-
-func (c *journalCapture) String() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.String()
-}
-
-func captureLog(r *Reader, level slog.Level) *journalCapture {
-	c := &journalCapture{}
+func captureLog(r *Reader, level slog.Level) *testsupport.LogBuffer {
+	c := &testsupport.LogBuffer{}
 	r.log = slog.New(slog.NewTextHandler(c, &slog.HandlerOptions{Level: level}))
 	return c
 }
@@ -211,10 +193,10 @@ func TestPerUnitDebugAnswersWhyAUnitIsNotShipping(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	waitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
 	// The cursor commit is the last line of the report; waiting for an earlier one
 	// would read the log before it is complete.
-	waitFor(t, "the cursor commit report", func() bool { return strings.Contains(logs.String(), "journal cursor committed") })
+	testsupport.WaitFor(t, "the cursor commit report", func() bool { return strings.Contains(logs.String(), "journal cursor committed") })
 
 	out := logs.String()
 	// The match set is applied inside libsystemd, so a unit missing from it never
@@ -364,7 +346,7 @@ func TestInvalidIdentifierIsRepairedBeforeExport(t *testing.T) {
 
 	before := obs.JournalEntryDefects.WithLabelValues("invalid_identifier").Value()
 	exp, _ := startReader(t, Config{}, []rawEntry{bad, good}, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()

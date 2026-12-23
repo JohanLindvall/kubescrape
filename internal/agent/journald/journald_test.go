@@ -19,6 +19,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
@@ -119,18 +120,6 @@ func mkEntry(cursor, unit, msg, priority string) rawEntry {
 	}
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
 func startReader(t *testing.T, cfg Config, entries []rawEntry, ended bool, failures int) (*captureExporter, context.CancelFunc) {
 	t.Helper()
 	return startReaderWith(t, cfg, fakeOpener(entries, ended), failures)
@@ -161,7 +150,7 @@ func TestJournalExport(t *testing.T) {
 		mkEntry("c02", "sshd.service", "three", "6"),
 	}
 	exp, _ := startReader(t, Config{}, entries, false, 0)
-	waitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
 
 	// Per-unit resources: kubelet entries share one, sshd gets its own.
 	exp.mu.Lock()
@@ -204,8 +193,8 @@ func TestJournalCursorResume(t *testing.T) {
 	pos, _ := positions.Open(posPath)
 
 	exp, cancel := startReader(t, Config{Positions: pos}, entries, false, 0)
-	waitFor(t, "first run's 3 records", func() bool { return len(exp.records()) == 3 })
-	waitFor(t, "cursor committed", func() bool { return pos.JournalCursor() == "c02" })
+	testsupport.WaitFor(t, "first run's 3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "cursor committed", func() bool { return pos.JournalCursor() == "c02" })
 	cancel()
 
 	// Asserted on the cursor the reader opens with, since resuming from it is the
@@ -293,7 +282,7 @@ func TestStopPersistsTheNewestCursor(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
 
-	waitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
 	if got := pos.JournalCursor(); got != "c00" {
 		t.Fatalf("stored cursor = %q while running, want only the first commit (c00)", got)
 	}
@@ -314,7 +303,7 @@ func TestJournalExportFailureRetriesInPlace(t *testing.T) {
 		Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
 	}, entries, false, 1)
 
-	waitFor(t, "re-read records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "re-read records", func() bool { return len(exp.records()) == 2 })
 	if got := exp.records(); got[0] != "one" || got[1] != "two" {
 		t.Fatalf("records = %v", got)
 	}
@@ -327,7 +316,7 @@ func TestJournalRestartAfterExit(t *testing.T) {
 		Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
 	}, entries, true, 0)
 
-	waitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
 	time.Sleep(200 * time.Millisecond) // several restart cycles
 	if got := exp.records(); len(got) != 1 {
 		t.Fatalf("records after restarts = %v", got)
@@ -339,7 +328,7 @@ func TestJournalEnrich(t *testing.T) {
 	msg := `{"@t":"2026-01-02T03:04:05Z","level":"error","msg":"boom"}`
 	entries := []rawEntry{mkEntry("c0", "a.service", msg, "6")}
 	exp, _ := startReader(t, Config{Chain: logchain.Config{Enrich: true}}, entries, false, 0)
-	waitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -367,7 +356,7 @@ func TestJournalLogAttrs(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp, _ := startReader(t, Config{Chain: logchain.Config{LogAttrs: ex}}, entries, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -425,7 +414,7 @@ func TestJournalPermanentRejectionSkips(t *testing.T) {
 	t.Cleanup(func() { cancel(); <-done })
 
 	// The cursor advances past the dropped batch and nothing is re-emitted.
-	waitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c00" })
+	testsupport.WaitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c00" })
 	time.Sleep(100 * time.Millisecond)
 	if got := exp.records(); len(got) != 0 {
 		t.Fatalf("dropped batch re-emitted: %v", got)
@@ -459,7 +448,7 @@ func TestJournalPermanentRejectionCountsRecords(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c02" })
+	testsupport.WaitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c02" })
 
 	if got := obs.JournalDropped.Value() - beforeBatches; got != 1 {
 		t.Fatalf("dropped batches = %v, want 1", got)
@@ -479,7 +468,7 @@ func TestJournalBatchByteCap(t *testing.T) {
 		mkEntry("c02", "a.service", big, "6"),
 	}
 	exp, _ := startReader(t, Config{MaxBatchBytes: 1000, BatchSize: 100}, entries, false, 0)
-	waitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -509,7 +498,7 @@ func TestJournalSanitizesBodies(t *testing.T) {
 		mkEntry("c01", "a.service", "smiles ☺☺☺☺", "6"), // truncation lands mid-rune
 	}
 	exp, _ := startReader(t, Config{MaxEntryBytes: 12}, entries, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	got := exp.records()
 	if got[0] != "bad � byte" { // sanitized, then capped at 12 bytes
@@ -687,11 +676,11 @@ func TestJournalNoLossBeforeFirstCommit(t *testing.T) {
 	defer func() { cancel(); <-done }()
 
 	// Entries appended before the reader opens the journal would be history.
-	waitFor(t, "journal opened", func() bool { return j.opened() > 0 })
+	testsupport.WaitFor(t, "journal opened", func() bool { return j.opened() > 0 })
 	j.append(mkEntry("c01", "a.service", "one", "6"))
 	j.append(mkEntry("c02", "a.service", "two", "6"))
 
-	waitFor(t, "both entries despite the failed exports", func() bool {
+	testsupport.WaitFor(t, "both entries despite the failed exports", func() bool {
 		return len(exp.records()) == 2
 	})
 	if got := exp.records(); got[0] != "one" || got[1] != "two" {
@@ -707,7 +696,7 @@ func TestIdentDoesNotConflateWithUnit(t *testing.T) {
 		{cursor: "c01", unit: "foo.service", message: "real-unit", priority: "6", realtime: time.Unix(11, 0)},
 	}
 	exp, _ := startReader(t, Config{}, entries, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()

@@ -14,12 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
-	"github.com/JohanLindvall/kubescrape/internal/obs"
-	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
-	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+
+	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
+	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
+	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 )
 
 func TestAttrFilter(t *testing.T) {
@@ -39,7 +41,7 @@ func TestAttrFilter(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F hi")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "record")
+	testsupport.WaitFor(t, "record", func() bool { return len(exp.get()) == 1 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -62,7 +64,7 @@ func TestTruncationRestartsAtZero(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F one")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "pre-truncation record")
+	testsupport.WaitFor(t, "pre-truncation record", func() bool { return len(exp.get()) == 1 })
 
 	// Truncated in place, with shorter new content.
 	path := filepath.Join(dir, logName)
@@ -70,7 +72,7 @@ func TestTruncationRestartsAtZero(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, "2026-07-05T10:00:01Z stdout F two")
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "post-truncation record")
+	testsupport.WaitFor(t, "post-truncation record", func() bool { return len(exp.get()) == 2 })
 	if got := exp.get(); got[1] != "two" {
 		t.Fatalf("records = %v", got)
 	}
@@ -88,38 +90,38 @@ func TestCopyTruncateWithBufferedGroupCommitsNewOffsets(t *testing.T) {
 	// An exported line, then a P fragment that stays buffered.
 	fat := strings.Repeat("x", 2048)
 	writeLog(t, dir, timeNowCRI()+" stdout F "+fat)
-	waitFor(t, func() bool { return len(exp.get()) >= 1 }, "fat line exported")
+	testsupport.WaitFor(t, "fat line exported", func() bool { return len(exp.get()) >= 1 })
 	writeLog(t, dir, timeNowCRI()+" stdout P dangling-fragment")
 	// The fragment has been read, and the watermark holds the checkpoint before it.
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "fragment buffered", func() bool {
 		for _, fs := range tl.Status() {
 			if fs.ReadPos > fs.Committed && fs.Committed > 0 {
 				return true
 			}
 		}
 		return false
-	}, "fragment buffered")
+	})
 
 	if err := os.Truncate(filepath.Join(dir, logName), 0); err != nil {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, timeNowCRI()+" stdout F after-truncate")
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "post-truncate line exported", func() bool {
 		return slices.Contains(exp.get(), "after-truncate")
-	}, "post-truncate line exported")
+	})
 
 	size, err := os.Stat(filepath.Join(dir, logName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "committed offset within the new content", func() bool {
 		for _, fs := range tl.Status() {
 			if fs.Path == filepath.Join(dir, logName) {
 				return fs.Committed > 0 && fs.Committed <= size.Size()
 			}
 		}
 		return false
-	}, "committed offset within the new content")
+	})
 	stop()
 }
 

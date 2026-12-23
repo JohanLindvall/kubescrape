@@ -12,6 +12,8 @@ import (
 
 	"github.com/bmatcuk/doublestar/v4"
 	"sigs.k8s.io/yaml"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // LoadSourcesConfig is for the strict-YAML tests here; production sources come from the
@@ -107,7 +109,7 @@ func TestPlainSourceTailing(t *testing.T) {
 
 	// Not CRI: lines are exported verbatim.
 	writeLines(t, filepath.Join(dir, "app.log"), "plain line one", "not a CRI line 2")
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 plain records")
+	testsupport.WaitFor(t, "2 plain records", func() bool { return len(exp.get()) == 2 })
 	if got := exp.get(); got[0] != "plain line one" || got[1] != "not a CRI line 2" {
 		t.Fatalf("records = %v", got)
 	}
@@ -156,7 +158,7 @@ func TestPathAttributes(t *testing.T) {
 	defer stop()
 
 	writeLines(t, filepath.Join(sub, "Compile-Job.log"), "hello")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "1 record")
+	testsupport.WaitFor(t, "1 record", func() bool { return len(exp.get()) == 1 })
 
 	exp.mu.Lock()
 	ra := exp.resAttrs
@@ -230,7 +232,7 @@ func TestSourceIncludeExclude(t *testing.T) {
 
 	writeLines(t, filepath.Join(dir, "keep.log"), "kept")
 	writeLines(t, filepath.Join(dir, "skip", "dropped.log"), "dropped")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "the kept record")
+	testsupport.WaitFor(t, "the kept record", func() bool { return len(exp.get()) == 1 })
 	time.Sleep(150 * time.Millisecond) // give the excluded file a chance to (wrongly) appear
 	if got := exp.get(); len(got) != 1 || got[0] != "kept" {
 		t.Fatalf("records = %v (excluded file leaked?)", got)
@@ -264,7 +266,7 @@ func TestPlainMultilineJoinsAcrossRotation(t *testing.T) {
 
 	path := filepath.Join(dir, "app.log")
 	writeLines(t, path, "first plain line")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "warmup record")
+	testsupport.WaitFor(t, "warmup record", func() bool { return len(exp.get()) == 1 })
 
 	// Plain files join across a rename rotation too.
 	writeLines(t, path,
@@ -278,7 +280,7 @@ func TestPlainMultilineJoinsAcrossRotation(t *testing.T) {
 		"    raise RuntimeError('boom')",
 		"trailing normal line")
 
-	waitFor(t, func() bool { return hasRecord(exp.get(), "trailing normal line") }, "the line after the traceback")
+	testsupport.WaitFor(t, "the line after the traceback", func() bool { return hasRecord(exp.get(), "trailing normal line") })
 	if j, n := plainTrace(exp); j != 1 || n != 1 {
 		t.Fatalf("plain traceback joined=%d count=%d (want 1/1): %q", j, n, exp.get())
 	}

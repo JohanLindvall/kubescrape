@@ -13,13 +13,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JohanLindvall/kubescrape/internal/obs"
-	"github.com/JohanLindvall/kubescrape/internal/testrace"
-	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 	"github.com/JohanLindvall/multiline"
 	"github.com/JohanLindvall/multiline/patterns"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
+
+	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
+	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
 func TestMultiline(t *testing.T) {
@@ -49,7 +51,7 @@ func TestMultiline(t *testing.T) {
 		"2026-07-05T10:00:00Z stderr F \t/app/main.go:10 +0x20",
 		"2026-07-05T10:00:01Z stdout F normal line",
 	)
-	waitFor(t, func() bool { return len(exp.get()) >= 2 }, "aggregated records")
+	testsupport.WaitFor(t, "aggregated records", func() bool { return len(exp.get()) >= 2 })
 
 	var joined, plain bool
 	for _, r := range exp.get() {
@@ -75,7 +77,7 @@ func TestNonCRILinePassthrough(t *testing.T) {
 
 	// A line that is not CRI-formatted is forwarded as it is.
 	writeLog(t, dir, "plain text, no CRI prefix")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "passthrough record")
+	testsupport.WaitFor(t, "passthrough record", func() bool { return len(exp.get()) == 1 })
 	if exp.get()[0] != "plain text, no CRI prefix" {
 		t.Fatalf("records = %v", exp.get())
 	}
@@ -158,7 +160,7 @@ func TestRateLimitPause(t *testing.T) {
 	}
 
 	// Everything arrives, in order.
-	waitFor(t, func() bool { return len(exp.get()) == 60 }, "all 60 records")
+	testsupport.WaitFor(t, "all 60 records", func() bool { return len(exp.get()) == 60 })
 	got := exp.get()
 	for i, body := range got {
 		if want := fmt.Sprintf("line-%03d", i); body != want {
@@ -181,7 +183,7 @@ func TestRateLimitDrop(t *testing.T) {
 	rateLines(t, dir, 0, 200)
 
 	// Drop mode never pauses, so the file drains promptly and only a fraction survives.
-	waitFor(t, func() bool { return len(exp.get()) >= 5 }, "some records")
+	testsupport.WaitFor(t, "some records", func() bool { return len(exp.get()) >= 5 })
 	time.Sleep(500 * time.Millisecond)
 	n := len(exp.get())
 	if n >= 200 {

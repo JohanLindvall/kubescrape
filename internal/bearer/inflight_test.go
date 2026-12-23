@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // A refresh read that never returns must neither accumulate nor park its callers.
@@ -66,25 +68,6 @@ func readsInFlight() int {
 	return count
 }
 
-// syncBuffer is a log destination the stall report's goroutine can write while the
-// test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // hammer issues rounds x per concurrent calls, advancing the clock past any interval
 // before each round. Waiting for all to return asserts that no caller is parked.
 func hammer(t *testing.T, advance func(time.Duration), rounds, per int, call func()) {
@@ -120,7 +103,7 @@ func TestOnlyOneRefreshReadIsEverInFlight(t *testing.T) {
 	}
 	fifo := wedge(t)
 	c := newClock()
-	logs := &syncBuffer{}
+	logs := &testsupport.LogBuffer{}
 
 	// Construct against the readable file, since the initial read is fatal, then
 	// point it at the FIFO so every refresh wedges.
@@ -143,7 +126,7 @@ func TestOnlyOneRefreshReadIsEverInFlight(t *testing.T) {
 			"(a wedged mount must pin ONE thread, not one per refresh interval)", n)
 	}
 	// The claimer that stopped waiting reports the wedge, once.
-	waitForLog(t, logs, "has not returned")
+	logs.WaitFor(t, "the stall report", func(out string) bool { return strings.Contains(out, "has not returned") })
 	if n := strings.Count(logs.String(), "has not returned"); n != 1 {
 		t.Errorf("the stall was reported %d times, want once per wedge:\n%s", n, logs.String())
 	}
@@ -159,7 +142,7 @@ func TestFileOnlyOneReadIsEverInFlight(t *testing.T) {
 	}
 	fifo := wedge(t)
 	c := newClock()
-	logs := &syncBuffer{}
+	logs := &testsupport.LogBuffer{}
 	f := NewFile(real, slog.New(slog.NewTextHandler(logs, nil)), WithClock(c.now))
 	if _, err := f.Read(); err != nil {
 		t.Fatal(err)
@@ -175,7 +158,7 @@ func TestFileOnlyOneReadIsEverInFlight(t *testing.T) {
 	if n := readsInFlight() - before; n != 1 {
 		t.Errorf("%d token reads are parked on the wedged mount; want exactly 1", n)
 	}
-	waitForLog(t, logs, "has not returned")
+	logs.WaitFor(t, "the stall report", func(out string) bool { return strings.Contains(out, "has not returned") })
 }
 
 // With nothing ever read there is no last good token, so after refreshWait every
@@ -291,17 +274,5 @@ func TestClaimerStillGetsTheValueItsReadFound(t *testing.T) {
 	}
 	if got := r.Tokens(); len(got) != 2 || got[0] != "second" {
 		t.Errorf("Rotating.Tokens = %v; the triggering call must accept what its read found", got)
-	}
-}
-
-// waitForLog polls, since the stall report runs off the claimer's goroutine.
-func waitForLog(t *testing.T, logs *syncBuffer, needle string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(logs.String(), needle) {
-		if time.Now().After(deadline) {
-			t.Fatalf("no %q record; got:\n%s", needle, logs.String())
-		}
-		time.Sleep(time.Millisecond)
 	}
 }

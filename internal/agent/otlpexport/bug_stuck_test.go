@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // Deliveries made during an earlier recovery, while this batch merely sat in
@@ -84,10 +85,10 @@ func TestStuckEntryForgottenOnPermanentRejection(t *testing.T) {
 	done := make(chan struct{})
 	go func() { b.Run(ctx); close(done) }()
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "batch permanently rejected and dropped", func() bool {
 		return obs.BufferDroppedBatches.WithLabelValues("metrics").Value()-before == 1
-	}, "batch permanently rejected and dropped")
-	waitFor(t, func() bool { return ms.Bytes() == 0 }, "spool drained")
+	})
+	testsupport.WaitFor(t, "spool drained", func() bool { return ms.Bytes() == 0 })
 
 	// Stop the drain goroutine before inspecting the sink's unsynchronized map.
 	cancel()

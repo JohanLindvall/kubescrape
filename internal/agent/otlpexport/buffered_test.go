@@ -14,6 +14,8 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 type fakeSender struct {
@@ -86,18 +88,6 @@ func metricsWith(name string) pmetric.Metrics {
 	return md
 }
 
-func waitFor(t *testing.T, cond func() bool, what string) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
 func openBuffer(t *testing.T, dir string, send *fakeSender, max int64) (*Buffered, *Buffer, *Buffer) {
 	t.Helper()
 	ls, err := OpenBuffer(dir+"/logs", max)
@@ -131,8 +121,8 @@ func TestBufferedDrainsBothSignals(t *testing.T) {
 	defer cancel() // stop Run BEFORE the queue Closes deferred above; t.Context() alone ends after them
 	go b.Run(ctx)
 
-	waitFor(t, func() bool { return len(send.gotLogs()) == 2 }, "both log batches delivered")
-	waitFor(t, func() bool { return len(send.gotMetrics()) == 1 }, "metric batch delivered")
+	testsupport.WaitFor(t, "both log batches delivered", func() bool { return len(send.gotLogs()) == 2 })
+	testsupport.WaitFor(t, "metric batch delivered", func() bool { return len(send.gotMetrics()) == 1 })
 	if got := send.gotLogs(); got[0] != "first" || got[1] != "second" {
 		t.Fatalf("logs = %v", got)
 	}
@@ -160,7 +150,7 @@ func TestBufferedSurvivesRestart(t *testing.T) {
 	defer cancel() // stop Run BEFORE the queue Closes deferred above; t.Context() alone ends after them
 	go b2.Run(ctx)
 
-	waitFor(t, func() bool { return len(send.gotMetrics()) == 1 }, "queued metric delivered after restart")
+	testsupport.WaitFor(t, "queued metric delivered after restart", func() bool { return len(send.gotMetrics()) == 1 })
 	if got := send.gotMetrics(); got[0] != "queued" {
 		t.Fatalf("metrics = %v", got)
 	}
@@ -216,11 +206,11 @@ func TestBufferedDropsPermanentRejection(t *testing.T) {
 	if err := b.ExportLogs(ctx, logsWith("good")); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "good batch delivered past the poison one", func() bool {
 		got := send.gotLogs()
 		return len(got) == 1 && got[0] == "good"
-	}, "good batch delivered past the poison one")
-	waitFor(t, func() bool { return ls.Bytes() == 0 }, "poison batch dropped from the spool")
+	})
+	testsupport.WaitFor(t, "poison batch dropped from the spool", func() bool { return ls.Bytes() == 0 })
 }
 
 // A batch failing with an ambiguous/transient error is rotated to the back of
@@ -245,17 +235,17 @@ func TestBufferedRequeuesStuckBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The stuck batch must not block "good".
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "good batch delivered while stuck batch requeues", func() bool {
 		return slices.Contains(send.gotLogs(), "good")
-	}, "good batch delivered while stuck batch requeues")
+	})
 
 	// Clear the failure: the requeued batch is eventually delivered too.
 	send.mu2.Lock()
 	delete(send.errs, "stuck")
 	send.mu2.Unlock()
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "requeued batch delivered after the error clears", func() bool {
 		return slices.Contains(send.gotLogs(), "stuck")
-	}, "requeued batch delivered after the error clears")
+	})
 }
 
 // A signal with no spool exports directly through the inner exporter instead
@@ -305,9 +295,9 @@ func TestBufferedFullSpoolDoesNotWedgeOnPoisonHead(t *testing.T) {
 	defer cancel() // stop Run BEFORE the queue Closes deferred above; t.Context() alone ends after them
 	go b.Run(ctx)
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "good batch delivered despite a poison head at a full spool", func() bool {
 		return slices.Contains(send.gotLogs(), "good")
-	}, "good batch delivered despite a poison head at a full spool")
+	})
 }
 
 // With -buffer-dir a producer's Export returns the enqueue error. Left

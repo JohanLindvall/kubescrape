@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -214,7 +214,7 @@ func TestPollRetriesUntilResolved(t *testing.T) {
 // metric. The provider reads nil with or without the guard, so assert that the attempt
 // warns and never reaches OnFirst.
 func TestPollTreatsNilValueAsFailure(t *testing.T) {
-	var out syncBuffer
+	var out testsupport.LogBuffer
 	log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	var firsts atomic.Int32
 	cfg := podPollConfig(time.Minute, log)
@@ -222,7 +222,7 @@ func TestPollTreatsNilValueAsFailure(t *testing.T) {
 	cfg.OnFirst = func(p *kubemeta.Pod) { firsts.Add(1); onFirst(p) }
 	pod := startPoll(t, func(context.Context) (*kubemeta.Pod, error) { return nil, nil }, cfg)
 
-	waitFor(t, &out, "the failure warning", func(s string) bool {
+	out.WaitFor(t, "the failure warning", func(s string) bool {
 		return strings.Contains(s, `level=WARN msg="resolving this pod's own metadata failed`)
 	})
 	if p := pod(); p != nil {
@@ -410,24 +410,6 @@ func TestNamespaceFromProjection(t *testing.T) {
 	}
 }
 
-// syncBuffer collects log output written from Poll's background goroutine.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
-}
-
 // Under hostNetwork the hostname is the node's, so the pod-name check cannot match;
 // that is supported and must not read as a misconfiguration. The proxy advice belongs
 // only where nothing else explains the mismatch.
@@ -514,7 +496,7 @@ func TestStartPodLogsTheResolutionReport(t *testing.T) {
 	if err != nil || host == "" {
 		t.Skipf("no hostname to confirm against: %v", err)
 	}
-	var out syncBuffer
+	var out testsupport.LogBuffer
 	log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	pod := testPod()
 	pod.Name = host

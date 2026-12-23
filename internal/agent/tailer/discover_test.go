@@ -15,6 +15,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestPreexistingFileStartsAtEnd(t *testing.T) {
@@ -27,7 +28,7 @@ func TestPreexistingFileStartsAtEnd(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F fresh")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "fresh record")
+	testsupport.WaitFor(t, "fresh record", func() bool { return len(exp.get()) == 1 })
 	if exp.get()[0] != "fresh" {
 		t.Fatalf("records = %v", exp.get())
 	}
@@ -43,10 +44,10 @@ func TestWatchDeliversWithoutPolling(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F via-events")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "event-driven record")
+	testsupport.WaitFor(t, "event-driven record", func() bool { return len(exp.get()) == 1 })
 
 	writeLog(t, dir, "2026-07-05T10:00:01Z stdout F more-events")
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "second event-driven record")
+	testsupport.WaitFor(t, "second event-driven record", func() bool { return len(exp.get()) == 2 })
 }
 
 func TestParseFileName(t *testing.T) {
@@ -104,7 +105,7 @@ func TestUnknownFileAutoReadsFromStart(t *testing.T) {
 	tl1 := newTestTailer(dir, chk, exp1)
 	stop1 := startTailer(t, tl1)
 	writeLog(t, dir, timeNowCRI()+" stdout F first-run")
-	waitFor(t, func() bool { return len(exp1.get()) >= 1 }, "first run exported")
+	testsupport.WaitFor(t, "first run exported", func() bool { return len(exp1.get()) >= 1 })
 	stop1()
 
 	// While the agent is down a new file appears.
@@ -118,9 +119,9 @@ func TestUnknownFileAutoReadsFromStart(t *testing.T) {
 	tl2 := newTestTailer(dir, chk, exp2)
 	stop2 := startTailer(t, tl2)
 	defer stop2()
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "content written while down is shipped", func() bool {
 		return slices.Contains(exp2.get(), "while-down")
-	}, "content written while down is shipped")
+	})
 }
 
 // A listing between a rotation's rename and recreate marks the live file gone. The next
@@ -443,8 +444,7 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 	// (a) an append in the target dir.
 	time.Sleep(200 * time.Millisecond) // let discovery + watch registration land
 	writeLines(t, target, "2026-07-05T10:00:00Z stdout F via-target-watch")
-	waitFor(t, func() bool { return slices.Contains(exp.get(), "via-target-watch") },
-		"append in the symlink target dir delivered by watch")
+	testsupport.WaitFor(t, "append in the symlink target dir delivered by watch", func() bool { return slices.Contains(exp.get(), "via-target-watch") })
 
 	// (b) the symlink is pointed into a new directory.
 	if err := os.Rename(target, target+".1"); err != nil {
@@ -637,8 +637,7 @@ func TestScanWatchRecoveredAfterDirRecreation(t *testing.T) {
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return !slices.Contains(w.WatchList(), dir) },
-		"fsnotify dropping the deleted dir's watch")
+	testsupport.WaitFor(t, "fsnotify dropping the deleted dir's watch", func() bool { return !slices.Contains(w.WatchList(), dir) })
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

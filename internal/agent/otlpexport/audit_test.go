@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // failSender always rejects with a fixed error and counts the attempts.
@@ -179,9 +180,9 @@ func TestPoisonBatchIsDroppedOnceCollectorTakesOthers(t *testing.T) {
 		}
 	}()
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "poison batch dropped and counted", func() bool {
 		return obs.BufferDroppedBatches.WithLabelValues("metrics").Value()-before == 1
-	}, "poison batch dropped and counted")
+	})
 	if got := send.delivered(); got < 3 {
 		t.Errorf("delivered %d good batches, want the collector to have kept accepting them", got)
 	}
@@ -278,5 +279,5 @@ func TestPermanentRejectionDoesNotBlockQueue(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel() // stop Run BEFORE the queue Closes deferred above; t.Context() alone ends after them
 	go b.Run(ctx)
-	waitFor(t, func() bool { return len(send.gotMetrics()) == 1 }, "the batch behind the poison frame")
+	testsupport.WaitFor(t, "the batch behind the poison frame", func() bool { return len(send.gotMetrics()) == 1 })
 }

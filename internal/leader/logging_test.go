@@ -3,36 +3,19 @@
 package leader
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
-
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
-}
 
 // A graceful stop releases the lease to a successor. Reported as a loss, every
 // rolling update would look like an unplanned failover.
 func TestGracefulStopReportsAReleaseNotALoss(t *testing.T) {
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	started := make(chan struct{})
 	cfg := testConfig(func(ctx context.Context) {
 		close(started)

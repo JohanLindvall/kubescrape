@@ -30,6 +30,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // logsScript wraps a transform() body as the transforms file's logs section.
@@ -144,7 +145,7 @@ func TestLastGoodProgramSurvivesAHogEdit(t *testing.T) {
 	failed := obs.TransformReloads.WithLabelValues("failed")
 	before := failed.Value()
 	writeAtomic(t, path, hog)
-	waitFor(t, "the hog edit to be read and rejected", func() bool { return failed.Value() > before })
+	testsupport.WaitFor(t, "the hog edit to be read and rejected", func() bool { return failed.Value() > before })
 	cancel()
 	<-done
 	if got, want := w.Active().Hash, contentHash([]byte(good)); got != want {

@@ -7,7 +7,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +16,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/store"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // summaryLines renders the startup summary through the production handler and
@@ -97,24 +97,6 @@ func TestStartupSummaryReportsPathsAndAStableNamespaceList(t *testing.T) {
 	}
 }
 
-// syncBuffer is a bytes.Buffer the watchdog writes while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // /readyz waits for every cache, so one that never syncs is a 503 for good. The
 // gate's name tells the operator which RBAC rule is missing.
 func TestWaitForCachesNamesTheCacheThatWillNotSync(t *testing.T) {
@@ -125,7 +107,7 @@ func TestWaitForCachesNamesTheCacheThatWillNotSync(t *testing.T) {
 	var pods, replicasets atomic.Bool
 	pods.Store(true)
 	gates := []syncGate{{"pods", pods.Load}, {"replicasets", replicasets.Load}}
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	ready := make(chan struct{})
 	ctx := t.Context()
 	go waitForCaches(ctx, gates, store.New(time.Minute), slog.New(cli.NewLogfmtHandler(&buf, slog.LevelInfo)), ready)
@@ -175,7 +157,7 @@ func TestGateStatesReportEveryCache(t *testing.T) {
 // An object with unreadable metadata is cached untrimmed, whose only other
 // symptom is growing memory.
 func TestUntrimmableInformerObjectIsReportedOnce(t *testing.T) {
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(cli.NewLogfmtHandler(&buf, slog.LevelInfo)))
 	t.Cleanup(func() { slog.SetDefault(old) })

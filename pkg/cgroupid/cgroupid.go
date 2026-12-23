@@ -1,48 +1,35 @@
 // SPDX-License-Identifier: MIT
 
-// Package cgroupid extracts Kubernetes pod and container identity from
-// cgroup paths, understanding both the cgroupfs and the systemd cgroup
-// driver layouts. It is the parsing behind cadvisor's `id` label but has no
-// dependency on scraping — any code holding a cgroup path can use it.
+// Package cgroupid extracts Kubernetes pod and container identity from cgroup paths,
+// for both the cgroupfs and the systemd cgroup driver layouts.
 package cgroupid
 
 import "strings"
 
-// Identity extracts the pod UID and container ID from a cadvisor "id"
-// label (the cgroup path). Both the cgroupfs and the systemd driver layouts
-// are understood:
+// Identity extracts the pod UID and container ID from a cgroup path, such as cadvisor's
+// "id" label. Both driver layouts are understood:
 //
 //	/kubepods/burstable/pod<uid>/<containerID>
 //	/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<uid_with_underscores>.slice/cri-containerd-<containerID>.scope
 //
-// The QoS segment is absent for Guaranteed pods; container scopes may be
-// prefixed cri-containerd-, crio- or docker-. Unrecognized segments yield
-// empty results. <uid> is either form IsPodUID takes — a STATIC pod's is the
-// kubelet's undashed 32-hex one, not an API-server UID.
+// The QoS segment is absent for Guaranteed pods; container scopes may be prefixed
+// cri-containerd-, crio- or docker-. Unrecognized segments yield empty results. <uid> is
+// either form IsPodUID takes.
 func Identity(id string) (podUID, containerID string) {
 	podUID, containerID, _ = Parse(id)
 	return podUID, containerID
 }
 
-// Parse is Identity plus the SHAPE of the path: podContainer reports that the
-// segment the container ID came from is the pod segment's IMMEDIATE child and
-// the path's LAST segment — the layout every runtime uses for a container of
-// that pod, and nothing deeper.
+// Parse is Identity plus the SHAPE of the path: podContainer reports that the container
+// segment is the pod segment's IMMEDIATE child and the path's LAST segment, the layout
+// every runtime uses for a container of that pod.
 //
-// `podUID != "" && containerID != ""` does NOT imply it, which is why the flag
-// exists: any descendant of a pod slice carrying a hex-looking tail satisfies
-// that pair, so a caller deciding what a row DESCRIBES (cadvisor's sandbox
-// detection) would otherwise read a runtime helper cgroup parked beside the
-// containers as one of them. It is deliberately a SHAPE verdict and nothing
-// more — the last segment's prefix is not vetted, so CRI-O's
-// crio-conmon-<containerID>.scope, which really is an immediate child of the pod
-// slice, still reports true; a caller that must exclude it needs evidence the
-// path does not carry (see isSandbox in internal/agent/promscrape).
+// Two non-empty IDs do not imply it, because a deeper cgroup below a pod slice can carry
+// a hex tail too. The prefix is not vetted: CRI-O's crio-conmon-<containerID>.scope, a
+// helper's cgroup, still reports true.
 //
-// Sits on the cadvisor scrape's per-row path — its caller memoizes the result
-// per distinct path, falling back to a call per row once the memo is full — so
-// the path is walked in place (substring slices) rather than split into an
-// allocated segment slice.
+// It walks the path in place, without allocating a segment slice, because it is called per
+// scraped row.
 func Parse(id string) (podUID, containerID string, podContainer bool) {
 	segs, podSeg, cidSeg := 0, -1, -1
 	for start := 0; start < len(id); {
@@ -57,9 +44,8 @@ func Parse(id string) (podUID, containerID string, podContainer bool) {
 		if seg == "" {
 			continue
 		}
-		// Empty segments are skipped above, so the index counted here is the one
-		// "immediate child" must be measured in: "/kubepods//pod<uid>//<cid>" is
-		// the same path as its single-slash spelling.
+		// Empty segments are not counted, or a doubled slash would break "immediate
+		// child".
 		idx := segs
 		segs++
 		seg = strings.TrimSuffix(seg, ".slice")
@@ -86,25 +72,13 @@ func Parse(id string) (podUID, containerID string, podContainer bool) {
 	return podUID, containerID, podSeg >= 0 && cidSeg == podSeg+1 && cidSeg == segs-1
 }
 
-// IsPodUID matches either form of pod UID a kubelet names a cgroup after: the
-// canonical 8-4-4-4-12 of an API-server-assigned UID, and the 32 bare hex
-// digits of a STATIC pod's.
+// IsPodUID matches either form of pod UID a kubelet names a cgroup after: the canonical
+// 8-4-4-4-12 of an API-server UID, and the 32 bare hex digits of a STATIC pod's.
 //
-// The second form is not a variant spelling of the first — it is a different
-// UID. A static pod is never admitted by the API server, so nothing assigns it
-// one; the kubelet mints it from the manifest (an md5, hex-encoded and
-// undashed) and names the pod's cgroup after it, then stamps that same value on
-// the MIRROR pod it creates as kubernetes.io/config.mirror and
-// kubernetes.io/config.hash. Refusing it here does not merely lose a uid: it
-// leaves a caller cross-checking a by-name lookup with nothing to check
-// against, so under a static pod's cgroup an unrelated pod that happens to
-// share the name is accepted — the whole control plane's cgroups on every node
-// (see kubemeta.Pod.AnswersFor, which every by-name resolution consults: it reads a mirror pod's annotations to decide
-// whether it answers for the uid a path carries).
-//
-// 32 hex digits are also unambiguous where this is used: a segment reaches the
-// test only after a literal "pod" prefix inside a cgroup path the kubelet
-// built.
+// The latter is a different UID, not another spelling: the kubelet derives it from the
+// manifest and records it on the mirror pod as the annotations
+// kubernetes.io/config.mirror and kubernetes.io/config.hash. Without it, a caller could
+// not tell a static pod from an unrelated pod of the same name.
 func IsPodUID(s string) bool {
 	switch len(s) {
 	case 32:

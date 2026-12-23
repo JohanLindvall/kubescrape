@@ -11,15 +11,12 @@ import (
 	"github.com/JohanLindvall/haste/xxh3"
 )
 
-// A metric's label set is a plain slice of key-value pairs. Order does not
-// matter: series are keyed by an order-independent hash (see labels.hash). The
-// slice representation is simple and, for the handful of labels a metric
-// carries, at least as fast as a map.
+// kv is one label. A label set is a plain slice, whose order does not matter: series are
+// keyed by an order-independent hash (labels.hash).
 type kv struct{ key, value string }
 
 type labels []kv
 
-// get returns the value for key and whether it was present.
 func (l labels) get(key string) (string, bool) {
 	for _, e := range l {
 		if e.key == key {
@@ -29,58 +26,33 @@ func (l labels) get(key string) (string, bool) {
 	return "", false
 }
 
-// maxLabelValueBytes bounds ONE retained label value. The cardinality cap
-// counts label COMBINATIONS, never bytes, so without this a single stream could
-// retain megabytes: log-derived label values come from the LINE (a captured
-// regex group, a JSON field, the synthetic __line__ key is the whole body), and
-// they are held for maxAge — 24h by default. Ten thousand streams each holding
-// a 1 MiB value is 10 GB inside a cap that reads as "10000 series".
-//
-// It is applied in set(), which is the one door every label value comes
-// through, so the value that is HASHED is the value that is RENDERED. Cutting
-// only the retained copy would be worse than not cutting: two long values
-// differing past the cut would hash apart and render identical, i.e. one
-// payload carrying the same label set twice. Same bound and same reasoning as
-// cumagg.MaxLabelBytes, which the two span aggregators already apply.
+// maxLabelValueBytes bounds ONE retained label value. The cardinality cap counts label
+// combinations, not bytes, and a value can be a whole log line held for maxAge. set()
+// applies it, so that the value HASHED is the value RENDERED; otherwise two long values
+// would hash apart and render alike.
 const maxLabelValueBytes = 256
 
-// truncLabelCut returns the byte length a value is bounded to — the exact cut
-// truncLabelValue applies. It exists separately so the HASH paths
-// (resourceAccum, resLabelsAccum) can fold v[:truncLabelCut(v)] — a reslice,
-// no copy — and stay in step with what set() retains and renders: hashed and
-// rendered identity must agree (see maxLabelValueBytes), and hashing the
-// untruncated value while rendering the truncated one split one rendered
-// identity into two live samples — duplicate same-timestamp points every
-// export, and for histograms one merged point whose buckets summed both
-// variants.
+// truncLabelCut returns the length a value is cut to. The resource hash paths use it to
+// fold a reslice, without a copy, of exactly what set() retains.
 func truncLabelCut(v string) int {
 	if len(v) <= maxLabelValueBytes {
 		return len(v)
 	}
 	end := maxLabelValueBytes
-	// Back off to the start of the rune that straddles the cut, so the value
-	// stays valid UTF-8 rather than ending in a half-encoded code point.
+	// Back off to a rune boundary, so that the value stays valid UTF-8.
 	for end > 0 && v[end]&0xC0 == 0x80 {
 		end--
 	}
 	if end == 0 {
-		// The whole prefix is continuation bytes, i.e. the value was ALREADY
-		// invalid UTF-8 and has no rune boundary to back off to. Cut at the
-		// byte bound instead: nothing here can make it valid, and returning ""
-		// would DROP the label — set() treats an empty value as absent — so a
-		// series would silently lose a dimension and merge with another.
+		// All continuation bytes: already invalid UTF-8. An empty value would drop the
+		// label and merge two series, so cut at the byte bound.
 		end = maxLabelValueBytes
 	}
 	return end
 }
 
-// truncLabelValue bounds a value, cutting on a rune boundary and COPYING.
-//
-// The copy is the point. Slicing a Go string keeps its whole backing array
-// alive, so a 256-byte view of a 1 MiB log line pins the megabyte for as long
-// as the series lives — the exact leak the bound exists to prevent, arrived at
-// through the fix for it. Only the truncating branch allocates; the
-// overwhelmingly common short value is returned untouched.
+// truncLabelValue bounds a value, COPYING when it cuts: a slice would pin the whole log
+// line for as long as the series lives.
 func truncLabelValue(v string) string {
 	if len(v) <= maxLabelValueBytes {
 		return v
@@ -88,8 +60,8 @@ func truncLabelValue(v string) string {
 	return string([]byte(v[:truncLabelCut(v)]))
 }
 
-// set appends or replaces key with value, returning the (possibly grown)
-// slice. Empty keys and values are ignored, matching label semantics.
+// set appends or replaces key with value, returning the (possibly grown) slice. Empty
+// keys and values are ignored.
 func (l labels) set(key, value string) labels {
 	if key == "" || value == "" {
 		return l
@@ -104,99 +76,17 @@ func (l labels) set(key, value string) labels {
 	return append(l, kv{key, value})
 }
 
-// strHash is one string's 128-bit xxh3 hash — the input to every accumulator
-// in this package.
-//
-// A series is keyed on ONE 128-bit accumulator, and this is why that is enough.
-// The store used to key on a PAIR (a primary hash plus a "check" hash compared
-// on every map hit, refusing a mismatch), because the primary was 64 bits and a
-// 64-bit key genuinely can collide: at the hard cap of 10000 label combinations
-// per metric the birthday bound is n^2/2^65 ~ 2.7e-12 per series map, small but
-// not nothing across a fleet over years. At 128 bits the same bound is ~1.5e-31
-// — multiplied by a million series maps, still 1e-25, which is many orders of
-// magnitude below the rate at which the machine silently corrupts the value in
-// RAM. A second accumulator guarding that is not defence in depth; it is a
-// doubling of the per-label fold for an event that cannot happen.
-//
-// So the check went when the primary got wide, and the two changes belong
-// together: keeping both would have been carrying the compensation and the fix
-// at the same time. (The pair was also weaker than it looked — both halves were
-// projections of the SAME two 64-bit xxhash values per label, so a collision in
-// the STRING hash fed both an identical contribution and the check saw nothing.
-// The claimed ~2^-128 only ever covered a collision arising in the combine.)
-//
-// xxh3 rather than xxhash64 because it is the faster algorithm on exactly the
-// input this hashes — short strings, one per label key and value per
-// observation — so the wider hash is cheaper than the narrow one it replaced,
-// and dropping the second accumulator halves what remains: measured, the fold
-// is 11.4% faster than the 64-bit pair it replaced.
-//
-// Widening the accumulator to 128 bits did, for a while, make the observe path
-// as a whole 2.2-6.2% SLOWER, and the cost was never here: it was series.db's
-// KEY going from uint64 to a 16-byte struct, because Go specialises
-// map[uint64] to the mapaccess*_fast64 routines and a comparable struct key
-// falls back to the generic path. BenchmarkDynamicAddBound was the proof —
-// observePreHashed folds nothing at all, using a hash precomputed at
-// construction, and it slowed 6.2% anyway.
-//
-// That was diagnosed correctly and then written down as irreducible "while the
-// key is 128 bits wide", which it is not: the map key and the IDENTITY are two
-// different things. series.db now buckets on the key's LOW HALF and compares
-// the full 128 bits inside the bucket, so the fast64 path is back and nothing
-// about this hash changed. What is measured: every allocation count is
-// unchanged, and the pure fold benchmarks (LabelsAccums, ResourceAccum,
-// ResLabelsAccum), which touch no map, are "~" — which is what says whatever
-// time was recovered was recovered at the probe. The clean signal for the
-// probe itself is internal/obs' BenchmarkCounterInc, which drives it with no
-// fold in front: -43.3% (ABBA n=10, 0 allocs/op both arms). Per-benchmark
-// wall-clock figures for the DynamicAdd* paths are deliberately NOT quoted:
-// three ABBA runs on one machine agreed on their sign and on little else (see
-// AGENTS.md's internal/metrics bullet). See series.db.
+// strHash is one string's 128-bit xxh3 hash, the input to every accumulator here. A
+// collision would merge two series unnoticed, but at that width its chance is about 1e-31
+// per metric at the 10000-series cap, so there is no check hash and no counter for it.
 func strHash(s string) xxh3.Uint128 { return xxh3.Sum128String(s) }
 
-// hashAccum is the order-independent accumulator of the label set: every entry
-// contributes combineHash(hash(key), hash(value)) and they are XOR-folded.
+// hashAccum is the order-independent accumulator of the label set.
 //
-// XOR rather than a wrapping sum. Both are order-independent and both are
-// exactly uniform over uniform independent contributions — folding in any
-// finite abelian group is — so this is not a distribution choice; measured over
-// 400k realistic label sets x 8 populations x 2 bit windows, chi-square on the
-// FINALIZED key (mixHash applied, which is what the map sees) gives mean |z|
-// 0.65 for XOR against 0.51 for the sum, both at the ~0.80 a uniform
-// distribution predicts, with the ordering inverting against the raw un-mixed
-// fold. It is not a speed choice either: swapping the two moves nothing
-// measurable (interleaved, n=8: LabelsAccums, ResourceAccum, DynamicAddAttrs,
-// DynamicAddHistogram, DynamicAddBound all ~, geomean 0.13%). XOR is chosen for
-// being SELF-INVERSE: the fold-out that resLabelsAccum needs is the same
-// operation as the fold-in, so there is one primitive instead of a pair, and no
-// carry/borrow to get right.
-//
-// THE PRICE, and it is the thing to know before touching any caller: XOR is
-// blind to EVEN MULTIPLICITY. A contribution folded twice cancels to zero, so
-// {k=v, k=v} hashes identically to {} — where a sum merely hashed it distinctly
-// from {k=v}. The history here is not hypothetical: this fold WAS XOR, a pair
-// reaching it twice silently merged distinct series, and it was changed to a
-// sum for that reason. Note that a sum is not the fix it looks like — it stops
-// the merge with {} and still hashes {k=v, k=v} apart from the {k="v"} it
-// RENDERS, which is the milder historical failure (duplicate points every
-// export, merged corrupt points for histograms) rather than none.
-//
-// What makes XOR safe is that no contribution can be folded twice, and every
-// fold in this package now establishes that itself rather than asking its
-// caller to:
-//
-//   - labels.set() replaces by key, so a label set cannot hold one key twice.
-//     Every label fold — hashAccum here, resAccum, the registry's bound
-//     wrappers, EmitDirect's label map — builds through it.
-//   - resourceAccum ranges a pcommon.Map, whose keys are unique when the map is
-//     agent-built and NOT when it arrived on the wire (OTLP encodes attributes
-//     as a repeated KeyValue and pdata does not dedupe on decode). It proves
-//     uniqueness as it folds and materializes the identity through set() when
-//     it cannot — see there; it used to state the requirement as a contract on
-//     the caller instead, and the contract had already leaked.
-//
-// Pinned by TestXorFoldIsSafeBecauseNoFoldCanRepeatAPair and, for the resource
-// half, by FuzzResourceIdentityMatchesItsRender.
+// The fold is XOR because it is self-inverse, which resLabelsAccum needs to cancel a
+// pair. The price is that a pair folded twice VANISHES, so {k=v, k=v} would merge with
+// {}. No fold may therefore see a key twice: label sets are built through set(), and
+// resourceAccum proves uniqueness itself.
 func (l labels) hashAccum() xxh3.Uint128 {
 	var h xxh3.Uint128
 	for _, e := range l {
@@ -208,10 +98,8 @@ func (l labels) hashAccum() xxh3.Uint128 {
 // hash is the finalized order-independent hash of the label set.
 func (l labels) hash() xxh3.Uint128 { return mixHash(l.hashAccum()) }
 
-// String serializes the labels into a normalized, key-sorted form such as
-// `{a="1", b="2"}`. Empty values are dropped; quotes, backslashes and newlines
-// are escaped so the result stays a single valid line. It is the inverse of
-// parseLabels.
+// String serializes the labels into a key-sorted form such as `{a="1", b="2"}`, dropping
+// empty values and escaping the rest. It is the inverse of parseLabels.
 func (l labels) String() string {
 	sorted := make(labels, 0, len(l))
 	size := 2
@@ -248,16 +136,9 @@ func escapeValue(v string) string {
 	return strings.ReplaceAll(v, "\n", `\n`)
 }
 
-// escapeKey escapes a label key: the value escapes plus the key-terminating
-// '=', the pair-separating ',' and an EDGE space. Data-point keys are
-// DSL-restricted identifiers and never need it, but RESOURCE keys are arbitrary
-// pcommon map keys from config (attrs templates, logattrs) — an unescaped '='
-// in one made parseLabels cut the pair at the wrong place, silently renaming
-// the exported attribute and mangling its value, and an unescaped edge space
-// was eaten by the separator (String writes ", " between pairs, so parseLabels
-// has to skip it). The hashed identity is the key as given while the rendered
-// one had the space gone, so " env" and "env" were two series exporting
-// byte-identical attributes.
+// escapeKey escapes a label key: the value escapes plus '=', ',' and an EDGE space.
+// Resource keys are arbitrary strings, and unescaped, parseLabels would split the pair in
+// the wrong place or lose the space, exporting a key other than the one hashed.
 func escapeKey(k string) string {
 	if !strings.ContainsAny(k, "=,\"\\\n") && !hasEdgeSpace(k) {
 		return k
@@ -272,8 +153,6 @@ func escapeKey(k string) string {
 		case '\n':
 			sb.WriteString(`\n`)
 		case ' ':
-			// Only at the edges: an interior space is unambiguous, and the
-			// escape exists solely to keep the separator skip off the key.
 			if i == 0 || i == len(k)-1 {
 				sb.WriteByte('\\')
 			}
@@ -285,12 +164,11 @@ func escapeKey(k string) string {
 	return sb.String()
 }
 
-// hasEdgeSpace reports whether k starts or ends with the separator byte.
 func hasEdgeSpace(k string) bool {
 	return k != "" && (k[0] == ' ' || k[len(k)-1] == ' ')
 }
 
-// unescapeKey reverses escapeKey. Keys without a backslash return unchanged.
+// unescapeKey reverses escapeKey.
 func unescapeKey(k string) string {
 	if !strings.Contains(k, `\`) {
 		return k
@@ -312,8 +190,7 @@ func unescapeKey(k string) string {
 	return sb.String()
 }
 
-// indexUnescapedEq returns the index of the first '=' not preceded by an
-// (unconsumed) backslash escape, or -1.
+// indexUnescapedEq returns the index of the first unescaped '=', or -1.
 func indexUnescapedEq(s string) int {
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
@@ -336,10 +213,8 @@ func parseLabels(in string) (labels, error) {
 	var out labels
 	s := in[1 : len(in)-1]
 	for s != "" {
-		// Skip exactly the separator String writes (", "), not every leading
-		// space: TrimSpace here ate a key's own leading space — and its trailing
-		// one, leaving a dangling backslash when the key was escaped — so the
-		// parsed key no longer equalled the key that was hashed.
+		// Skip exactly the separator String writes: trimming more would eat a key's
+		// own spaces.
 		s = strings.TrimPrefix(s, " ")
 		eq := indexUnescapedEq(s)
 		if eq < 0 {
@@ -359,10 +234,8 @@ func parseLabels(in string) (labels, error) {
 	return out, nil
 }
 
-// scanLabelValue reads one value off the front of s (starting just after the
-// '='), returning the unescaped value and the remainder after its separating
-// comma. Unquoted values run to the next comma; quoted values honour \\, \" and
-// \n escapes.
+// scanLabelValue reads one value off the front of s, returning it unescaped with the
+// remainder after its separating comma. An unquoted value runs to the next comma.
 func scanLabelValue(s string) (value, rest string) {
 	// Fast path: no quote or escape before the next comma.
 	if i := strings.IndexAny(s, "\\\","); i == -1 {
@@ -395,7 +268,6 @@ func scanLabelValue(s string) (value, rest string) {
 	return sb.String(), ""
 }
 
-// xxhash finalization primes.
 const (
 	prime1 uint64 = 11400714785074694791
 	prime2 uint64 = 14029467366897019727
@@ -404,75 +276,35 @@ const (
 	prime5 uint64 = 2870177450012600261
 )
 
-// xor128 is the fold. It is its OWN INVERSE, which is why there is no separate
-// cancel operation: resLabelsAccum folds a replaced resource pair back out by
-// folding it in again.
-//
-// The cost of that convenience is stated at hashAccum and is real: XOR is blind
-// to even multiplicity, so any contribution folded twice vanishes. Nothing in
-// this package may fold the same (domain, key, value) twice — every fold builds
-// through set(), or proves the input key-unique before taking a shortcut past
-// it (resourceAccum). That is the invariant, and it is the folds' own to keep;
-// it used to be a contract on their callers.
+// xor128 is the fold, and its own inverse. Nothing may fold the same (domain, key,
+// value) twice; see hashAccum.
 func xor128(a, b xxh3.Uint128) xxh3.Uint128 {
 	return xxh3.Uint128{Hi: a.Hi ^ b.Hi, Lo: a.Lo ^ b.Lo}
 }
 
-// combineHash folds a key's and a value's 128-bit hashes into one 128-bit
-// contribution for the outer XOR fold.
+// combineHash folds a key's and a value's hashes into one contribution. Both output
+// halves depend on all 256 input bits.
 //
-// Both output halves depend on all 256 input bits: bits.Mul64 widens each
-// 64x64 product to 128 bits and the two products are cross-folded, so a
-// difference anywhere in either input reaches both halves. That is the point of
-// carrying 128-bit string hashes at all — an intermediate form gave the (then
-// two) accumulators one half of each hash each, which is only 64 bits of input
-// per accumulator however wide the sum.
-//
-// The distinct primes break the (h1,h2)/(h2,h1) symmetry: multiplication is
-// commutative, so XOR-ing a different prime into each operand is what keeps
-// key=value from colliding with value=key. They also keep an all-zero pair from
-// folding to zero — a contribution of 0 is invisible in a wrapping sum, merging
-// two label sets that differ only by it. Unreachable in practice (it needs both
-// string hashes to be exactly 0), but the seed is free.
-//
-// Series hashes are in-memory only (the db is rebuilt on restart; export
-// identity is the labels themselves), so this formula carries no persistence
-// constraint and can be changed whenever the arithmetic argues for it.
+// The distinct primes keep key=value from colliding with value=key, and a zero pair from
+// contributing nothing. Hashes are never persisted, so this formula may change.
 func combineHash(h1, h2 xxh3.Uint128) xxh3.Uint128 {
 	loHi, loLo := bits.Mul64(h1.Lo^prime1, h2.Lo^prime2)
 	hiHi, hiLo := bits.Mul64(h1.Hi^prime3, h2.Hi^prime4)
 	return mixHash(xxh3.Uint128{Hi: loHi ^ hiLo, Lo: loLo ^ hiHi})
 }
 
-// A series key is the XOR fold of its resource pairs and its data-point label
-// pairs. Folded with one combine, those two contributions would live in the
-// SAME hash domain — and an order-independent fold cannot tell where a term
-// came from. Two series built from the same multiset of (key, value) pairs,
-// split differently between resource and labels, would then hash identically,
-// silently merging distinct series. Concretely, with a rule lifting a line
-// field named like a resource attribute: pod A (resource k8s.pod.name=a)
-// logging peer=b and pod B (resource k8s.pod.name=b) logging peer=a collapse
-// into one sample.
-//
-// This is the ONE separation the width does not make redundant, and the reason
-// is worth keeping straight: it does not defend against a chance collision (128
-// bits already does that) but against two genuinely different series producing
-// the SAME multiset of terms, which no amount of width fixes because the inputs
-// really are equal. combineResHash therefore folds a resource pair under
-// different primes, giving the resource its own domain. resourceAccum and
-// resLabelsAccum use it (a resourceLabel is lifted ONTO the resource, so it
-// belongs to the resource domain and must cancel a resource key it overrides);
-// data-point labels keep combineHash.
+// combineResHash is combineHash in a separate domain for resource pairs. Without it, two
+// series with the same pairs split differently between resource and labels would merge:
+// pod a logging peer=b and pod b logging peer=a. Hash width cannot help, because the
+// inputs really are equal. Resource labels belong to this domain too.
 func combineResHash(h1, h2 xxh3.Uint128) xxh3.Uint128 {
 	loHi, loLo := bits.Mul64(h1.Lo^prime4, h2.Lo^prime5)
 	hiHi, hiLo := bits.Mul64(h1.Hi^prime1, h2.Hi^prime2)
 	return mixHash(xxh3.Uint128{Hi: loHi ^ hiLo, Lo: loLo ^ hiHi})
 }
 
-// mixHash is the final avalanche over the whole 128-bit value. Each half is
-// mixed with material from the other, so the two halves of a contribution
-// cannot drift apart into what would effectively be two independent 64-bit
-// hashes glued together.
+// mixHash is the final avalanche; each half is mixed with the other, so that they do not
+// become two independent 64-bit hashes.
 func mixHash(h xxh3.Uint128) xxh3.Uint128 {
 	h.Lo ^= h.Hi >> 33
 	h.Lo *= prime2

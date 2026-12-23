@@ -2,9 +2,8 @@
 
 package cgroupstats
 
-// Finding the container cgroups, without assuming a layout.
-//
-// The tree differs by node, and every difference is load-bearing:
+// Finding the container cgroups without assuming a layout, since it differs by
+// node:
 //
 //	kind (systemd driver, --cgroup-root=/kubelet.slice):
 //	  <root>/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/
@@ -16,18 +15,8 @@ package cgroupstats
 //	cgroupfs driver:
 //	  <root>/kubepods/burstable/pod<uid>/<64hex>
 //
-// plus the Guaranteed QoS class, which has no QoS segment at all. Hardcoding
-// any one of these is how a sampler ships that works on the author's cluster
-// and silently finds nothing on everyone else's — which is the failure mode
-// this whole feature exists to make impossible for CPU bursts, so it would be a
-// poor one to build in.
-//
-// Segment PARSING is not re-implemented: pkg/cgroupid already understands both
-// driver layouts (it is what turns cadvisor's `id` label into a pod uid and a
-// container id) and its Parse returns exactly the shape verdict discovery
-// needs — "this segment is a container scope that is the immediate child of a
-// pod slice, and the path's last segment". Discovery only has to decide WHICH
-// directories to hand it.
+// Guaranteed pods have no QoS segment. pkg/cgroupid parses the segments; this file
+// only decides which directories to hand it.
 
 import (
 	"context"
@@ -43,24 +32,18 @@ import (
 )
 
 const (
-	// maxRootSearchDepth is how deep below the cgroup root the kubepods slice
-	// is looked for. kind needs 1 (kubelet.slice/kubelet-kubepods.slice); a
-	// stock node needs 0. Two is a margin for another wrapper slice, not an
-	// invitation to walk the machine.
+	// maxRootSearchDepth is how deep below the cgroup root the kubepods slice is
+	// looked for. kind needs 1, a stock node 0.
 	maxRootSearchDepth = 2
 	// maxPodDepth is how deep below a kubepods root a container scope can sit:
-	// QoS slice → pod slice → container scope. Guaranteed pods use two.
+	// QoS slice → pod slice → container scope.
 	maxPodDepth = 3
-	// maxScanDirs bounds one discovery pass. The tree is small on any sane
-	// node; the bound is there so a pathological or hostile hierarchy cannot
-	// stall the discovery goroutine, and it is counted when it binds.
+	// maxScanDirs bounds one discovery pass against a pathological hierarchy.
+	// Hitting it is counted and makes the listing incomplete.
 	maxScanDirs = 8192
 )
 
-// cgroupRef is one discovered container cgroup: the identity its path parses
-// to, the path, and the length of the path's basename. A listing produces them,
-// and the pending and tracked sets carry the same value forward (embedded), so
-// the three cannot disagree about which fields make up a container's identity.
+// cgroupRef is one discovered container cgroup.
 type cgroupRef struct {
 	id      string // 64-hex runtime container id
 	podUID  string
@@ -68,28 +51,13 @@ type cgroupRef struct {
 	baseLen int // len(filepath.Base(dir)); see improvedBy
 }
 
-// improvedBy reports whether d names the same container at a BETTER path than
-// r: a strictly shorter basename. It is the one statement of the CRI-O
-// preference, which three places apply — a pass's own listing (scan.walkPods),
-// the pending set and the tracked set (reconcile):
-//
-// CRI-O parks crio-conmon-<id>.scope, the supervisor's cgroup, beside the
-// container's own crio-<id>.scope under the same id, and the container's own
-// scope always has the shorter basename (the helper's is the same name with an
-// infix). Shortest-wins is therefore the right answer AND deterministic across
-// passes. The path itself need not be compared: an equal path has an equal
-// basename.
+// improvedBy reports whether d names the same container at a BETTER path than r: a
+// strictly shorter basename. CRI-O parks the supervisor's crio-conmon-<id>.scope
+// beside the container's own crio-<id>.scope, under the same id.
 func (r *cgroupRef) improvedBy(d cgroupRef) bool { return d.baseLen < r.baseLen }
 
-// discover re-reads the container set, reconciles it against what is tracked,
-// and resolves the identity of anything new. It runs on the DISCOVERY
-// goroutine, never on the sampler's (see the Sampler doc for the stall that
-// sharing produced).
-//
-// The two phases are separate because they have opposite locking needs:
-// reconciliation touches the tracked set and must hold the mutex the sample
-// sweep uses, while resolution is a metadata lookup that can block for as long
-// as the metadata service takes and must NOT be holding it.
+// discover re-reads the container set, reconciles it and resolves what is new.
+// reconcile holds the mutex the sweep uses; resolution can block and must not.
 func (s *Sampler) discover(ctx context.Context, now time.Time) {
 	found, complete, ok := s.walk()
 	if !ok {
@@ -100,9 +68,6 @@ func (s *Sampler) discover(ctx context.Context, now time.Time) {
 	s.warnIfExportingNothing()
 }
 
-// discoverLoop re-reads the container set and resolves identities. It is its
-// own goroutine because a pass makes metadata lookups, bounded only by
-// resolveBudget — see the Sampler doc.
 func (s *Sampler) discoverLoop(ctx context.Context) {
 	t := time.NewTicker(s.discoverEvery)
 	defer t.Stop()
@@ -116,32 +81,15 @@ func (s *Sampler) discoverLoop(ctx context.Context) {
 	}
 }
 
-// walk lists the container cgroups under the root, reporting whether the
-// listing was COMPLETE.
-//
-// Completeness is not a detail: an incomplete listing is indistinguishable from
-// "these containers are gone", and acting on it retires live containers,
-// discarding their window and their CPU baseline (and, before this returned the
-// flag at all, without counting anything — the pipeline just quietly lost data
-// whenever a pod slice could not be read). It is the same rule the tailer
-// applies to its checkpoint pruning: a failed listing proves nothing, so prune
-// on a SUCCEEDED one only.
+// walk lists the container cgroups under the root and reports whether the listing
+// was COMPLETE. An incomplete one must not retire anything: an unreadable directory
+// looks just like containers that went away.
 func (s *Sampler) walk() (found []cgroupRef, complete, ok bool) {
 	found, complete, err := discoverContainers(s.root)
 	if err != nil {
-		// The ROOT itself: nothing was discovered and nothing will be exported.
-		// Counted apart from the partial-listing case below because the two
-		// have nothing in common but the word "discovery" — this one is a
-		// missing mount and a silent pipeline, that one is a directory the
-		// sampler could not read inside an otherwise working hierarchy.
+		// The root itself is unreadable: a missing mount and a silent pipeline, so
+		// it is counted apart from a partial listing.
 		s.c.listErrRoot.Inc()
-		// Throttled for the same reason as the partial-listing arm below: a
-		// root that becomes unlistable AFTER a successful startup check (the
-		// bind mount lost, remounted, or relabelled) is a persisting STATE,
-		// not an event, so an unthrottled line is one identical complaint per
-		// discovery pass — four a minute per node at the default cadence,
-		// sixty at the floor — multiplied by the fleet. The counter carries
-		// the rate; the line only has to say it once.
 		if s.rootWarn.Allow(readWarnEvery) {
 			s.log.Warn("cgroup discovery failed (throttled)", "root", s.root, "error", err)
 		}
@@ -157,7 +105,6 @@ func (s *Sampler) walk() (found []cgroupRef, complete, ok bool) {
 	return found, complete, true
 }
 
-// reconcile brings the tracked and pending sets in line with one listing.
 func (s *Sampler) reconcile(found []cgroupRef, complete bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -166,15 +113,8 @@ func (s *Sampler) reconcile(found []cgroupRef, complete bool) {
 	for _, d := range found {
 		s.seen[d.id] = struct{}{}
 		if c, ok := s.tracked[d.id]; ok {
-			// A GONE container is never re-pointed. Its descriptors are
-			// already released and it is holding one thing only — the window
-			// markGone preserved, which is the OOM-killed container's last
-			// seconds — and repointLocked would spend three descriptors on it
-			// and reset exactly that window, so the next export would emit
-			// nothing and, for a container never yet described, charge the
-			// too_short counter that is supposed to be evidence about
-			// short-lived containers. c.gone is never cleared, so the entry
-			// simply waits for the export that retires it.
+			// Never re-point a GONE container: that would reset the final window it
+			// is kept for, and count it as too_short.
 			if !c.gone && c.improvedBy(d) {
 				s.repointLocked(c, d)
 			}
@@ -186,11 +126,9 @@ func (s *Sampler) reconcile(found []cgroupRef, complete bool) {
 			}
 			continue
 		}
-		// The PENDING cap, which is the memory one. The fd cap is checked
-		// where descriptors are actually spent (track); testing it here spent
-		// a descriptor budget on entries that hold no descriptor, and since
-		// every pod's sandbox cgroup is permanently pending, a large node's
-		// sandboxes crowded its real containers out of the sampled set.
+		// Only the memory cap is checked here. The descriptor cap belongs in
+		// track, where descriptors are spent; here the permanently pending
+		// sandboxes would crowd out real containers.
 		if len(s.pending) >= s.maxPending {
 			s.c.cappedPending.Inc()
 			if !s.capped {
@@ -208,17 +146,10 @@ func (s *Sampler) reconcile(found []cgroupRef, complete bool) {
 			if _, ok := s.seen[c.id]; ok {
 				continue
 			}
-			// The cgroup is gone. Its descriptors are released NOW (nothing
-			// readable is left behind them, and a closed fd number is reusable
-			// by any other goroutine's open, so they must not stay in a struct
-			// the sweep walks), but the container itself is kept until the next
-			// export carries the window it accumulated. That window is the
-			// OOM-killed container's last seconds — the burst this package
-			// exists to preserve — and dropping it here threw it away at
-			// exactly the moment it mattered most. The final flush still
-			// rebuilds the identity like any other, and it still resolves: the
-			// metadata service keeps a deleted pod resolvable by container id
-			// for its whole -cache-ttl, which is what that tombstone is for.
+			// Release the descriptors now, but keep the container until the next
+			// export carries its last window, which may hold the burst that got it
+			// OOM-killed. Its identity still resolves then: the metadata service
+			// keeps deleted pods for its -cache-ttl.
 			c.markGone()
 		}
 		for id, p := range s.pending {
@@ -233,39 +164,19 @@ func (s *Sampler) reconcile(found []cgroupRef, complete bool) {
 	s.publishCountsLocked()
 }
 
-// repointLocked moves a tracked container to a better cgroup path.
+// repointLocked moves a tracked container to a better cgroup path: CRI-O's conmon
+// scope can appear first, and its numbers are the supervisor's.
 //
-// CRI-O creates crio-conmon-<id>.scope — the SUPERVISOR's cgroup, carrying the
-// container's own id in its name — as a sibling of the container's scope, and
-// it can exist BEFORE the container's own does. discoverContainers prefers the
-// shorter basename whenever both are present in one listing, but a pass that
-// saw only the conmon scope used to latch it for the container's whole life:
-// the reported working set was the supervisor's few MiB instead of the
-// workload's hundreds, under the workload's identity, with nothing to indicate
-// it. So a tracked container follows a BETTER path when one appears.
+// Only ever to a better one. Late in life the container's own scope goes first, and
+// following the listing back to conmon would report the supervisor again.
 //
-// Only ever to a better one. Late in a container's life the ordering reverses
-// (its own scope is removed while conmon lingers), and following the listing
-// down to the supervisor there would reproduce the same defect at the other end
-// of the lifecycle. Reads against the removed cgroup fail and are counted until
-// the id leaves the listing altogether, which retires it.
-//
-// The accumulated window and the CPU baseline are DISCARDED: they measured a
-// different cgroup. Keeping them would fold the supervisor's numbers into the
-// container's distribution and, worse, derive one enormous rate across the
-// switch from two unrelated counters.
-//
-// The line is written only once the re-point HAS happened. It used to precede
-// the open, so a better path that could not be opened was announced as adopted
-// while the container went on sampling the supervisor — and since the better
-// path stays listed, reconcile re-enters here every pass and the false line
-// repeated once per discovery cycle. The failure arm says nothing beyond the
-// open-error counter, the same rule track's open-failure arm follows.
+// The window and the CPU baseline are discarded because they measured a different
+// cgroup. Log only after the open succeeded, since a failure is retried every pass.
 func (s *Sampler) repointLocked(c *container, d cgroupRef) {
 	fds, err := openCgroupFDs(d.dir)
 	if err != nil {
 		obs.CgroupOpenErrors.Inc()
-		return // keep what we have; the next pass retries
+		return // the next pass retries
 	}
 	from := c.dir
 	c.release()
@@ -279,36 +190,13 @@ func (s *Sampler) repointLocked(c *container, d cgroupRef) {
 		"id", c.id, "from", from, "to", d.dir)
 }
 
-// resolvePending asks the resolver for the identity of every cgroup that does
-// not have one yet, and starts sampling the ones that get an answer.
+// resolvePending looks up every cgroup without an identity and starts sampling
+// those that get one. Only the verdict is used here; the resource is rebuilt at
+// every export. An unresolved container is not sampled at all, which also keeps out
+// the sandboxes.
 //
-// This seam is a GATE, not the source of the exported resource: what it decides
-// is whether to spend three file descriptors and a slot in the sampled set on a
-// cgroup. The resource itself is rebuilt from current metadata at every export
-// (see the package doc and Sampler.resolveExport), so nothing built here is
-// kept — the answer that matters is the bool.
-//
-// An unresolved container is NOT SAMPLED at all, which is the same rule the
-// export applies one seam later. A series attributed to nothing does not join
-// the cadvisor series it explains, which is the only reason these ten gauges
-// exist; declining at discovery too means the sampler never holds descriptors,
-// never reads, and never accumulates a window for a container whose data can
-// never be exported. It also removes the pod SANDBOX for free: the pause
-// container's id appears in no pod's containerStatuses, so the metadata service
-// cannot resolve it, so the phantom second resource every pod would otherwise
-// mint never materialises — no sandbox predicate needed beside the one
-// cadvisorbatch.go already carries.
-//
-// The pass is BUDGETED. A node full of cgroups whose metadata service has gone
-// slow would otherwise hold this goroutine for as long as every lookup takes,
-// pushing the next pass out behind it and starving the just-started containers
-// waiting to be sampled; what does not fit rolls to the next pass. (The budget
-// no longer protects the SWEEP — that is what moving discovery onto its own
-// goroutine did — but it still bounds how far behind the container set may
-// get.) Which is exactly why maxUnresolvedAge is measured from the first
-// ANSWERED FAILURE rather than from discovery: a rolled-over entry has not been
-// asked about yet, and abandoning it for a grace period it never got to spend
-// would turn one slow minute into a node-wide drop to the ten-minute cadence.
+// The pass is budgeted (resolveBudget), so that a slow metadata service does not
+// delay the next listing. What does not fit rolls to the next pass.
 func (s *Sampler) resolvePending(ctx context.Context, now time.Time) {
 	s.mu.Lock()
 	s.todo = s.todo[:0]
@@ -320,15 +208,9 @@ func (s *Sampler) resolvePending(ctx context.Context, now time.Time) {
 	}
 	s.mu.Unlock()
 
-	// LEAST RECENTLY TRIED first, id breaking ties. The order matters only when
-	// the budget below cuts the pass short, and then it matters a lot: a Go map
-	// range is randomised, so the truncated prefix used to be a fresh lottery
-	// every pass, and a container could lose it many times in a row while
-	// another was asked about repeatedly. Oldest-first rotates instead, so a
-	// slow metadata service delays every pending cgroup a little rather than
-	// starving an unlucky few indefinitely — and a never-tried entry (zero
-	// time) goes to the front, which is what gets a just-started container
-	// sampled promptly on a busy node.
+	// LEAST RECENTLY TRIED first. When the budget cuts the pass short, map order
+	// would starve some containers at random; this rotates, and puts a never-tried
+	// entry first.
 	slices.SortFunc(s.todo, func(a, b pendingSnap) int {
 		if c := a.lastTry.Compare(b.lastTry); c != 0 {
 			return c
@@ -339,9 +221,7 @@ func (s *Sampler) resolvePending(ctx context.Context, now time.Time) {
 	deadline := now.Add(s.resolveBudget)
 	for i := range s.todo {
 		t := s.todo[i]
-		// The FIRST is always attempted, whatever the budget says: a pass that
-		// resolves nothing can never make progress, and the budget exists to
-		// bound a slow service, not to stop one.
+		// Always attempt the first, or a pass might never make progress.
 		if i > 0 && !s.now().Before(deadline) {
 			break
 		}
@@ -357,28 +237,14 @@ func (s *Sampler) resolvePending(ctx context.Context, now time.Time) {
 	}
 }
 
-// dueLocked reports whether a pending cgroup should be offered to the resolver
-// on this pass. Caller holds mu.
-//
-// Everything not given up on is due every pass; a cgroup that HAS been given up
-// on is due when its own clock says so. The whole retry policy therefore lives
-// in the one place that knows WHY the last attempt failed (resolveFailed): a
-// definitive miss sets nextTry ten minutes out, a service that could not answer
-// sets it one minute out. There is no second, cross-entry arm — the earlier
-// design had one (any successful lookup anywhere re-armed the whole abandoned
-// set), and on a node that exports anything it was satisfied permanently, which
-// silently replaced the ten-minute cadence with the one-minute floor for every
-// sandbox on the node. See reconsiderEvery.
+// dueLocked reports whether a pending cgroup should be offered to the resolver on
+// this pass. resolveFailed and track set the clock. Caller holds mu.
 func (s *Sampler) dueLocked(p *pendingContainer, now time.Time) bool {
 	return !p.gaveUp || !now.Before(p.nextTry)
 }
 
-// track promotes a resolved cgroup into the sampled set.
-//
-// This is where the FILE DESCRIPTOR cap binds, because this is where the
-// descriptors are spent. A refused container stays pending and is retried, so
-// it takes the slot of whichever sampled container retires first rather than
-// being lost.
+// track promotes a resolved cgroup into the sampled set. A container refused by the
+// descriptor cap stays pending and is retried.
 func (s *Sampler) track(id string, now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -386,19 +252,9 @@ func (s *Sampler) track(id string, now time.Time) {
 	if !ok {
 		return // it went away while the lookup was in flight
 	}
-	// A lookup HAPPENED, whatever comes of it. Leaving lastTry alone on the
-	// refusal below kept the entry's zero value, which sorts to the front of
-	// every budget-truncated pass forever — re-creating, at the cap, exactly
-	// the starvation the least-recently-tried ordering was added to fix (the
-	// refused entry is asked about again and again while the containers behind
-	// it in the queue never are).
+	// Stamp it even if refused below: a zero lastTry sorts to the front of every
+	// truncated pass and starves the entries behind it.
 	p.lastTry = now
-	// Only LIVE entries are charged. A gone container's three descriptors were
-	// released by markGone and the entry lingers in s.tracked purely to carry
-	// its final window to the next export — up to a whole -scrape-interval —
-	// so counting it here refuses a real container a descriptor budget nobody
-	// is holding. Same rule, same reason, as maxContainers' own doc gives for
-	// taking pending entries back out of this cap.
 	if live, _ := s.countsLocked(); live >= s.maxTracked {
 		s.c.cappedTracked.Inc()
 		if !s.cappedFDs {
@@ -406,39 +262,23 @@ func (s *Sampler) track(id string, now time.Time) {
 			s.log.Warn("cgroup sampler is at its container cap; further containers are resolved but not sampled",
 				"cap", s.maxTracked, "root", s.root)
 		}
-		// A given-up entry (quarantined, or abandoned on 404s) is due only
-		// when its own clock says so, and this attempt spent that clock:
-		// leaving nextTry in the past made dueLocked true on EVERY later pass,
-		// one lookup per discovery cycle for an entry the give-up exists to ask
-		// about rarely. reconsiderEvery rather than abandonRetryEvery, because
-		// the refusal says nothing about this cgroup — a slot can free up long
-		// before ten minutes pass. A live entry keeps its every-pass retry.
+		// Re-arm a given-up entry, or its past nextTry makes it due every pass.
+		// reconsiderEvery, because the refusal says nothing about this cgroup.
 		if p.gaveUp {
 			p.nextTry = now.Add(reconsiderEvery)
 		}
 		return
 	}
 	s.cappedFDs = false
-	// Three opens under the mutex the sweep uses. They are microseconds, and
-	// doing them outside it would mean re-checking every piece of state they
-	// were decided from.
+	// Opened under the mutex so that the state this was decided from still holds.
 	fds, err := openCgroupFDs(p.dir)
 	if err != nil {
-		// The container went away between the listing and the open, or its
-		// controllers are not enabled on this cgroup. Not worth a line per
-		// cycle; it stays pending and the next pass retries. What IS kept is
-		// the evidence: the entry is marked as resolved-but-unreadable and the
-		// error is remembered, so the nothing-is-sampled warning can say the
-		// files would not open instead of blaming the metadata service for
-		// containers that resolved perfectly well (warnIfExportingNothing).
+		// The container went away, or its controllers are not enabled. It stays
+		// pending; the error is kept for warnIfExportingNothing.
 		obs.CgroupOpenErrors.Inc()
 		p.unreadable = true
 		s.lastOpenErr = err
-		// And a given-up entry is re-armed on its slow clock: this was the one
-		// retry abandonRetryEvery allows, and without the re-arm nextTry stays
-		// in the past, so the entry is looked up and re-opened on every pass —
-		// the "three failing reads out of every ten minutes instead of forever"
-		// the quarantine promises, broken by its own retry.
+		// Re-arm a given-up entry, as above.
 		if p.gaveUp {
 			p.nextTry = now.Add(abandonRetryEvery)
 		}
@@ -450,27 +290,11 @@ func (s *Sampler) track(id string, now time.Time) {
 }
 
 // resolveFailed records one unsuccessful resolution and, past the grace period,
-// gives up on the cgroup — but only on the strength of failures that say
-// something about the CGROUP rather than about the metadata service.
+// gives up on the cgroup: the entry stays, retried far less often.
 //
-// Giving up is what keeps a container that will NEVER resolve from being
-// retried forever — every pod's sandbox is exactly that, and so is any
-// non-Kubernetes container parked in the hierarchy. It is a give-up and not a
-// deletion: the entry stays, retried at a far slower cadence.
-//
-// answered is the whole policy (see Resolver):
-//
-//   - A DEFINITIVE miss (404) is evidence about this cgroup. It starts and
-//     feeds the grace-period clock, and once that runs out the entry is
-//     abandoned to abandonRetryEvery — one lookup per pod per ten minutes for
-//     the sandbox set, and no file descriptors at all.
-//   - A miss the service could not answer is evidence about nothing. It never
-//     starts the clock and never abandons anything, so a metadata outage cannot
-//     cost a node's real containers their whole lifetime; and if it lands on an
-//     entry that was ALREADY abandoned, the give-up loses its justification and
-//     the entry drops back to reconsiderEvery. That is what makes the node
-//     resume within a minute of the service returning, without any cross-entry
-//     evidence tally.
+// Only a definitive miss (answered) counts toward that. A miss the service could
+// not answer abandons nothing, and puts an already abandoned entry back on
+// reconsiderEvery so that the node recovers soon after the service does.
 func (s *Sampler) resolveFailed(id string, now time.Time, answered bool) {
 	if answered {
 		s.c.unresolvedPending.Inc()
@@ -484,24 +308,16 @@ func (s *Sampler) resolveFailed(id string, now time.Time, answered bool) {
 		return
 	}
 	p.lastTry = now
-	// The latest attempt did not resolve, so whatever an earlier one learned
-	// about the cgroup's FILES is no longer the reason it is not sampled.
 	p.unreadable = false
 	if !answered {
-		// The service is the problem, not this cgroup. Keep whatever the
-		// grace-period clock had (an outage in the middle of a run of 404s does
-		// not buy a sandbox a fresh grace period), abandon nothing new, and put
-		// an already-abandoned entry back on the fast clock.
+		// firstFail is kept: an outage in a run of 404s buys no new grace period.
 		if p.gaveUp {
 			p.nextTry = now.Add(reconsiderEvery)
 		}
 		return
 	}
 	if p.firstFail.IsZero() {
-		// The abandonment clock starts at the first ANSWERED failure, not at
-		// discovery: a budgeted pass can leave a cgroup waiting minutes for its
-		// first attempt, and abandoning it on that attempt would spend a grace
-		// period it never had. See maxUnresolvedAge.
+		// See maxUnresolvedAge for why the clock starts here.
 		p.firstFail = now
 	}
 	if !p.gaveUp && now.Sub(p.firstFail) >= maxUnresolvedAge {
@@ -515,8 +331,8 @@ func (s *Sampler) resolveFailed(id string, now time.Time, answered bool) {
 	}
 }
 
-// discoverContainers walks root and returns every container cgroup under it,
-// plus whether the listing was complete (see Sampler.walk).
+// discoverContainers walks root and returns every container cgroup under it, plus
+// whether the listing was complete (see Sampler.walk).
 func discoverContainers(root string) ([]cgroupRef, bool, error) {
 	sc := &scan{root: root, budget: maxScanDirs, byID: map[string]int{}, complete: true,
 		buf: make([]byte, dirBufBytes)}
@@ -534,22 +350,16 @@ func discoverContainers(root string) ([]cgroupRef, bool, error) {
 	return sc.out, sc.complete, nil
 }
 
-// scan is one discovery pass: the shared directory budget, the accumulating
-// result and whether everything it wanted to read could be read.
+// scan is one discovery pass.
 type scan struct {
 	root   string
 	budget int
 	out    []cgroupRef
-	// byID is what makes a helper scope parked beside a container (CRI-O's
-	// crio-conmon-<id>.scope, an immediate child of the pod slice whose last
-	// dash-separated component is the very same container id) not become a
-	// SECOND entry for one container — which would export two resources with
-	// identical identity in one payload. Which of the two is kept is
-	// cgroupRef.improvedBy's call.
+	// byID keeps a helper scope carrying the container's id (CRI-O's conmon) from
+	// becoming a second entry, which would export two resources with one identity.
 	byID     map[string]int
 	complete bool
-	// buf is the getdents64 scratch shared by every directory of the pass; see
-	// readdir_linux.go for why the listing does not go through os.ReadDir.
+	// buf is the getdents64 scratch shared by every directory of the pass.
 	buf []byte
 }
 
@@ -569,9 +379,8 @@ func (sc *scan) walkPods(dir string, depth int) {
 		if err != nil {
 			continue
 		}
-		// The path is offered RELATIVE to the cgroup root: cgroupid.Parse walks
-		// segments and counts them, and the mount point's own segments
-		// (/sys/fs/cgroup) are not part of the kubelet's naming.
+		// Relative to the cgroup root: cgroupid.Parse must not see the mount
+		// point's own segments.
 		podUID, cid, isContainer := cgroupid.Parse(rel)
 		if isContainer {
 			ref := cgroupRef{id: cid, podUID: podUID, dir: p, baseLen: len(name)}
@@ -583,23 +392,17 @@ func (sc *scan) walkPods(dir string, depth int) {
 			}
 			sc.byID[cid] = len(sc.out)
 			sc.out = append(sc.out, ref)
-			// A container scope has no container children.
 			continue
 		}
 		sc.walkPods(p, depth+1)
 	}
 }
 
-// kubepodsRoots finds the directories the kubelet parents its pod cgroups
-// under. Usually one; a list because nothing guarantees it.
+// kubepodsRoots finds the directories the kubelet parents its pod cgroups under.
 //
-// The search is bounded in BOTH directions, which is the part worth reading.
-// The cgroup root's own children are walked whole (there are a dozen of them,
-// and a custom --cgroup-root can be named anything, so a name filter at the top
-// would lose exactly the non-default layouts this function exists for), but
-// below that a directory is only descended into if its name looks like the
-// kubelet's — otherwise system.slice's hundred-odd unit directories, and every
-// unit's children, get read on every discovery pass for nothing.
+// The cgroup root's children are all visited, because a custom --cgroup-root can
+// have any name. Below that only kubelet-looking names are descended into, or every
+// systemd unit would be read on every pass.
 func (sc *scan) kubepodsRoots() ([]string, error) {
 	if isKubepodsSlice(filepath.Base(sc.root)) {
 		return []string{sc.root}, nil
@@ -607,26 +410,15 @@ func (sc *scan) kubepodsRoots() ([]string, error) {
 	if sc.budget <= 0 {
 		return nil, nil
 	}
-	// The ROOT's own listing is the one error worth REPORTING rather than
-	// merely flagging: it is what an unmounted or unreadable
-	// -cgroup-stats-root looks like, and the whole pipeline is silent without
-	// it. So it is read HERE, once, outside the recursion — which is what lets
-	// everything below it be error-free by construction. (It used to be probed
-	// with a SECOND full listing of the root before the walk read it again; one
-	// listing answers both questions.)
+	// Only the root's own listing is an error: it is what an unmounted or
+	// unreadable -cgroup-stats-root looks like.
 	top, err := subdirs(sc.root, sc.buf)
 	if err != nil {
 		return nil, err
 	}
 	sc.budget--
 
-	// Below the root a failed listing is an INCOMPLETE pass (sc.complete),
-	// which retires nothing, and never an error — so descend returns none.
-	// This used to be one recursive func returning error with a `depth == 0`
-	// arm inside it, and since every recursive call passes depth+1 that arm was
-	// reachable only from the outermost call: the error plumbing threaded
-	// through the loop could not fire, and read as if a subtree failure might
-	// abort the pass, which is the opposite of the rule above.
+	// Below the root a failed listing only makes the pass incomplete.
 	var out []string
 	var descend func(dir string, depth int)
 	visit := func(dir string, depth int, names []string) {
@@ -634,7 +426,7 @@ func (sc *scan) kubepodsRoots() ([]string, error) {
 			p := filepath.Join(dir, name)
 			if isKubepodsSlice(name) {
 				out = append(out, p)
-				continue // pods live below it; nothing above them is another root
+				continue
 			}
 			if depth == 0 || strings.Contains(name, "kube") {
 				descend(p, depth+1)
@@ -657,12 +449,9 @@ func (sc *scan) kubepodsRoots() ([]string, error) {
 	return out, nil
 }
 
-// isKubepodsSlice reports whether a cgroup directory name is the kubelet's pod
-// root. Three spellings, one rule: a systemd slice is named for its whole
-// ancestry with dashes ("kubelet-kubepods.slice" lives under
-// "kubelet.slice"), so the pod root is the segment whose LAST component is
-// "kubepods" — which covers the cgroupfs "kubepods", the stock
-// "kubepods.slice" and any --cgroup-root prefix, kind's "kubelet-" included.
+// isKubepodsSlice reports whether a cgroup directory name is the kubelet's pod root.
+// A systemd slice is named for its whole ancestry with dashes, so only the last
+// component must be "kubepods".
 func isKubepodsSlice(name string) bool {
 	name = strings.TrimSuffix(name, ".slice")
 	return name == "kubepods" || strings.HasSuffix(name, "-kubepods")

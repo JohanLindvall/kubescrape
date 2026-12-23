@@ -2,12 +2,9 @@
 
 package promscrape
 
-// The split batcher: the per-scrape runtime of a Splitter (split.go holds the
-// operator-facing config, its compiler and target selection). It routes each
-// series a rule matches onto a resource for the object the series DESCRIBES —
-// one ResourceMetrics per identified object, resolved against the metadata
-// service (resolveContext, the path the cadvisor rows take) when the rule asks
-// for enrichment — and leaves every other series on the target's own resource.
+// The split batcher: the per-scrape runtime of a Splitter (split.go). Series a
+// rule matches go to a resource for the object they DESCRIBE; the rest stay on
+// the target's own resource.
 
 import (
 	"context"
@@ -22,9 +19,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// splitBatcher implements chunker for a split target: series matching a rule
-// are routed to per-object resources; the rest stay on the target's own
-// resource.
+// splitBatcher implements chunker for a split target.
 type splitBatcher struct {
 	s        *Scraper
 	ctx      context.Context
@@ -33,8 +28,8 @@ type splitBatcher struct {
 	startTS  pcommon.Timestamp
 	scrapeTS pcommon.Timestamp
 
-	// defaultPrefix is the describing target's own service.name, used as the
-	// split resources' instance prefix unless a rule overrides it.
+	// defaultPrefix is the describing target's own service.name, the split
+	// resources' instance prefix unless a rule overrides it.
 	defaultPrefix string
 
 	md     pmetric.Metrics
@@ -42,17 +37,12 @@ type splitBatcher struct {
 	byKey  map[string]pmetric.Metric
 	points int
 	bytes  int
-	// keyBuf is the scratch buffer for resource/metric keys, the cadvisor
-	// batcher's discipline: probes use map[string(keyBuf)] (no allocation) and
-	// the string materializes only when a new resource or metric is inserted.
-	// A kube-state-metrics exposition is FAMILY-major, so the last-seen memos
-	// below miss on every row of it and this is the path that runs.
+	// keyBuf is the scratch buffer for keys; probe with map[string(keyBuf)],
+	// which does not allocate. A kube-state-metrics exposition is family-major,
+	// so the memos below miss on every row and this is the hot path.
 	keyBuf []byte
 
-	// Last-seen memos, mirroring the plain batcher's metricByName/remember:
-	// KSM series arrive grouped by family and object, so consecutive samples
-	// usually route to the same resource and metric — a memcmp replaces the
-	// key-building allocation and map probes.
+	// Last-seen memos for consecutive samples of one object and family.
 	vals        []string // route scratch: one effective groupBy value per attr slot
 	lastVals    []string // previous sample's per-slot values
 	lastRule    *compiledSplitRule
@@ -62,46 +52,27 @@ type splitBatcher struct {
 	lastM       pmetric.Metric
 	lastMOK     bool
 
-	// Per-scrape regex memos (pure mappings, so they survive reset()): the
-	// first-matching-rule per family name — ruleFor walks every rule's metrics
-	// regex, and a family's series arrive as a run of samples — and the
-	// dropLabels verdict per (rule, label name) — label names are a small
-	// closed set, but putSplitLabels ran the regex per label per data point.
+	// Per-scrape regex memos, pure mappings that survive reset(): the first
+	// matching rule per family name, and the dropLabels verdict per rule and
+	// label name.
 	ruleMemo map[string]*compiledSplitRule
 	dropMemo map[dropKey]bool
-	// budget is the key text those two memos hold alive, bounded by
-	// maxMemoBytes through the same memoBudget filterSession uses, for the
-	// identical reason and with the identical failure mode. Their entry caps
-	// bound how MANY names are remembered, and a count is not a memory bound:
-	// both keys are text the TARGET chooses (a series name, a label name),
-	// capped only by the parser's line bound, and the memos deliberately
-	// survive reset() so they accumulate for the whole scrape while the chunks
-	// around them flush normally. ONE budget for the batcher, because it is the
-	// batcher's retained heap that matters and either memo alone can spend it.
+	// budget bounds the key text both memos retain (see maxMemoBytes).
 	budget memoBudget
 }
 
-// dropKey memoizes one rule's dropLabels verdict on one label name.
 type dropKey struct {
 	rule *compiledSplitRule
 	name string
 }
 
 // splitDest is one resource's scope plus the attributes moved off that resource
-// onto every one of its data points (rule.datapointAttr). They are always wanted
-// together, so they share one map entry and one probe.
+// onto every one of its data points (rule.datapointAttr).
 type splitDest struct {
 	sm pmetric.ScopeMetrics
-	// dp is charged to the batch estimate (labelBytes) with EVERY point it is
-	// written onto. route() charges the resource AFTER removing these and the
-	// per-point estimators only measure the sample's own labels, so #attrs ×
-	// #points bytes were once encoded and counted nowhere. The default config
-	// hid it: the same estimate over-charges the groupBy and dropLabels labels
-	// it strips, and the two happened to cancel. A rule demoting several
-	// attributes while grouping by one under-counts by ~1 MB at
-	// BatchPoints=10000 — enough to push a 3 MiB estimate past the 4 MiB gRPC
-	// limit the estimate exists to respect, at which point the collector
-	// rejects every export of that target.
+	// dp must be charged to the batch estimate (labelBytes) with every point it
+	// is written onto: the resource is charged after removing these and the
+	// per-point estimators only measure the sample's own labels.
 	dp []Label
 }
 
@@ -143,17 +114,10 @@ func (b *splitBatcher) take() pmetric.Metrics {
 func (b *splitBatcher) count() int { return b.points }
 func (b *splitBatcher) size() int  { return b.bytes }
 
-// appendRouteKey appends the resource key of the current sample — the rule's
-// identity plus the per-attribute effective groupBy values in b.vals — to b.
-//
-// The rule's identity is part of it because two rules with equal-cardinality
-// groupBy sets must not merge objects whose values collide
-// (kube_pod_info{pod="x"} vs kube_node_info{node="x"}). Values are
-// length-prefixed (appendLP) so a label VALUE containing the separator cannot
-// alias another tuple. It appends into a CALLER-OWNED scratch buffer, which is
-// the whole point: an earlier attempt spelled this into a strings.Builder with
-// appendLP on a fresh slice per call and cost +400 allocs/op, because the fresh
-// slice — not appendLP — was the allocation.
+// appendRouteKey appends the current sample's resource key to buf, a scratch
+// buffer: the rule's identity plus the groupBy values in b.vals. The rule is
+// part of it so that two rules do not merge objects whose values collide
+// (kube_pod_info{pod="x"} vs kube_node_info{node="x"}).
 func (b *splitBatcher) appendRouteKey(buf []byte, rule *compiledSplitRule) []byte {
 	if rule == nil {
 		return append(buf, "self"...)
@@ -165,13 +129,9 @@ func (b *splitBatcher) appendRouteKey(buf []byte, rule *compiledSplitRule) []byt
 	return buf
 }
 
-// route returns the destination (scope plus the attributes moved onto its data
-// points) and the rule for one series — rule nil for the target's own resource
-// — and whether it is the SAME destination the previous call resolved. The
-// previous sample's (rule, groupBy values) are memoized: a repeat costs value
-// memcmps instead of rebuilding the key. A kube-state-metrics exposition is
-// family-major, so the memo misses on every row and the keyed map probe below
-// is the hot path.
+// route returns the destination and the rule for one series (rule nil for the
+// target's own resource), and whether it is the same destination the previous
+// call resolved.
 func (b *splitBatcher) route(name string, labels []Label) (splitDest, *compiledSplitRule, bool) {
 	rule, ok := b.ruleMemo[name]
 	if !ok {
@@ -182,12 +142,9 @@ func (b *splitBatcher) route(name string, labels []Label) (splitDest, *compiledS
 	}
 	b.vals = b.vals[:0]
 	if rule != nil {
-		// One effective value per ATTRIBUTE slot: the last non-empty label
-		// value in coalesce (sorted-label) order, container.id normalized.
-		// This is the ONE place the coalesce happens: fillSplitResource renders
-		// this very vector, so rows spelling one object through different
-		// labels share one resource instead of minting byte-identical
-		// duplicates (see groupMapping.slot).
+		// One effective value per attribute slot: the last non-empty label in
+		// sorted-label order. Coalesce only here: fillSplitResource renders this
+		// same vector, so the key and the resource cannot disagree.
 		for range rule.slotAttrs {
 			b.vals = append(b.vals, "")
 		}
@@ -208,19 +165,16 @@ func (b *splitBatcher) route(name string, labels []Label) (splitDest, *compiledS
 	b.keyBuf = b.appendRouteKey(b.keyBuf[:0], rule)
 	dest, ok := b.scopes[string(b.keyBuf)] // no alloc: map read elides the copy
 	if !ok {
-		key := string(b.keyBuf) // materialize once per new resource per batch
+		key := string(b.keyBuf)
 		rm := b.md.ResourceMetrics().AppendEmpty()
 		if rule == nil {
 			b.fillSelfResource(rm.Resource())
 		} else {
-			// b.vals still holds THIS sample's vector: lastVals is taken below,
-			// and nothing on the way (the resolve included) touches it.
+			// b.vals must still hold this sample's vector here.
 			b.fillSplitResource(rm.Resource(), rule, b.vals)
-			// A split resource describes ANOTHER object (kube-state-metrics style);
-			// the configured attributes (default k8s.node.name) are properties of
-			// that object, not the exporter's identity, so move them off the resource
-			// onto the data points — a queryable series label rather than part of the
-			// resource / target_info.
+			// Configured attributes (default k8s.node.name) are properties of the
+			// described object, so they become series labels on the points rather
+			// than part of its identity.
 			for _, attr := range rule.datapointAttr {
 				if v, ok := rm.Resource().Attributes().Get(attr); ok {
 					dest.dp = append(dest.dp, Label{Name: attr, Value: v.AsString()})
@@ -232,8 +186,6 @@ func (b *splitBatcher) route(name string, labels []Label) (splitDest, *compiledS
 		dest.sm.Scope().SetName(scopeName)
 		dest.sm.Scope().SetVersion(obs.ScopeVersion)
 		b.scopes[key] = dest
-		// One resource per described object: its attributes are a real part of
-		// the encoded batch, not rounding error (see otlppoint.go).
 		b.bytes += resourceBytes(rm.Resource(), scopeName)
 	}
 	b.lastVals = append(b.lastVals[:0], b.vals...)
@@ -241,21 +193,13 @@ func (b *splitBatcher) route(name string, labels []Label) (splitDest, *compiledS
 	return dest, rule, false
 }
 
-// fillSelfResource builds the target's own resource, as the plain batcher
-// would.
 func (b *splitBatcher) fillSelfResource(res pcommon.Resource) {
 	b.s.fillTargetResource(res, b.target.URL, &b.target.Pod, b.target.Service)
 }
 
-// fillSplitResource builds the resource for one identified object from vals,
-// the per-attribute effective groupBy values route computed for its key — one
-// per rule.slotAttrs entry, already coalesced and normalized there.
+// fillSplitResource builds the resource for one identified object from vals, the
+// groupBy values route computed for its key.
 func (b *splitBatcher) fillSplitResource(res pcommon.Resource, rule *compiledSplitRule, vals []string) {
-	// The identity handed to enrichment is read off the same vector as the
-	// attributes rendered below and the route key. It used to re-derive the
-	// coalesce here, assigning unconditionally, so a LATER EMPTY label of a
-	// coalescing rule blanked an earlier non-empty one and the row resolved (or
-	// failed to) as an object other than the one its resource named.
 	var namespace, pod, uid, container, containerID string
 	for slot, attr := range rule.slotAttrs {
 		switch attr {
@@ -275,71 +219,38 @@ func (b *splitBatcher) fillSplitResource(res pcommon.Resource, rule *compiledSpl
 	var ctx attrs.Context
 	resolved := false
 	if rule.enrich {
-		// The failure classification is the cgroup sampler's alone (it decides a
-		// retry cadence); a split row is emitted with its label identity either
-		// way.
+		// The failure classification is unused: a split row is emitted with its
+		// label identity either way.
 		ctx, resolved, _ = b.s.objects.resolveContext(b.ctx, containerID, namespace, pod, uid, container)
 	}
-	// The groupBy labels move onto the resource under their mapped attribute
-	// names — ALWAYS, not only when enrichment failed. putSplitLabels strips
-	// every groupBy label from the data points unconditionally, so writing them
-	// here only in the !resolved branch DESTROYED any groupBy attribute outside
-	// the fixed set attrs.Build produces: a rule grouping by, say, `resource`
-	// (cpu/memory/ephemeral-storage) collapsed those rows onto one identical
-	// resource, leaving indistinguishable duplicate points of which only one
-	// survives downstream — the whole requests/limits breakdown, gone silently.
-	// It also made a series' resource shape change during a metadata outage.
-	//
-	// When enrichment DID resolve, the looked-up identity is authoritative:
-	// Build below OVERWRITES every attribute the resolved pod and container
-	// name, so a label-derived value survives only where the resolve had
-	// nothing to say — which is also how a pod whose document does not name the
-	// container keeps k8s.container.name (resolveContext writes nothing on a
-	// resource). One value per SLOT, each slot a DISTINCT attribute: this loop
-	// used to render per LABEL and skip an attribute already present, which
-	// could not tell a key the resolve had written from one the loop itself had
-	// written an iteration earlier, so a coalescing groupBy — two labels mapped
-	// onto one attribute — rendered FIRST-non-empty-wins while the route key was
-	// LAST-non-empty-wins: two rows differing only in the later label keyed as
-	// two resources and rendered byte-identical ones, the duplicate-resource
-	// class the slot vector exists to prevent.
+	// Always render the groupBy values, even when enrichment resolved:
+	// putSplitLabels strips those labels from the points, so an attribute the
+	// resolve does not produce (say `resource`: cpu/memory) would be lost and its
+	// rows become duplicates. Build then overwrites whatever it did resolve.
 	for slot, attr := range rule.slotAttrs {
 		if v := vals[slot]; v != "" {
 			res.Attributes().PutStr(attr, v)
 		}
 	}
 	b.s.attrsFor(pipelineTargets).Build(res, ctx)
-	// Distinguish this described object's instance from its own self-scraped
-	// metrics (same service.name/namespace) — default prefix is the describing
-	// target's service.name, matching cmb-alloy's instance_prefix.
+	// Keep the described object's instance distinct from its own self-scraped
+	// metrics, which have the same service.name and namespace.
 	prefix := b.defaultPrefix
 	if rule.instancePrefix != nil {
 		prefix = *rule.instancePrefix
 	}
 	attrs.PrefixInstance(res, prefix)
-	// Rule fallbacks fill only what groupBy/enrichment left unset (e.g. a
-	// service.name for resources derived purely from labels).
+	// Rule fallbacks fill only what groupBy and enrichment left unset.
 	for k, v := range rule.attributes {
 		if _, ok := res.Attributes().Get(k); !ok {
 			res.Attributes().PutStr(k, v)
 		}
 	}
-	// A rule that ASKED for enrichment and did not get it must still name a
-	// service. service.name is otherwise produced only as a side effect of
-	// attrs.Pod running inside Build, which needs the resolved pod — so a 404, a
-	// same-name pod failing the uid cross-check, or one unreachable metadata
-	// service (negative-cached for a minute) left the resource with no
-	// service.name at all, and the OTLP→Prometheus translation gives it no `job`
-	// label. The SAME series therefore appeared and disappeared as rows resolved
-	// and stopped resolving — unselectable by any job-scoped alert while it was
-	// gone — rather than merely changing a label value. attrs.ServiceName's
-	// documented fallback chain ends at the pod name, which is what the groupBy
-	// already put on the resource; the cadvisor batcher makes exactly this
-	// compensation for exactly this reason. It runs AFTER the rule's own
-	// fallbacks so an explicit `attributes: {service.name: …}` still wins, and
-	// only for enrich rules — a label-only rule never had a resolution to lose,
-	// and minting a job label for it would change series identity for a shape
-	// that never flapped.
+	// Without service.name the series has no Prometheus `job`, and it would
+	// change identity each time resolution fails or recovers. Fall back to the
+	// pod name, as the cadvisor batcher does. After the rule's own attributes, so
+	// an explicit service.name wins; only for enrich rules, since a label-only
+	// rule has no resolution to lose.
 	if rule.enrich && !resolved {
 		a := res.Attributes()
 		if _, ok := a.Get("service.name"); !ok {
@@ -348,16 +259,13 @@ func (b *splitBatcher) fillSplitResource(res pcommon.Resource, rule *compiledSpl
 			}
 		}
 	}
-	// These land AFTER Build, so the operator's enable/disable lists have not
-	// seen them: re-apply the global filter, the way the tailer does for its
-	// post-Build source statics. The filter is global by design, and a rule
-	// fallback is exactly the kind of attribute a `disable` list is written to
-	// drop. Nil-safe.
+	// The attributes set after Build have not been through the operator's
+	// enable/disable lists, so apply the global filter again. Nil-safe.
 	b.s.attrsFor(pipelineTargets).FilterResource(res)
 }
 
-// putSplitLabels writes the non-grouped labels onto a data point (minus the
-// rule's dropLabels), plus the attributes moved off the split resource (dp).
+// putSplitLabels writes a series' labels onto a data point, minus the grouped
+// and dropped ones, plus the attributes moved off the split resource (dp).
 func (b *splitBatcher) putSplitLabels(attrsMap pcommon.Map, rule *compiledSplitRule, labels []Label, dp []Label) {
 	for _, l := range labels {
 		grouped := false
@@ -381,7 +289,6 @@ func (b *splitBatcher) putSplitLabels(attrsMap pcommon.Map, rule *compiledSplitR
 	}
 }
 
-// dropped memoizes rule.dropLabels.MatchString(name) per (rule, label name).
 func (b *splitBatcher) dropped(rule *compiledSplitRule, name string) bool {
 	key := dropKey{rule: rule, name: name}
 	verdict, ok := b.dropMemo[key]
@@ -396,10 +303,6 @@ func (b *splitBatcher) dropped(rule *compiledSplitRule, name string) bool {
 
 func (b *splitBatcher) metric(name string, meta metricMeta, labels []Label, shape func(pmetric.Metric)) (pmetric.Metric, *compiledSplitRule, []Label) {
 	dest, rule, sameResource := b.route(name, labels)
-	// Last-seen fast path: consecutive samples of the same object and family
-	// skip the key building and the map probe entirely. route reports the
-	// resource half of that (it holds the memo), so nothing here has to compare
-	// — or even materialize — a resource key string.
 	if b.lastMOK && sameResource && name == b.lastMName {
 		return b.lastM, rule, dest.dp
 	}
@@ -408,13 +311,11 @@ func (b *splitBatcher) metric(name string, meta metricMeta, labels []Label, shap
 	b.keyBuf = append(b.keyBuf, name...)
 	m, ok := b.byKey[string(b.keyBuf)] // no alloc: map read elides the copy
 	if !ok {
-		key := string(b.keyBuf) // materialize once per new metric per batch
+		key := string(b.keyBuf)
 		m = dest.sm.Metrics().AppendEmpty()
 		m.SetName(name)
 		shape(m)
 		b.byKey[key] = m
-		// One descriptor per resource — including its description and unit,
-		// which a split batch repeats for every described object.
 		b.bytes += chargeDescriptor(m, name, meta)
 	}
 	b.lastMName, b.lastM, b.lastMOK = name, m, true
@@ -456,11 +357,6 @@ func (b *splitBatcher) addHistogram(family string, acc *histAcc) {
 	b.bytes += histBytes(acc) + labelBytes(dpa)
 }
 
-// addExponential routes one native-histogram point exactly like the other
-// kinds: the rule's groupBy labels move onto the (possibly enriched) split
-// resource, the rest stay on the data point, and the byte estimate is charged
-// with expHistBytes. This is what lets splitter-backed targets accept the
-// protobuf exposition instead of being pinned to text.
 func (b *splitBatcher) addExponential(family string, p expPoint) {
 	m, rule, dpa := b.metric(family, p.meta, p.labels, shapeExponentialHistogram)
 	dp, ok := exponentialDataPoint(m, b.startTS)

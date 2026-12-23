@@ -2,14 +2,9 @@
 
 package promscrape
 
-// What a scrape cycle reports that is NOT a scrape failure (failures.go owns
-// those): the discovered-target census and its empty-set warning, a target
-// negotiating a format other than the one asked for, and a bounded cache
-// running at its cap. (A cadvisor row the metadata service could not place is
-// reported beside its one caller, in cadvisorbatch.go.)
-// Each exists because the condition it names is otherwise an ABSENCE — no
-// scrape, no exemplars, no labels, no counter moving — that nothing else in the
-// package would make visible.
+// What a scrape cycle reports that is not a scrape failure (failures.go). Each
+// condition is otherwise an absence, such as no targets or no exemplars, that
+// nothing else would make visible.
 
 import (
 	"context"
@@ -24,31 +19,21 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// emptyTargetsWarnEvery re-states "this node has no scrape targets" at this
-// cadence while it stays true. Longer than scrapeFailWarnEvery because it is a
-// STANDING condition an operator diagnoses once, not an incident that changes.
+// emptyTargetsWarnEvery re-states "this node has no scrape targets". Longer than
+// scrapeFailWarnEvery: it is a standing condition, not an incident.
 const emptyTargetsWarnEvery = 30 * time.Minute
 
-// reportTargetSet publishes the discovered-target count and says something when
-// it is interesting: the set changing size (Debug), and the set being EMPTY
-// (Warn on the transition, re-warned on a window, Info on recovery).
+// reportTargetSet publishes the discovered-target count and reports the set
+// changing size (Debug) or being empty (Warn, then Info on recovery). An empty set
+// leaves no other evidence, because no scrape runs and so none fails.
 //
-// The empty list is the most common first-run failure and the one that produces
-// no other evidence at all — no scrape runs, so no scrape fails, so every
-// counter in this package stays flat and /debug/targets is a blank page that
-// looks exactly like a healthy agent whose targets happen to be elsewhere. The
-// transition/re-warn/recovery shape is cmd/kubescrape's api-server watchdog's.
-//
-// Called only from a cycle that FETCHED the list: a failed fetch has its own
-// Error line, and treating its empty slice as "no targets exist" would blame
-// discovery for a metadata-service outage.
+// Call it only with a successfully fetched list: a failed fetch's empty slice
+// would blame discovery for a metadata-service outage.
 func (s *Scraper) reportTargetSet(targets []kubemeta.ScrapeTarget) {
 	n := len(targets)
 	obs.ScrapeTargets.Set(float64(n))
 
 	if s.lastTargetsSet && n != s.lastTargets && s.log.Enabled(context.Background(), slog.LevelDebug) {
-		// Guarded: the counts are field reads, but the by-source breakdown
-		// walks the list, and this runs once per cycle on every node.
 		s.log.Debug("scrape target set changed",
 			"node", s.cfg.Node, "targets", n, "previous", s.lastTargets, "bySource", targetSources(targets))
 	}
@@ -72,10 +57,7 @@ func (s *Scraper) reportTargetSet(targets []kubemeta.ScrapeTarget) {
 	}
 }
 
-// targetSources is the by-source census the empty/changed report carries: pod
-// and service annotations, ServiceMonitors and PodMonitors are discovered by
-// three different mechanisms, and which of them produced nothing is most of the
-// diagnosis. Built only under a Debug-enabled guard.
+// targetSources is the by-source census, e.g. "pod=3,service=1".
 func targetSources(targets []kubemeta.ScrapeTarget) string {
 	counts := map[string]int{}
 	for i := range targets {
@@ -102,18 +84,10 @@ func targetSources(targets []kubemeta.ScrapeTarget) string {
 	return b.String()
 }
 
-// reportNegotiation says, at Debug, when a target served a format other than
-// the one this agent asked for. Nothing FAILS here — the parser reads whatever
-// arrived — but the consequence is invisible otherwise: with -scrape-exemplars
-// on, a target that answers text/plain simply produces no exemplars, forever,
-// and the only evidence is an absence.
-//
-// One Content-Type header read per scrape, so no Enabled guard is needed; the
-// call is skipped entirely once the levels agree.
-//
-// The header is the TARGET's bytes, bounded only by whatever the transport
-// accepted, so it goes on the line through clipForLog — the same rule the
-// protobuf refusal beside it follows.
+// reportNegotiation says, at Debug, when a target served a format other than the
+// one asked for. Nothing fails, but native histograms or exemplars would be
+// missing with no other evidence. The Content-Type is the target's bytes, so it is
+// clipped.
 func (s *Scraper) reportNegotiation(t kubemeta.ScrapeTarget, askedProto bool, contentType string, openMetrics bool) {
 	if !s.log.Enabled(context.Background(), slog.LevelDebug) {
 		return
@@ -128,20 +102,13 @@ func (s *Scraper) reportNegotiation(t kubemeta.ScrapeTarget, askedProto bool, co
 	}
 }
 
-// cacheEvictWarnEvery throttles a bounded-cache eviction notice. Each cache
-// carries its OWN gate (Scraper.tlsEvictWarn / relabelEvictWarn) — the caches
-// thrash for different reasons and want different remedies, and a shared
-// keyless throttle would let the first condition silence the second.
+// cacheEvictWarnEvery throttles a bounded-cache eviction notice.
 const cacheEvictWarnEvery = 30 * time.Minute
 
-// warnCacheEviction reports a bounded per-target cache running at its cap.
-// Nothing is LOST — the entry is rebuilt on demand — which is exactly why it
-// needs saying: the symptom is a scrape that gets slower and a node that opens
-// a connection per target per cycle, with every counter in this package flat.
-//
-// gate is the caller's per-cache throttle. Callers must invoke this OUTSIDE the
-// lock guarding the cache: rendering and writing a slog record is I/O, and the
-// scrape goroutines all contend for that lock.
+// warnCacheEviction reports a bounded per-target cache running at its cap, which
+// costs work rather than data and moves no counter. Each cache has its own gate,
+// so one cannot silence the other. Call it OUTSIDE the lock guarding the cache:
+// logging is I/O and every scrape goroutine contends for that lock.
 func (s *Scraper) warnCacheEviction(gate *logdedupe.Throttle, what string, entries int, note string) {
 	if !gate.Allow(cacheEvictWarnEvery) {
 		return

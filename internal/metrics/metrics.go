@@ -1,27 +1,15 @@
 // SPDX-License-Identifier: MIT
 
-// Package metrics holds TWO products that share one storage type. Neither is
-// the other, and the differences are exactly the ones a reader trips over:
+// Package metrics holds TWO products that share one sample store (series):
 //
-//   - DynamicMetricSet (dynamic.go, compile.go, export.go) builds
-//     Prometheus-style metrics (counter/gauge/histogram/summary) FROM LOG
-//     LINES. It is configured declaratively (see Dynamic): each rule says which
-//     lines it matches, the labels it carries and the value it observes. Its
-//     labels are DATA-driven, so its series expire after inactivity and are
-//     capped by cardinality, and the observations it refuses are counted (see
-//     drops) and published by obs.RegisterLogMetricsDrops.
+//   - DynamicMetricSet (dynamic.go, compile.go, export.go) builds metrics from log
+//     lines by declared rules. Its labels come from data, so its series expire, are
+//     capped in number, and count the observations they refuse.
 //
-//   - Registry (registry.go, dump.go) is a process's OWN self-telemetry, with a
-//     prometheus-client-shaped API (Inc/Add/Set/Observe, WithLabelValues). Its
-//     labels come from CODE, so it has no expiry and no cardinality cap — the
-//     200-year registryExpiration is how it spells "never" through storage the
-//     other product needs expiry from.
+//   - Registry (registry.go, dump.go) is a process's own self-telemetry. Its labels
+//     come from code, so it has neither expiry nor cap.
 //
-// What they share is series (series.go, labels.go, resource.go): the expiring,
-// hash-keyed sample store — and the OTLP render built over it (render.go: the
-// Exporter, the scopes, renderSeries), which both export loops call, so a change
-// there changes both products' wire format. There is no Prometheus exposition
-// from this package (obs bridges Registry onto a scrape separately).
+// Both render OTLP through render.go, so a change there changes both wire formats.
 package metrics
 
 import (
@@ -30,22 +18,14 @@ import (
 	"time"
 )
 
-// epochSeconds is a coarse wall clock refreshed every ten seconds so the hot
-// observe path avoids a time.Now syscall per log line.
-//
-// The ticker starts LAZILY, on the first series built in this process, rather
-// than from an init(): the package used to impose an unstoppable goroutine on
-// every importer — including every test binary that merely links something that
-// links it — for a clock most of them never read. Nothing stops it once
-// started, deliberately: it is one goroutine for the process lifetime, and the
-// alternative (a stoppable clock owned by each set) puts a shutdown obligation
-// on a hot-path detail.
+// epochSeconds is a coarse wall clock, refreshed every ten seconds, that spares the
+// observe path a time.Now per log line. It starts on the first series built, not in
+// an init(), so that importing this package costs no goroutine; it never stops.
 var (
 	epochSeconds atomic.Int64
 	epochOnce    sync.Once
 )
 
-// startEpochClock is called by newSeries. Idempotent.
 func startEpochClock() {
 	epochOnce.Do(func() {
 		epochSeconds.Store(time.Now().Unix())
@@ -57,7 +37,5 @@ func startEpochClock() {
 	})
 }
 
-// coarseEpoch is the default clock a series reads. A series with its own
-// seriesSpec.now (tests) never reaches it — there is no process-global test
-// override any more, and hence no atomic load per observation paying for one.
+// coarseEpoch is the default clock of a series.
 func coarseEpoch() int64 { return epochSeconds.Load() }

@@ -324,7 +324,8 @@ func TestSecretKVPrefilterCoversEveryMatchingShape(t *testing.T) {
 	// JSON field carries `{\"password\":\"…`, so the key's closing quote is a
 	// backslash-quote pair the prefilter has to walk past exactly as the regex
 	// does.
-	seps := []string{":", "=", " : ", "\t=\t", "\": \"", "'='", `\": \"`, `\'=\'`}
+	seps := []string{":", "=", " : ", "\t=\t", "\": \"", "'='", `\": \"`, `\'=\'`,
+		":=", " := ", "=>", `"=>`, `\" => `, "==", " == "}
 	// "\vraw" is deliberate: \v is not in Go regexp's \s, so it is a legal
 	// first byte of the value class — a prefilter treating it as whitespace
 	// would reject a line the regex matches. The next three embed the OPPOSITE
@@ -336,7 +337,8 @@ func TestSecretKVPrefilterCoversEveryMatchingShape(t *testing.T) {
 	// prefilter must also walk past.
 	values := []string{"hunter2", "0", `"quoted"`, "sk-12345", "\vraw", `"don't"`, `'a"b'`, `"'"`,
 		`\"escaped\"`, `\'escaped\'`, `C:\Users\svc`,
-		`"a\"b"`, `'a\'b'`, `"C:\Users\svc"`}
+		`"a\"b"`, `'a\'b'`, `"C:\Users\svc"`,
+		`("x")`, `(x)`, `Some("x")`, `Some(\"x\")`, `["x","y"]`, `[ 'x' 'y' ]`, `[\"x\"]`, `Some(["x"])`, `[""]`}
 	matched := 0
 	for _, kw := range keywords {
 		for _, pre := range prefixes {
@@ -393,6 +395,9 @@ func FuzzBuiltinPrefiltersNotNarrower(f *testing.F) {
 		// backslash (which the escape-unit form no longer matches at all).
 		`{"password":"he said \"hi\" ok"}`, `secret='don\'t tell'`,
 		`password="C:\Users\svc"`, `{"password":"a\\","user":"bob"}`, `password="\`,
+		`password := "x"`, `{"password"=>"x"}`, `token == \'x\'`, `password==`,
+		`password: Some("x")`, `token=("x", "y")`, `{"X-Auth-Token":["x","y"]}`,
+		`{\"token\":[\"x\",\"y\"]}`, `token=[`, `token: Some(`,
 	} {
 		f.Add(s)
 	}

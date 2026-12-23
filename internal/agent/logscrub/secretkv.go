@@ -179,14 +179,27 @@ var keySuffix = `(?:[_-]?(?:` + kvSuffixAlt() + `))?`
 // is the false redaction above — while keeping `\` before anything
 // else, or `password=C:\Users\svc` would redact `C:` and ship the path.
 //
+// A bracketed quoted value collapses to one element: strings may follow each
+// other separated by commas or whitespace, and the last closing quote stays in
+// the line. The list branches come first, or the unquoted branch would take the
+// bracket and stop at the quote. The openers are a closed list because a quote
+// after other unquoted text usually closes the string around the assignment
+// (`{"msg":"password=hunter2"}`).
+//
 // The keyword alternation and keySuffix render from the
 // kvKeywords/kvSuffixes tables — the same tables the prefilter's
 // dispatch is built from, which is what keeps regex and prefilter in
 // lockstep (see kvDispatch).
 var secretKVRegexp = regexp.MustCompile(`((?:^|[^0-9A-Za-z_.-])[0-9A-Za-z_.-]*?(?:` +
 	kvKeywordAlt() +
-	`)` + keySuffix + `(?:\\?["\'])?\s*[:=]\s*)` +
-	`(?:(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`)
+	`)` + keySuffix + `(?:\\?["\'])?\s*(?::=|=>|==|[:=])\s*)` +
+	`(?:` + kvListOpener + `(?:` +
+	`(\\")(?:[^"\\]|\\[^"]|\\"[\s,]*\\")*|(\\')(?:[^'\\]|\\[^']|\\'[\s,]*\\')*|` +
+	`(")(?:[^"\\]|\\[\s\S]|"[\s,]*")*|(')(?:[^'\\]|\\[\s\S]|'[\s,]*')*)|` +
+	`(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`)
+
+// kvListOpener is the closed list of openers before a quoted value or list.
+const kvListOpener = `((?:Some)?[\[(][\[(\s]*)`
 
 // secret-kv's prefilter.
 //
@@ -292,7 +305,9 @@ func kvTail(s string, j int) bool {
 
 // kvAssign matches the regex's `["\']?\s*[:=]\s*["\']?` plus the first byte of
 // its value class — a keyword with no value after the separator is not a
-// credential and must not cost a regex pass.
+// credential and must not cost a regex pass. The separators `:=`, `=>` and `==`
+// and the list openers need no case of their own: their next byte is one the
+// unquoted class admits.
 func kvAssign(s string, j int) bool {
 	// The key's own closing quote may be ESCAPED — `{\"password\":\"x\"}`, JSON
 	// inside a JSON message field — which is the regex's `(?:\\?["'])?`.

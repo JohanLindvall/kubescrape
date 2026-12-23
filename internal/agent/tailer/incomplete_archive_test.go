@@ -281,6 +281,48 @@ func TestHeaderlessArchiveThatTurnsOutNotToBeGzipIsReleased(t *testing.T) {
 	wantArchiveLoss(t, loss, 0, "after the rewrite")
 }
 
+// Bytes after a finished stream that cannot start another one are corruption,
+// however few they are. A cut header is not.
+func TestShortTrailingBytesAfterAnArchive(t *testing.T) {
+	for name, tc := range map[string]struct {
+		trailing string
+		want     float64
+	}{
+		"text":               {"hello", 1},
+		"one byte":           {"\n", 1},
+		"wrong second byte":  {"\x1f\x00", 1},
+		"part of a header":   {"\x1f\x8b\x08\x00", 0},
+		"start of the magic": {"\x1f", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			dir := t.TempDir()
+			tl := newArchiveTailer(dir, exp)
+			path := filepath.Join(dir, "app.log.gz")
+			writeGzip(t, path, "one", "two")
+			fh, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fh.WriteString(tc.trailing); err != nil {
+				t.Fatal(err)
+			}
+			_ = fh.Close()
+			loss := archiveLoss()
+			tl.scanDir(tl.loadCheckpoints(), true)
+			driveArchive(ctx, tl, 5)
+			if got, want := exp.get(), []string{"one", "two"}; !slices.Equal(got, want) {
+				t.Fatalf("exported %q, want %q", got, want)
+			}
+			wantArchiveLoss(t, loss, tc.want, "before the stall limit")
+			if held := tl.files[path].f != nil; held != (tc.want == 0) {
+				t.Errorf("descriptor held: %v", held)
+			}
+		})
+	}
+}
+
 func TestAbandonedIncompleteArchiveIsCountedOncePerStop(t *testing.T) {
 	ctx := context.Background()
 	exp := &fakeExporter{}

@@ -7,12 +7,14 @@ package tailer
 // retention for uncommitted archives.
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -268,19 +270,50 @@ func (t *Tailer) archiveChanged(f *file) bool {
 		(inodeOf(st) != f.inode || st.Size() != f.archiveSize || !st.ModTime().Equal(f.archiveMod))
 }
 
+// archiveReader decompresses a gzip file, all its members as one stream. Bytes
+// after a member that cannot start another one are gzip.ErrHeader, which
+// gzip.Reader reports as an early end when there are fewer than ten.
+type archiveReader struct {
+	src    *bufio.Reader
+	member gzip.Reader
+}
+
+// nextMember returns io.EOF when the file ends here.
+func (r *archiveReader) nextMember() error {
+	const magic = "\x1f\x8b\x08"
+	head, err := r.src.Peek(len(magic))
+	if len(head) == 0 || err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	if !strings.HasPrefix(magic, string(head)) {
+		return gzip.ErrHeader
+	}
+	if err := r.member.Reset(r.src); err != nil {
+		return err
+	}
+	r.member.Multistream(false)
+	return nil
+}
+
+func (r *archiveReader) Read(p []byte) (int, error) {
+	n, err := r.member.Read(p)
+	if errors.Is(err, io.EOF) {
+		err = r.nextMember()
+	}
+	return n, err
+}
+
 // gzipAt opens a gzip reader over fh positioned past the first `skip`
 // decompressed bytes (gzip is not seekable, so positioning is decode-and-
 // discard). A header error is wrapped with the path; a mid-stream discard
-// error is returned as-is — the two openArchive branches shared this block
-// verbatim.
-func gzipAt(fh *os.File, path string, skip int64) (*gzip.Reader, error) {
-	gz, err := gzip.NewReader(fh)
-	if err != nil {
+// error is returned as-is.
+func gzipAt(fh *os.File, path string, skip int64) (*archiveReader, error) {
+	gz := &archiveReader{src: bufio.NewReader(fh)}
+	if err := gz.nextMember(); err != nil {
 		return nil, fmt.Errorf("gzip %s: %w", path, err)
 	}
 	if skip > 0 {
 		if _, err := io.CopyN(io.Discard, gz, skip); err != nil && !errors.Is(err, io.EOF) {
-			_ = gz.Close()
 			return nil, err
 		}
 	}
@@ -477,8 +510,5 @@ func (t *Tailer) closeArchive(f *file) {
 // the runtime can prune the .gz before the retry, and openArchive/drainArchive
 // then re-decompress the uncommitted suffix straight from this fd.
 func (t *Tailer) closeArchiveReader(f *file) {
-	if f.gz != nil {
-		_ = f.gz.Close()
-		f.gz = nil
-	}
+	f.gz = nil
 }

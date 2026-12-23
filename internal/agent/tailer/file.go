@@ -7,7 +7,6 @@ package tailer
 // path shares (restartAt, beginIncarnation).
 
 import (
-	"compress/gzip"
 	"os"
 	"syscall"
 	"time"
@@ -64,7 +63,7 @@ type file struct {
 	// compressed reads the file as a gzip archive (read once to completion via
 	// readArchive, offsets in decompressed space) rather than tailing it.
 	compressed bool
-	gz         *gzip.Reader
+	gz         *archiveReader
 	// goneEnd is the EOF offset of a vanished file, captured when it is
 	// drained. committed and readPos both rewind on a failed export, so they
 	// cannot tell whether the drained bytes were ever exported; this can.

@@ -244,6 +244,12 @@ func TestEncodeMatchesMarshal(t *testing.T) {
 	s.doc.Logs, s.logsDirty = nil, true
 	s.doc.JournalCursor = odd
 	check("nil log section")
+	s.doc.JournalStart = 1_700_000_000_000_000
+	check("cursor and start")
+	s.doc.JournalCursor = ""
+	check("start only")
+	s.doc.Logs, s.logsDirty = logs, true
+	check("logs and start")
 }
 
 // A journald cursor commit — once per settled batch, every

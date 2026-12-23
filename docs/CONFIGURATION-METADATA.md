@@ -1,6 +1,6 @@
 # Configuration: metadata service and scrape discovery
 
-[Configuration index](CONFIGURATION.md) · [Metadata service guide](AGENTS-METADATA.md)
+[Configuration index](CONFIGURATION.md) · [Metadata service invariants](AGENTS-INVARIANTS.md#metadata-service)
 
 - [Metadata service](#metadata-service)
 - [Scrape annotations](#scrape-annotations)

@@ -12,7 +12,8 @@ import (
 )
 
 // Defaults, sized for a shard with a ~1 GiB limit. A buffered span costs ~365 B to ~1
-// KiB, plus ~470 B per (pushed payload, trace) group (bench_test.go measures these), so
+// KiB (BenchmarkReceiveExistingTrace), plus ~320 B for a bare resource to ~1 KiB for an
+// enriched one per (pushed payload, trace) group (BenchmarkAssembleByPushSize), so
 // maxSpans 200k is ~100-300 MiB. memory.go checks it against the container's real limit
 // at startup:
 //

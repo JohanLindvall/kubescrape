@@ -1,6 +1,6 @@
 # Configuration: OTLP ingest
 
-[Configuration index](CONFIGURATION.md) · [Transport guide](AGENTS-TRANSPORT.md)
+[Configuration index](CONFIGURATION.md) · [Transport invariants](AGENTS-INVARIANTS.md#transport)
 
 ## Agent: OTLP ingest
 

@@ -29,11 +29,11 @@ import (
 )
 
 // maxNestingDepth bounds length-delimited nesting in a pushed payload, in wire
-// levels: a log body starts 5 levels down, and each further map level costs three,
-// so 100 admits about 31 levels of nested attributes. It is also the C++
-// implementation's default recursion limit, so deeper payloads are already
-// undecodable elsewhere. Stack cost is linear in it, per concurrent decode, and
-// maxBodyScrubDepth is derived from it.
+// levels: a log body starts 5 levels down, each further map level costs three and
+// each array level two, so 100 admits about 31 nested maps or 47 nested arrays. It
+// is also the C++ implementation's default recursion limit, so deeper payloads are
+// already undecodable elsewhere. Stack cost is linear in it, per concurrent decode,
+// and maxBodyScrubDepth is derived from it.
 const maxNestingDepth = 100
 
 // errBodyTooDeep is permanent: no retry of the same bytes can be shallower.

@@ -11,6 +11,7 @@ import (
 	"context"
 	"testing"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 
@@ -275,6 +276,96 @@ func TestResourceTargetLiftResolvesForRulesWithoutRewritingTheSharedResource(t *
 }
 
 // testProducer is the minimal logchain.Producer for the oracle above.
+// resourceFill is a producer's resolved resource.
+type resourceFill map[string]string
+
+func (f resourceFill) FillResource(res pcommon.Resource) {
+	for k, v := range f {
+		res.Attributes().PutStr(k, v)
+	}
+}
+
+// One logAttributes + logs.rules config over one body, tailed and pushed. The
+// two paths agree for every lift a rule can name except one: a `target:
+// resource` lift into a RESOLVED-IDENTITY key, which a producer writes onto its
+// resource and ingest must not (the resource is the sender's, shared by every
+// record beside this one). Both halves of that exception are pinned, because
+// CONFIGURATION.md states them.
+func TestLiftsSelectLikeAProducersExceptForIdentity(t *testing.T) {
+	const (
+		ns   = "k8s.namespace.name"
+		body = `{"level":"debug","t":"acme","n":"lifted","msg":"hi"}`
+	)
+	lift := func(key, attr string, target logattrs.Target) []logattrs.Rule {
+		return []logattrs.Rule{{Key: key, Attribute: attr, Target: target}}
+	}
+	for _, tc := range []struct {
+		name       string
+		lift       []logattrs.Rule
+		drop       string // the rule's selector
+		unresolved bool   // the metadata service does not know the sender
+		tailed     bool   // dropped by a producer's chain
+		pushed     bool   // dropped by ingest's
+	}{
+		{name: "log lift", lift: lift("t", "tenant", logattrs.TargetLog), drop: "tenant=acme", tailed: true, pushed: true},
+		{name: "resource lift", lift: lift("t", "tenant", logattrs.TargetResource), drop: "tenant=acme", tailed: true, pushed: true},
+		{name: "scope lift resolves nowhere", lift: lift("t", "tenant", logattrs.TargetScope), drop: "tenant=acme"},
+		{name: "severity", lift: lift("t", "tenant", logattrs.TargetLog), drop: "__severity__=debug", tailed: true, pushed: true},
+		{name: "identity log lift, lifted value", lift: lift("n", ns, logattrs.TargetLog), drop: ns + "=lifted"},
+		{name: "identity log lift, resolved value", lift: lift("n", ns, logattrs.TargetLog), drop: ns + "=default", tailed: true, pushed: true},
+
+		{name: "identity resource lift, lifted value", lift: lift("n", ns, logattrs.TargetResource), drop: ns + "=lifted", tailed: true, pushed: false},
+		{name: "identity resource lift, resolved value", lift: lift("n", ns, logattrs.TargetResource), drop: ns + "=default", tailed: false, pushed: true},
+		{name: "identity resource lift, unresolved sender", lift: lift("n", ns, logattrs.TargetResource), drop: ns + "=lifted", unresolved: true, tailed: true, pushed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ext, err := logattrs.New(&logattrs.Config{Rules: tc.lift})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rules, err := logline.NewLineFilter([]logline.LineRule{{Action: "drop", Match: []string{tc.drop}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// A producer: group on the lift, then emit against the group's resource.
+			fill := resourceFill{ns: "default"}
+			if tc.unresolved {
+				fill = nil
+			}
+			chain := logchain.NewChain[string](logchain.Config{LogAttrs: ext, Rules: rules, Enrich: true}, false)
+			line, lifted := chain.Line(body, false)
+			groups := logchain.NewGroups(plog.NewLogs(), "test", 1)
+			g := groups.Get("k", lifted, fill)
+			tailed := !chain.Emit(&testProducer{dest: g.SL.LogRecords(), body: line},
+				logchain.Input[string]{Body: line, Lifted: lifted, Resource: g.Res, BoundKey: "k"})
+
+			exp := &captureExporter{}
+			s := NewServer(ServerConfig{
+				Enricher: newEnricher(newMeta(), MetricsAuto),
+				Exporter: exp, LogAttrs: ext, Rules: rules, EnrichLines: true,
+			})
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			id := "cafe01" // newMeta's container, in namespace "default"
+			if tc.unresolved {
+				id = "unknown"
+			}
+			rl.Resource().Attributes().PutStr("container.id", id)
+			rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr(body)
+			if err := grpcExportLogs(s, ld); err != nil {
+				t.Fatal(err)
+			}
+			pushed := len(exp.logs) == 0
+
+			if tailed != tc.tailed || pushed != tc.pushed {
+				t.Errorf("rule %q dropped tailed=%v pushed=%v, want tailed=%v pushed=%v",
+					tc.drop, tailed, pushed, tc.tailed, tc.pushed)
+			}
+		})
+	}
+}
+
 type testProducer struct {
 	dest plog.LogRecordSlice
 	body string

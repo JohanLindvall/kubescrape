@@ -1858,7 +1858,14 @@ The two unwritten halves then part ways, and the difference is worth knowing
 before you configure one. A `target: resource` lift still RESOLVES on the ingest
 path — a `logs.rules` key or a `logMetrics` label naming it selects identically
 whether the line was tailed or pushed, which is where the divergence was
-actually visible — it is simply not written onto the shared resource. A
+actually visible — it is simply not written onto the shared resource (nor,
+therefore, onto the resource of a log-derived metric). The one exception is a
+lift into a resolved-identity attribute (`k8s.namespace.name` and friends, which
+`-check-config` warns about): those keys answer from the resource first, and on
+a tailed line the lift has overwritten the resource while on a pushed one it has
+not. So a rule on `k8s.namespace.name` sees the LIFTED value for a tailed line
+and the namespace the sender was RESOLVED to for a pushed one; the lifted value
+answers there only when the sender could not be resolved. A
 `target: scope` lift is DROPPED on the ingest path: it is neither written nor
 resolvable, so on a pushed line it has no effect at all. (Scope lifts resolve
 for rules and metric labels on NO path — no producer offers them to the

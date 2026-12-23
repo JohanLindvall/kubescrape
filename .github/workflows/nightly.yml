@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MIT
+
+name: nightly
+
+on:
+  schedule:
+    - cron: "43 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Every package's tests, repeated for a minute each. The log ends with the
+  # names of the tests that failed.
+  flake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        race: [0, 1]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
+      # The chart tests fail without helm when CI is set.
+      - run: hack/ensure-helm.sh
+      - run: make flake PKG=./... RACE=${{ matrix.race }}

@@ -14,6 +14,8 @@ Run commands from the repository root.
 | `make vet fmt tidy` | Vet, format Go source and tidy modules |
 | `make lint` | Use the golangci-lint version pinned in the Makefile |
 | `make race` | Run the whole tree, or only the packages in `PKG`, under the race detector with default tags |
+| `make flake PKG=./internal/store` | Hunt flaky tests: repeat the packages' tests in parallel processes for `FLAKE_SECONDS` (60) per package and print each failing test with its count and output. `RUN=` picks tests, `RACE=1` adds the race detector |
+| `make bench-compare PKG=./internal/store BENCH=Name` | Compare benchmarks between `BASE` (`main`) and the working tree with the pinned benchstat, alternating `ROUNDS` (10) runs of each |
 | `make vulncheck` | Scan reachable vulnerabilities with the shipped tags; call traces go to a log whose path is printed |
 | `make image` | Build the image selected by `TAGS` |
 | `make image-static` | Build with `TAGS_STATIC`; this must exclude journald |
@@ -32,8 +34,9 @@ go test ./internal/store/ -run TestWaitIsPerContainer -v
 
 `make check` tests the default tag set and compiles the other variants' stubs.
 CI also runs `make build test TAGS=`, `make race`, and image checks that start
-both binaries with `-check-config`. `make vulncheck`
-runs in its own workflow, daily and when `go.mod` or `go.sum` changes. `make e2e` and the
+both binaries with `-check-config`. Scheduled workflows run `make flake` over
+the whole tree nightly and `make vulncheck` daily; the latter also runs when
+`go.mod` or `go.sum` changes. `make e2e` and the
 minutes-long chaos scenarios are separate from these checks.
 
 The linter runs `modernize` on production and test code; `go fix` applies its

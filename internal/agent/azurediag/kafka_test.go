@@ -2,11 +2,8 @@
 
 package azurediag
 
-// End-to-end over kfake: a real kgo consumer group against an in-memory
-// cluster, proving the wiring the fakeSource tests bypass — group join,
-// regex topic selection, offset commit, and that a SECOND reader (a new
-// group generation, as after a pod replacement) resumes past what the first
-// committed rather than re-consuming or skipping ahead.
+// A real kgo consumer group against an in-memory cluster, covering the wiring that
+// the fakeSource tests bypass: group join, regex topic selection and offset commit.
 
 import (
 	"bytes"
@@ -96,12 +93,10 @@ func TestKafkaEndToEnd(t *testing.T) {
 		<-done
 	}
 
-	// First reader consumes the backlog (2 records in the envelope).
 	first := &captureExporter{}
 	run(first, 2)
 
-	// A replacement reader in the SAME group must resume past the committed
-	// offset: only the new envelope, never the old one again.
+	// A replacement reader in the same group resumes past the committed offset.
 	produce(metricEnvelope)
 	second := &captureExporter{}
 	r := New(Config{
@@ -140,7 +135,7 @@ func TestKafkaEndToEnd(t *testing.T) {
 }
 
 // errFetch is the record-less shape kgo injects for every partition-level
-// notification (addFakeReadyForDraining).
+// notification.
 func errFetch(topic string, partition int32, err error) kgo.Fetches {
 	return kgo.Fetches{{Topics: []kgo.FetchTopic{{
 		Topic:      topic,
@@ -148,11 +143,8 @@ func errFetch(topic string, partition int32, err error) kgo.Fetches {
 	}}}}
 }
 
-// A fetch error must not fail the poll when it is SCOPED to one topic — Run then
-// closes the source (a full LeaveGroup) and rebuilds after a backoff, so the
-// likeliest partial shape (read permission on nine of ten insights-* hubs, a
-// hub mid-deletion, Event Hubs recycling a group session) turns into a
-// permanent rebalance loop that takes the nine healthy hubs down with it.
+// Failing the poll makes Run leave the group and rebuild. For an error scoped to one
+// topic that would be a permanent rebalance loop taking the healthy hubs down too.
 func TestScopedFetchErrorsAreNotFatal(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -160,17 +152,14 @@ func TestScopedFetchErrorsAreNotFatal(t *testing.T) {
 		name    string
 		fetches kgo.Fetches
 	}{
-		// A metadata load error scoped to ONE topic; ConsumeRegex over
-		// ^insights-.* makes this the shape of a per-hub ACL gap.
+		// With ConsumeRegex this is the shape of a per-hub ACL gap.
 		{"topic authorization", errFetch("insights-logs-audit", -1, kerr.TopicAuthorizationFailed)},
-		// A hub mid-deletion.
 		{"unknown topic", errFetch("insights-logs-audit", -1, kerr.UnknownTopicOrPartition)},
 		// Informational: kgo resets consuming itself.
 		{"data loss", errFetch("insights-logs-audit", 0, &kgo.ErrDataLoss{Topic: "insights-logs-audit"})},
-		// Informational: kgo rejoins the group itself. Event Hubs recycles
-		// connections aggressively, so this one is routine. These three are
-		// Retriable=false like the authorization refusals, which is why the
-		// fatal set is an ALLOW-list and not "!Retriable".
+		// Informational: kgo rejoins the group itself, which is routine with
+		// Event Hubs. These are Retriable=false like the authorization refusals,
+		// so the fatal set is an allow-list and not "!Retriable".
 		{"group session", errFetch("", 0, &kgo.ErrGroupSession{Err: kerr.RebalanceInProgress})},
 		{"group session, illegal generation", errFetch("", 0, &kgo.ErrGroupSession{Err: kerr.IllegalGeneration})},
 		{"group session, unknown member", errFetch("", 0, &kgo.ErrGroupSession{Err: kerr.UnknownMemberID})},
@@ -187,15 +176,10 @@ func TestScopedFetchErrorsAreNotFatal(t *testing.T) {
 	}
 }
 
-// The other half: a condition no further fetch can clear still reaches Run's
-// reopen-with-backoff arm — a credential refused for the whole namespace, the
-// only shape a fresh client (with freshly read credentials) can recover from.
-//
-// The fixtures are the shape kgo PRODUCES: every group-management failure is
-// injected unscoped (topic "", partition 0) as *kgo.ErrGroupSession wrapping
-// the broker's error (consumer_group.go's manageFailWait). This test used to
-// feed raw, unwrapped kerr errors — a shape kgo never emits — and so passed
-// while the classifier exempted the real one and the rebuild was unreachable.
+// A credential refused for the whole namespace can only recover through a fresh
+// client, so it must fail the poll. kgo injects every group-management failure
+// unscoped, as *kgo.ErrGroupSession wrapping the broker's error; the fixtures must
+// keep that shape, not raw kerr errors.
 func TestUnscopedFatalFetchErrorsFailThePoll(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -223,12 +207,9 @@ func TestUnscopedFatalFetchErrorsFailThePoll(t *testing.T) {
 	}
 }
 
-// End to end against a real broker: a credential with read on the hub and on
-// the cluster but NOT on the consumer group — the likeliest shape of a partial
-// role assignment. kgo reports it only through the group session, so this is
-// the fetch error that must reach Run's rebuild (and the credential
-// invalidation that comes with it) rather than be logged as a per-hub hiccup
-// kgo will retry while nothing streams.
+// A credential with read on the hub but not on the consumer group. kgo reports it
+// only through the group session, and it must reach Run's rebuild rather than be
+// logged as a hiccup while nothing streams.
 func TestGroupAuthorizationRefusalFailsThePoll(t *testing.T) {
 	const hub = "insights-logs-audit"
 	cluster, err := kfake.NewCluster(
@@ -277,8 +258,8 @@ func TestGroupAuthorizationRefusalFailsThePoll(t *testing.T) {
 	}
 }
 
-// A credential the broker rejects at the SASL handshake reaches the rebuild too,
-// once kgo's metadata requests have kept failing.
+// A credential rejected at the SASL handshake reaches the rebuild too, once kgo's
+// metadata requests have kept failing.
 func TestRejectedCredentialFailsThePoll(t *testing.T) {
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, testHub),
 		kfake.EnableSASL(), kfake.Superuser("PLAIN", "admin", "admin"))
@@ -303,7 +284,7 @@ func TestRejectedCredentialFailsThePoll(t *testing.T) {
 	}
 }
 
-// Records beside errors are processed; kgo retries the broken partitions.
+// kgo retries the broken partitions; the records beside them are processed.
 func TestRecordsBesideErrorsAreKept(t *testing.T) {
 	partial := kgo.Fetches{{Topics: []kgo.FetchTopic{{
 		Topic: "insights-logs-audit",
@@ -321,7 +302,6 @@ func TestRecordsBesideErrorsAreKept(t *testing.T) {
 	}
 }
 
-// writeCS drops a connection string in a temp file and returns its path.
 func writeCS(t *testing.T, cs string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "cs")
@@ -331,11 +311,9 @@ func writeCS(t *testing.T, cs string) string {
 	return path
 }
 
-// An ENTITY-SCOPED connection string names the one hub the credential may
-// read. Resolve must consume exactly that hub: the `^insights-.*` default
-// needs namespace-wide metadata this credential cannot list, and would not
-// match the entity's name anyway — so without this the consumer joins the
-// group and then sits at zero topics, indistinguishable from a quiet hub.
+// An entity-scoped credential can read one hub and cannot list the namespace, so the
+// `^insights-.*` default would join the group and sit at zero topics, looking like a
+// quiet hub.
 func TestResolveDerivesTopicFromEntityPath(t *testing.T) {
 	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	cs := "Endpoint=sb://mydiag-we-0a1b2c3d.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=" + key + ";EntityPath=azure"
@@ -358,8 +336,7 @@ func TestResolveDerivesTopicFromEntityPath(t *testing.T) {
 	}
 }
 
-// A namespace-scoped string carries no EntityPath, so the regex default must
-// survive untouched (empty Topics is what newKafkaSource reads as ^insights-.*).
+// No EntityPath, so Topics stays empty: newKafkaSource reads that as ^insights-.*.
 func TestResolveNamespaceScopedKeepsRegexDefault(t *testing.T) {
 	k := KafkaConfig{ConnectionStringFile: writeCS(t,
 		"Endpoint=sb://myns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=AAAA=")}
@@ -371,9 +348,8 @@ func TestResolveNamespaceScopedKeepsRegexDefault(t *testing.T) {
 	}
 }
 
-// Explicit topics beat the derived default, and an explicit list that omits
-// the entity is warned about at startup — every fetch would otherwise fail
-// authorization with the reason only in kgo's error log.
+// Explicit topics win, but a list that omits the entity is warned about at startup:
+// every fetch would otherwise fail with the reason only in kgo's error log.
 func TestResolveExplicitTopicsWinOverEntityPath(t *testing.T) {
 	cs := "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKey=AAAA=;EntityPath=azure"
 
@@ -399,8 +375,7 @@ func TestResolveExplicitTopicsWinOverEntityPath(t *testing.T) {
 	}
 }
 
-// An explicit -azure-eventhub-namespace still wins over the Endpoint, but the
-// EntityPath must be honoured either way — the two are independent halves.
+// The namespace override and the EntityPath are independent.
 func TestResolveExplicitNamespaceStillTakesEntityPath(t *testing.T) {
 	k := KafkaConfig{
 		Namespace:            "override.servicebus.windows.net",
@@ -417,8 +392,7 @@ func TestResolveExplicitNamespaceStillTakesEntityPath(t *testing.T) {
 	}
 }
 
-// A connection string with no Endpoint and no -azure-eventhub-namespace has
-// nothing to dial: refuse at startup, naming the file.
+// No Endpoint and no namespace leaves nothing to dial: refuse, naming the file.
 func TestResolveWithoutEndpointFails(t *testing.T) {
 	k := KafkaConfig{ConnectionStringFile: writeCS(t, "SharedAccessKeyName=test;SharedAccessKey=AAAA=")}
 	err := k.Resolve(slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -427,11 +401,8 @@ func TestResolveWithoutEndpointFails(t *testing.T) {
 	}
 }
 
-// The entity-scoped path end to end over a real kgo client: a hub whose name
-// does NOT match ^insights-.* is consumed when the EntityPath named it. This
-// is the half Resolve's unit tests cannot reach — that populating Topics puts
-// newKafkaSource on kgo.ConsumeTopics instead of the ConsumeRegex branch, and
-// that the resulting client really does read the hub.
+// A hub whose name does not match ^insights-.* is consumed when the EntityPath named
+// it: a populated Topics must select ConsumeTopics rather than ConsumeRegex.
 func TestKafkaConsumesEntityPathTopic(t *testing.T) {
 	const hub = "azure" // deliberately not an insights-* name
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, hub))
@@ -487,10 +458,8 @@ func TestKafkaConsumesEntityPathTopic(t *testing.T) {
 	}
 }
 
-// Two consumers, two hubs, one export chain: the multi-source shape end to
-// end over real kgo clients. Each Reader owns its client, group and offsets,
-// and both deliver into the shared exporter — which is what running N
-// entity-scoped credentials in one process actually does.
+// Each Reader owns its client, group and offsets, and both deliver into the shared
+// exporter, as N entity-scoped credentials in one process do.
 func TestKafkaMultipleSourcesConsumeInParallel(t *testing.T) {
 	const hubA, hubB = "azure", "otherhub"
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, hubA, hubB))
@@ -515,7 +484,7 @@ func TestKafkaMultipleSourcesConsumeInParallel(t *testing.T) {
 	}
 
 	// What ResolveSources produces for two entity-scoped credentials in one
-	// namespace: a client per hub, each in its OWN group.
+	// namespace: a client per hub, each in its own group.
 	exp := &captureExporter{}
 	runCtx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{}, 2)
@@ -537,7 +506,7 @@ func TestKafkaMultipleSourcesConsumeInParallel(t *testing.T) {
 		<-done
 	}()
 
-	// Both hubs carry the two-record envelope, so all four must arrive.
+	// Both hubs carry the two-record envelope.
 	deadline := time.After(30 * time.Second)
 	for {
 		exp.mu.Lock()

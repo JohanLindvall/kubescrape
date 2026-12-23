@@ -23,8 +23,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// capExporter captures exported metric payloads (mutexed: Run tests read it
-// from the test goroutine while the Run goroutine exports).
+// The mutex is for the Run tests, which read while Run exports.
 type capExporter struct {
 	mu sync.Mutex
 	md []pmetric.Metrics
@@ -45,7 +44,6 @@ func (c *capExporter) exports() int {
 	return len(c.md)
 }
 
-// find returns the metric with the given name from any export.
 func (c *capExporter) find(name string) (pmetric.Metric, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -57,8 +55,6 @@ func (c *capExporter) find(name string) (pmetric.Metric, bool) {
 	return pmetric.Metric{}, false
 }
 
-// traces builds a single-resource trace batch. Each span is (name, kind,
-// status, durationSeconds, extra attrs).
 func traces(service string, spans ...spanSpec) ptrace.Traces {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -130,7 +126,6 @@ func TestGeneratorCallsAndDuration(t *testing.T) {
 	if calls.Type() != pmetric.MetricTypeSum || !calls.Sum().IsMonotonic() {
 		t.Fatalf("calls is not a monotonic sum: %v", calls.Type())
 	}
-	// Two series: (OK) with 2 calls, (ERROR) with 1.
 	byStatus := map[string]float64{}
 	dps := dp(calls)
 	for i := 0; i < dps.Len(); i++ {
@@ -167,10 +162,9 @@ func TestGeneratorCallsAndDuration(t *testing.T) {
 	}
 }
 
-// span.kind and status.code take the OTLP proto enum spelling — what the OTel
-// Collector's spanmetrics connector and Tempo's metrics-generator both write,
-// and what Jaeger SPM and every connector-shaped dashboard select on. pdata's
-// String() spells them "Server" / "Error", which matched none of them.
+// Dashboards select on the OTLP proto enum spelling, which the Collector's
+// spanmetrics connector and Tempo also write. pdata's String() gives "Server" and
+// "Error", which match none of them.
 func TestSpanKindAndStatusUseTheProtoEnumSpelling(t *testing.T) {
 	kinds := map[ptrace.SpanKind]string{
 		ptrace.SpanKindUnspecified: "SPAN_KIND_UNSPECIFIED",
@@ -200,7 +194,7 @@ func TestSpanKindAndStatusUseTheProtoEnumSpelling(t *testing.T) {
 		}
 	}
 
-	// And through the render: the label is the spelling, on every metric.
+	// The rendered label uses the spelling too, on every metric.
 	g := New(Config{})
 	g.Consume(traces("checkout", spanSpec{name: "q", kind: ptrace.SpanKindConsumer, status: ptrace.StatusCodeUnset, dur: 0.01}))
 	exp := &capExporter{}
@@ -238,12 +232,9 @@ func TestExtraDimensions(t *testing.T) {
 	}
 }
 
-// An Int dimension keys its series from the attribute VALUE (formatted into the
-// stack key) while dims() renders the label from its string; the two must still
-// be one function of the attribute. The same status spelled as an Int on one
-// span, as a Str on another and as a resource-level Int behind an empty span
-// attribute on a third renders ONE label, so it must be ONE series — and a
-// different status a second one.
+// The key is built from the attribute value and the label from its string, and the
+// two must agree: a status spelled as an Int, a Str or a resource-level Int renders
+// one label, so it must be one series.
 func TestIntDimensionKeysTheSeriesItRenders(t *testing.T) {
 	const dim = "http.response.status_code"
 	g := New(Config{Dimensions: []string{dim}})
@@ -280,7 +271,7 @@ func TestIntDimensionKeysTheSeriesItRenders(t *testing.T) {
 func TestCardinalityCap(t *testing.T) {
 	g := New(Config{MaxCardinality: 2})
 	before := obs.SpanMetricsDropped.Value()
-	// 3 distinct span names → the 3rd tuple exceeds the cap and is dropped.
+	// The third distinct span name exceeds the cap.
 	for _, n := range []string{"a", "b", "c", "c"} {
 		g.Consume(traces("svc", spanSpec{name: n, kind: ptrace.SpanKindInternal, status: ptrace.StatusCodeUnset, dur: 0.001}))
 	}
@@ -408,10 +399,8 @@ func TestSizeCounter(t *testing.T) {
 	}
 }
 
-// The size counter says it totals span bytes, and the largest attributes a span
-// carries are the COMPOSITE ones — semconv's captured headers are string[] — so
-// a slice or map attribute must be sized by what it holds, not charged a flat 8
-// bytes like a scalar.
+// Composite attributes are the largest a span carries (captured headers are
+// string[]), so they must be sized by their contents, not as a scalar.
 func TestSizeCounterCountsSliceAndMapAttributeContents(t *testing.T) {
 	td := traces("svc", spanSpec{name: "op", kind: ptrace.SpanKindServer, status: ptrace.StatusCodeOk, dur: 0.01})
 	span := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
@@ -460,8 +449,7 @@ func TestExemplarsOnDuration(t *testing.T) {
 	if ex.DoubleValue() < 0.029 || ex.DoubleValue() > 0.031 {
 		t.Fatalf("exemplar value = %v, want ~0.03", ex.DoubleValue())
 	}
-	// Exemplars are reset after a DELIVERED export: a second export with no new
-	// spans carries none (the cumulative histogram still exports).
+	// Exemplars reset after a delivered export; the histogram still exports.
 	exp2 := &capExporter{}
 	_ = g.Export(context.Background(), exp2, pcommon.NewResource())
 	dur2, _ := exp2.find("traces.span.metrics.duration")
@@ -470,13 +458,9 @@ func TestExemplarsOnDuration(t *testing.T) {
 	}
 }
 
-// The generator sits ABOVE the trace tier's head sampler so it counts every
-// span, but an exemplar is a link to a trace: one naming a trace the sampler
-// dropped resolves to nothing. Measured before ExemplarKeep existed: at
-// probability 0.1, 1800 of 2000 exemplars named a trace that was never
-// exported. The wiring is the tier's (cmd/kubescrape-agent's buildOwnerChain):
-// the sampler's own per-span decision, so the spans its guard rails rescue —
-// which DO ship — still anchor exemplars.
+// The generator counts above the head sampler, so an exemplar could name a trace
+// that was never exported. ExemplarKeep is the sampler's own per-span decision, so
+// spans its guard rails rescue still anchor exemplars.
 func TestExemplarsNameOnlyExportedTraces(t *testing.T) {
 	for _, keepErrors := range []bool{false, true} {
 		sink := &traceSink{}
@@ -532,7 +516,6 @@ func TestExemplarsNameOnlyExportedTraces(t *testing.T) {
 	}
 }
 
-// traceSink records which traces reached it.
 type traceSink struct{ shipped map[pcommon.TraceID]bool }
 
 func (s *traceSink) ExportTraces(_ context.Context, td ptrace.Traces) error {
@@ -555,8 +538,7 @@ func (failExporter) ExportMetrics(context.Context, pmetric.Metrics) error {
 	return context.DeadlineExceeded
 }
 
-// A FAILED export must not wipe the exemplars unseen: the next successful
-// export still carries them.
+// A failed export must keep the exemplars for the next one.
 func TestExemplarsSurviveFailedExport(t *testing.T) {
 	g := New(Config{})
 	g.Consume(traces("svc", spanSpec{
@@ -588,12 +570,10 @@ func TestExemplarsDisabled(t *testing.T) {
 	}
 }
 
-// span builds a one-span batch with the given span name.
 func span(name string) ptrace.Traces {
 	return traces("svc", spanSpec{name: name, kind: ptrace.SpanKindServer, status: ptrace.StatusCodeOk, dur: 0.004})
 }
 
-// seriesNames returns the span.name dimension of every exported calls point.
 func seriesNames(t *testing.T, exp *capExporter) map[string]bool {
 	t.Helper()
 	out := map[string]bool{}
@@ -608,9 +588,8 @@ func seriesNames(t *testing.T, exp *capExporter) map[string]bool {
 	return out
 }
 
-// A cardinality cap without eviction is a ONE-WAY LATCH: once a burst of
-// short-lived span names fills it, no new service on the node is ever measured
-// again. Stale series must be evicted at export and their slots reused.
+// Without eviction the cardinality cap is a one-way latch: once a burst of
+// short-lived names fills it, no new service is ever measured.
 func TestStaleSeriesEvictedFreesCardinalitySlot(t *testing.T) {
 	ctx := context.Background()
 	res := pcommon.NewResource()
@@ -620,7 +599,6 @@ func TestStaleSeriesEvictedFreesCardinalitySlot(t *testing.T) {
 
 	g.Consume(span("burst-a"))
 	g.Consume(span("burst-b"))
-	// The cap is full: a third tuple is refused.
 	before := obs.SpanMetricsDropped.Value()
 	g.Consume(span("newcomer"))
 	if got := obs.SpanMetricsDropped.Value() - before; got != 1 {
@@ -635,7 +613,7 @@ func TestStaleSeriesEvictedFreesCardinalitySlot(t *testing.T) {
 		t.Fatalf("first export series = %v, want {burst-a,burst-b}", names)
 	}
 
-	// Nothing observed for longer than staleAfter: the next export evicts.
+	// Idle for longer than staleAfter: the next export evicts.
 	evictedBefore := obs.SpanMetricsEvicted.Value()
 	now = now.Add(16 * time.Minute)
 	exp2 := &capExporter{}
@@ -652,7 +630,6 @@ func TestStaleSeriesEvictedFreesCardinalitySlot(t *testing.T) {
 		t.Fatalf("evicted counter delta = %v, want 2", got)
 	}
 
-	// The freed slots admit new tuples.
 	dropBefore := obs.SpanMetricsDropped.Value()
 	g.Consume(span("newcomer"))
 	if got := obs.SpanMetricsDropped.Value() - dropBefore; got != 0 {
@@ -668,8 +645,8 @@ func TestStaleSeriesEvictedFreesCardinalitySlot(t *testing.T) {
 	}
 }
 
-// Eviction must never destroy observations no export has carried: an export
-// interval may legally exceed staleAfter.
+// An export interval may exceed staleAfter, and eviction must not destroy
+// observations no export has carried.
 func TestStaleSeriesSurviveUntilExported(t *testing.T) {
 	ctx := context.Background()
 	res := pcommon.NewResource()
@@ -686,7 +663,6 @@ func TestStaleSeriesSurviveUntilExported(t *testing.T) {
 	if names := seriesNames(t, exp); !names["rare"] {
 		t.Fatalf("series evicted before any export carried it: %v", names)
 	}
-	// Reported now: the next stale export drops it.
 	now = now.Add(10 * time.Minute)
 	exp2 := &capExporter{}
 	if err := g.Export(ctx, exp2, res); err != nil {
@@ -697,9 +673,8 @@ func TestStaleSeriesSurviveUntilExported(t *testing.T) {
 	}
 }
 
-// A re-created series restarts its cumulative counters, so it must carry a
-// FRESH start timestamp — otherwise the value looks like a counter jumping
-// backwards under an unchanged start.
+// A re-created series restarts its counters, so it needs a fresh start timestamp:
+// with the old one it reads as a counter jumping backwards.
 func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	ctx := context.Background()
 	res := pcommon.NewResource()
@@ -731,11 +706,9 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	}
 }
 
-// A series ADMITTED between Export's clock read and renderRED's lock hold
-// carries a Meta.Start LATER than the payload's point timestamp; unclamped,
-// its first export rendered StartTimestamp > Timestamp — an inverted
-// cumulative interval (cumagg.ClampStart has the full race). The true start
-// renders from the next export on.
+// A series admitted between Export's clock read and the render has a start later
+// than the payload's timestamp. Its first export must clamp the start, or the
+// cumulative interval is inverted; later exports render the true start.
 func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
 	g := New(Config{})
 	exportTime := time.Unix(1_700_000_000, 0) // Export's one clock read
@@ -746,14 +719,11 @@ func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
 	wantTS := pcommon.NewTimestampFromTime(exportTime)
 	checkStamps(t, g.store.Render(pcommon.NewResource(), exportTime), wantTS, wantTS)
 
-	// The next export's ts lies past the true start, which renders unclamped.
 	next := exportTime.Add(2 * time.Second)
 	checkStamps(t, g.store.Render(pcommon.NewResource(), next),
 		pcommon.NewTimestampFromTime(admitted), pcommon.NewTimestampFromTime(next))
 }
 
-// checkStamps checks every data point of every metric in md against one wanted
-// (start, ts) pair.
 func checkStamps(t *testing.T, md pmetric.Metrics, wantStart, wantTS pcommon.Timestamp) {
 	t.Helper()
 	points := 0
@@ -800,22 +770,17 @@ func TestStaleAfterConfig(t *testing.T) {
 	if err := (Config{StaleAfter: "fifteen minutes"}).Validate(); err == nil {
 		t.Fatal("Validate accepted an unparseable staleAfter")
 	}
-	// An unparseable value still aggregates, on the default.
 	if got := New(Config{StaleAfter: "fifteen minutes"}).store.StaleAfter(); got != defaultStaleAfter {
 		t.Fatalf("bad staleAfter fell back to %v, want %v", got, defaultStaleAfter)
 	}
-	// A NEGATIVE value is REFUSED, not clamped. 0 means "eviction disabled"
-	// here, so clamping a negative to it silently turned the cardinality cap
-	// into the one-way latch this field exists to prevent — and the sibling
-	// serviceGraph.staleAfter had always refused the same input (see
-	// cumagg.ParseStaleAfter and the cross-package test beside it).
+	// A negative value is refused, not clamped to 0: that would disable eviction
+	// and make the cardinality cap a one-way latch.
 	if err := (Config{StaleAfter: "-15m"}).Validate(); err == nil {
 		t.Fatal("Validate accepted a negative staleAfter")
 	}
 	if got := New(Config{StaleAfter: "-15m"}).store.StaleAfter(); got != defaultStaleAfter {
 		t.Fatalf("negative staleAfter resolved to %v, want the default %v (0 would DISABLE eviction)", got, defaultStaleAfter)
 	}
-	// Eviction disabled: a long-idle series keeps reporting.
 	g := New(Config{StaleAfter: "0"})
 	now := time.Unix(1_700_000_000, 0)
 	g.now = func() time.Time { return now }
@@ -829,8 +794,7 @@ func TestStaleAfterConfig(t *testing.T) {
 	}
 }
 
-// A rendered-but-NOT-delivered series must survive: eviction may only drop
-// values the collector actually acked.
+// Eviction may only drop values the collector acked.
 func TestStaleSeriesSurviveFailedExport(t *testing.T) {
 	ctx := context.Background()
 	res := pcommon.NewResource()
@@ -850,7 +814,7 @@ func TestStaleSeriesSurviveFailedExport(t *testing.T) {
 	if names := seriesNames(t, exp); !names["rare"] {
 		t.Fatalf("series evicted although no export ever delivered it: %v", names)
 	}
-	// Delivered now: it becomes evictable.
+	// Delivered now, so evictable.
 	now = now.Add(10 * time.Minute)
 	exp2 := &capExporter{}
 	if err := g.Export(ctx, exp2, res); err != nil {
@@ -861,19 +825,15 @@ func TestStaleSeriesSurviveFailedExport(t *testing.T) {
 	}
 }
 
-// The series key must be built from the SAME truncated values the data points
-// render. Keyed on the raw ones, two spans differing only past cumagg.MaxLabelBytes
-// occupied two series that rendered byte-identical attribute sets — duplicate
-// points in one export, which downstream reads as a conflict rather than as
-// extra detail — and the key retained in the map was as long as the sender
-// cared to make span.name, leaking past the bound truncation exists to impose.
+// The key must use the same truncated values the points render: keyed on the raw
+// ones, two series would render identical attribute sets, and the map would retain
+// keys as long as the sender chose.
 func TestSeriesKeyTruncatesLikeTheRenderedDimensions(t *testing.T) {
 	prefix := strings.Repeat("a", cumagg.MaxLabelBytes)
 	exp := &capExporter{}
 	g := New(Config{Dimensions: []string{"db.statement"}})
 
-	// Same span name and same extra-dimension value up to the cut; different
-	// only in the bytes no data point will ever carry.
+	// The two spans differ only in bytes no data point carries.
 	g.Consume(traces("svc",
 		spanSpec{name: prefix + "-one", dur: 0.01, attrs: map[string]string{"db.statement": prefix + "-x"}},
 		spanSpec{name: prefix + "-two", dur: 0.02, attrs: map[string]string{"db.statement": prefix + "-y"}},
@@ -883,8 +843,7 @@ func TestSeriesKeyTruncatesLikeTheRenderedDimensions(t *testing.T) {
 		t.Fatalf("series = %d, want 1: spans that render identically must share one series", n)
 	}
 	g.store.Range(func(k string, _ *spanSeries) bool {
-		// 6 parts at most cumagg.MaxLabelBytes each, plus the length prefixes; the
-		// untruncated key grew with whatever the sender sent.
+		// Each part is at most MaxLabelBytes plus its length prefix.
 		if max := len(g.names) * (cumagg.MaxLabelBytes + 8); len(k) > max {
 			t.Errorf("series key is %d bytes, want <= %d: untruncated values are retained in the map", len(k), max)
 		}
@@ -913,12 +872,9 @@ func TestSeriesKeyTruncatesLikeTheRenderedDimensions(t *testing.T) {
 	}
 }
 
-// Truncating a Go string is a RESLICE: it keeps the whole original alive. The
-// dimension values a series retains therefore have to be cut with a copy, or
-// cumagg.MaxLabelBytes bounds nothing — a sender controlling span.name pins its full
-// length per series for staleAfter, which is the exact scenario the constant's
-// comment says it prevents. (The key observe builds may still reslice: the map
-// copies it on insert.)
+// Reslicing a Go string keeps the whole original alive, so a retained dimension
+// must be cut with a copy, or a sender pins its full span.name per series for
+// staleAfter.
 func TestTruncatedDimensionDoesNotRetainTheSenderString(t *testing.T) {
 	const huge = 4 << 20
 	name := strings.Repeat("x", huge)
@@ -944,8 +900,8 @@ func TestTruncatedDimensionDoesNotRetainTheSenderString(t *testing.T) {
 	})
 }
 
-// The allocator's view of the same thing: a burst of over-long span names must
-// not leave their bytes resident once the payloads are gone.
+// A burst of over-long span names must not stay resident once the payloads are
+// gone.
 func TestTruncatedDimensionsDoNotAccumulateHeap(t *testing.T) {
 	const (
 		huge   = 4 << 20
@@ -976,19 +932,14 @@ func TestTruncatedDimensionsDoNotAccumulateHeap(t *testing.T) {
 	}
 }
 
-// The render scratch is reused across renders, and a smaller render must not
-// leave the DIMENSIONS of series it no longer covers in the tail: a burst to
-// the cardinality cap followed by mass stale eviction would otherwise pin every
-// one of those value sets for the process' life. The mechanism is
-// cumagg.Snapshotter's and cumagg tests it against a harness, but WHICH field
-// of the element aliases a series is this generator's to say, through the
-// Release it passes — so this goes through New: a Release that stopped
-// clearing spanSnapshot.dims passes every cumagg test.
+// The render scratch is reused, so a smaller render must clear the dimensions in
+// its tail or evicted series stay pinned for the life of the process. This goes
+// through New because only its Release knows which field aliases a series; cumagg's
+// own tests cannot catch one that stops clearing dims.
 func TestRenderScratchDoesNotPinTheDimensionsOfEvictedSeries(t *testing.T) {
 	// 64 is cumagg's shrink floor: a scratch no larger is never rebuilt, so the
-	// smaller render below keeps its tail and takes the Release branch. The
-	// bucket-capacity check fails loudly if that ever stops being true, rather
-	// than letting a rebuilt (and therefore empty) tail pass vacuously.
+	// smaller render below keeps its tail. The bucket-capacity check fails if that
+	// stops being true, rather than passing on a rebuilt, empty tail.
 	const peak = 64
 	g := New(Config{MaxCardinality: peak + 8, StaleAfter: "1m"})
 	now := time.Unix(1_700_000_000, 0)
@@ -1000,7 +951,6 @@ func TestRenderScratchDoesNotPinTheDimensionsOfEvictedSeries(t *testing.T) {
 		t.Fatal(err) // renders every series and marks them delivered
 	}
 
-	// The whole burst goes stale; the next render covers one series.
 	now = now.Add(10 * time.Minute)
 	g.Consume(span("op-new"))
 

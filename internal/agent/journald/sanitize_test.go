@@ -2,9 +2,8 @@
 
 package journald
 
-// sanitize is the whole read-side per-entry cost of this pipeline and runs on
-// the SINGLE reader goroutine that also flushes, so both its CPU and the
-// memory it hands to the batch are load-bearing.
+// sanitize runs per entry on the single reader goroutine, which also flushes, and its
+// output is held in the batch, so both its CPU and its memory matter.
 
 import (
 	"runtime"
@@ -16,20 +15,15 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// benchBody defeats dead-code elimination of sanitize's result.
 var benchBody string
 
-// sanitizer builds a Reader with just the entry cap set.
 func sanitizer(maxEntry int) *Reader {
 	return New(Config{MaxEntryBytes: maxEntry})
 }
 
-// A truncated body must be CLONED, not resliced. clip.Runes ends
-// in s[:n], which pins the whole original message for the life of the batch
-// while batchBytes counts only the truncated length — so MaxBatchBytes, the
-// "soft bound that keeps a batch from growing large in memory", bounded
-// nothing. Measured at MaxEntryBytes 1 KiB over 1024 x 64 KiB messages: 1.00 MB
-// accounted, 64.15 MB live.
+// A truncated body must be cloned: a reslice pins the whole message for the life of the
+// batch while batchBytes counts only the truncated length, so MaxBatchBytes would bound
+// nothing.
 func TestTruncatedBodyDoesNotPinTheWholeMessage(t *testing.T) {
 	r := sanitizer(1 << 10)
 	msg := strings.Repeat("a", 64<<10)
@@ -55,23 +49,17 @@ func TestTruncatedBodyDoesNotPinTheWholeMessage(t *testing.T) {
 	}
 }
 
-// The OTHER truncating branch — under the cap raw, over it once the invalid
-// bytes widened into U+FFFD — pins the VALIDATED COPY rather than the raw
-// message, so the alias check above cannot see it (the body never aliases what
-// the caller handed in). What it costs is measured directly: the bytes the
-// batch really holds against the bytes batchBytes charges it for, which is the
-// accounting MaxBatchBytes is built on. Each 3-byte replacement grows the
-// validated string past the cap, and flushRetry keeps the batch in place for a
-// whole collector outage.
+// A message under the cap can exceed it once invalid bytes widen into U+FFFD. Resliced,
+// the body would pin the validated copy, not the raw message, so an alias check cannot
+// see it. The test compares the bytes held with the bytes charged.
 func TestUnderCapInvalidBodyDoesNotPinTheValidatedCopy(t *testing.T) {
 	const (
 		maxEntry = 1 << 10
 		messages = 4096
 	)
 	r := sanitizer(maxEntry)
-	// 1000 raw bytes, under the cap — but 500 separate invalid runs, each
-	// widening to three bytes, so the validated string is 2000 bytes and the
-	// truncating branch fires.
+	// 1000 raw bytes, under the cap, with 500 invalid runs that each widen to three
+	// bytes, so the validated string is over it.
 	msg := strings.Repeat("a\xff", 500)
 	if len(msg) > maxEntry {
 		t.Fatalf("fixture is %d bytes: it must be UNDER the cap before validation", len(msg))
@@ -98,11 +86,8 @@ func TestUnderCapInvalidBodyDoesNotPinTheValidatedCopy(t *testing.T) {
 	}
 }
 
-// The cut has to come BEFORE the validation, not after it: strings.ToValidUTF8
-// walks the whole string and, on invalid input, builds a replacement copy of
-// it, so a 4 MiB journal message cost a 4 MiB allocation and a full rune-by-rune
-// pass to produce a 1 KiB record. Allocated bytes are the deterministic proxy
-// for the pass nobody should be paying for.
+// The cut must come before the validation: ToValidUTF8 walks the whole string and copies
+// it when invalid, so a 4 MiB message would cost a 4 MiB copy to produce a 1 KiB record.
 func TestOverCapMessageIsValidatedOnlyUpToTheCap(t *testing.T) {
 	const (
 		maxEntry = 1 << 10
@@ -110,9 +95,7 @@ func TestOverCapMessageIsValidatedOnlyUpToTheCap(t *testing.T) {
 		calls    = 8
 	)
 	r := sanitizer(maxEntry)
-	// Invalid bytes throughout, so ToValidUTF8 cannot short-circuit: run over
-	// the whole message it builds a replacement copy of all 4 MiB, run over the
-	// cut it touches at most MaxEntryBytes.
+	// Invalid bytes throughout, so ToValidUTF8 cannot short-circuit.
 	msg := strings.Repeat("x\xff", msgLen/2)
 
 	var before, after runtime.MemStats
@@ -132,9 +115,7 @@ func TestOverCapMessageIsValidatedOnlyUpToTheCap(t *testing.T) {
 	}
 }
 
-// The common case — an already-valid message under the cap — must stay
-// allocation-free and hand back the message itself. A fix that cloned or
-// rebuilt unconditionally would pay for every entry on the node.
+// The common case, a valid message under the cap, must hand back the message itself.
 func TestValidMessageUnderTheCapIsFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -157,10 +138,9 @@ func TestValidMessageUnderTheCapIsFree(t *testing.T) {
 
 func TestSanitizeRepairsAndCaps(t *testing.T) {
 	r := sanitizer(16)
-	// origLen is 0 for a message exported whole and the RAW length for a
-	// truncated one — never a post-repair length — and every branch that cuts
-	// has a case here. A 0 where a cut happened is a SILENT truncation: no
-	// log.truncated on the record, no kubescrape_journal_truncated_total.
+	// origLen is 0 for a message exported whole and the raw length for a truncated
+	// one, never a post-repair length. A 0 where a cut happened would be a silent
+	// truncation, so every branch that cuts has a case here.
 	for _, tc := range []struct {
 		name     string
 		in       string
@@ -171,8 +151,8 @@ func TestSanitizeRepairsAndCaps(t *testing.T) {
 		{"valid over cap", strings.Repeat("é", 32), 64},
 		{"invalid over cap", strings.Repeat("\xff", 64), 64},
 		{"multibyte on the boundary", strings.Repeat("a", 15) + "é", 17},
-		// 12 raw bytes fit the cap; each \xff becomes a 3-byte U+FFFD, so the
-		// repaired message is 24 bytes and is cut after all.
+		// 12 raw bytes fit the cap, but each \xff becomes 3 bytes, so the repaired
+		// message is 24 bytes and is cut.
 		{"invalid in cap, grows past it", strings.Repeat("a\xff", 6), 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -190,9 +170,7 @@ func TestSanitizeRepairsAndCaps(t *testing.T) {
 	}
 }
 
-// BenchmarkSanitize reports the per-entry read-side cost the two fixes above
-// target: the valid path (a ValidString probe instead of a full ToValidUTF8
-// rebuild pass) and the over-cap path (validate the cut, not the message).
+// The valid path should cost a probe, and the over-cap path should validate only the cut.
 func BenchmarkSanitize(b *testing.B) {
 	run := func(b *testing.B, maxEntry int, msg string) {
 		b.Helper()

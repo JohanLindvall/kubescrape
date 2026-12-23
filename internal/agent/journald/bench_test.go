@@ -2,17 +2,9 @@
 
 package journald
 
-// Benchmarks for the journal's per-entry convert cost (batch -> OTLP grouping
-// through the shared log chain), for parity with events' BenchmarkConvert and
-// azurediag's BenchmarkConvertLogs/Metrics.
-//
-// Context for the absence of a budget: journald is a LOW-RATE producer — tens
-// to hundreds of entries a second per node — so, like events, it does not carry
-// the tailer's 0-alloc line budget. The shared chain's per-record cost is
-// already pinned where it is hot (the tailer's BenchmarkIngestFlush and its
-// allocation-budget tests). This one REPORTS, so a regression in the journal's
-// own half — the grouping key, the unit resource, the record stamp — shows up
-// as a number rather than not at all.
+// The journal is low-rate, so it has no allocation budget; the shared chain's is pinned
+// in the tailer. This reports the journal's own half: the grouping key, the unit resource
+// and the record stamp.
 
 import (
 	"strconv"
@@ -24,7 +16,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 )
 
-// benchLogs defeats dead-code elimination of convert's result.
 var benchLogs plog.Logs
 
 func BenchmarkConvert(b *testing.B) {
@@ -41,8 +32,8 @@ func BenchmarkConvert(b *testing.B) {
 				"I0924 11:16:05.123456    1234 kubelet.go:2462] SyncLoop (PLEG): event for pod "+strconv.Itoa(i), "6")
 			e.ident = "ident-" + u
 			if unitless {
-				// Kernel and syslog entries carry no _SYSTEMD_UNIT: grouped by
-				// SYSLOG_IDENTIFIER through the tagged ident key.
+				// Kernel and syslog entries carry no _SYSTEMD_UNIT and are grouped by
+				// SYSLOG_IDENTIFIER.
 				e.unit = ""
 			}
 			r.ingest(e, e.message, 0)
@@ -60,9 +51,8 @@ func BenchmarkConvert(b *testing.B) {
 
 	b.Run("unit", func(b *testing.B) { run(b, Config{}, false) })
 	b.Run("ident-only", func(b *testing.B) { run(b, Config{}, true) })
-	// The full record chain: enrichment plus a rules pass (a keep rule on the
-	// synthetic __severity__ that every entry passes, so the batch composition
-	// matches the bare runs).
+	// The keep rule matches every entry, so the batch composition matches the bare
+	// runs.
 	b.Run("rules+enrich", func(b *testing.B) {
 		rules, err := logline.NewLineFilter([]logline.LineRule{
 			{Action: "keep", Match: []string{"__severity__=info"}},

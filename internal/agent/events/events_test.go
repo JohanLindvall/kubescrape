@@ -33,8 +33,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// captureExporter records exported payloads; failN fails the first N sends.
-// calls counts every attempt, failed ones included.
+// captureExporter records exported payloads; failN fails the first N sends. calls
+// counts every attempt, failed ones included.
 type captureExporter struct {
 	mu    sync.Mutex
 	sent  []plog.Logs
@@ -82,7 +82,6 @@ func (c *captureExporter) records() []plog.LogRecord {
 	return out
 }
 
-// fakeMeta resolves one pod.
 type fakeMeta struct{ pod *kubemeta.Pod }
 
 func (f fakeMeta) PodByName(context.Context, string, string) (*kubemeta.Pod, error) {
@@ -92,8 +91,7 @@ func (f fakeMeta) PodByName(context.Context, string, string) (*kubemeta.Pod, err
 	return f.pod, nil
 }
 
-// countingMeta is fakeMeta with a lookup counter; the count is also the number
-// of resources built, since the resolve is the first thing a build does.
+// countingMeta counts lookups, which is also the number of resources built.
 type countingMeta struct {
 	pod   *kubemeta.Pod
 	calls int
@@ -118,7 +116,6 @@ func event(name, reason, msg, typ string, rv string, count int32, when time.Time
 	}
 }
 
-// newReader wires a Reader against a fake clientset with an injectable watch.
 func newReader(t *testing.T, cfg Config) (*Reader, *fake.Clientset, *watch.FakeWatcher) {
 	t.Helper()
 	client := fake.NewSimpleClientset()
@@ -134,12 +131,9 @@ func newReader(t *testing.T, cfg Config) (*Reader, *fake.Clientset, *watch.FakeW
 	return New(cfg), client, w
 }
 
-// The API server closes every watch opened without TimeoutSeconds after a
-// random 30-60 minutes, so a healthy cluster restarts this watch 24-48 times a
-// day. That close is steady state, and a Warn for it is one nobody reads — the
-// stream says which it was (errWatchClosed) and only a routine one, after a
-// healthy run, is demoted. A close that came QUICKLY, and every real error,
-// stays a Warn.
+// The API server closes a watch opened without TimeoutSeconds every 30-60 minutes, so
+// a routine close after a healthy run is not worth a Warn. A quick close, and every
+// real error, is.
 func TestRoutineWatchCloseIsNotAWarning(t *testing.T) {
 	r, _, w := newReader(t, Config{})
 	r.committed.ResourceVersion = "5" // positioned: no List, straight to the watch
@@ -166,9 +160,8 @@ func TestRoutineWatchCloseIsNotAWarning(t *testing.T) {
 	}
 }
 
-// A Modified event is a NEW occurrence: Kubernetes aggregates repeats into
-// one object with a growing count, so handling only Added would lose
-// "BackOff x47" — the most diagnostically valuable event there is.
+// Kubernetes aggregates repeats into one object with a growing count, so handling only
+// Added would lose "BackOff x47".
 func TestModifiedIsAnOccurrence(t *testing.T) {
 	exp := &captureExporter{}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1})
@@ -181,7 +174,6 @@ func TestModifiedIsAnOccurrence(t *testing.T) {
 	if err := r.handle(ctx, watch.Event{Type: watch.Modified, Object: event("a", "BackOff", "back-off", "Warning", "11", 47, now)}); err != nil {
 		t.Fatal(err)
 	}
-	// Deleted is TTL expiry, not an occurrence.
 	if err := r.handle(ctx, watch.Event{Type: watch.Deleted, Object: event("a", "BackOff", "back-off", "Warning", "12", 47, now)}); err != nil {
 		t.Fatal(err)
 	}
@@ -200,9 +192,8 @@ func TestModifiedIsAnOccurrence(t *testing.T) {
 	}
 }
 
-// A bookmark carries only a position. Applying it while a batch is pending
-// would put the committed position AHEAD of unexported records — a gap on the
-// next resume. It must wait for the flush that covers them.
+// A bookmark carries only a position. Applied while a batch is pending it would put
+// the committed position ahead of unexported records.
 func TestBookmarkNeverOvertakesUnexportedRecords(t *testing.T) {
 	exp := &captureExporter{}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000}) // never auto-flushes
@@ -226,8 +217,8 @@ func TestBookmarkNeverOvertakesUnexportedRecords(t *testing.T) {
 		t.Fatalf("after the flush the bookmark must apply, got %q", r.committed.ResourceVersion)
 	}
 
-	// With nothing buffered, a bookmark applies immediately — that is what
-	// keeps an idle cluster's position inside the API server's watch window.
+	// With nothing buffered a bookmark applies at once, which keeps an idle
+	// cluster's position inside the API server's watch window.
 	bookmark2 := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "120"}}
 	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: bookmark2}); err != nil {
 		t.Fatal(err)
@@ -237,8 +228,8 @@ func TestBookmarkNeverOvertakesUnexportedRecords(t *testing.T) {
 	}
 }
 
-// A failed export must NOT advance the position: the batch is retried, and a
-// process death replays from where the collector last acknowledged.
+// A failed export must not advance the position, so a process death replays from what
+// the collector last acknowledged.
 func TestPositionOnlyAdvancesAfterAck(t *testing.T) {
 	exp := &captureExporter{failN: 1, err: context.DeadlineExceeded}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000})
@@ -264,8 +255,8 @@ func TestPositionOnlyAdvancesAfterAck(t *testing.T) {
 	}
 }
 
-// After a relist the whole TTL window arrives again; the watermark drops what
-// was already exported, biased toward re-emitting (at-least-once).
+// A relist delivers the whole TTL window again; the watermark drops what was already
+// exported, biased toward re-emitting.
 func TestWatermarkFiltersReplay(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	base := time.Now()
@@ -284,8 +275,8 @@ func TestWatermarkFiltersReplay(t *testing.T) {
 	}
 }
 
-// The involved pod's identity becomes the RESOURCE, so events correlate with
-// that pod's logs and metrics; an unresolvable pod still correlates by name.
+// The involved pod's identity becomes the resource, so events correlate with its logs
+// and metrics; an unresolvable pod still correlates by name.
 func TestResourceCarriesInvolvedPodIdentity(t *testing.T) {
 	pod := &kubemeta.Pod{
 		Name: "web-abc", Namespace: "default", UID: "pod-uid", NodeName: "node1",
@@ -308,7 +299,7 @@ func TestResourceCarriesInvolvedPodIdentity(t *testing.T) {
 			t.Errorf("resource[%s] = %q (present=%v), want %q", k, v.AsString(), ok, want)
 		}
 	}
-	// The singleton's OWN node must never leak onto records about other nodes.
+	// The singleton's own node must never leak onto records about other nodes.
 	if _, ok := rl.Get("k8s.node.name"); ok {
 		if v, _ := rl.Get("k8s.node.name"); v.Str() != "node1" {
 			t.Errorf("k8s.node.name = %q, want the involved pod's node", v.Str())
@@ -316,7 +307,7 @@ func TestResourceCarriesInvolvedPodIdentity(t *testing.T) {
 	}
 }
 
-// A UID mismatch means a recreated pod of the same name: it must not lend its
+// A UID mismatch means a recreated pod of the same name, which must not lend its
 // identity to an event about its predecessor.
 func TestStalePodIdentityRejected(t *testing.T) {
 	pod := &kubemeta.Pod{Name: "web-abc", Namespace: "default", UID: "different-uid"}
@@ -336,9 +327,8 @@ func TestStalePodIdentityRejected(t *testing.T) {
 	}
 }
 
-// A kubelet event about a static pod carries the UID the kubelet minted from
-// the manifest; the API server's mirror pod has another and names the first in
-// an annotation.
+// A kubelet event about a static pod carries the UID the kubelet minted from the
+// manifest; the mirror pod has another and names the first in an annotation.
 func TestStaticPodEventCarriesItsPod(t *testing.T) {
 	const manifestUID = "3f1c0f8f6f3d1a3f0f4b3f8a9d2e7c55"
 	mirror := func(annotation, uid string) *kubemeta.Pod {
@@ -389,8 +379,6 @@ func TestStaticPodEventCarriesItsPod(t *testing.T) {
 	}
 }
 
-// logs.rules apply to events exactly as they do to container logs and journal
-// entries, including the synthetic __severity__ key.
 func TestRulesDropEvents(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", Match: []string{"__severity__=info"}},
@@ -412,14 +400,14 @@ func TestRulesDropEvents(t *testing.T) {
 	if len(recs) != 1 || recs[0].Body().Str() != "warning" {
 		t.Fatalf("records = %d, want only the Warning kept", len(recs))
 	}
-	// Dropped records still advance the position — the batch is settled.
+	// Dropped records still advance the position.
 	if r.committed.ResourceVersion != "11" {
 		t.Fatalf("position = %q, want 11 (a dropped record still advances)", r.committed.ResourceVersion)
 	}
 }
 
-// An expired resourceVersion clears the resume point so the next stream
-// relists, while keeping the watermark that filters the replay.
+// An expired resourceVersion clears the resume point so the next stream relists, while
+// keeping the watermark that filters the replay.
 func TestExpiryClearsResourceVersionButKeepsWatermark(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	mark := time.Now()
@@ -432,13 +420,9 @@ func TestExpiryClearsResourceVersionButKeepsWatermark(t *testing.T) {
 	if !r.committed.Watermark.Equal(mark) {
 		t.Fatal("the watermark must survive to filter the replay")
 	}
-	// The pending bookmark goes with it, and that is load-bearing rather than
-	// tidiness: expire is the ONLY path that empties the committed revision, so
-	// it is the only path into a relist that can be carrying one. A bookmark
-	// surviving into the replay would be applied by the first flush that
-	// empties the batch — mid-walk — and settle's pending-bookmark branch
-	// SECURES the replay, releasing the position hold over a backlog only
-	// partly read. A restart from that position skips the rest of it.
+	// A pending bookmark that survived into the replay would be applied by the first
+	// flush that empties the batch, mid-walk, and secure a backlog only partly read.
+	// expire is the only path into a relist that can be carrying one.
 	if r.pendingRV != "" {
 		t.Fatalf("pendingRV = %q after an expiry; a dead stream's bookmark must not be able to secure the "+
 			"replay that follows", r.pendingRV)
@@ -456,8 +440,8 @@ func TestValidateStartMode(t *testing.T) {
 	}
 }
 
-// A cold start in "end" mode takes a resourceVersion without ingesting the
-// backlog; "start" replays whatever the API server still holds.
+// "end" takes a resourceVersion without ingesting the backlog; "start" replays
+// whatever the API server still holds.
 func TestColdStartModes(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	client.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -477,7 +461,6 @@ func TestColdStartModes(t *testing.T) {
 		t.Fatalf("start mode must replay the backlog (%+v, err=%v)", start, err)
 	}
 
-	// A stored position always wins over the start mode.
 	r = New(Config{Client: client, StartMode: StartEnd})
 	r.committed.ResourceVersion = "77"
 	if start, err = r.startResourceVersion(context.Background()); err != nil || start.rv != "77" || !start.redelivers || start.replay {
@@ -485,10 +468,8 @@ func TestColdStartModes(t *testing.T) {
 	}
 }
 
-// A 410 Gone must REPLAY the watch window, not skip to the current revision:
-// the whole point of the watermark is that a relist can re-receive what the
-// expired watch missed. Taking the cold-start policy there would drop every
-// event between the expired version and now.
+// A 410 Gone must replay the watch window. Taking the cold-start policy there would
+// drop every event between the expired version and now.
 func TestExpiryRelistsRatherThanSkippingAhead(t *testing.T) {
 	client := fake.NewSimpleClientset()
 	client.PrependReactor("list", "events", func(k8stesting.Action) (bool, runtime.Object, error) {
@@ -503,12 +484,11 @@ func TestExpiryRelistsRatherThanSkippingAhead(t *testing.T) {
 	if err != nil || !start.replay {
 		t.Fatalf("after Gone the reader must replay the backlog (%+v, err=%v)", start, err)
 	}
-	// The relist SURVIVES a failed attempt: a watch that dies before anything
-	// commits must relist again, or the gap is lost after all.
+	// A watch that dies before anything commits must relist again, or the gap is
+	// lost after all.
 	if start, err = r.startResourceVersion(context.Background()); err != nil || !start.replay {
 		t.Fatalf("an uncommitted relist must persist (%+v, err=%v)", start, err)
 	}
-	// A commit secures the replay and disarms it.
 	r.settle(Position{ResourceVersion: "1001", Watermark: time.Now()}, len(r.batch))
 	if start, err = r.startResourceVersion(context.Background()); err != nil || start.rv != "1001" || start.replay {
 		t.Fatalf("after a commit the reader resumes from it (%+v, err=%v)", start, err)
@@ -517,8 +497,8 @@ func TestExpiryRelistsRatherThanSkippingAhead(t *testing.T) {
 		t.Fatal("a commit must disarm the relist")
 	}
 
-	// Nothing exported yet: with a zero watermark a replay is unfiltered, so
-	// -events-start=end must not turn its first expiry into the full backlog.
+	// With a zero watermark a replay is unfiltered, so -events-start=end must not
+	// turn its first expiry into the full backlog.
 	r = New(Config{Client: client, StartMode: StartEnd})
 	r.committed.ResourceVersion = "77"
 	r.expire("watch")
@@ -527,11 +507,9 @@ func TestExpiryRelistsRatherThanSkippingAhead(t *testing.T) {
 	}
 }
 
-// A restarted stream that resumes from the committed position re-delivers
-// everything already buffered — retaining the batch would export the whole
-// backlog once per restart and grow memory without bound while the collector
-// is down. Only the cold skip-the-backlog start, whose revision is past the
-// buffered entries, may keep them.
+// A stream resumed from the committed position re-delivers everything buffered, so
+// keeping the batch would export it once per restart and grow without bound. Only the
+// cold skip-the-backlog start, whose revision is past the buffered entries, keeps it.
 func TestRestartDropsRedeliveredBatch(t *testing.T) {
 	newStopped := func() *fake.Clientset {
 		client := fake.NewSimpleClientset()
@@ -556,8 +534,8 @@ func TestRestartDropsRedeliveredBatch(t *testing.T) {
 		t.Fatalf("batch=%d pendingRV=%q, want the redelivered backlog dropped", len(r.batch), r.pendingRV)
 	}
 
-	// Cold skip-the-backlog restart: the new revision is PAST the buffered
-	// entries — they are not re-delivered and must be retained.
+	// Cold skip-the-backlog restart: the buffered entries are not re-delivered and
+	// must be retained.
 	r = New(Config{Client: newStopped(), Exporter: &captureExporter{}, StartMode: StartEnd})
 	r.batch = []entry{{rv: "80"}}
 	if err := r.stream(context.Background()); err == nil {
@@ -568,13 +546,9 @@ func TestRestartDropsRedeliveredBatch(t *testing.T) {
 	}
 }
 
-// The watermark must NOT filter a live or position-resumed stream. Event
-// timestamps come from whichever component reported the event — kubelet events
-// are second-truncated metav1.Time, scheduler and controller-manager events are
-// microsecond MicroTime — so filtering there dropped every event whose
-// reporter's clock trailed the watermark. One fast clock latched a future
-// watermark, and since the watermark is persisted in the position ConfigMap,
-// the blackout survived restarts and leader handover.
+// Event timestamps come from whichever component reported the event, with
+// unsynchronised clocks and different precisions. Filtering a live stream on them
+// would drop events from every reporter whose clock trails the watermark.
 func TestWatermarkDoesNotFilterLiveStream(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	base := time.Now()
@@ -592,23 +566,18 @@ func TestWatermarkDoesNotFilterLiveStream(t *testing.T) {
 	}
 }
 
-// The replay filter's boundary is frozen for the whole WALK and does not follow
-// the commits the walk makes. A backlog page that flushes raises the exported
-// high-water, and the pages after it carry OLDER timestamps (a list arrives in
-// key order, not time order): filtering those against the live watermark drops
-// them as "already exported" when they never were, destroying exactly the gap
-// the relist exists to recover. And the commit itself is HELD for the same
-// reason — an advanced position strands the undelivered remainder on a restart
-// — with the exported high-water accumulating aside until the walk secures.
+// The filter's boundary is frozen for the whole walk. A page that flushes raises the
+// exported high-water, and later pages carry older timestamps because a list arrives
+// in key order; filtered against the live watermark they would be lost. The commit is
+// held for the same reason, with the high-water accumulating aside.
 //
-// Driven through the real walk, one page at a time, so the mid-walk state is
-// the one replayBacklog actually produces rather than one a test arranged.
+// Driven through the real walk, so the mid-walk state is what replayBacklog produces.
 func TestReplayFilterSurvivesACommit(t *testing.T) {
 	base := time.Now()
 	client := &backlogClient{Clientset: fake.NewSimpleClientset()}
 	var r *Reader
-	// The reader's state at the moment the SECOND page is requested: page one's
-	// entry has been exported and acked by then (BatchSize 1).
+	// The reader's state when the second page is requested: page one's entry has
+	// been exported and acked by then (BatchSize 1).
 	var midReplaying bool
 	var midFrom, midWatermark, midHeld time.Time
 	var midPos string
@@ -617,24 +586,22 @@ func TestReplayFilterSurvivesACommit(t *testing.T) {
 		client.lists = append(client.lists, a.(k8stesting.ListActionImpl).ListOptions)
 		page++
 		if page == 1 {
-			// Newer than the boundary and newer than anything else in the
-			// backlog: exporting it is what would advance a live watermark.
+			// The newest in the backlog: exporting it would advance a live
+			// watermark.
 			return true, backlogPage("9900500", "page-2",
 				event("newest", "BackOff", "m", "Warning", "9900400", 1, base.Add(time.Second))), nil
 		}
 		midReplaying, midFrom = r.replaying, r.replayFrom
 		midWatermark, midHeld, midPos = r.committed.Watermark, r.heldWatermark, r.committed.ResourceVersion
-		// OLDER than the entry page 1 exported, but newer than the frozen
-		// boundary: still owed, and only a filter that followed the commit
-		// would drop it.
+		// Older than the entry page 1 exported but newer than the frozen
+		// boundary, so still owed.
 		return true, backlogPage("9900500", "",
 			event("owed", "Started", "m", "Normal", "9900100", 1, base.Add(-30*time.Second))), nil
 	})
 	client.stopWatches()
 	exp := &captureExporter{}
 	r = New(Config{Client: client, Exporter: exp, BatchSize: 1, FlushInterval: time.Hour})
-	// Everything up to an hour ago was exported before the Gone that armed the
-	// relist; the backlog re-reads the window since.
+	// Everything up to an hour ago was exported before the Gone.
 	startWatermark := base.Add(-time.Hour)
 	r.committed.Watermark = startWatermark
 	r.relist = true
@@ -664,7 +631,7 @@ func TestReplayFilterSurvivesACommit(t *testing.T) {
 			"and a filter that followed that commit drops it", got)
 	}
 	// The walk is over: the hold releases, the held high-water folds in and the
-	// snapshot revision is the committed position.
+	// snapshot revision is committed.
 	if !r.committed.Watermark.Equal(midHeld) {
 		t.Errorf("committed watermark = %v after the walk, want the held %v folded in", r.committed.Watermark, midHeld)
 	}
@@ -673,18 +640,12 @@ func TestReplayFilterSurvivesACommit(t *testing.T) {
 	}
 }
 
-// A stream death mid-replay must resume as a RELIST, never positioned: the
-// backlog arrives in store order, so any position committed from a rendered
-// prefix (its maximum included) lies PAST lower-RV backlog entries the dead
-// stream never delivered — a positioned resume silently loses them. The
-// commits are held while the replay is unsecured, so the next attempt
-// relists and the watermark (also held) still filters what was exported.
+// The backlog arrives in store order, so a position committed mid-replay lies past
+// entries the dead stream never delivered. The commits are held until the replay is
+// secured, so the next attempt relists.
 //
-// The backlog entries go in through replayItem, which is the walk's own
-// per-item step. Feeding them to handle() instead would drive a state the
-// stream cannot produce — a WATCH event arriving with the backlog flag set —
-// and would quietly pin the filter to the watch path, which is the one place
-// it must never be applied.
+// The entries go in through replayItem, the walk's own step: handle() with the backlog
+// flag set is a state the stream cannot produce.
 func TestStreamDeathMidReplayRelistsAgain(t *testing.T) {
 	exp := &captureExporter{}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000})
@@ -701,8 +662,7 @@ func TestStreamDeathMidReplayRelistsAgain(t *testing.T) {
 	}
 	r.replaying, r.replaySecured = true, false
 
-	// The replay delivers in STORE order: [100, 900] flush and ack while 200
-	// is still undelivered.
+	// Store order: [100, 900] flush and ack while 200 is still undelivered.
 	for _, ev := range []string{"9900100", "9900900"} {
 		if _, err := r.replayItem(ctx, event("e"+ev, "R", "m", "Normal", ev, 1, base.Add(time.Minute))); err != nil {
 			t.Fatal(err)
@@ -712,7 +672,7 @@ func TestStreamDeathMidReplayRelistsAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The stream dies here. The next attempt must relist, not resume at 900.
+	// The stream dies here; the next attempt must relist, not resume at 900.
 	next, err := r.startResourceVersion(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -725,9 +685,8 @@ func TestStreamDeathMidReplayRelistsAgain(t *testing.T) {
 	}
 }
 
-// settle commits the batch's HIGHEST resourceVersion, not its last. A relist
-// delivers the backlog in store order, so the last entry is routinely older
-// than one earlier in the batch.
+// A relist delivers in store order, so the last entry is routinely older than one
+// earlier in the batch.
 func TestSettleCommitsTheBatchMaximum(t *testing.T) {
 	exp := &captureExporter{}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000})
@@ -747,19 +706,16 @@ func TestSettleCommitsTheBatchMaximum(t *testing.T) {
 	}
 }
 
-// A bookmark seen while a batch was pending must never walk the committed
-// position BACKWARDS. Bookmarks arrive interleaved with events, so one observed
-// before the last few entries of a flush window carries an OLDER
-// resourceVersion than the batch does; applying it unconditionally rolled the
-// position back by up to a flush window, and the next restart or leader
-// handover then redelivered every event in between.
+// A bookmark observed before the last entries of a flush window is older than the
+// batch. Applied unconditionally it would roll the position back, and the next restart
+// would redeliver every event in between.
 func TestBookmarkNeverWalksThePositionBackwards(t *testing.T) {
 	exp := &captureExporter{}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000}) // never auto-flushes
 	ctx := context.Background()
 	now := time.Now()
 
-	// A bookmark arrives mid-window, then two events with HIGHER revisions.
+	// A bookmark arrives mid-window, then events with higher revisions.
 	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("a", "Started", "m", "Normal", "9900100", 1, now)}); err != nil {
 		t.Fatal(err)
 	}
@@ -781,11 +737,8 @@ func TestBookmarkNeverWalksThePositionBackwards(t *testing.T) {
 	}
 }
 
-// The same two guards on the OTHER bookmark arm — the one handle() takes when
-// nothing is buffered, which applies the bookmark itself instead of leaving it
-// to settle. One decision, two places, so they must answer alike: never
-// backwards, and the pending copy spent rather than left for the next
-// emptying flush to apply a second time.
+// The bookmark arm handle() takes when nothing is buffered must apply the same guards
+// as settle: never backwards, and the pending copy is spent.
 func TestIdleBookmarkAppliesTheSameGuardsAsAFlush(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	ctx := context.Background()
@@ -802,8 +755,7 @@ func TestIdleBookmarkAppliesTheSameGuardsAsAFlush(t *testing.T) {
 		t.Errorf("pendingRV = %q; a bookmark this arm consumed must not be left for the next flush to apply again", got)
 	}
 
-	// A NEWER one still applies immediately: that is what keeps an idle
-	// cluster's position inside the API server's watch window.
+	// A newer one still applies immediately.
 	fresh := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "9900500"}}
 	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: fresh}); err != nil {
 		t.Fatal(err)
@@ -816,9 +768,8 @@ func TestIdleBookmarkAppliesTheSameGuardsAsAFlush(t *testing.T) {
 	}
 }
 
-// The same guard on the batch itself: a relist delivers the TTL backlog in
-// store order, so a later flush can carry entries OLDER than what an earlier
-// one already committed. settle must keep the maximum.
+// A relist delivers in store order, so a later flush can carry entries older than an
+// earlier one committed. settle must keep the maximum.
 func TestSettleNeverRegressesTheCommittedPosition(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	r.committed.ResourceVersion = "9900400"
@@ -834,20 +785,17 @@ func TestSettleNeverRegressesTheCommittedPosition(t *testing.T) {
 			r.committed.Watermark, mark)
 	}
 
-	// A non-numeric resourceVersion is not comparable, so it must be REFUSED
-	// rather than guessed at — the conservative direction is keeping what we
-	// have, since a wrong guess forward is outright loss.
+	// A non-numeric resourceVersion is not comparable, so it is refused: a wrong
+	// guess forward would be a loss.
 	r.settle(Position{ResourceVersion: "not-a-number", Watermark: mark}, len(r.batch))
 	if got := r.committed.ResourceVersion; got != "9900400" {
 		t.Errorf("committed %q from an uncomparable resourceVersion; want the known-good 9900400 kept", got)
 	}
 }
 
-// The shutdown budget is DERIVED from the lease renew deadline the caller stops
-// this work within, so the two cannot drift apart. A hard-coded budget above
-// the deadline made a slow final flush report "leader work did not stop", which
-// startEvents treats as fatal — the process exited non-zero and took the
-// co-located -azure-diagnostics consumer with it.
+// The shutdown budget derives from the lease renew deadline. A longer one makes a slow
+// final flush report that leader work did not stop, which startEvents treats as fatal
+// for the whole process.
 func TestShutdownBudgetStaysUnderTheRenewDeadline(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	def := r.shutdownBudget()
@@ -858,33 +806,26 @@ func TestShutdownBudgetStaysUnderTheRenewDeadline(t *testing.T) {
 		t.Errorf("default budget %v is not below the renew deadline %v: a slow final flush is reported as a stuck leader and fails the process",
 			def, leader.DefaultRenewDeadline)
 	}
-	// An explicit budget is honoured verbatim — it is how a caller with a
-	// longer lease widens the window.
+	// An explicit budget is honoured, for a caller with a longer lease.
 	r, _, _ = newReader(t, Config{StopBudget: 3 * time.Second})
 	if got := r.shutdownBudget(); got != 3*time.Second {
 		t.Errorf("explicit budget = %v, want 3s", got)
 	}
-	// ...including a negative one, which must fall back rather than produce an
-	// already-expired context that cancels the final flush before it starts.
+	// A negative one must fall back, or the final flush starts with an expired
+	// context.
 	r, _, _ = newReader(t, Config{StopBudget: -time.Second})
 	if got := r.shutdownBudget(); got <= 0 {
 		t.Errorf("budget = %v for a negative StopBudget; the final flush would run on an already-expired context and the last events would be lost", got)
 	}
 }
 
-// Whether a stream REPLAYS is derived per stream, from where it can start, and
-// nothing inside the stream may change it. It decides two things: the watermark
-// filter (armed for a backlog re-read, never for a positioned or live watch)
-// and the position hold. Getting it wrong in either direction is a data bug — a
-// stuck-on filter drops live events whose reporter's clock trails the
-// watermark, a cleared one re-exports the rest of a backlog.
+// Whether a stream replays is derived per stream, from where it can start. It arms the
+// watermark filter and the position hold: stuck on, it drops live events from lagging
+// clocks; cleared early, it re-exports the backlog.
 //
-// The observable is the POSITION: a replay commits its list's snapshot revision
-// once the backlog is exported (here an empty one, so immediately), while a
-// positioned or cold-skip stream commits nothing of its own. That is the whole
-// bug this pins — the replay used to wait for a bookmark that never comes for
-// core/v1 events, so the position stopped advancing after the first relist and
-// every restart replayed the entire event TTL.
+// The observable is the position: a replay commits its list's snapshot revision once
+// the backlog is exported, while a positioned or cold-skip stream commits nothing of
+// its own.
 func TestReplayingIsDerivedPerStream(t *testing.T) {
 	newStopped := func() *fake.Clientset {
 		client := fake.NewSimpleClientset()
@@ -899,35 +840,32 @@ func TestReplayingIsDerivedPerStream(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		// setup runs before the stream; wantPos is the committed position it
-		// must leave behind ("" = nothing of its own committed).
+		// setup runs before the stream; wantPos is the committed position it must
+		// leave behind ("" = nothing committed).
 		setup   func(*Reader)
 		mode    string
 		replays bool
 		wantPos string
 	}{
-		// Cold start, skip the backlog: positioned at the List revision, and
-		// nothing before it was ever consumed, so nothing commits.
+		// Skip the backlog: positioned at the List revision, nothing consumed.
 		{"cold-end", func(*Reader) {}, StartEnd, false, ""},
-		// Cold start from the beginning: the whole TTL backlog is re-read.
+		// The whole TTL backlog is re-read.
 		{"cold-start", func(*Reader) {}, StartBeginning, true, "500"},
-		// A committed position: the API server delivers only what follows.
+		// The API server delivers only what follows a committed position.
 		{"committed-resume", func(r *Reader) { r.committed.ResourceVersion = "77" }, StartEnd, false, "77"},
-		// A relist after Gone: re-read the backlog, and the watermark is what
-		// keeps the replay from re-exporting.
+		// A relist re-reads the backlog, filtered by the watermark.
 		{"relist-after-gone", func(r *Reader) {
 			r.committed.ResourceVersion = "77"
 			r.committed.Watermark = time.Now().Add(-time.Minute)
 			r.expire("watch")
 		}, StartEnd, true, "500"},
-		// An expiry with nothing ever exported honours the start mode instead
-		// (a zero watermark cannot filter anything).
+		// With nothing ever exported there is no watermark to filter by, so the
+		// start mode applies.
 		{"expiry-without-watermark", func(r *Reader) {
 			r.committed.ResourceVersion = "77"
 			r.expire("watch")
 		}, StartEnd, false, ""},
-		// A stale flag from the PREVIOUS stream must be re-derived, not
-		// inherited: the stream that follows a relist is positioned exactly.
+		// The previous stream's flag must be re-derived, not inherited.
 		{"stale-flag-recomputed", func(r *Reader) {
 			r.replaying = true
 			r.committed.ResourceVersion = "77"
@@ -939,8 +877,7 @@ func TestReplayingIsDerivedPerStream(t *testing.T) {
 			if err := r.stream(context.Background()); err == nil {
 				t.Fatal("the pre-stopped watch must end the stream")
 			}
-			// The walk is over by the time the watch is established, however
-			// the stream started: the filter must never outlive the backlog.
+			// The filter must never outlive the backlog.
 			if r.replaying {
 				t.Fatal("replaying still set after stream(): the watch would filter live events against a frozen watermark")
 			}
@@ -953,16 +890,10 @@ func TestReplayingIsDerivedPerStream(t *testing.T) {
 			if tc.replays && r.relist {
 				t.Fatal("a secured replay must disarm the relist, or every restart replays the whole event TTL again")
 			}
-			// The filter's boundary is snapshotted by the SAME call. Without
-			// this assertion the only production writer of replayFrom could be
-			// deleted with the suite still green — and a zero boundary
-			// disables the filter, re-exporting a whole TTL window.
-			//
-			// It is the watermark MINUS replaySlack: the watermark is a maximum
-			// over timestamps from unsynchronised clocks at two precisions, so a
-			// strict boundary drops never-exported events on the one path that
-			// exists to recover them. A zero watermark stays zero (the filter is
-			// off, which the replaying flag above governs).
+			// The boundary is the watermark minus replaySlack: the watermark is a
+			// maximum over unsynchronised clocks at two precisions, so a strict one
+			// would drop never-exported events. A zero watermark stays zero (the
+			// filter is off).
 			want := r.committed.Watermark
 			if !want.IsZero() {
 				want = want.Add(-replaySlack)
@@ -975,24 +906,9 @@ func TestReplayingIsDerivedPerStream(t *testing.T) {
 	}
 }
 
-// (TestReplayingSurvivesCommitsAndBookmarks lived here. It drove handle() with
-// the backlog flag set — a state stream() cannot produce, since replayBacklog
-// clears the flag before the watch is opened — and its prose described the
-// bookmark as the thing that proves a backlog delivered, which for core/v1
-// events never arrives. Each of its assertions has a home that exercises the
-// real mechanism: the filter surviving a mid-walk commit and the position hold
-// are TestReplayFilterSurvivesACommit above, the relist staying armed until the
-// backlog is exported is TestStreamDeathMidReplayRelistsAgain, the release is
-// TestReplayCommitsWithoutABookmark, and the bookmark path that must not rot is
-// TestBookmarkStillSecuresAReplay, which says in as many words that it forces a
-// state nothing reaches.)
-
-// A relist delivers the backlog in STORE order, not time order, so a batch
-// committed mid-replay routinely carries a timestamp NEWER than events still
-// to come. Filtering against the live committed watermark therefore dropped
-// those as "already exported" when they never were — destroying exactly the
-// gap the relist exists to recover, silently, and unrecoverably (settle
-// commits the batch maximum, so a restart cannot reach back either).
+// A relist delivers in store order, so a batch committed mid-replay can be newer than
+// events still to come. Filtering against the live watermark would drop those as
+// already exported.
 func TestReplayFilterIsFrozenAtStreamStart(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	base := time.Now()
@@ -1000,27 +916,23 @@ func TestReplayFilterIsFrozenAtStreamStart(t *testing.T) {
 	r.replaying = true
 	r.replayFrom = r.committed.Watermark
 
-	// A batch commits mid-replay carrying the newest event in the backlog.
+	// A batch commits mid-replay, carrying the newest event of the backlog.
 	r.committed.Watermark = base
 
-	// An event OLDER than that commit but newer than where the replay started
-	// is still owed: it must survive the filter.
+	// Older than that commit but newer than where the replay started: still owed.
 	owed := event("owed", "R", "m", "Normal", "7", 1, base.Add(-30*time.Minute))
 	if !r.wanted(owed) {
 		t.Fatal("an unexported event was dropped because a mid-replay commit advanced the live watermark past it")
 	}
 
-	// The frozen boundary still filters what really was exported before.
 	if r.wanted(event("done", "R", "m", "Normal", "8", 1, base.Add(-2*time.Hour))) {
 		t.Fatal("an event exported before this replay began was re-emitted")
 	}
 }
 
-// Severity TEXT casing is a cross-producer contract, not a local style choice:
-// convert runs logenrich.Apply with overwrite semantics over every record, and
-// enrich writes its six level names in lowercase. Uppercase here meant one
-// event shipped "WARN" and the next shipped "warn" purely because the second
-// message happened to parse. journald and azurediag carry the same assertion.
+// Severity casing is a cross-producer contract: enrich overwrites it with lowercase
+// names whenever the message parses, so uppercase here would give one stream two
+// spellings.
 func TestSeverityTextIsLowercase(t *testing.T) {
 	for _, typ := range []string{"Warning", "Normal", "", "Something"} {
 		_, text := severityOf(typ)
@@ -1030,10 +942,8 @@ func TestSeverityTextIsLowercase(t *testing.T) {
 	}
 }
 
-// A permanently rejected batch is skipped past — real, deliberate loss. Count
-// the RECORDS, not just the batch: an events batch is up to BatchSize entries,
-// so the batch counter answers whether a loss happened and never how big it
-// was.
+// A permanently rejected batch is deliberate loss. The batch counter says whether it
+// happened; only the record count says how big it was.
 func TestPermanentRejectionCountsRecords(t *testing.T) {
 	exp := &captureExporter{failN: 1, err: &otlpexport.HTTPStatusError{Code: 400, Body: "bad payload"}}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000})
@@ -1059,18 +969,9 @@ func TestPermanentRejectionCountsRecords(t *testing.T) {
 	}
 }
 
-// Before the first ACKED export there is no committed resourceVersion, and the
-// cold-start branch took a fresh List — whose revision is the CURRENT store
-// revision. So every stream restart in that window began AFTER everything that
-// had happened since the previous watch died, losing it silently.
-//
-// The window is not narrow: any export failure tears the stream down, Run backs
-// off and restarts, and nothing commits while the collector is down — so on a
-// fresh install with an unreachable collector the gap is the whole outage. Only
-// restart and failure counters moved; no drop counter existed.
-//
-// A stream that has already run in this process must resume from the highest
-// revision it observed instead.
+// While the collector is down nothing commits, so a watch that restarts then has no
+// committed position. A fresh List would start at the current revision and silently skip
+// the gap, so a stream that has already run resumes from the highest revision it saw.
 func TestColdRestartResumesFromTheHighestSeenRevision(t *testing.T) {
 	var lists int
 	client := fake.NewSimpleClientset()
@@ -1080,7 +981,7 @@ func TestColdRestartResumesFromTheHighestSeenRevision(t *testing.T) {
 	})
 	r := New(Config{Client: client, Exporter: &captureExporter{}, StartMode: StartEnd})
 
-	// First stream: no committed position and nothing seen -> List.
+	// First stream: no committed position and nothing seen, so it Lists.
 	start, err := r.startResourceVersion(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -1092,7 +993,7 @@ func TestColdRestartResumesFromTheHighestSeenRevision(t *testing.T) {
 		t.Fatalf("first start issued %d Lists, want 1", lists)
 	}
 
-	// The stream observes events but NOTHING is acked (the collector is down).
+	// Events are observed, but nothing is acked.
 	r.noteSeen("501")
 	r.noteSeen("507")
 	r.noteSeen("503") // out of order: the highest must win
@@ -1100,8 +1001,7 @@ func TestColdRestartResumesFromTheHighestSeenRevision(t *testing.T) {
 		t.Fatal("setup: nothing should be committed")
 	}
 
-	// The stream dies and restarts. It must resume at 507, not re-List at 500
-	// (or at whatever the store has advanced to since).
+	// The restart must resume at 507, not re-List.
 	start, err = r.startResourceVersion(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -1117,18 +1017,16 @@ func TestColdRestartResumesFromTheHighestSeenRevision(t *testing.T) {
 		t.Errorf("cold restart issued another List (%d total): that is the gap", lists)
 	}
 
-	// A Gone revision is dead: the in-process memory of it must go too, or the
-	// restart resumes from a revision the API server has dropped.
+	// A revision that is Gone cannot be resumed from, so seenRV goes too.
 	r.expire("watch")
 	if r.seenRV != "" {
 		t.Error("expire() must clear seenRV; a Gone revision cannot be resumed from")
 	}
 }
 
-// The watermark is a running MAXIMUM over timestamps written by whichever
-// component reported each event, so one reporter with a fast clock would latch
-// a boundary in the FUTURE and make the relist filter discard everything until
-// real time caught up.
+// The watermark is a maximum over reporters' timestamps, so one fast clock would put it
+// in the future and make the relist filter discard everything until real time caught
+// up.
 func TestWatermarkIsClampedToWallClock(t *testing.T) {
 	now := time.Now()
 	r := New(Config{Client: fake.NewSimpleClientset(), Exporter: &captureExporter{}})
@@ -1147,20 +1045,17 @@ func TestWatermarkIsClampedToWallClock(t *testing.T) {
 	}
 }
 
-// A redelivers=false restart (cold — before the first commit) retains the batch
-// AND its already-rendered payload while the new watch appends fresh entries.
-// A subsequent successful flush exports only the frozen prefix, so it must
-// commit the position over that prefix alone: committing past the appended-but-
-// unexported tail loses those events silently (the watermark then filters them
-// out of any relist forever).
+// A cold restart keeps the batch and its rendered payload while the new watch appends
+// entries. The next flush exports only the rendered prefix, so it must commit over that
+// prefix alone, or the tail is silently lost.
 func TestColdRestartGrowthDoesNotCommitPastUnexported(t *testing.T) {
 	exp := &captureExporter{failN: 1, err: context.DeadlineExceeded}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 100})
 	ctx := context.Background()
 	now := time.Now()
 
-	// Cold reader (nothing committed). Ingest A (rv 10); the first flush fails
-	// transiently, so the batch and its rendering are retained.
+	// Ingest A (rv 10); the first flush fails, so the batch and its rendering are
+	// retained.
 	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("a", "R", "m", "Normal", "10", 1, now)}); err != nil {
 		t.Fatal(err)
 	}
@@ -1168,13 +1063,12 @@ func TestColdRestartGrowthDoesNotCommitPastUnexported(t *testing.T) {
 		t.Fatal("first flush should fail transiently")
 	}
 
-	// The redelivers=false restart's new watch appends B (rv 11) past the frozen
-	// prefix — the batch grows while the pending payload still covers only [A].
+	// The new watch appends B (rv 11) past the frozen prefix.
 	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("b", "R", "m", "Normal", "11", 1, now.Add(time.Second))}); err != nil {
 		t.Fatal(err)
 	}
 
-	// The second flush succeeds but ships only [A]; it must NOT commit past B.
+	// The second flush ships only [A]; it must not commit past B.
 	if err := r.flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1188,7 +1082,6 @@ func TestColdRestartGrowthDoesNotCommitPastUnexported(t *testing.T) {
 		t.Fatalf("the unexported tail must be retained; batch=%+v", r.batch)
 	}
 
-	// The third flush ships B and commits it — nothing lost.
 	if err := r.flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1200,21 +1093,17 @@ func TestColdRestartGrowthDoesNotCommitPastUnexported(t *testing.T) {
 	}
 }
 
-// The bookmark variant of the cold-restart-growth case: a bookmark's revision
-// vouches for EVERYTHING the stream delivered before it, including entries
-// retained past the rendered prefix (a redelivers=false restart's fresh
-// appends), so applying it after a flush that covered only the prefix put the
-// committed position ABOVE the unexported tail — a later stream restart's
-// redelivers=true clear then dropped the tail, and the watch resumed from the
-// bookmark never re-delivered it: silent, uncounted loss.
+// A bookmark's revision vouches for everything delivered before it, including entries
+// past the rendered prefix. Applied after a flush of only the prefix it would commit
+// past the unexported tail.
 func TestBookmarkStaysPendingWhileATailIsRetained(t *testing.T) {
 	exp := &captureExporter{failN: 1, err: context.DeadlineExceeded}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 100})
 	ctx := context.Background()
 	now := time.Now()
 
-	// Cold reader (nothing committed). Ingest A (rv 10); the first flush fails
-	// transiently, so the batch and its rendering are retained.
+	// Ingest A (rv 10); the first flush fails, so the batch and its rendering are
+	// retained.
 	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("a", "R", "m", "Normal", "10", 1, now)}); err != nil {
 		t.Fatal(err)
 	}
@@ -1222,8 +1111,8 @@ func TestBookmarkStaysPendingWhileATailIsRetained(t *testing.T) {
 		t.Fatal("first flush should fail transiently")
 	}
 
-	// The redelivers=false restart's new watch appends B (rv 11) past the
-	// frozen prefix, then a bookmark whose revision covers B arrives.
+	// The new watch appends B (rv 11) past the frozen prefix, then a bookmark
+	// whose revision covers B.
 	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("b", "R", "m", "Normal", "11", 1, now.Add(time.Second))}); err != nil {
 		t.Fatal(err)
 	}
@@ -1232,8 +1121,7 @@ func TestBookmarkStaysPendingWhileATailIsRetained(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The collector recovers; this flush ships only [A]. The bookmark must NOT
-	// commit: its revision is above B, which is still unexported.
+	// This flush ships only [A], so the bookmark must not commit.
 	if err := r.flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1244,7 +1132,6 @@ func TestBookmarkStaysPendingWhileATailIsRetained(t *testing.T) {
 		t.Fatalf("pendingRV=%q, want the bookmark kept pending for the flush that covers the tail", r.pendingRV)
 	}
 
-	// The flush that empties the batch consumes the bookmark.
 	if err := r.flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1259,14 +1146,9 @@ func TestBookmarkStaysPendingWhileATailIsRetained(t *testing.T) {
 	}
 }
 
-// Before anything commits, every stream restart retains the batch (the
-// redelivers=false contract: the new watch does not re-send it) while
-// appending fresh entries, and BatchSize only triggers flush ATTEMPTS — which
-// fail for as long as the collector is down. Unbounded, that is an OOM
-// against the singleton's memory limit that loses the whole batch AND the
-// whole outage window (StartMode=end after the restart) and takes the
-// co-located pipelines down. The cap sheds the oldest entry the pending
-// payload does not cover, counted into obs.EventsOverflowDropped.
+// Before anything commits, every restart retains the batch while the watch appends to
+// it, and a down collector never empties it. The cap keeps that from becoming an OOM,
+// shedding the oldest entry the pending payload does not cover and counting it.
 func TestRetainedBatchIsBoundedDuringOutage(t *testing.T) {
 	exp := &captureExporter{failN: 1 << 30, err: context.DeadlineExceeded}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 100})
@@ -1278,8 +1160,7 @@ func TestRetainedBatchIsBoundedDuringOutage(t *testing.T) {
 	over := 2*shedChunk + 25
 	total := limit + over
 	for i := range total {
-		// Flush attempts past BatchSize fail transiently; the batch is retained
-		// for the retry, which is exactly the retention path under test.
+		// Flush attempts past BatchSize fail and the batch is retained.
 		if err := r.handle(ctx, watch.Event{Type: watch.Added,
 			Object: event(fmt.Sprintf("e%d", i), "R", "m", "Normal", strconv.Itoa(100+i), 1, now)}); err != nil {
 			t.Fatalf("handle returned %v — a failed export must not surface as a stream failure", err)
@@ -1292,13 +1173,11 @@ func TestRetainedBatchIsBoundedDuringOutage(t *testing.T) {
 	if dropped+len(r.batch) != total {
 		t.Fatalf("dropped=%d + retained=%d != ingested=%d — the loss must be counted exactly", dropped, len(r.batch), total)
 	}
-	// Shedding a run costs at most one chunk more than the strict surplus.
 	if dropped < over || dropped >= over+shedChunk {
 		t.Fatalf("dropped=%d, want in [%d,%d)", dropped, over, over+shedChunk)
 	}
-	// The rendered prefix survives (its entries are in the retained payload,
-	// not lost) and the newest entries survive (drop-oldest); the shed range
-	// sits in between.
+	// The rendered prefix survives, since its entries are in the retained payload,
+	// and so do the newest; the shed range sits in between.
 	if r.batch[0].rv != "100" {
 		t.Fatalf("prefix rv=%q, want 100 — shedding inside the rendered prefix orphans the payload", r.batch[0].rv)
 	}
@@ -1306,8 +1185,7 @@ func TestRetainedBatchIsBoundedDuringOutage(t *testing.T) {
 		t.Fatalf("newest rv=%q, want %s retained", got, want)
 	}
 
-	// Recovery: everything retained ships exactly once and the position lands
-	// on the newest entry — the shed range cost nothing extra.
+	// Everything retained ships once and the position lands on the newest entry.
 	retained := len(r.batch)
 	exp.mu.Lock()
 	exp.failN = 0
@@ -1325,12 +1203,8 @@ func TestRetainedBatchIsBoundedDuringOutage(t *testing.T) {
 	}
 }
 
-// One shed must drop a RUN. Dropping exactly one entry per admitted event made
-// the shed O(batch): at the cap EVERY event sheds, and each shed memmoved the
-// whole post-prefix tail (measured 47.5 µs against 2.8 µs below the cap,
-// 1.18 MB moved per event). That was masked while a failed export tore the
-// watch down and throttled arrivals to one per backoff; with the watch held
-// open it is the binding cost.
+// Each shed memmoves the whole tail, and at the cap every event sheds, so one shed must
+// drop a run of entries to amortise it.
 func TestShedDropsARunSoTheMemmoveAmortises(t *testing.T) {
 	exp := &captureExporter{failN: 1 << 30, err: context.DeadlineExceeded}
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 100})
@@ -1339,8 +1213,8 @@ func TestShedDropsARunSoTheMemmoveAmortises(t *testing.T) {
 	before := obs.EventsOverflowDropped.Value()
 
 	limit := r.retainCap()
-	// Fewer over-cap events than one chunk: a per-event shed drops exactly
-	// this many, a chunked shed drops a whole chunk once.
+	// Fewer over-cap events than one chunk: a per-event shed drops exactly this
+	// many, a chunked shed drops a whole chunk once.
 	over := shedChunk / 2
 	for i := 0; i < limit+over; i++ {
 		if err := r.handle(ctx, watch.Event{Type: watch.Added,
@@ -1358,10 +1232,8 @@ func TestShedDropsARunSoTheMemmoveAmortises(t *testing.T) {
 	}
 }
 
-// The cap's floor exists so the count-triggered flush stays reachable however
-// BatchSize is tuned — but -events-batch-size has no upper bound, so an
-// unfloored max() let it repeal the memory bound outright (100000 => ~400 MB
-// retained at the measured ~2 KB per entry, against a 256Mi limit).
+// -events-batch-size has no upper bound, so the cap must not follow it past its
+// ceiling, or the memory bound is gone.
 func TestRetainCapIsBoundedHoweverBatchSizeIsTuned(t *testing.T) {
 	for _, batchSize := range []int{1, 100, 512, 8192, 100000} {
 		r, _, _ := newReader(t, Config{BatchSize: batchSize})
@@ -1373,12 +1245,9 @@ func TestRetainCapIsBoundedHoweverBatchSizeIsTuned(t *testing.T) {
 			t.Errorf("BatchSize=%d: cap=%d exceeds the ceiling %d — the cap is no longer a memory bound",
 				batchSize, got, maxRetainedCeiling)
 		}
-		// The ceiling stops the cap following BatchSize, so above it the RAW
-		// count trigger becomes unreachable: the batch sits at the cap shedding
-		// the oldest entries and never fires. Survivable on the watch path (the
-		// ticker flushes), fatal in the backlog walk, which services no ticker
-		// and shed a whole backlog unexported. Both paths trigger on flushAt,
-		// which is why it may never exceed what the batch can reach.
+		// Above the ceiling the raw count trigger would never fire: the batch would
+		// sit at the cap, shedding. In the backlog walk, which services no ticker,
+		// that sheds everything unexported.
 		if at := r.flushAt(); at > got {
 			t.Errorf("BatchSize=%d: flush trigger %d is above the retain cap %d and can never fire",
 				batchSize, at, got)
@@ -1386,18 +1255,11 @@ func TestRetainCapIsBoundedHoweverBatchSizeIsTuned(t *testing.T) {
 	}
 }
 
-// A transient export failure is a FLUSH failure, not a STREAM failure. It used
-// to propagate handle -> stream and tear down the API-server watch; past
-// BatchSize the batch is retained, so the condition held forever and every
-// subsequent event bought another failing export and another teardown. Only
-// one event was handled per round, so seenRV fell behind the cluster's event
-// rate, aged out of the watch window within minutes, and the Gone expired into
-// a relist a cold reader cannot take — the whole gap discarded, counted only
-// by a metric whose name asserts a relist that did not happen.
+// A failed export must not tear down the watch. Each round would then handle one event,
+// so seenRV would fall behind, age out of the watch window and discard the gap.
 func TestExportFailureKeepsTheWatchOpen(t *testing.T) {
 	exp := &captureExporter{failN: 1 << 30, err: context.DeadlineExceeded}
-	// FlushInterval an hour: the only export attempts are the count-triggered
-	// ones, so the pacing is observable.
+	// With an hour's FlushInterval the only export attempts are count-triggered.
 	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 2, FlushInterval: time.Hour})
 	ctx := context.Background()
 	now := time.Now()
@@ -1409,8 +1271,7 @@ func TestExportFailureKeepsTheWatchOpen(t *testing.T) {
 			t.Fatalf("event %d: handle returned %v; stream() turns that into a watch teardown", i, err)
 		}
 	}
-	// The watch is still the reader's position: seenRV tracks the stream even
-	// though nothing has been acked.
+	// seenRV tracks the stream even though nothing has been acked.
 	if want := strconv.Itoa(100 + n - 1); r.seenRV != want {
 		t.Fatalf("seenRV=%q, want %s — the reader must keep tracking the live stream while the collector is down", r.seenRV, want)
 	}
@@ -1420,12 +1281,11 @@ func TestExportFailureKeepsTheWatchOpen(t *testing.T) {
 	if r.committed.ResourceVersion != "" {
 		t.Fatalf("committed=%q, want nothing committed — no export succeeded", r.committed.ResourceVersion)
 	}
-	// And the retry is PACED: one attempt, not one per event past BatchSize.
+	// The retry is paced: one attempt, not one per event past BatchSize.
 	if got := exp.attempts(); got != 1 {
 		t.Fatalf("export attempts=%d, want 1 per FlushInterval — a batch parked at BatchSize must not re-export per event", got)
 	}
 
-	// Recovery goes through the same door.
 	exp.mu.Lock()
 	exp.failN = 0
 	exp.mu.Unlock()
@@ -1442,18 +1302,14 @@ func TestExportFailureKeepsTheWatchOpen(t *testing.T) {
 	}
 }
 
-// logchain.Groups.Get fills a group's resource from the FIRST entry that lands
-// in it, so a resource built per EVENT was discarded unread for every repeat —
-// and repeats dominate here by construction, since Kubernetes aggregates
-// recurrences into one object re-sent as Modified. Retained heap was flat in
-// the number of distinct involved objects, which is the tell.
+// Repeats dominate, since Kubernetes re-sends an aggregated object as Modified, so the
+// resource must be built once per involved object and not per event.
 func TestResourceIsBuiltOncePerInvolvedObject(t *testing.T) {
 	meta := &countingMeta{pod: &kubemeta.Pod{Name: "web-abc", Namespace: "default", UID: "pod-uid"}}
 	r, _, _ := newReader(t, Config{Meta: meta, BatchSize: 1000})
 	ctx := context.Background()
 	now := time.Now()
 
-	// 50 occurrences of the same event object (the "BackOff x47" shape).
 	for i := range 50 {
 		e := event("a", "BackOff", "back-off", "Warning", strconv.Itoa(100+i), int32(i+1), now)
 		if err := r.handle(ctx, watch.Event{Type: watch.Modified, Object: e}); err != nil {
@@ -1463,7 +1319,6 @@ func TestResourceIsBuiltOncePerInvolvedObject(t *testing.T) {
 	if meta.calls != 1 {
 		t.Fatalf("resolved the involved pod %d times for 50 occurrences of one object, want 1", meta.calls)
 	}
-	// A different involved object is a different resource.
 	e := event("b", "Pulled", "pulled", "Normal", "200", 1, now)
 	e.InvolvedObject.Name = "web-def"
 	e.InvolvedObject.UID = "pod-uid-2"
@@ -1482,7 +1337,7 @@ func TestResourceIsBuiltOncePerInvolvedObject(t *testing.T) {
 		t.Fatalf("records = %d, want 51", got)
 	}
 
-	// The memo is per BATCH: a settled batch must not keep resolving from it.
+	// The memo is per batch: a settled batch must not keep resolving from it.
 	if err := r.flush(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -1491,12 +1346,9 @@ func TestResourceIsBuiltOncePerInvolvedObject(t *testing.T) {
 	}
 }
 
-// The event's own attributes render in ONE order. They were a map[string]any
-// retained per batch entry and RANGED into the record at convert, so one event
-// came out in a different attribute order on every render (12 orders in 50),
-// and identical events never rendered byte-identically. The set is unchanged:
-// an unset string field is absent, the count always present, a series count
-// wins over the legacy one.
+// Identical events must render identically, so the attribute order is fixed. An unset
+// string field is absent, the count is always present, and a series count wins over the
+// legacy one.
 func TestEventAttributesAreWrittenInOneFixedOrder(t *testing.T) {
 	e := event("a", "BackOff", "back-off", "Warning", "10", 3, time.Now())
 	e.Action = "Restarting"
@@ -1526,7 +1378,6 @@ func TestEventAttributesAreWrittenInOneFixedOrder(t *testing.T) {
 		}
 	}
 
-	// Unset fields are absent, never "".
 	bare := event("b", "Pulled", "pulled", "Normal", "11", 0, time.Now())
 	bare.Source.Component = ""
 	lr := plog.NewLogRecord()
@@ -1559,11 +1410,9 @@ func (s *recordingStore) Save(ctx context.Context, pos Position) error {
 	return ctx.Err()
 }
 
-// budgetBurner fails transiently while the reader is live (so nothing settles
-// before the shutdown) and, on the DEADLINED shutdown context, consumes the
-// whole budget before succeeding — the shape of an exporter whose retries fill
-// it. live signals the first live attempt, which proves the event reached the
-// batch without the test racing the reader's own fields.
+// budgetBurner fails while the reader is live, so nothing settles before the shutdown,
+// and on the deadlined shutdown context consumes the whole budget before succeeding.
+// live signals that the event reached the batch.
 type budgetBurner struct{ live chan struct{} }
 
 func (b *budgetBurner) ExportLogs(ctx context.Context, _ plog.Logs) error {
@@ -1578,11 +1427,8 @@ func (b *budgetBurner) ExportLogs(ctx context.Context, _ plog.Logs) error {
 	return nil
 }
 
-// The final flush and the final position write shared ONE deadline, so the
-// exporter's retries could spend all of it and leave persist a Get+Update on
-// an expired context that failed instantly — the successor then replayed up to
-// PersistInterval of events at exactly the handover the ConfigMap position
-// exists for.
+// The position write needs its own deadline: the exporter's retries can spend the final
+// flush's, and the successor would then replay up to PersistInterval of events.
 func TestShutdownPersistGetsItsOwnDeadline(t *testing.T) {
 	store := &recordingStore{}
 	exp := &budgetBurner{live: make(chan struct{}, 1)}

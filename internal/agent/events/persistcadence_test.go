@@ -12,7 +12,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 )
 
-// countingStore is recordingStore with the concurrency the Run loop needs.
+// countingStore is recordingStore made safe for the Run loop.
 type countingStore struct {
 	mu    sync.Mutex
 	calls int
@@ -29,16 +29,9 @@ func (s *countingStore) Save(_ context.Context, pos Position) error {
 }
 func (s *countingStore) count() int { s.mu.Lock(); defer s.mu.Unlock(); return s.calls }
 
-// The position must keep being written under a load that flushes on the COUNT
-// trigger — and no more often than PersistInterval. persist ran only in the
-// ticker branch, and tryFlush resets that ticker, so a rate tripping the count
-// trigger faster than FlushInterval reset it before it could ever fire and the
-// position was never written at all, silently removing the PersistInterval
-// bound on how far a successor replays after a hard kill.
-//
-// Driven directly on a stepped clock: handle -> tryFlush -> persist is exactly
-// the path that fix added, and with the clock injectable the test pins the
-// UPPER bound too (a real Run loop could only assert "at least once").
+// tryFlush resets the ticker, so under count-triggered flushes a persist only in the
+// ticker branch would never run. The position must be written on that path too, and no
+// more often than PersistInterval.
 func TestPositionIsWrittenUnderCountTriggeredFlushes(t *testing.T) {
 	store := &countingStore{}
 	const interval = 10 * time.Second
@@ -60,7 +53,6 @@ func TestPositionIsWrittenUnderCountTriggeredFlushes(t *testing.T) {
 		}
 		now = now.Add(interval / 2)
 	}
-	// Writes land at events 0, 2, 4, ...: one per elapsed interval.
 	if got := store.count(); got != n/2 {
 		t.Fatalf("position writes = %d over %d count-triggered flushes spanning %d intervals, want %d: "+
 			"0 means persist is starved by the ticker reset, more means PersistInterval is not honoured",
@@ -68,12 +60,9 @@ func TestPositionIsWrittenUnderCountTriggeredFlushes(t *testing.T) {
 	}
 }
 
-// A position that has not moved is not rewritten. ConfigMapStore.Save stamps
-// Updated and always issues an Update, so on a quiet cluster (core/v1 event
-// watches get no bookmarks) the ticker rewrote the same position every
-// PersistInterval — a new etcd revision recording nothing, ~8,640 a day. The
-// forced write at shutdown, and the first write of a leadership term (so Holder
-// names the current leader), are always made.
+// Rewriting a position that has not moved makes an etcd revision recording nothing. The
+// forced write at shutdown, and the first of a leadership term (so Holder names the
+// current leader), are always made.
 func TestUnchangedPositionIsNotRewritten(t *testing.T) {
 	store := &countingStore{}
 	r, _, _ := newReader(t, Config{Positions: store, PersistInterval: 10 * time.Second})

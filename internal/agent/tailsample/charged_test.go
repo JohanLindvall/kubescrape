@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// nSpans builds a trace of n minimal spans under one id — the rate policies care
-// only about the count.
 func nSpans(id byte, n int) Trace {
 	defs := make([]spanDef, n)
 	for i := range defs {
@@ -17,9 +15,8 @@ func nSpans(id byte, n int) Trace {
 	return mkTrace(id, nil, defs...)
 }
 
-// charged returns tr with every bucket marked already-charged — the
-// single-bucket evaluators these tests build have only bit 0, and a saturated
-// mask keeps the helper independent of allocation order.
+// charged marks every bucket already-charged, so it does not depend on bucket
+// allocation order.
 func charged(tr Trace) Trace { tr.Charged = ^ChargedMask(0); return tr }
 
 func rateEvaluator(t *testing.T, perSecond float64) *Evaluator {
@@ -34,11 +31,8 @@ func rateEvaluator(t *testing.T, perSecond float64) *Evaluator {
 	return ev
 }
 
-// A trace decided a SECOND time (its assembler still remembers deciding it, but
-// no longer what it decided) must not pay the spans/second budget again: the
-// budget is a rate of spans leaving, and these were already counted. Without
-// Trace.Charged the re-decision spends the bucket a second time, and the next
-// genuinely new trace is dropped for budget its predecessor's stragglers ate.
+// A re-decided trace must not pay the spans/second budget again: its spans were
+// already counted, and a second charge would drop the next new trace.
 func TestChargedReDecisionDoesNotSpendTheBudget(t *testing.T) {
 	t.Parallel()
 	ev := rateEvaluator(t, 20) // burst 20
@@ -53,30 +47,25 @@ func TestChargedReDecisionDoesNotSpendTheBudget(t *testing.T) {
 		t.Fatalf("the re-decision must still be attributed to the policy that fits: %+v", again)
 	}
 
-	// The whole point: an unrelated trace still has the budget it was owed.
+	// An unrelated trace still has the budget it was owed.
 	other := ev.Decide(nSpans(2, 10))
 	if !other.Sampled {
 		t.Fatal("a new trace was dropped because a re-decided trace was charged twice")
 	}
 }
 
-// Charged only skips the SPEND, not the check: a re-decision that does not fit
-// the remaining budget still abstains, so the flag cannot be used to smuggle a
-// trace past the cap.
+// Charged skips the spend, not the check: it cannot smuggle a trace past the cap.
 func TestChargedStillRespectsTheBudget(t *testing.T) {
 	t.Parallel()
 	ev := rateEvaluator(t, 10) // burst 10
 	if d := ev.Decide(nSpans(1, 10)); !d.Sampled {
 		t.Fatal("first trace should fit the whole burst")
 	}
-	// The bucket is empty now.
 	if d := ev.Decide(charged(nSpans(1, 10))); d.Sampled {
 		t.Fatal("a charged re-decision was admitted against an empty bucket")
 	}
 }
 
-// Composite allocates its budget per sub-policy through the same buckets, so it
-// gets the same treatment.
 func TestChargedReDecisionDoesNotSpendACompositeBudget(t *testing.T) {
 	t.Parallel()
 	ev, err := New(Config{Policies: []PolicyConfig{{
@@ -102,11 +91,9 @@ func TestChargedReDecisionDoesNotSpendACompositeBudget(t *testing.T) {
 	}
 }
 
-// The charge memory is PER BUCKET. With one bit for all buckets, a composite
-// whose first sub-policy REFUSED a trace (spending nothing) while a later one
-// admitted it (setting the bit) let the re-decision Peek the first sub's
-// refilled bucket and admit the trace free — a budget the trace never paid,
-// over-admitting that share once per re-decision.
+// The charge memory is per bucket. With one shared bit, a composite whose first
+// sub-policy refused the trace and whose second admitted it would let the
+// re-decision peek the first's refilled bucket and admit the trace free.
 func TestChargedIsPerBucket(t *testing.T) {
 	t.Parallel()
 	ev, err := New(Config{Policies: []PolicyConfig{{
@@ -133,9 +120,8 @@ func TestChargedIsPerBucket(t *testing.T) {
 		t.Fatalf("second trace should fall through to y and bill it: %+v", second)
 	}
 
-	// A straggler re-decides trace 2 after x's bucket refilled. Only y's spend
-	// is remembered, so x — a bucket this trace never paid — must CHARGE, not
-	// peek.
+	// A re-decision after x's bucket refilled. This trace only paid y, so x must
+	// charge, not peek.
 	now = now.Add(time.Second)
 	re := nSpans(2, 10)
 	re.Charged = second.Charged
@@ -146,16 +132,15 @@ func TestChargedIsPerBucket(t *testing.T) {
 	if d.Charged == 0 {
 		t.Fatal("the re-decision admitted through a bucket the trace never paid without billing it")
 	}
-	// And the spend is real: the next trace no longer finds x's budget.
+	// The spend is real: the next trace no longer finds x's budget.
 	if next := ev.Decide(nSpans(3, 10)); next.Policy == "comp/x" {
 		t.Fatal("x's budget survived the re-decision — it was peeked, not charged")
 	}
 }
 
-// Decision.Charged is the SPEND, not the fact of a decision. A rateLimiting
-// policy that refused the trace deducted nothing, and an assembler told
-// otherwise would feed Charged back on the re-decision, which then peeks a
-// budget the trace never paid and admits its spans free.
+// Decision.Charged reports the spend, not the fact of a decision. A refusal
+// deducted nothing; reported as charged, the re-decision would peek a budget the
+// trace never paid.
 func TestDecisionReportsWhetherItSpentTheBudget(t *testing.T) {
 	t.Parallel()
 	ev := rateEvaluator(t, 10) // burst 10
@@ -173,9 +158,7 @@ func TestDecisionReportsWhetherItSpentTheBudget(t *testing.T) {
 		t.Fatal("a refused rateLimiting decision reported a charge it never made")
 	}
 
-	// The assembler feeds that back. Since nothing was billed, the re-decision
-	// must BILL — so the trace after it finds the budget where the spending left
-	// it rather than untouched.
+	// Nothing was billed, so the re-decision must bill.
 	straggler := nSpans(2, 1)
 	straggler.Charged = refused.Charged
 	again := ev.Decide(straggler)
@@ -187,9 +170,7 @@ func TestDecisionReportsWhetherItSpentTheBudget(t *testing.T) {
 	}
 }
 
-// A decision that DID bill reports it, and the re-decision it authorises spends
-// nothing — the other half of the same flag, and what keeps a trace's late spans
-// from shrinking the budget available to genuinely new traces.
+// A decision that did bill reports it, and its re-decision spends nothing.
 func TestAChargedReDecisionReportsNoFurtherSpend(t *testing.T) {
 	t.Parallel()
 	ev := rateEvaluator(t, 20)

@@ -22,17 +22,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// backlogClient answers List with the given pages and every Watch with a
-// pre-stopped watcher that NEVER sends a bookmark — which is what
-// kube-apiserver does for core/v1 events, since it serves that watch straight
-// from etcd with no watch cache. It records the ListOptions and the
-// resourceVersion each watch was opened at.
+// backlogClient answers List with the given pages and every Watch with a pre-stopped
+// watcher that never sends a bookmark, as kube-apiserver behaves for core/v1 events. It
+// records the ListOptions and each watch's resourceVersion.
 type backlogClient struct {
 	*fake.Clientset
 	lists   []metav1.ListOptions
 	watches []string
-	// onWatch runs when a watch is established, so a test can observe the
-	// reader's state at exactly that step.
+	// onWatch runs when a watch is established.
 	onWatch func()
 }
 
@@ -54,9 +51,8 @@ func newBacklogClient(t *testing.T, pages ...*corev1.EventList) *backlogClient {
 	return c
 }
 
-// stopWatches answers every Watch with a pre-stopped watcher, so the stream
-// ends as soon as it establishes one — and, just as importantly, a test whose
-// list step unexpectedly succeeds fails instead of blocking on a live watcher.
+// stopWatches answers every Watch with a pre-stopped watcher, so a test whose list step
+// unexpectedly succeeds fails instead of blocking.
 func (c *backlogClient) stopWatches() {
 	c.PrependWatchReactor("events", func(a k8stesting.Action) (bool, watch.Interface, error) {
 		c.watches = append(c.watches, a.(k8stesting.WatchActionImpl).WatchRestrictions.ResourceVersion)
@@ -69,10 +65,8 @@ func (c *backlogClient) stopWatches() {
 	})
 }
 
-// cancellingExporter is captureExporter that cancels the reader's context once
-// it has seen `after` export attempts — the lease lost while the collector is
-// down, which is the only thing that ends a backlog walk holding for an export
-// (exportUntil).
+// cancellingExporter cancels the reader's context after `after` export attempts. That is
+// the only thing that ends a backlog walk holding for a down collector (exportUntil).
 type cancellingExporter struct {
 	*captureExporter
 	after  int
@@ -87,8 +81,8 @@ func (c *cancellingExporter) ExportLogs(ctx context.Context, ld plog.Logs) error
 	return err
 }
 
-// backlogPage builds one list page: rv is the SNAPSHOT revision (the same on
-// every page of a continued list), cont the next page's token.
+// backlogPage builds one list page: rv is the snapshot revision, the same on every page
+// of a continued list, and cont the next page's token.
 func backlogPage(rv, cont string, items ...*corev1.Event) *corev1.EventList {
 	out := &corev1.EventList{ListMeta: metav1.ListMeta{ResourceVersion: rv, Continue: cont}}
 	for _, e := range items {
@@ -97,28 +91,20 @@ func backlogPage(rv, cont string, items ...*corev1.Event) *corev1.EventList {
 	return out
 }
 
-// THE MAJOR ONE. The replay used to be a watch started at "" whose backlog was
-// only known complete when a BOOKMARK arrived — and none ever does for core/v1
-// events: bookmarks are discretionary by contract, and kube-apiserver serves
-// this watch straight from etcd, without the watch cache that produces them.
-// So the position hold armed by every relist was permanent: the ConfigMap
-// stopped advancing, and each restart replayed the whole event TTL over again,
-// at a PodByName lookup per pod event.
-//
-// The backlog is a LIST now, so its completion is a fact this process observes.
-// The position must advance to the list's snapshot revision once the backlog
-// has been exported, with no bookmark anywhere in the story.
+// No bookmark ever arrives for core/v1 events, so nothing may wait for one: the position
+// must advance to the list's snapshot revision once the backlog has been exported.
+// Otherwise every restart replays the whole event TTL.
 func TestReplayCommitsWithoutABookmark(t *testing.T) {
 	now := time.Now()
-	// Store order, NOT revision order — the shape that makes a mid-replay
-	// commit unsafe in the first place.
+	// Store order, not revision order, which is what makes a mid-replay commit
+	// unsafe.
 	client := newBacklogClient(t, backlogPage("9900500", "",
 		event("b", "BackOff", "m", "Warning", "9900300", 1, now.Add(-2*time.Minute)),
 		event("a", "Started", "m", "Normal", "9900100", 1, now.Add(-time.Minute)),
 	))
 	exp := &captureExporter{}
-	// BatchSize 1: every backlog entry exports as it is read, so the walk ends
-	// with nothing owed and the securing is observable without the flush ticker.
+	// BatchSize 1: every entry exports as it is read, so the walk ends with nothing
+	// owed.
 	r := New(Config{Client: client, Exporter: exp, BatchSize: 1, FlushInterval: time.Hour})
 	r.committed.Watermark = now.Add(-time.Hour) // something was exported before the Gone
 	r.expire(stageWatch)
@@ -140,9 +126,8 @@ func TestReplayCommitsWithoutABookmark(t *testing.T) {
 		t.Fatalf("secured=%v relist=%v after a fully exported backlog, want secured with the relist disarmed",
 			r.replaySecured, r.relist)
 	}
-	// The watch that followed the backlog is POSITIONED at the snapshot, and
-	// the next stream resumes from the committed position with no second
-	// backlog read.
+	// The watch is positioned at the snapshot, and the next stream resumes from the
+	// committed position with no second backlog read.
 	if len(client.watches) != 1 || client.watches[0] != "9900500" {
 		t.Fatalf("watch resourceVersions = %q, want one watch positioned at the list snapshot", client.watches)
 	}
@@ -157,15 +142,10 @@ func TestReplayCommitsWithoutABookmark(t *testing.T) {
 	}
 }
 
-// The hold itself must survive: a position committed while backlog entries are
-// still unexported points PAST them, and a restart from it never re-delivers
-// them. Only "every listed entry exported" releases it — which is exactly what
-// the bookmark was standing in for.
-//
-// The walk now WAITS for the collector rather than returning with its backlog
-// unexported (exportUntil), so the only way out of it with entries still owed
-// is the context ending — the leader losing its lease mid-outage — which is
-// what this drives.
+// A position committed while backlog entries are unexported points past them, and a
+// restart would never re-deliver them. Only exporting every listed entry releases the
+// hold. The walk waits for the collector, so the test ends it through its context, as a
+// lost lease would.
 func TestReplayHoldsThePositionUntilTheBacklogIsExported(t *testing.T) {
 	now := time.Now()
 	client := newBacklogClient(t, backlogPage("9900500", "",
@@ -197,8 +177,8 @@ func TestReplayHoldsThePositionUntilTheBacklogIsExported(t *testing.T) {
 		t.Fatalf("replayOwed = %d, want the 2 unexported backlog entries", r.replayOwed)
 	}
 
-	// The collector recovers; the flush that drains the last owed entry
-	// releases the hold and commits the snapshot.
+	// The flush that drains the last owed entry releases the hold and commits the
+	// snapshot.
 	exp.mu.Lock()
 	exp.failN = 0
 	exp.mu.Unlock()
@@ -216,21 +196,15 @@ func TestReplayHoldsThePositionUntilTheBacklogIsExported(t *testing.T) {
 	}
 }
 
-// The backlog is PAGED — a whole --event-ttl window is six figures on a busy
-// cluster, and one unbounded List response against the singleton's 256Mi limit
-// is the OOM the retained-batch cap exists to prevent, arriving before a single
-// entry is exported.
-//
-// And the hold spans the whole walk, not each page: a page that flushes
-// successfully must commit nothing, because the pages that follow carry LOWER
-// revisions (a list arrives in key order) and a position taken from the first
-// page's maximum strands them.
+// The backlog is paged, because one unbounded List of a whole event TTL could OOM the
+// singleton. The hold spans the whole walk: later pages carry lower revisions, so a
+// position taken from the first page's maximum would strand them.
 func TestReplayPagesTheBacklogAndHoldsAcrossPages(t *testing.T) {
 	now := time.Now()
 	client := &backlogClient{Clientset: fake.NewSimpleClientset()}
 	var r *Reader
-	// The position as it stood when the SECOND page was requested: page one's
-	// entry has been ingested and acked by then (BatchSize 1).
+	// The position when the second page is requested; page one's entry has been
+	// acked by then (BatchSize 1).
 	var betweenPages string
 	page := 0
 	client.PrependReactor("list", "events", func(a k8stesting.Action) (bool, runtime.Object, error) {
@@ -276,18 +250,11 @@ func TestReplayPagesTheBacklogAndHoldsAcrossPages(t *testing.T) {
 	}
 }
 
-// A continue token pins a snapshot that ages out like any other revision. The
-// pages already read cannot be completed from a second snapshot, so the replay
-// is abandoned and RE-ARMED (counted, like a Gone watch) rather than half
-// applied — a boundary committed over a partial walk is the same silent loss.
+// A continue token's snapshot can expire. A second snapshot cannot complete the pages
+// already read, so the replay is abandoned and re-armed.
 //
-// The assertions are the things expire() UNIQUELY does, because the rest of
-// this state is already true without it: relist was armed by the caller and
-// expire never disarms one, committed.ResourceVersion is empty because the hold
-// never let it advance, and replaySecured is false for the whole walk. Deleting
-// the isExpired/expire block left the entire suite green. What only expire does
-// is count the fall-back under its STAGE label and clear the in-process resume
-// point — a revision the API server has dropped must not be watched from again.
+// The assertions are what only expire() does, since the rest of the state holds without
+// it: it counts the fall-back under its stage and clears the resume point.
 func TestReplayContinuationExpiryRearmsTheRelist(t *testing.T) {
 	now := time.Now()
 	client := &backlogClient{Clientset: fake.NewSimpleClientset()}
@@ -306,10 +273,8 @@ func TestReplayContinuationExpiryRearmsTheRelist(t *testing.T) {
 	r := New(Config{Client: client, Exporter: exp, BatchSize: 1000, FlushInterval: time.Hour})
 	r.committed.Watermark = now.Add(-time.Hour)
 	r.relist = true
-	// A revision this process saw before the relist. It is dead the moment the
-	// walk's own snapshot expires — the same window aged both out — and a
-	// stream resumed from it would fail Gone again, or worse, be accepted and
-	// skip the gap.
+	// A revision seen before the relist. It is dead once the walk's snapshot
+	// expires: resuming from it would fail Gone or skip the gap.
 	r.seenRV = "9900450"
 	relistsBefore := obs.EventRelists.WithLabelValues(stageReplay).Value()
 
@@ -338,9 +303,8 @@ func TestReplayContinuationExpiryRearmsTheRelist(t *testing.T) {
 	}
 }
 
-// Backlog entries shed at the retained-batch cap can never be exported, so the
-// owed count must retire with them. Holding the position for entries that are
-// already counted loss wedges it exactly as waiting for a bookmark did.
+// Entries shed at the cap can never be exported, so they must stop being owed, or the
+// position is held forever.
 func TestShedBacklogEntriesStopBeingOwed(t *testing.T) {
 	r, _, _ := newReader(t, Config{BatchSize: 1000})
 	const n = shedChunk + 40
@@ -359,7 +323,7 @@ func TestShedBacklogEntriesStopBeingOwed(t *testing.T) {
 		t.Fatal("shedding is not exporting: the remaining owed entries still hold the position")
 	}
 
-	// Draining the remainder secures the replay rather than leaving it stuck.
+	// Draining the remainder secures the replay.
 	r.settle(Position{ResourceVersion: "9900400", Watermark: time.Now()}, len(r.batch))
 	if !r.replaySecured || r.committed.ResourceVersion != "9900500" {
 		t.Fatalf("secured=%v committed=%q, want the snapshot committed once nothing is owed",
@@ -367,15 +331,10 @@ func TestShedBacklogEntriesStopBeingOwed(t *testing.T) {
 	}
 }
 
-// A bookmark is a strictly stronger statement than "the backlog was exported",
-// so a cluster that DOES send one still secures the replay early. Nothing may
-// depend on it arriving, but the path must not rot either.
+// A bookmark still secures a replay early, though nothing may depend on one.
 //
-// The state is FORCED, and unreachable as the code stands: an unsecured replay
-// means entries are still owed, owed entries are batch entries, and a bookmark
-// arriving with a non-empty batch stays pending rather than securing anything.
-// That is why this is written as a direct drive of the securing branch and not
-// as a stream — it pins the branch, not a scenario.
+// The state is forced: an unsecured replay has owed entries in the batch, and a bookmark
+// arriving then stays pending. This pins the branch, not a scenario.
 func TestBookmarkStillSecuresAReplay(t *testing.T) {
 	r, _, _ := newReader(t, Config{Exporter: &captureExporter{}})
 	r.replaySecured = false
@@ -397,22 +356,14 @@ func TestBookmarkStillSecuresAReplay(t *testing.T) {
 	}
 }
 
-// THE SECOND MAJOR ONE. The walk blocks the single reader goroutine, so
-// nothing services the FlushInterval ticker until it returns: the COUNT trigger
-// is the only export there is. -events-batch-size has no upper bound and the
-// retention cap does not follow it past maxRetainedCeiling, so a BatchSize
-// above the cap made that trigger UNREACHABLE — the batch sat at the cap and
-// shed the whole backlog, unexported, into a counter documented as outright
-// loss, before the watch was even opened. Measured on a 30,000-event backlog:
-// BatchSize=512 exported 29,696 and shed 0; BatchSize=20000 exported 0 and shed
-// 13,696.
+// The walk blocks the reader goroutine, so no ticker runs and the count trigger is the
+// only export. With a BatchSize above the retention cap a raw count would never trigger,
+// and the whole backlog would be shed unexported.
 func TestBacklogIsNotShedWhenBatchSizeExceedsTheRetainCap(t *testing.T) {
 	now := time.Now()
 	const batchSize = 20000
-	// The cap is derived from BatchSize, so ask a reader for it before sizing
-	// the backlog against it. One entry past the cap is all it takes to shed;
-	// go a chunk further so a half-fixed trigger (one that sheds once and then
-	// recovers) still fails.
+	// One entry past the cap is enough to shed; a further chunk also catches a
+	// trigger that sheds once and then recovers.
 	sizing := New(Config{BatchSize: batchSize})
 	if batchSize <= sizing.retainCap() {
 		t.Fatalf("precondition: BatchSize %d must exceed the retain cap %d for the trigger to be unreachable",
@@ -445,28 +396,23 @@ func TestBacklogIsNotShedWhenBatchSizeExceedsTheRetainCap(t *testing.T) {
 	}
 }
 
-// The same loss by a far more ordinary route: ONE transient export failure
-// during the walk. The failed attempt makes flushDue false for FlushInterval,
-// the walk pages at API-server speed, so the batch reached the cap inside that
-// interval and ingest shed runs of entries that were still in the API server —
-// and once the collector answered, the replay secured at the snapshot revision
-// and nothing ever re-listed them. Measured before the fix: 21,888 of 30,000
-// shed for good. The walk must WAIT at the cap instead, and ship everything.
+// After a failed export no flush is due for a FlushInterval, while the walk pages at
+// API-server speed. It must wait at the cap rather than shed entries that nothing would
+// ever re-list.
 func TestOneFailedExportDuringTheWalkShedsNothing(t *testing.T) {
 	now := time.Now()
 	const total = 30000
 	client := pagedBacklogClient(t, "9999999", total, func(i int) *corev1.Event {
 		return event("e"+strconv.Itoa(i), "R", "m", "Normal", strconv.Itoa(9900000+i), 1, now)
 	})
-	// Three failures: the count trigger's own, and two in-place retries at the
-	// cap, so the backoff between them is exercised too.
+	// The count trigger's own failure and two in-place retries at the cap, so the
+	// backoff between them is exercised too.
 	exp := &captureExporter{failN: 3, err: context.DeadlineExceeded}
 	r := New(Config{Client: client, Exporter: exp, BatchSize: 512, FlushInterval: 2 * time.Second,
 		RestartBackoff: time.Millisecond})
 	r.relist = true
 
-	// What had shipped at the moment the watch was opened: the replay must be
-	// complete and secured BEFORE it, not left to the watch loop's ticker.
+	// The replay must be complete and secured before the watch opens.
 	var exportedAtWatch int
 	var committedAtWatch string
 	client.onWatch = func() { exportedAtWatch, committedAtWatch = len(exp.records()), r.committed.ResourceVersion }
@@ -488,10 +434,9 @@ func TestOneFailedExportDuringTheWalkShedsNothing(t *testing.T) {
 	}
 }
 
-// The tail's half of the same fix: an export that failed within the last
-// FlushInterval of the walk left the tail's flush undue, so the owed entries
-// went to the watch loop — where, the collector still down, the watch's own
-// events fill the batch to the cap and shed. The tail is held until it lands.
+// A recently failed export also leaves the tail's flush undue. The tail must be held
+// until it lands: handed to the watch loop with the collector down, it would be shed
+// once live events fill the batch.
 func TestReplayTailIsExportedEvenRightAfterAFailedExport(t *testing.T) {
 	now := time.Now()
 	const total = 600 // one count-triggered export at 512, then an 88-entry tail
@@ -517,13 +462,9 @@ func TestReplayTailIsExportedEvenRightAfterAFailedExport(t *testing.T) {
 	}
 }
 
-// Every walk leaves a TAIL the count trigger never reaches — up to flushAt
-// entries — and the next export opportunity is the FlushInterval ticker inside
-// the watch loop, i.e. only if establishing the watch succeeds. That is exactly
-// the step the walk-aged snapshot revision can fail, and owed entries hold the
-// position, so a Gone watch there re-lapped the whole backlog with nothing
-// committed and nothing filtering it. The tail must be exported, and the replay
-// secured, BEFORE the watch is opened.
+// Every walk leaves a tail the count trigger never reaches. If opening the watch then
+// fails, which an aged snapshot revision can cause, owed entries hold the position and
+// the whole backlog is replayed. So the tail is exported and the replay secured first.
 func TestReplayExportsTheTailBeforeOpeningTheWatch(t *testing.T) {
 	now := time.Now()
 	client := newBacklogClient(t, backlogPage("9900500", "",
@@ -531,11 +472,10 @@ func TestReplayExportsTheTailBeforeOpeningTheWatch(t *testing.T) {
 		event("b", "BackOff", "m", "Warning", "9900300", 1, now),
 	))
 	exp := &captureExporter{}
-	// BatchSize 1000: the whole backlog is the tail — nothing triggers on count.
+	// BatchSize 1000: the whole backlog is the tail.
 	r := New(Config{Client: client, Exporter: exp, BatchSize: 1000, FlushInterval: time.Hour})
 	r.relist = true
 
-	// What the reader had shipped at the moment the watch was established.
 	var exportedAtWatch, owedAtWatch int
 	var securedAtWatch bool
 	client.onWatch = func() {
@@ -552,14 +492,9 @@ func TestReplayExportsTheTailBeforeOpeningTheWatch(t *testing.T) {
 	}
 }
 
-// A completed lap must bound the next one. The watch after the walk is
-// positioned at a snapshot revision taken BEFORE it, so the walk's duration is
-// charged against the API server's compaction window — the accepted cost of the
-// list-then-watch shape (client-go's own reflector has it). The recovery is
-// another relist, and what keeps that from re-exporting the whole backlog lap
-// after lap is that the completed lap commits its watermark: the next lap's
-// wanted() drops everything already shipped, bar the replaySlack window that
-// biases this pipeline toward duplicates over loss.
+// The watch is positioned at a snapshot taken before the walk, so a long walk can find
+// it compacted and relist. The completed lap must commit its watermark, so the next one
+// drops what was already shipped, bar the replaySlack window.
 func TestGoneWatchAfterAReplayDoesNotReExportTheBacklog(t *testing.T) {
 	now := time.Now()
 	backlog := []*corev1.Event{
@@ -572,8 +507,7 @@ func TestGoneWatchAfterAReplayDoesNotReExportTheBacklog(t *testing.T) {
 		client.lists = append(client.lists, a.(k8stesting.ListActionImpl).ListOptions)
 		return true, backlogPage("9900500", "", backlog...), nil
 	})
-	// The snapshot aged out while the walk ran: the watch cannot be positioned
-	// at it. That is the failure this shape exposes and must survive.
+	// The snapshot aged out while the walk ran.
 	client.PrependWatchReactor("events", func(a k8stesting.Action) (bool, watch.Interface, error) {
 		client.watches = append(client.watches, a.(k8stesting.WatchActionImpl).WatchRestrictions.ResourceVersion)
 		return true, nil, apierrors.NewResourceExpired("too old resource version")
@@ -592,8 +526,7 @@ func TestGoneWatchAfterAReplayDoesNotReExportTheBacklog(t *testing.T) {
 		t.Fatal("the Gone watch must arm another relist")
 	}
 
-	// The second lap re-reads the same backlog. Only the entries inside the
-	// slack window of the committed watermark may ship again.
+	// Only entries inside the slack window of the committed watermark may ship again.
 	if err := r.stream(context.Background()); err == nil {
 		t.Fatal("an expired watch revision must fail the stream")
 	}
@@ -618,8 +551,8 @@ func TestGoneWatchAfterAReplayDoesNotReExportTheBacklog(t *testing.T) {
 	}
 }
 
-// pagedBacklogClient serves n generated events in replayPageSize pages off one
-// snapshot revision, and answers every watch with a pre-stopped watcher.
+// pagedBacklogClient serves n generated events in replayPageSize pages off one snapshot
+// revision, and answers every watch with a pre-stopped watcher.
 func pagedBacklogClient(t *testing.T, rv string, n int, mk func(int) *corev1.Event) *backlogClient {
 	t.Helper()
 	c := &backlogClient{Clientset: fake.NewSimpleClientset()}
@@ -642,10 +575,8 @@ func pagedBacklogClient(t *testing.T, rv string, n int, mk func(int) *corev1.Eve
 	return c
 }
 
-// A continue token that does not advance is a walk that never terminates, and
-// it holds the single reader goroutine. It must be an ERROR rather than a
-// break: breaking would secure the replay over a backlog only partly read,
-// which is precisely the silent loss the position hold exists to prevent.
+// A continue token that does not advance would loop forever. It must be an error:
+// breaking out would secure the replay over a backlog only partly read.
 func TestReplayRefusesANonAdvancingContinueToken(t *testing.T) {
 	now := time.Now()
 	client := &backlogClient{Clientset: fake.NewSimpleClientset()}

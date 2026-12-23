@@ -27,12 +27,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// capExporter captures exported payloads (mutexed: the Run test reads it from
-// the test goroutine while Run exports from its own).
+// The mutex is for the Run test, which reads while Run exports.
 type capExporter struct {
 	mu  sync.Mutex
 	md  []pmetric.Metrics
-	err error // returned instead of accepting, when set
+	err error
 }
 
 func (c *capExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
@@ -53,7 +52,6 @@ func (c *capExporter) count() int {
 	return len(c.md)
 }
 
-// last returns the most recent payload's metrics by name.
 func (c *capExporter) last(t *testing.T) map[string]pmetric.Metric {
 	t.Helper()
 	c.mu.Lock()
@@ -80,8 +78,7 @@ func (c *capExporter) last(t *testing.T) map[string]pmetric.Metric {
 	return out
 }
 
-// attrsOf renders a data point's attributes as a plain map, so a test can
-// compare the WHOLE label set rather than spot-checking the labels it expects.
+// attrsOf returns the whole label set, so a test can catch unexpected labels.
 func attrsOf(a pcommon.Map) map[string]string {
 	out := map[string]string{}
 	for k, v := range a.All() {
@@ -90,7 +87,6 @@ func attrsOf(a pcommon.Map) map[string]string {
 	return out
 }
 
-// export runs one export cycle and fails the test if it errors.
 func export(t *testing.T, r *Registry, exp *capExporter) {
 	t.Helper()
 	if err := r.Export(context.Background(), exp, pcommon.NewResource()); err != nil {
@@ -98,8 +94,6 @@ func export(t *testing.T, r *Registry, exp *capExporter) {
 	}
 }
 
-// fixedClock pins the registry's clock so staleness is a test decision, not a
-// timing race (the store tests do the same for expiry).
 func fixedClock(r *Registry, t *time.Time) { r.now = func() time.Time { return *t } }
 
 func edge(client, server string) Edge {
@@ -107,14 +101,11 @@ func edge(client, server string) Edge {
 		ClientService: client, ServerService: server,
 		ClientSeconds: 0.15, ServerSeconds: 0.05,
 		HaveClient: true, HaveServer: true,
-		// Every edge the processor produces carries these (they are what an
-		// exemplar needs), so the default test edge does too.
+		// Every edge the processor produces carries these; exemplars need them.
 		TraceID: traceID(1), ClientSpanID: spanID(1), ServerSpanID: spanID(2),
 	}
 }
 
-// exemplarsOf renders a histogram point's exemplars as (value, trace, span)
-// triples, in order.
 func exemplarsOf(p pmetric.HistogramDataPoint) []cumagg.Exemplar {
 	out := make([]cumagg.Exemplar, 0, p.Exemplars().Len())
 	for i := 0; i < p.Exemplars().Len(); i++ {
@@ -125,7 +116,6 @@ func exemplarsOf(p pmetric.HistogramDataPoint) []cumagg.Exemplar {
 	return out
 }
 
-// firstHist returns the single data point of the named duration histogram.
 func firstHist(t *testing.T, got map[string]pmetric.Metric, name string) pmetric.HistogramDataPoint {
 	t.Helper()
 	m, ok := got[name]
@@ -139,15 +129,9 @@ func firstHist(t *testing.T, got map[string]pmetric.Metric, name string) pmetric
 	return dps.At(0)
 }
 
-// The four names and their label set are Grafana Tempo's, and Grafana's Service
-// Graph view queries them as literal strings: this test asserts the strings
-// themselves, because everything else in the package can be right while the
-// feature renders in nothing.
-//
-// It also pins the OTLP shape the Prometheus translation depends on — monotonic
-// cumulative Sums (so `_total` is recognised as already-present rather than a
-// name that happens to end in it) and unit "s" on the histograms, whose
-// `seconds` token the unit rule then finds and leaves alone.
+// Grafana's Service Graph view queries these names and labels as literal strings,
+// so the test spells them out. It also pins the shape the Prometheus translation
+// depends on: monotonic cumulative Sums, and unit "s" on the histograms.
 func TestMetricNamesAndLabelsAreTempoVerbatim(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	r.Record(edge("frontend", "checkout"))
@@ -219,9 +203,7 @@ func TestMetricNamesAndLabelsAreTempoVerbatim(t *testing.T) {
 	}
 }
 
-// connection_type carries Tempo's spellings verbatim, INCLUDING the empty one:
-// Grafana selects `connection_type="messaging_system"` to draw a queue between
-// two nodes, and a renamed value silently draws nothing.
+// Grafana selects on these values: a renamed one silently draws nothing.
 func TestConnectionTypeValuesAreVerbatim(t *testing.T) {
 	for _, ct := range []ConnectionType{ConnectionUnknown, ConnectionMessagingSystem, ConnectionDatabase, ConnectionVirtualNode} {
 		t.Run(fmt.Sprintf("%q", string(ct)), func(t *testing.T) {
@@ -242,16 +224,14 @@ func TestConnectionTypeValuesAreVerbatim(t *testing.T) {
 			}
 		})
 	}
-	// The permitted set is Tempo's store.ConnectionType and nothing else.
 	if want := []ConnectionType{"", "messaging_system", "database", "virtual_node"}; !equalCT(want,
 		[]ConnectionType{ConnectionUnknown, ConnectionMessagingSystem, ConnectionDatabase, ConnectionVirtualNode}) {
 		t.Errorf("connection type constants drifted from Tempo's values")
 	}
 }
 
-// Extra dimensions arrive on the Edge already prefixed and are emitted as-is;
-// the virtual-node marker rides as its own `virtual_node` label, and only when
-// a side really was synthesized.
+// Dimensions arrive already prefixed and are emitted as-is; `virtual_node`
+// appears only when a side was synthesized.
 func TestDimensionAndVirtualNodeLabels(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	e := edge("frontend", "orders-db")
@@ -263,9 +243,7 @@ func TestDimensionAndVirtualNodeLabels(t *testing.T) {
 		{"server_db.system", "postgresql"},
 	}
 	r.Record(e)
-	// A second edge with no dimensions and no virtual node, to pin the negative:
-	// an empty label value does not survive into Prometheus, so the common edge
-	// must not carry `virtual_node` at all.
+	// No dimensions and no virtual node: the label must be absent, not empty.
 	r.Record(edge("frontend", "checkout"))
 
 	exp := &capExporter{}
@@ -294,7 +272,7 @@ func TestDimensionAndVirtualNodeLabels(t *testing.T) {
 	if _, ok := plain["virtual_node"]; ok {
 		t.Errorf("plain edge carries virtual_node = %q, want the label absent", plain["virtual_node"])
 	}
-	// The virtual server never measured anything: no server-latency point for it.
+	// The virtual server measured nothing: no server-latency point for it.
 	shist := exp.last(t)["traces_service_graph_request_server_seconds"].Histogram().DataPoints()
 	if shist.Len() != 1 {
 		t.Fatalf("server histogram points = %d, want 1 (the virtual node has no server half)", shist.Len())
@@ -304,12 +282,9 @@ func TestDimensionAndVirtualNodeLabels(t *testing.T) {
 	}
 }
 
-// Two identical calls whose halves arrived in OPPOSITE orders are one series,
-// end to end through the processor. The registry keys a series on the
-// dimension SEQUENCE (there is no sort here any more), so this is what the
-// store's canonical client-then-server ordering buys: an arrival-ordered
-// sequence would key the second call differently and render a byte-identical
-// label set twice in one payload.
+// Two identical calls whose halves arrive in opposite orders are one series. The
+// registry keys on the dimension sequence without sorting, so it relies on the
+// store's client-then-server ordering.
 func TestArrivalOrderDoesNotSplitSeries(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	p := NewProcessor(Config{Dimensions: []string{"http.method", "http.route"}}, r, nil)
@@ -341,9 +316,8 @@ func TestArrivalOrderDoesNotSplitSeries(t *testing.T) {
 	}
 }
 
-// A dimension whose name collides with a built-in label is dropped rather than
-// rendered: the attributes share one map, so it would overwrite the real client
-// or server and two distinct series would render one identical label set.
+// A dimension named like a built-in label would overwrite it, and two distinct
+// series would render one identical label set.
 func TestCollidingDimensionIsDropped(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	e := edge("frontend", "checkout")
@@ -359,9 +333,8 @@ func TestCollidingDimensionIsDropped(t *testing.T) {
 	}
 }
 
-// The default buckets are Tempo's ExponentialBuckets(0.1, 2, 8), in seconds,
-// and each side's latency lands in its own histogram — the two are measured by
-// different processes and are never mixed.
+// The buckets are Tempo's ExponentialBuckets(0.1, 2, 8) in seconds, and each
+// side's latency lands in its own histogram.
 func TestHistogramBucketsAndPerSideValues(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	e := edge("frontend", "checkout")
@@ -393,10 +366,8 @@ func TestHistogramBucketsAndPerSideValues(t *testing.T) {
 	}
 }
 
-// Each side's latency histogram carries an exemplar pointing at the span that
-// MEASURED that side — the shared trace id (the two halves cannot pair without
-// it) plus that half's own span id. A single id on both would explain only one
-// half of what it was attached to.
+// Each side's exemplar points at the span that measured that side: the shared
+// trace id plus that half's own span id.
 func TestDurationHistogramExemplars(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	now := t0
@@ -420,13 +391,9 @@ func TestDurationHistogramExemplars(t *testing.T) {
 	}
 }
 
-// An edge the PROCESSOR pairs is stamped with the pairing pass's own clock — the
-// batch time Consume read, or the sweep's — never with a fresh read inside the
-// sink. The sink runs under the pairing mutex once per completed request, so a
-// clock read there stalled every concurrent Consume for a value the pass had
-// already read. Here the registry's clock is a sentinel that must never reach a
-// stamp: both the paired edge's exemplars and the promoted one's are the
-// processor's time.
+// Edges are stamped with the pairing pass's clock, not a fresh read: the sink runs
+// under the pairing mutex. The registry's clock is a sentinel that must never
+// reach a stamp.
 func TestPairedEdgesAreStampedWithThePairingClock(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	export0 := t0.Add(time.Hour) // the registry's clock: only Export may read it
@@ -435,10 +402,10 @@ func TestPairedEdgesAreStampedWithThePairingClock(t *testing.T) {
 	pairAt := t0.Add(3 * time.Second)
 	p.now = func() time.Time { return pairAt }
 
-	// A completed pair (Consume's batch clock) ...
+	// A completed pair (Consume's batch clock).
 	p.Consume(sgTraces("frontend", clientSpan(0.15, nil)))
 	p.Consume(sgTraces("checkout", serverSpan(0.05, nil)))
-	// ... and a promoted half (the sweep's clock), on another trace.
+	// A promoted half (the sweep's clock), on another trace.
 	promoted := clientSpan(0.5, map[string]string{"peer.service": "payments"})
 	promoted.traceID = traceID(2)
 	p.Consume(sgTraces("frontend", promoted))
@@ -469,8 +436,7 @@ func TestPairedEdgesAreStampedWithThePairingClock(t *testing.T) {
 	}
 }
 
-// One per BUCKET, latest wins: a busy edge must not accumulate an exemplar per
-// request, and the newest is the one an operator watching a live graph wants.
+// A busy edge must not accumulate an exemplar per request.
 func TestExemplarsAreOnePerBucketLatestWins(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	now := t0
@@ -496,8 +462,7 @@ func TestExemplarsAreOnePerBucketLatestWins(t *testing.T) {
 	}
 }
 
-// Exemplars are cleared by DELIVERY, never by rendering: a failed send keeps
-// them for the retry rather than wiping evidence no collector ever saw.
+// Exemplars are cleared by delivery, not by rendering: a failed send keeps them.
 func TestExemplarsResetOnlyAfterDelivery(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	now := t0
@@ -513,16 +478,14 @@ func TestExemplarsResetOnlyAfterDelivery(t *testing.T) {
 	if ex := exemplarsOf(firstHist(t, exp.last(t), "traces_service_graph_request_client_seconds")); len(ex) != 1 {
 		t.Fatalf("exemplars after a failed send = %+v, want them kept for the retry", ex)
 	}
-	// Delivered now: the next export carries none, since nothing new was seen.
+	// Delivered now, and nothing new was seen.
 	export(t, r, exp)
 	if ex := exemplarsOf(firstHist(t, exp.last(t), "traces_service_graph_request_client_seconds")); len(ex) != 0 {
 		t.Fatalf("exemplars after delivery = %+v, want them cleared", ex)
 	}
 }
 
-// No trace id, no exemplar: a link that resolves to nothing in Tempo is worse
-// than no link. (The processor refuses to key such spans at all, so this is the
-// belt to that braces.)
+// An exemplar without a trace id would link to nothing.
 func TestExemplarsSkippedWithoutTraceID(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	e := edge("frontend", "checkout")
@@ -536,11 +499,9 @@ func TestExemplarsSkippedWithoutTraceID(t *testing.T) {
 	}
 }
 
-// The Registry sits ABOVE the trace tier's samplers so it counts every request,
-// but an exemplar is a link to a trace: at a head-sampling probability of 0.1,
-// nine in ten of them named a trace that was never exported. With the tier's
-// predicate installed every exemplar names a trace the sampler keeps — and the
-// edges it refuses an exemplar are still COUNTED.
+// The Registry counts above the trace tier's samplers, so without the tier's
+// predicate an exemplar could name a trace that was never exported. Edges refused
+// an exemplar are still counted.
 func TestExemplarsNameOnlyTracesTheSamplerKeeps(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	threshold := tracehash.Threshold(0.1)
@@ -576,8 +537,7 @@ func TestExemplarsNameOnlyTracesTheSamplerKeeps(t *testing.T) {
 		t.Fatalf("client histogram count = %d, want %d: the predicate gates exemplars, never counting", n, edges)
 	}
 
-	// nil removes it: an edge whose trace the predicate would refuse anchors
-	// one again.
+	// nil removes it: a trace the predicate would refuse anchors an exemplar again.
 	r.SetExemplarKeep(nil)
 	e := edge("frontend", "checkout")
 	for keep(e.TraceID) {
@@ -590,8 +550,6 @@ func TestExemplarsNameOnlyTracesTheSamplerKeeps(t *testing.T) {
 	}
 }
 
-// The toggle, and the negative it guards: with exemplars off the histograms are
-// otherwise unchanged (counts and buckets still land).
 func TestExemplarsCanBeDisabled(t *testing.T) {
 	off := false
 	r := NewRegistry(Config{Exemplars: &off}, nil)
@@ -608,9 +566,8 @@ func TestExemplarsCanBeDisabled(t *testing.T) {
 	}
 }
 
-// The failed counter is present at ZERO for a healthy edge. Tempo creates its
-// child series on the first failure, which leaves failed/total undefined for
-// exactly the edges that are working; a present zero makes the ratio total.
+// Tempo creates this child on the first failure, which leaves failed/total
+// undefined for healthy edges; a zero makes the ratio total.
 func TestFailedCounterPresentAtZeroAndCountsFailures(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	r.Record(edge("frontend", "checkout"))
@@ -635,9 +592,8 @@ func TestFailedCounterPresentAtZeroAndCountsFailures(t *testing.T) {
 	}
 }
 
-// The cardinality cap refuses NEW edges only: the series already admitted are
-// cumulative counters, and freezing them would look downstream like the traffic
-// stopped rather than like a bound binding.
+// The cap refuses new edges only: freezing admitted cumulative counters would look
+// downstream as if the traffic had stopped.
 func TestCardinalityCapDropsOnlyNewSeries(t *testing.T) {
 	r := NewRegistry(Config{MaxCardinality: 2}, nil)
 	r.Record(edge("a", "b"))
@@ -649,7 +605,7 @@ func TestCardinalityCapDropsOnlyNewSeries(t *testing.T) {
 	if got := obs.ServiceGraphDropped.Value() - before; got != 2 {
 		t.Errorf("dropped delta = %v, want 2", got)
 	}
-	// An EXISTING series still counts while the cap is full.
+	// An existing series still counts while the cap is full.
 	r.Record(edge("a", "b"))
 
 	exp := &capExporter{}
@@ -669,16 +625,14 @@ func TestCardinalityCapDropsOnlyNewSeries(t *testing.T) {
 	}
 }
 
-// Eviction may only ever drop values a DELIVERED export carried. An export
-// interval longer than staleAfter, or an export that FAILED, must not destroy
-// observations nobody has seen.
+// Eviction may only drop values that a delivered export carried, so neither a long
+// interval nor a failed export destroys unseen observations.
 func TestStaleEvictionOnlyAfterDelivery(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	r := NewRegistry(Config{StaleAfter: "15m"}, nil)
 	fixedClock(r, &now)
 	r.Record(edge("frontend", "checkout"))
 
-	// A failed export renders the series but delivers nothing.
 	bad := &capExporter{err: errors.New("collector down")}
 	if err := r.Export(context.Background(), bad, pcommon.NewResource()); err == nil {
 		t.Fatal("Export succeeded against a failing exporter")
@@ -698,7 +652,6 @@ func TestStaleEvictionOnlyAfterDelivery(t *testing.T) {
 		t.Errorf("request_total = %d, want 1", v)
 	}
 
-	// That export WAS delivered, so the same series may now age out.
 	now = now.Add(16 * time.Minute)
 	export(t, r, exp)
 	if exp.count() != 1 {
@@ -712,10 +665,8 @@ func TestStaleEvictionOnlyAfterDelivery(t *testing.T) {
 	}
 }
 
-// A series re-created after an eviction restarts its counters from zero, so it
-// must also carry a FRESH start timestamp — that is how OTLP spells a
-// cumulative reset, and reusing the old one reads as a counter jumping
-// backwards.
+// A series re-created after eviction restarts from zero, so it needs a fresh start
+// timestamp: with the old one it reads as a counter jumping backwards.
 func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
 	r := NewRegistry(Config{StaleAfter: "1m"}, nil)
@@ -753,31 +704,24 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	}
 }
 
-// A series ADMITTED between Export's clock read and the snapshot's first lock
-// hold carries a Meta.Start LATER than the timestamp every point of that
-// payload is stamped with; unclamped, its first export rendered
-// StartTimestamp > Timestamp — an inverted cumulative interval. The stamp is
-// clamped to ts (cumagg.ClampStart), and the TRUE start renders from the next
-// export on.
+// A series admitted between Export's clock read and the snapshot has a start later
+// than the payload's timestamp. Its first export must clamp the start, or the
+// cumulative interval is inverted; later exports render the true start.
 func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	admitted := t0.Add(time.Second) // the receive goroutine's later clock read
 	fixedClock(r, &admitted)
 	r.Record(edge("frontend", "checkout"))
 
-	// Render with the export's EARLIER clock read — exactly what Export stamps
-	// when the admission lands inside the window.
+	// Render with the export's earlier clock read.
 	exportTS := pcommon.NewTimestampFromTime(t0)
 	assertPointStamps(t, r.store.Render(pcommon.NewResource(), t0), exportTS, exportTS)
 
-	// The next export's ts lies past the true start, which renders unclamped.
 	next := t0.Add(2 * time.Second)
 	assertPointStamps(t, r.store.Render(pcommon.NewResource(), next),
 		pcommon.NewTimestampFromTime(admitted), pcommon.NewTimestampFromTime(next))
 }
 
-// assertPointStamps checks every data point of every metric in md against one
-// wanted (start, ts) pair.
 func assertPointStamps(t *testing.T, md pmetric.Metrics, wantStart, wantTS pcommon.Timestamp) {
 	t.Helper()
 	points := 0
@@ -814,9 +758,7 @@ func assertPointStamps(t *testing.T, md pmetric.Metrics, wantStart, wantTS pcomm
 	}
 }
 
-// An empty registry sends nothing at all rather than an empty payload, and Run
-// always makes a final export so the last window's edges are not lost at
-// shutdown.
+// Run always makes a final export, so the last window's edges survive shutdown.
 func TestExportEmptyAndRunFinalExport(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	exp := &capExporter{}
@@ -840,10 +782,6 @@ func TestExportEmptyAndRunFinalExport(t *testing.T) {
 	}
 }
 
-// Record runs on the ingest goroutines, once per completed request. The warm
-// path must not allocate: the series key is built on a stack buffer and looked
-// up with map[string(key)], and the dimension names are sorted in place in a
-// second stack scratch.
 func BenchmarkRecord(b *testing.B) {
 	r := NewRegistry(Config{}, nil)
 	e := edge("frontend", "checkout")
@@ -856,11 +794,8 @@ func BenchmarkRecord(b *testing.B) {
 	}
 }
 
-// The benchmark REPORTS the budget; this fails when it is broken. Record is on
-// the per-request path of every shard, and the two stack scratches (series key,
-// dimension names) only pay off while nothing forces them onto the heap — a
-// closure, a fmt call or a sort.Strings in this function would silently cost an
-// allocation per request.
+// Record runs once per completed request. Its stack scratch only pays off while
+// nothing (a closure, a fmt call) forces it onto the heap.
 func TestRecordIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -872,8 +807,6 @@ func TestRecordIsAllocationFree(t *testing.T) {
 	if n := testing.AllocsPerRun(200, func() { r.Record(e) }); n != 0 {
 		t.Errorf("Record allocates %v times per call, want 0", n)
 	}
-	// The tier's exemplar predicate runs inside Record on every completed
-	// request: calling it must cost nothing either.
 	threshold := tracehash.Threshold(0.5)
 	r.SetExemplarKeep(func(id pcommon.TraceID) bool { return tracehash.Keep(id, threshold) })
 	if n := testing.AllocsPerRun(200, func() { r.Record(e) }); n != 0 {
@@ -881,12 +814,9 @@ func TestRecordIsAllocationFree(t *testing.T) {
 	}
 }
 
-// The series key is built on a per-call stack buffer, so a key that outgrows it
-// is heap-allocated on EVERY completed request, inside the pairing store's
-// mutex — one 240-byte service name did it while the buffer was 256 bytes. The
-// largest key the built-in labels can make (both names at the truncation cut,
-// the longest connection type and a virtual-node marker) must still fit, and a
-// name far past the cut is keyed on its truncation, so it costs nothing either.
+// A key that outgrows Record's stack buffer is heap-allocated on every completed
+// request, inside the pairing store's mutex. The largest key the built-in labels
+// can make must fit, and a longer name is keyed on its truncation.
 func TestRecordWithNamesAtTheTruncationLimitIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -912,8 +842,7 @@ func TestRecordWithNamesAtTheTruncationLimitIsAllocationFree(t *testing.T) {
 	}
 }
 
-// Record is called from the pairing store on the ingest goroutines while the
-// export loop renders; -race is the point of this test.
+// Records race with renders; run under -race.
 func TestRecordConcurrent(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	var wg sync.WaitGroup
@@ -988,11 +917,8 @@ func equalCT(a, b []ConnectionType) bool {
 	return true
 }
 
-// The same defect the sibling spanmetrics generator had: truncating a Go string
-// is a RESLICE, so a series' 256-byte label kept the whole sender-controlled
-// string alive — here for the series' life AND, one layer earlier, for a whole
-// Wait in the pairing store. Both retention points must cut with a copy; the
-// key Record builds may still reslice (the map copies it on insert).
+// Reslicing a Go string keeps the whole sender-controlled string alive, for a Wait
+// in the pairing store and for the series' life here. Both must cut with a copy.
 func TestTruncatedLabelsDoNotRetainTheSenderStrings(t *testing.T) {
 	const huge = 4 << 20
 	name := strings.Repeat("x", huge)
@@ -1006,8 +932,7 @@ func TestTruncatedLabelsDoNotRetainTheSenderStrings(t *testing.T) {
 		traceID: traceID(1), spanID: spanID(1),
 		attrs: map[string]string{"peer.service": peer, "http.route": dim},
 	}))
-	// Expire the unpaired client half so it is promoted to a virtual-node edge
-	// and reaches the registry.
+	// Expire the unpaired client half so it is promoted and reaches the registry.
 	p.now = func() time.Time { return time.Now().Add(time.Hour) }
 	p.Sweep()
 
@@ -1039,11 +964,9 @@ func TestTruncatedLabelsDoNotRetainTheSenderStrings(t *testing.T) {
 	})
 }
 
-// Rendering must not stall the receive path. Record is called by the pairing
-// store from INSIDE its own mutex (upsert -> emit -> Record), so a render that
-// held the series lock across the payload build put the WHOLE build — tens of
-// milliseconds at the cardinality cap — in front of every Consume on the shard,
-// once per export interval. The lock is now held only for the value snapshot.
+// The pairing store calls Record inside its own mutex, so a render that held the
+// series lock across the payload build would stall every Consume on the shard. The
+// lock may only be held for the value snapshot.
 func TestRenderDoesNotStallRecord(t *testing.T) {
 	const series = 20000
 	r := NewRegistry(Config{MaxCardinality: series + 1}, nil)
@@ -1075,7 +998,6 @@ func TestRenderDoesNotStallRecord(t *testing.T) {
 			calls.Add(1)
 		}
 	}()
-	// Let the recorder get going before the render starts.
 	for calls.Load() < 1000 {
 		time.Sleep(time.Millisecond)
 	}
@@ -1091,27 +1013,22 @@ func TestRenderDoesNotStallRecord(t *testing.T) {
 	if md.ResourceMetrics().Len() == 0 {
 		t.Fatal("nothing rendered")
 	}
-	// Relative, so a slow machine moves both numbers together; the absolute
-	// floor keeps an unlucky GC pause from failing a fast render.
+	// Relative, so a slow machine moves both numbers together; the absolute floor
+	// absorbs a GC pause.
 	if stall > render/2 && stall > 2*time.Millisecond {
 		t.Errorf("a concurrent Record blocked for %v during a %v render: the payload build is holding the series lock, and the pairing store holds ITS mutex across Record",
 			stall, render)
 	}
 }
 
-// The render scratch is reused across renders, and a smaller render must not
-// leave the LABELS of series it no longer covers in the tail: a burst to the
-// cardinality cap followed by mass stale eviction would otherwise pin every one
-// of those label sets for the process' life. The mechanism is
-// cumagg.Snapshotter's and cumagg tests it against a harness, but WHICH field
-// of the element aliases a series is this aggregator's to say, through the
-// Release it passes — so this goes through NewRegistry: a Release that stopped
-// clearing edgeSnapshot.labels passes every cumagg test.
+// The render scratch is reused, so a smaller render must clear the labels in its
+// tail or evicted series stay pinned for the life of the process. This goes
+// through NewRegistry because only its Release knows which field aliases a series;
+// cumagg's own tests cannot catch one that stops clearing labels.
 func TestRenderScratchDoesNotPinTheLabelsOfEvictedSeries(t *testing.T) {
 	// 64 is cumagg's shrink floor: a scratch no larger is never rebuilt, so the
-	// smaller render below keeps its tail and takes the Release branch. The
-	// bucket-capacity check fails loudly if that ever stops being true, rather
-	// than letting a rebuilt (and therefore empty) tail pass vacuously.
+	// smaller render below keeps its tail. The bucket-capacity check fails if that
+	// stops being true, rather than passing on a rebuilt, empty tail.
 	const peak = 64
 	now := time.Unix(1_700_000_000, 0)
 	r := NewRegistry(Config{MaxCardinality: peak + 8, StaleAfter: "1m"}, nil)
@@ -1121,7 +1038,6 @@ func TestRenderScratchDoesNotPinTheLabelsOfEvictedSeries(t *testing.T) {
 	}
 	export(t, r, &capExporter{}) // renders every series and marks them delivered
 
-	// The whole burst goes stale; the next render covers one series.
 	now = now.Add(10 * time.Minute)
 	r.Record(edge("client-new", "checkout"))
 

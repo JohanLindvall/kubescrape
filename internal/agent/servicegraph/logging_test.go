@@ -2,8 +2,6 @@
 
 package servicegraph
 
-// The pairing store's back-pressure, seen from the operator's side.
-
 import (
 	"bytes"
 	"log/slog"
@@ -23,10 +21,9 @@ func capturedLog() (*slog.Logger, func() string) {
 	return slog.New(h), buf.String
 }
 
-// At MaxItems every span is refused and its partner will later expire unpaired,
-// so one request is lost per two counted spans — and a missing edge in Grafana
-// looks exactly like a call that never happened. The counter carries the rate;
-// the line has to carry the cap and the remedy, and must not repeat per span.
+// A full store loses edges, which in Grafana looks like calls that never
+// happened. The counter carries the rate; the line must carry the cap and the
+// remedy, once and not per span.
 func TestPairingStoreFullIsWarnedOnceWithTheCap(t *testing.T) {
 	log, dump := capturedLog()
 	cfg := Config{MaxItems: 1}.withDefaults()
@@ -53,8 +50,6 @@ func TestPairingStoreFullIsWarnedOnceWithTheCap(t *testing.T) {
 	}
 }
 
-// A store that is not full says nothing: this is a Warn on the ingest path and
-// must stay silent in steady state.
 func TestPairingStoreBelowTheCapIsSilent(t *testing.T) {
 	log, dump := capturedLog()
 	cfg := Config{MaxItems: 64}.withDefaults()
@@ -66,9 +61,8 @@ func TestPairingStoreBelowTheCapIsSilent(t *testing.T) {
 	}
 }
 
-// kubescrape_service_graph_unnamed_spans_total says requests are missing from
-// the graph; only a line can say whose — and a resource with no service.name is
-// precisely the one an operator cannot select by.
+// The counter says requests are missing from the graph; only the line can say
+// whose, and a resource with no service.name has to be identified another way.
 func TestUnnamedResourceIsWarnedWithIdentityHints(t *testing.T) {
 	log, dump := capturedLog()
 	p := NewProcessor(Config{}, nil, log)
@@ -95,7 +89,6 @@ func TestUnnamedResourceIsWarnedWithIdentityHints(t *testing.T) {
 	}
 }
 
-// A named resource says nothing: this sits on the receive path.
 func TestNamedResourceIsSilent(t *testing.T) {
 	log, dump := capturedLog()
 	p := NewProcessor(Config{}, nil, log)
@@ -113,13 +106,8 @@ func TestNamedResourceIsSilent(t *testing.T) {
 	}
 }
 
-// The identity hints are the SENDER's values, arriving on the tier's
-// unauthenticated application ports. The throttle bounds how OFTEN this line is
-// written; only a clip bounds how LARGE it is, and a 4 MiB k8s.namespace.name
-// costs a 4 MiB log record every unnamedWarnEvery on every shard.
-//
-// Reverse-patch check: drop the clipForLog call in reportUnnamed and this fails
-// on the record size.
+// The hints are sender-supplied values from an unauthenticated port. The throttle
+// bounds how often the line is written; only the clip bounds how large it is.
 func TestUnnamedWarningClipsSenderSuppliedValues(t *testing.T) {
 	log, dump := capturedLog()
 	p := NewProcessor(Config{}, nil, log)
@@ -140,8 +128,7 @@ func TestUnnamedWarningClipsSenderSuppliedValues(t *testing.T) {
 	if !strings.Contains(out, "no service.name") {
 		t.Fatalf("the warning did not fire:\n%.200s", out)
 	}
-	// Two clipped values plus the fixed message; nowhere near the 800 KB the
-	// sender chose.
+	// Two clipped values plus the fixed message.
 	if len(out) > 1024 {
 		t.Errorf("the warning record is %d bytes; sender values reached the line unclipped", len(out))
 	}
@@ -153,8 +140,6 @@ func TestUnnamedWarningClipsSenderSuppliedValues(t *testing.T) {
 	}
 }
 
-// Short values ride whole — the clip must not damage the diagnostic it exists
-// to deliver.
 func TestClipForLogLeavesShortValuesAlone(t *testing.T) {
 	if got := clipForLog("shop"); got != "shop" {
 		t.Errorf("clipForLog rewrote a short value: %q", got)
@@ -169,21 +154,16 @@ func TestClipForLogLeavesShortValuesAlone(t *testing.T) {
 		if !utf8.ValidString(got) {
 			t.Errorf("clipForLog(%.8q...) produced invalid UTF-8: %q", in, got)
 		}
-		// The marker is 3 bytes and rides on top of the bound; the VALUE half
-		// is what the bound governs.
+		// The 3-byte marker rides on top of the bound.
 		if len(strings.TrimSuffix(got, "…")) > maxLoggedValueBytes {
 			t.Errorf("clipForLog returned %d bytes, over the %d-byte bound", len(got), maxLoggedValueBytes)
 		}
 	}
 }
 
-// The unnamed counter and the graph itself have to answer the same question in
-// the same unit. observe skips INTERNAL and UNSPECIFIED spans without counting
-// anything, so counting every span of an unnamed resource measured a different
-// population: an ordinary batch is mostly internal spans, and the
-// incompleteness ratio an operator computes against
-// kubescrape_service_graph_completed_total came out inflated several-fold by a
-// fraction that could never have been an edge.
+// The unnamed counter must count the same population as the graph. Including
+// INTERNAL and UNSPECIFIED spans would inflate the ratio to
+// kubescrape_service_graph_completed_total with spans that never form an edge.
 func TestUnnamedSpansCountsOnlyTheKindsPairingWouldHaveUsed(t *testing.T) {
 	p := NewProcessor(Config{}, nil, discardLog())
 
@@ -210,8 +190,6 @@ func TestUnnamedSpansCountsOnlyTheKindsPairingWouldHaveUsed(t *testing.T) {
 	}
 }
 
-// A resource carrying only spans pairing would have skipped anyway loses the
-// graph nothing, so it moves no counter and writes no line.
 func TestUnnamedResourceWithNoEdgeCapableSpansIsSilent(t *testing.T) {
 	log, dump := capturedLog()
 	p := NewProcessor(Config{}, nil, log)
@@ -235,11 +213,9 @@ func TestUnnamedResourceWithNoEdgeCapableSpansIsSilent(t *testing.T) {
 	}
 }
 
-// Dropping a dimension is right; doing it silently is not. Config.Validate does
-// not look at Dimensions at all, so without a sentence per drop the only trace
-// of a list one entry shorter than it reads is the resolved COUNT on a Debug
-// line. The sentence is DimensionWarnings' — pure, so configWarnings emits it
-// from -check-config too, which a line logged by NewProcessor never reached.
+// Config.Validate does not look at Dimensions, so each dropped entry needs its
+// own warning, and it comes from the pure DimensionWarnings so that
+// -check-config reports it too.
 func TestDroppedDimensionsAreWarnedWithTheKey(t *testing.T) {
 	cfg := Config{Dimensions: []string{"http.method", "http.method", "", "http.route"}}
 	all := strings.Join(cfg.DimensionWarnings(), "\n")
@@ -263,7 +239,6 @@ func TestDroppedDimensionsAreWarnedWithTheKey(t *testing.T) {
 	}
 }
 
-// A clean dimension list says nothing.
 func TestCleanDimensionsAreSilent(t *testing.T) {
 	log, dump := capturedLog()
 	cfg := Config{Dimensions: []string{"http.method", "http.route"}}
@@ -276,12 +251,8 @@ func TestCleanDimensionsAreSilent(t *testing.T) {
 	}
 }
 
-// New never refuses to aggregate over a bad staleAfter (Config.Validate is what
-// reports it, and -check-config runs that) — but a start that has somehow got
-// past Validate must not then apply a DIFFERENT eviction policy in silence:
-// with eviction disabled the cardinality cap is the one-way latch
-// cumagg.ParseStaleAfter exists to prevent. The sibling aggregator already said
-// so; this one fell back with nothing to grep for.
+// A start that got past Validate with a bad staleAfter must not apply a
+// different eviction policy silently.
 func TestUnparseableStaleAfterIsWarned(t *testing.T) {
 	log, dump := capturedLog()
 	r := NewRegistry(Config{StaleAfter: "nonsense"}, log)

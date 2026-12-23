@@ -9,15 +9,10 @@ import (
 	"testing"
 )
 
-// sd_journal_wait failures return a negative errno IMMEDIATELY — the call
-// only blocks on success — so a swallowed status left the caught-up loop
-// (Next()==0, Wait failing instantly, realistically inotify watch/fd
-// exhaustion) spinning at full CPU with nothing surfaced and Run's
-// close/reopen/backoff never engaging. next must classify a negative status
-// as a source error.
+// A failed sd_journal_wait returns a negative status immediately. Swallowed, it would
+// leave the caught-up loop spinning at full CPU and never engage Run's backoff.
 func TestWaitFailureSurfacesAsSourceError(t *testing.T) {
-	// Non-negative statuses (SD_JOURNAL_NOP/APPEND/INVALIDATE) mean the wait
-	// blocked and returned; not errors.
+	// Non-negative statuses mean the wait blocked and returned.
 	for _, status := range []int{0, 1, 2} {
 		if err := waitStatusErr(status); err != nil {
 			t.Fatalf("waitStatusErr(%d) = %v, want nil", status, err)
@@ -32,11 +27,8 @@ func TestWaitFailureSurfacesAsSourceError(t *testing.T) {
 	}
 }
 
-// go-systemd's Wait returns a bare -1 when the dlsym lookup for
-// sd_journal_wait fails — its own sentinel, not an errno. Read errno-style it
-// renders as syscall.Errno(1) = EPERM, "operation not permitted", which sends
-// an operator after a permissions problem while the reader reopens every 30s
-// forever against a symbol that will never appear.
+// go-systemd returns a bare -1 when the dlsym lookup for sd_journal_wait fails. Read as an
+// errno it is EPERM, which sends an operator after a permissions problem.
 func TestSymbolLookupFailureIsNotReportedAsEPERM(t *testing.T) {
 	err := waitStatusErr(-1)
 	if err == nil {

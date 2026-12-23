@@ -2,10 +2,6 @@
 
 package events
 
-// What the operator can SEE when the events pipeline degrades. Every case here
-// is a path that used to move a counter (or nothing at all) with no line
-// carrying the object, the error or the remedy.
-
 import (
 	"bytes"
 	"context"
@@ -26,24 +22,21 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// capturedLog is a logger writing into a buffer, at Debug so both halves of a
-// counter+context pair are visible to a test.
+// capturedLog logs at Debug, so both the Warn and Debug halves are visible.
 func capturedLog() (*slog.Logger, func() string) {
 	var buf bytes.Buffer
 	h := slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
 	return slog.New(h), buf.String
 }
 
-// failingMeta is a metadata source that cannot answer.
 type failingMeta struct{ err error }
 
 func (f failingMeta) PodByName(context.Context, string, string) (*kubemeta.Pod, error) {
 	return nil, f.err
 }
 
-// The whole reason events are collected here rather than as a flat stream is
-// that an event about a pod lands on that pod's resource attributes. When that
-// resolution fails the event still exports — so nothing else can report it.
+// An event whose pod cannot be resolved still exports, without the pod's identity, so
+// nothing else reports it.
 func TestUnresolvedInvolvedPodIsCountedAndLogged(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -51,8 +44,8 @@ func TestUnresolvedInvolvedPodIsCountedAndLogged(t *testing.T) {
 		reason string
 	}{
 		{"lookup", failingMeta{err: errors.New("metadata service unreachable")}, reasonLookup},
-		// A pod of that name exists but is a different incarnation: a
-		// SUCCESSFUL lookup, so no request counter can show it either.
+		// A recreated pod of the same name: the lookup succeeds, so no request
+		// counter shows it.
 		{"uid mismatch", fakeMeta{pod: &kubemeta.Pod{UID: "someone-else", Name: "web-abc"}}, reasonUIDMismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -69,9 +62,7 @@ func TestUnresolvedInvolvedPodIsCountedAndLogged(t *testing.T) {
 			if !strings.Contains(out, "reason="+tc.reason) || !strings.Contains(out, "pod=web-abc") {
 				t.Errorf("no line naming the object and the reason:\n%s", out)
 			}
-			// The condition is a state, so it is warned once and then throttled
-			// — but it must be warned at least once, or the counter is the only
-			// evidence and it cannot say which pod.
+			// The counter cannot say which pod, so there must be one warning.
 			if !strings.Contains(out, "level=WARN") {
 				t.Errorf("the condition was never warned about:\n%s", out)
 			}
@@ -79,9 +70,8 @@ func TestUnresolvedInvolvedPodIsCountedAndLogged(t *testing.T) {
 	}
 }
 
-// hangingMeta is a metadata service that accepted the connection and never
-// answers — partitioned, blackholed — until the caller's context gives up (or,
-// so an unbounded caller still finishes, `fallback` elapses). It counts calls.
+// hangingMeta accepts a lookup and never answers until the caller's context gives up,
+// or `fallback` elapses so that an unbounded caller still finishes.
 type hangingMeta struct {
 	calls    int
 	fallback time.Duration
@@ -97,12 +87,8 @@ func (m *hangingMeta) PodByName(ctx context.Context, _, _ string) (*kubemeta.Pod
 	}
 }
 
-// A metadata service that HANGS must cost attribution, never the stream. The
-// lookup runs on the reader's only goroutine, and bounded only by the shared
-// client's ~15s timeout every distinct involved pod cost that much: the watch
-// fell to a few events a minute, and a relist lap's first page outlived its
-// continue token and exported nothing. One lookup that runs out of its own
-// bound pauses the rest, and the events export under the identity they carry.
+// The lookup runs on the reader's only goroutine, so a hanging metadata service must
+// cost attribution, not the stream: one lookup that exceeds its bound pauses the rest.
 func TestHangingMetadataServiceCostsAttributionNotTheStream(t *testing.T) {
 	log, dump := capturedLog()
 	meta := &hangingMeta{fallback: 300 * time.Millisecond}
@@ -139,7 +125,7 @@ func TestHangingMetadataServiceCostsAttributionNotTheStream(t *testing.T) {
 		t.Errorf("the pause was not announced:\n%s", out)
 	}
 
-	// The pause ENDS: past it, the next distinct pod is looked up again.
+	// Past the pause, the next distinct pod is looked up again.
 	now = now.Add(podLookupPause + time.Second)
 	e := event("late", "BackOff", "m", "Warning", "99", 1, now)
 	e.InvolvedObject.Name, e.InvolvedObject.UID = "web-late", "pod-uid-late"
@@ -149,9 +135,8 @@ func TestHangingMetadataServiceCostsAttributionNotTheStream(t *testing.T) {
 	}
 }
 
-// Only a lookup that HUNG pauses the rest. A refused connection — the service's
-// pod down, no endpoints — fails in microseconds and costs nothing to repeat,
-// and pausing on it would discard attribution the moment the service is back.
+// A refused connection costs microseconds, and pausing on it would discard attribution
+// once the service is back.
 func TestFastFailingLookupDoesNotPauseLookups(t *testing.T) {
 	meta := &countingFailMeta{}
 	r, _, _ := newReader(t, Config{Meta: meta, BatchSize: 1000})
@@ -166,7 +151,6 @@ func TestFastFailingLookupDoesNotPauseLookups(t *testing.T) {
 	}
 }
 
-// switchMeta resolves pod while up and refuses while down, counting lookups.
 type switchMeta struct {
 	pod   *kubemeta.Pod
 	down  bool
@@ -181,12 +165,9 @@ func (m *switchMeta) PodByName(context.Context, string, string) (*kubemeta.Pod, 
 	return m.pod, nil
 }
 
-// A FAILED pod resolution is memoized only briefly. The memo lives as long as
-// the batch, and a collector outage settles nothing — so a lookup that failed
-// once (the metadata service down at the same time) went on answering
-// "unresolved" for every event about that pod for the rest of the outage,
-// including the ones ingested long after the service came back: they exported
-// without k8s.pod.uid, node or owner labels.
+// The memo lives as long as the batch, and a collector outage settles nothing, so a
+// failed resolution must be memoized only briefly. Otherwise events ingested long after
+// the metadata service came back still export unresolved.
 func TestFailedPodResolutionIsRetriedOnceTheMetadataServiceIsBack(t *testing.T) {
 	meta := &switchMeta{pod: &kubemeta.Pod{Name: "web-abc", Namespace: "default", UID: "pod-uid"}, down: true}
 	exp := &captureExporter{failN: 1, err: errors.New("collector down")}
@@ -219,7 +200,7 @@ func TestFailedPodResolutionIsRetriedOnceTheMetadataServiceIsBack(t *testing.T) 
 		t.Fatalf("lookups = %d once the window passed, want 2 (one retry, then memoized for the batch)", meta.calls)
 	}
 
-	// The collector recovers: the retained payload ([e1]) ships, then the tail.
+	// The retained payload ([e1]) ships first, then the tail.
 	for len(r.batch) > 0 {
 		if err := r.flush(ctx); err != nil {
 			t.Fatal(err)
@@ -246,8 +227,8 @@ func TestFailedPodResolutionIsRetriedOnceTheMetadataServiceIsBack(t *testing.T) 
 	}
 }
 
-// ctxMeta resolves pod unless the caller's context is done, as the real client
-// does for any lookup its cache cannot answer.
+// ctxMeta resolves pod unless the caller's context is done, as the real client does for
+// any lookup its cache cannot answer.
 type ctxMeta struct{ pod *kubemeta.Pod }
 
 func (m ctxMeta) PodByName(ctx context.Context, _, _ string) (*kubemeta.Pod, error) {
@@ -257,14 +238,9 @@ func (m ctxMeta) PodByName(ctx context.Context, _, _ string) (*kubemeta.Pod, err
 	return m.pod, nil
 }
 
-// A shutdown or lost lease that lands mid-way through a backlog page is not a
-// metadata failure. The walk checks its context once per PAGE, so the rest of
-// the page (up to replayPageSize items) used to be ingested under a dead
-// context: every uncached lookup failed with context.Canceled, was counted as
-// kubescrape_events_unresolved_total{reason="lookup"} with a Warn, was memoized,
-// and exported by the final flush under the name-only identity — while the
-// successor, re-listing the unsecured replay, shipped the same events again
-// resolved.
+// A shutdown mid-page is not a metadata failure. Ingesting the rest of the page under a
+// dead context would count, warn about and export unresolved events that the successor
+// ships again resolved.
 func TestShutdownMidReplayIsNotAMetadataFailure(t *testing.T) {
 	log, dump := capturedLog()
 	meta := ctxMeta{pod: &kubemeta.Pod{Name: "web-abc", Namespace: "default", UID: "pod-uid"}}
@@ -282,8 +258,8 @@ func TestShutdownMidReplayIsNotAMetadataFailure(t *testing.T) {
 		t.Fatalf("batch = %d, owed = %d: nothing may be ingested once the walk's context is done", len(r.batch), r.replayOwed)
 	}
 
-	// The same cancelled lookup reached from the watch path (its last in-flight
-	// event) exports, but is neither reported nor memoized.
+	// From the watch path, the last in-flight event exports, but the lookup is
+	// neither reported nor memoized.
 	r.ingest(ctx, event("b", "BackOff", "m", "Warning", "11", 1, time.Now()))
 	if got := obs.EventsUnresolved.WithLabelValues(reasonLookup).Value() - before; got != 0 {
 		t.Errorf("kubescrape_events_unresolved_total{reason=lookup} moved by %v for a lookup our own shutdown cancelled", got)
@@ -296,7 +272,6 @@ func TestShutdownMidReplayIsNotAMetadataFailure(t *testing.T) {
 	}
 }
 
-// countingFailMeta refuses every lookup at once, counting them.
 type countingFailMeta struct{ calls int }
 
 func (m *countingFailMeta) PodByName(context.Context, string, string) (*kubemeta.Pod, error) {
@@ -304,8 +279,7 @@ func (m *countingFailMeta) PodByName(context.Context, string, string) (*kubemeta
 	return nil, errors.New("connection refused")
 }
 
-// A resolvable pod logs nothing: this pipeline's Debug must not become a line
-// per event on a healthy cluster.
+// A healthy cluster must not get a Debug line per event.
 func TestResolvedInvolvedPodIsSilent(t *testing.T) {
 	log, dump := capturedLog()
 	r, _, _ := newReader(t, Config{
@@ -318,7 +292,6 @@ func TestResolvedInvolvedPodIsSilent(t *testing.T) {
 	}
 }
 
-// failingStore fails every Save; Load reports a cold start.
 type failingStore struct{ fail bool }
 
 func (s *failingStore) Load(context.Context) (Position, bool, error) { return Position{}, false, nil }
@@ -330,10 +303,8 @@ func (s *failingStore) Save(context.Context, Position) error {
 	return nil
 }
 
-// The position is the one piece of state that outlives the process, and an
-// unwritable one is silent loss of the RESUME POINT: the pipeline keeps
-// exporting and a handover then replays (or, past the watch window, discards).
-// One Warn on the transition, one Info on the recovery, and a Debug per write.
+// An unwritable position loses the resume point while exports continue. It warns on the
+// transition, reports the recovery at Info, and logs each write at Debug.
 func TestPositionWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	log, dump := capturedLog()
 	store := &failingStore{fail: true}
@@ -362,11 +333,8 @@ func TestPositionWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	}
 }
 
-// An export outage warns on its FIRST failure, stays quiet while it persists
-// inside flushWarnEvery, re-warns once that has elapsed and says so when it
-// recovers — and the NEXT outage warns at once, even inside the interval the
-// throttle last claimed: the transition speaks whatever the throttle says.
-// Driven on r.now, so the cadence is pinned without a sleep.
+// An outage warns on its first failure, again after each flushWarnEvery, and on
+// recovery. The next outage warns at once, even inside the throttle's interval.
 func TestExportFailureWarnsOnTheTransitionAndThrottlesTheRest(t *testing.T) {
 	log, dump := capturedLog()
 	exp := &captureExporter{failN: 1 << 30, err: context.DeadlineExceeded}
@@ -408,8 +376,8 @@ func TestExportFailureWarnsOnTheTransitionAndThrottlesTheRest(t *testing.T) {
 	if !strings.Contains(dump(), "event export recovered") {
 		t.Fatalf("the recovery is silent:\n%s", dump())
 	}
-	// The recovery sizes the outage the way journald's and the tailer's do:
-	// four failed attempts, the first a minute before the one that landed.
+	// The recovery sizes the outage: four failed attempts, the first a minute before
+	// the one that landed.
 	if out := dump(); !strings.Contains(out, "failures=4") || !strings.Contains(out, "outage=1m0s") {
 		t.Fatalf("the recovery line does not say how long the collector refused or how often:\n%s", out)
 	}
@@ -423,8 +391,7 @@ func TestExportFailureWarnsOnTheTransitionAndThrottlesTheRest(t *testing.T) {
 	warnings(3, "the first failure of a new outage, a second after the last re-warn")
 }
 
-// The same transition shape for the position write: the first failure of each
-// outage warns, the rest re-warn at most every positionWarnEvery.
+// The position write follows the same shape, at most every positionWarnEvery.
 func TestPositionWriteFailureRewarnsOnlyOnceTheIntervalElapses(t *testing.T) {
 	log, dump := capturedLog()
 	store := &failingStore{fail: true}
@@ -461,9 +428,8 @@ func TestPositionWriteFailureRewarnsOnlyOnceTheIntervalElapses(t *testing.T) {
 	warnings(3, "the first failure after a recovery")
 }
 
-// The overflow warning used to latch for the process' life, so a singleton
-// running for weeks reported only its FIRST outage. It re-arms on the flush
-// that recovers.
+// The overflow warning re-arms on the flush that recovers, or a long-lived singleton
+// would report only its first outage.
 func TestOverflowWarningReArmsAfterRecovery(t *testing.T) {
 	r, _, _ := newReader(t, Config{BatchSize: 1})
 	r.overflowWarned = true
@@ -476,9 +442,8 @@ func TestOverflowWarningReArmsAfterRecovery(t *testing.T) {
 	}
 }
 
-// A watch that decodes into something other than an Event exports nothing while
-// looking perfectly healthy. Throttled, because it would be one line per
-// delivery.
+// A watch that decodes into something other than an Event exports nothing while looking
+// healthy. Throttled, because it would be one line per delivery.
 func TestNonEventObjectIsWarnedAndThrottled(t *testing.T) {
 	log, dump := capturedLog()
 	r, _, _ := newReader(t, Config{Logger: log, BatchSize: 100})
@@ -498,17 +463,14 @@ func TestNonEventObjectIsWarnedAndThrottled(t *testing.T) {
 	}
 }
 
-// uidEvent is `event` with a chosen involved-object UID.
 func uidEvent(uid types.UID) *corev1.Event {
 	e := event("a", "Started", "ok", "Normal", "10", 1, time.Now())
 	e.InvolvedObject.UID = uid
 	return e
 }
 
-// An event whose involved object carries NO uid cannot be mismatched, so it
-// must resolve rather than be counted unresolved — the cross-check is a guard
-// against adopting the wrong pod, not a requirement that every event carry a
-// uid.
+// The UID cross-check guards against adopting the wrong pod; it does not require every
+// event to carry a UID.
 func TestInvolvedObjectWithoutUIDStillResolves(t *testing.T) {
 	log, dump := capturedLog()
 	r, _, _ := newReader(t, Config{

@@ -2,14 +2,10 @@
 
 package azurediag
 
-// What a REJECTED or unreachable credential costs.
-//
-// Two properties, and they pull in opposite directions. A consumer rebuild is
-// the recovery path for a credential the broker refused, so it must present a
-// FRESH one — the cached Entra token lives ~1h and re-presenting it makes the
-// rebuild a no-op for the rest of that hour. A token ENDPOINT outage is the
-// other shape: there is nothing fresh to be had, so each new SASL session must
-// not spend its own 10s round trip discovering that, nor its own log line.
+// A consumer rebuild is the recovery path for a refused credential, so it must
+// present a fresh one rather than the cached token. During a token endpoint outage
+// there is nothing fresh to get, so a new SASL session must not spend its own 10s
+// round trip, or its own log line, finding that out.
 
 import (
 	"context"
@@ -26,19 +22,15 @@ import (
 	"time"
 )
 
-// erroringSource fails every poll, which is what makes Run close the consumer
-// and rebuild it — the arm whose log line promises freshly read credentials.
+// erroringSource fails every poll, which makes Run close and rebuild the consumer.
 type erroringSource struct{ err error }
 
 func (s *erroringSource) poll(context.Context) ([][]byte, bool, error) { return nil, false, s.err }
 func (s *erroringSource) commit(context.Context) error                 { return nil }
 func (s *erroringSource) close()                                       {}
 
-// A rebuild must drop the cached credential BEFORE the new consumer is opened,
-// or the fatal-fetch line's "rebuilt with freshly read credentials" is false on
-// the managed-identity path: the new client re-presents the very token the
-// broker rejected, and an operator who fixes the role assignment sees no
-// recovery until the token expires on its own.
+// A rebuild must drop the cached credential before opening the new consumer, or it
+// re-presents the token the broker rejected until that expires on its own.
 func TestRebuildingTheConsumerDropsTheCachedCredential(t *testing.T) {
 	var mu sync.Mutex
 	var order []string
@@ -82,9 +74,8 @@ func TestRebuildingTheConsumerDropsTheCachedCredential(t *testing.T) {
 	}
 }
 
-// The hook exists exactly where there is a cache to drop. The connection-string
-// mechanism re-reads its file per SASL session, so it is already fresh and must
-// not pretend to hold state.
+// Only a mechanism with a cache has an invalidation hook. The connection-string one
+// re-reads its file per SASL session.
 func TestResolveWiresCredentialInvalidationOnlyWhereACacheExists(t *testing.T) {
 	mi := KafkaConfig{Namespace: "myns.servicebus.windows.net"}
 	if err := mi.Resolve(slog.New(slog.DiscardHandler)); err != nil {
@@ -105,15 +96,12 @@ func TestResolveWiresCredentialInvalidationOnlyWhereACacheExists(t *testing.T) {
 	if cs.Invalidate != nil {
 		t.Error("the connection-string path re-reads per session: it has nothing to invalidate")
 	}
-	// nil is not a trap for the caller.
+	// A nil hook is safe to call through invalidateCredentials.
 	cs.invalidateCredentials()
 }
 
-// Resolve must wire Invalidate to the SAME token cache its Mechanism serves
-// from. A non-nil hook is not enough: one bound to a second source would drop
-// a cache nothing reads, and the rebuild would re-present the rejected token
-// for the rest of its life. Driven end to end through the workload-identity
-// env the AKS webhook sets, against a token endpoint that counts fetches.
+// Invalidate must be wired to the same token cache its Mechanism serves from: a hook
+// bound to a second source would drop a cache nothing reads.
 func TestResolvedInvalidateDropsTheTokenTheMechanismServes(t *testing.T) {
 	var (
 		mu      sync.Mutex
@@ -195,8 +183,8 @@ func TestInvalidateForcesAFreshTokenAndClearsTheBackoff(t *testing.T) {
 		t.Fatalf("after invalidate: token %q (was %q), fetches = %d — a rebuild re-presented the rejected credential", second, first, calls)
 	}
 
-	// A failed fetch arms the back-off; invalidate must clear it too, or the
-	// rebuild it exists to serve waits out a window it caused.
+	// A failed fetch arms the back-off; invalidate must clear that too, or the
+	// rebuild waits it out.
 	fail = true
 	now = now.Add(time.Hour - time.Minute) // inside the refresh margin
 	if _, err := ts.get(context.Background()); err != nil {
@@ -212,9 +200,8 @@ func TestInvalidateForcesAFreshTokenAndClearsTheBackoff(t *testing.T) {
 	}
 }
 
-// A token endpoint that is down is answered from the negative cache: get runs
-// per SASL session, under a mutex, around a 10s-timeout round trip, so without
-// one every new Kafka connection serialises behind a fresh failing fetch.
+// get runs per SASL session, under a mutex, around a round trip with a 10s timeout.
+// Without a back-off every new Kafka connection would queue behind a failing fetch.
 func TestFailedTokenFetchBacksOffInsteadOfRetryingPerSession(t *testing.T) {
 	now := time.Unix(1000, 0)
 	calls := 0
@@ -248,9 +235,8 @@ func TestFailedTokenFetchBacksOffInsteadOfRetryingPerSession(t *testing.T) {
 	}
 }
 
-// The back-off must never reach past the cached token's expiry: after that
-// there is nothing left to serve, so holding it would refuse sessions the
-// endpoint might by then be able to answer.
+// Past the cached token's expiry there is nothing left to serve, so holding the
+// back-off would refuse sessions the endpoint might be able to answer.
 func TestTokenBackoffNeverOutlivesTheTokenItProtects(t *testing.T) {
 	now := time.Unix(1000, 0)
 	calls := 0
@@ -268,8 +254,8 @@ func TestTokenBackoffNeverOutlivesTheTokenItProtects(t *testing.T) {
 	if _, err := ts.get(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// Inside the refresh margin and 10s from expiry: the refresh fails and the
-	// stale token is served, arming a back-off shorter than tokenRetryBackoff.
+	// 10s from expiry: the stale token is served, arming a back-off shorter than
+	// tokenRetryBackoff.
 	now = now.Add(time.Hour - 10*time.Second)
 	if tok, err := ts.get(context.Background()); err != nil || tok != "tok" {
 		t.Fatalf("stale-serve: %q, %v", tok, err)
@@ -283,14 +269,9 @@ func TestTokenBackoffNeverOutlivesTheTokenItProtects(t *testing.T) {
 	}
 }
 
-// The failure lines are about a STATE — the endpoint is down — noticed once per
-// SASL session for the length of the outage: one line per tokenWarnEvery, not
-// one per failed fetch, and — the half this used to leave unpinned — AGAIN once
-// that interval has passed, or a long outage says nothing after its first
-// minute. The throttle reads the token source's own injected clock
-// (logdedupe.Throttle.AllowAt); it read the wall clock, so stepping this clock
-// through a ten-minute outage still produced exactly one line and the test
-// expecting one passed whatever the cadence was.
+// An endpoint outage is noticed once per SASL session, so it warns once per
+// tokenWarnEvery, and again after each interval so a long outage keeps saying so. The
+// throttle must read the injected clock, or this test proves nothing.
 func TestTokenFailureWarningsAreThrottled(t *testing.T) {
 	log, dump := capturedLog()
 	now := time.Unix(1000, 0)
@@ -311,14 +292,13 @@ func TestTokenFailureWarningsAreThrottled(t *testing.T) {
 	}
 	warns := func() int { return strings.Count(dump(), "level=WARN") }
 
-	// Inside one tokenWarnEvery: two fetches (the back-off is shorter), one line.
+	// Two fetches, since the back-off is shorter than tokenWarnEvery, but one line.
 	fail()
 	now = now.Add(tokenRetryBackoff)
 	fail()
 	if calls != 2 || warns() != 1 {
 		t.Fatalf("fetches = %d, warnings = %d inside one warn interval, want 2 and 1:\n%s", calls, warns(), dump())
 	}
-	// The interval passes: the outage is restated.
 	now = now.Add(tokenWarnEvery - tokenRetryBackoff)
 	fail()
 	if warns() != 2 {
@@ -331,8 +311,7 @@ func TestTokenFailureWarningsAreThrottled(t *testing.T) {
 	}
 }
 
-// The stale-serve line — the token endpoint is failing but the last good token
-// still works — has its own throttle and the same cadence.
+// The stale-serve line has its own throttle, with the same cadence.
 func TestTokenStaleServeWarningsAreThrottled(t *testing.T) {
 	log, dump := capturedLog()
 	now := time.Unix(1000, 0)
@@ -371,9 +350,8 @@ func TestTokenStaleServeWarningsAreThrottled(t *testing.T) {
 	}
 }
 
-// A recovered fetch says so: both failure lines are throttled and both say the
-// pipeline is about to stop working, so a silent recovery reads as an outage
-// nobody has noticed yet.
+// Both failure lines are throttled, so a silent recovery would read as a continuing
+// outage.
 func TestTokenRecoveryIsReported(t *testing.T) {
 	log, dump := capturedLog()
 	now := time.Unix(1000, 0)
@@ -405,17 +383,14 @@ func TestTokenRecoveryIsReported(t *testing.T) {
 	}
 }
 
-// The failure that OPENS an outage always says so, on both lines, however soon
-// after the previous outage's last line it lands. The two throttles alone
-// fired once per tokenWarnEvery, so an outage opening inside that interval —
-// seconds after a "recovered" line — was silent, and the log read as an
-// endpoint that got better and stayed better.
+// The failure that opens an outage always warns, however soon after the previous one:
+// otherwise a throttled second outage follows a "recovered" line in silence.
 func TestASecondTokenOutageWarnsAtOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// ttl is what the successful fetches grant: inside the refresh margin
-		// but unexpired a moment later puts the second failure on the
-		// stale-serve line, already expired puts it on the no-token line.
+		// ttl is what a successful fetch grants. Still unexpired at the second
+		// failure it selects the stale-serve line; already expired, the no-token
+		// line.
 		ttl, step time.Duration
 		line      string
 	}{

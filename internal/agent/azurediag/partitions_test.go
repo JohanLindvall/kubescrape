@@ -10,10 +10,9 @@ import (
 	"github.com/twmb/franz-go/pkg/kfake"
 )
 
-// TestAssignedPartitionsFollowsTheGroup pins the "joined and owns nothing"
-// signal: a consumer that reaches its hub owns its partitions while it runs,
-// and hands them back when it leaves, so kubescrape_azure_partitions_assigned
-// is 0 exactly when the group has assigned this member nothing.
+// A consumer owns its partitions while it runs and hands them back when it leaves, so
+// kubescrape_azure_partitions_assigned is 0 exactly when the group has assigned this
+// member nothing.
 func TestAssignedPartitionsFollowsTheGroup(t *testing.T) {
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, "insights-logs-part"))
 	if err != nil {

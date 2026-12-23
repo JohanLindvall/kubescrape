@@ -12,14 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// A truncation is a READ-side sanitation event, so it must be counted for every
-// entry the batch held — not only for the ones that survived the rules. Counting
-// after the successful export skipped the two settle-without-export paths (the
-// rules emptying the payload, a permanent rejection), which made the metric
-// depend on batch COMPOSITION: the same cut message tallied or not according to
-// whether some unrelated sibling entry happened to survive. On the
-// heavily-sampled journal the rules exist for, that reads 0 while messages are
-// being cut on every flush.
+// Truncation happens on read, so it is counted for every entry of a settled batch, also
+// when the rules drop them all and nothing is exported.
 func TestAuditFixTruncationCountedWhenTheRulesDropTheBatch(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", MatchRegexp: []string{"__line__=x"}},

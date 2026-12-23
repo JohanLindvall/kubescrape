@@ -12,12 +12,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// The span-metrics tap calls Consume with the ingest RPC waiting on it, and
-// Consume takes the same series lock renderRED does. Holding that lock across
-// the whole payload build would stall every trace push on the tier for the
-// render's duration; the chunked snapshot must keep a concurrent Consume from
-// blocking for anywhere near the render time. Sibling of servicegraph's
-// TestRenderDoesNotStallRecord.
+// Consume takes the series lock renderRED does, with the ingest RPC waiting.
+// Holding it across the whole payload build would stall every trace push on the
+// tier for the render's duration.
 func TestRenderDoesNotStallConsume(t *testing.T) {
 	const series = 20000
 	g := New(Config{MaxCardinality: series + 1})
@@ -63,8 +60,8 @@ func TestRenderDoesNotStallConsume(t *testing.T) {
 	if md.ResourceMetrics().Len() == 0 {
 		t.Fatal("nothing rendered")
 	}
-	// Relative so a slow machine moves both together; the absolute floor keeps
-	// an unlucky GC pause from failing a fast render.
+	// Relative, so a slow machine moves both together; the absolute floor absorbs
+	// a GC pause.
 	if stall > render/2 && stall > 2*time.Millisecond {
 		t.Errorf("a concurrent Consume blocked for %v during a %v render: the build is holding the series lock across the whole payload",
 			stall, render)

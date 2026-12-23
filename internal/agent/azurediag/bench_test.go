@@ -2,14 +2,9 @@
 
 package azurediag
 
-// Benchmarks for the azurediag hot path. The reader is a cluster-singleton
-// (256Mi limit) consuming an Event Hubs namespace: platform metrics alone are
-// (resources x ~5 aggregations)/minute and resource logs (SQL audit, AKS
-// control plane) reach thousands of records/second sustained — so the
-// per-record decode/convert cost is what bounds the pipeline, the same way
-// the tailer's per-line budget bounds log ingestion. Fixtures are built with
-// fmt OUTSIDE the timed loops; ns/record is reported wherever one op covers a
-// whole batch.
+// The reader is a cluster singleton that can see thousands of records per second, so
+// the per-record decode and convert cost bounds the pipeline. ns/record is reported
+// wherever one op covers a whole batch.
 
 import (
 	"fmt"
@@ -22,16 +17,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
-// benchArmID returns one of `resources` distinct ARM resource IDs, in the
-// uppercase form Azure emits.
+// benchArmID returns one of `resources` distinct ARM resource IDs, in the uppercase
+// form Azure emits.
 func benchArmID(i, resources int) string {
 	return fmt.Sprintf("/SUBSCRIPTIONS/6B2B3E76-0000-0000-0000-000000000000/RESOURCEGROUPS/PROD-RG/PROVIDERS/MICROSOFT.SQL/SERVERS/PRODSRV/DATABASES/DB%03d", i%resources)
 }
 
-// benchLogEnvelope synthesizes a {"records":[...]} envelope of SQL-audit
-// style resource logs — the sustained high-rate shape — spread across
-// `resources` distinct ARM resources (~700 bytes per record, like the real
-// thing).
+// benchLogEnvelope is an envelope of SQL-audit style resource logs, the sustained
+// high-rate shape, across `resources` distinct ARM resources.
 func benchLogEnvelope(records, resources int) []byte {
 	var sb strings.Builder
 	sb.WriteString(`{"records":[`)
@@ -47,12 +40,10 @@ func benchLogEnvelope(records, resources int) []byte {
 	return []byte(sb.String())
 }
 
-// benchMetricNames is a realistic Azure SQL platform-metric spread.
 var benchMetricNames = [5]string{"cpu_percent", "dtu_consumption_percent", "storage_percent", "physical_data_read_percent", "connection_successful"}
 
-// benchMetricEnvelope synthesizes a {"records":[...]} envelope of platform
-// metric records (all five window aggregations present) across `resources`
-// distinct ARM resources.
+// benchMetricEnvelope is an envelope of platform metric records, all five
+// aggregations present, across `resources` distinct ARM resources.
 func benchMetricEnvelope(records, resources int) []byte {
 	var sb strings.Builder
 	sb.WriteString(`{"records":[`)
@@ -68,14 +59,11 @@ func benchMetricEnvelope(records, resources int) []byte {
 	return []byte(sb.String())
 }
 
-// reportPerRecord normalizes a batch-per-op benchmark to per-record cost.
 func reportPerRecord(b *testing.B, records int) {
 	b.Helper()
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(records), "ns/record")
 }
 
-// BenchmarkSplitEnvelope measures splitting one Event Hubs message body into
-// its raw records (100 records per envelope).
 func BenchmarkSplitEnvelope(b *testing.B) {
 	env := benchLogEnvelope(100, 10)
 	b.SetBytes(int64(len(env)))
@@ -94,9 +82,7 @@ func BenchmarkSplitEnvelope(b *testing.B) {
 	reportPerRecord(b, 100)
 }
 
-// BenchmarkDecodeRecord measures decoding one record's envelope fields,
-// reusing the GetPaths scratch slice across records the way Reader.decode
-// does.
+// The GetPaths scratch slice is reused across records, as Reader.decode does.
 func BenchmarkDecodeRecord(b *testing.B) {
 	logRaws, err := collectEnvelope(benchLogEnvelope(1, 1))
 	if err != nil || len(logRaws) != 1 {
@@ -134,10 +120,7 @@ func BenchmarkDecodeRecord(b *testing.B) {
 	})
 }
 
-// BenchmarkConvertLogs measures record → plog conversion for a batch of 100
-// log records over 10 distinct ARM resources: bare (no options), and the full
-// shared chain in the tailer's order (scrub → logAttributes → enrich →
-// rules).
+// Bare, and with the full shared chain, over 10 distinct ARM resources.
 func BenchmarkConvertLogs(b *testing.B) {
 	env := benchLogEnvelope(100, 10)
 	run := func(b *testing.B, r *Reader) {
@@ -182,8 +165,6 @@ func BenchmarkConvertLogs(b *testing.B) {
 	})
 }
 
-// BenchmarkConvertMetrics measures record → pmetric conversion for a batch of
-// 100 metric records (5 aggregations each) over 10 distinct ARM resources.
 func BenchmarkConvertMetrics(b *testing.B) {
 	env := benchMetricEnvelope(100, 10)
 	r := New(Config{})
@@ -204,9 +185,7 @@ func BenchmarkConvertMetrics(b *testing.B) {
 	reportPerRecord(b, 100)
 }
 
-// BenchmarkDecodeAll measures Reader.decode over one poll of 10 messages of
-// 10 records each (half log envelopes, half metric envelopes), the shape one
-// consume iteration hands to deliver.
+// One poll of 10 messages with 10 records each, half logs and half metrics.
 func BenchmarkDecodeAll(b *testing.B) {
 	msgs := make([][]byte, 10)
 	var total int

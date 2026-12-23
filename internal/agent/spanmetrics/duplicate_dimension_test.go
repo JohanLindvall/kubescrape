@@ -12,13 +12,10 @@ import (
 
 func attrKey(a pcommon.Map) string { return fmt.Sprint(a.AsRaw()) }
 
-// A configured dimension repeating a built-in must be ignored. putDims writes
-// names in order and a later write wins, while an extra dimension resolves from
-// span/resource ATTRIBUTES — and span.name/span.kind/status.code are span
-// FIELDS, not attributes, so they resolve to "". Appending the duplicate
-// therefore blanked the real built-in label; and because the series key still
-// distinguished the series, two different spans rendered byte-identical
-// attribute sets in one export (conflicting duplicate points downstream).
+// A configured dimension repeating a built-in must be ignored. Extra dimensions
+// resolve from attributes, and span.name is a span field, so the duplicate would
+// resolve to "" and blank the built-in label: two distinct series would then
+// render identical attribute sets.
 func TestDuplicateDimensionDoesNotBlankBuiltin(t *testing.T) {
 	exp := &capExporter{}
 	g := New(Config{Dimensions: []string{"span.name"}})

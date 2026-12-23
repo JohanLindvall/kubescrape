@@ -2,10 +2,6 @@
 
 package spanmetrics
 
-// What New decides for itself, and says. Both cases silently changed what the
-// operator configured: a dropped dimension is a label that never appears, and a
-// fallback eviction age can turn the cardinality cap into a one-way latch.
-
 import (
 	"bytes"
 	"log/slog"
@@ -19,13 +15,9 @@ func capturedLog() (*slog.Logger, func() string) {
 	return slog.New(h), buf.String
 }
 
-// A dimension colliding with a built-in is DROPPED (it would blank the real
-// label and render two series identically — cumagg.Builtins), and so are an
-// empty entry (an attribute with an empty KEY on every point) and a repeat.
-// Right, but the operator gets no error and finds the label missing from every
-// series — so each drop is one sentence from DimensionWarnings, the PURE
-// function configWarnings emits from -check-config and a real start alike (New
-// logging it was invisible to the dry run).
+// Each dropped dimension (a built-in's name, an empty entry, a repeat) is a label
+// the operator will find missing, so each gets a warning. They come from the pure
+// DimensionWarnings so that -check-config reports them too.
 func TestDroppedDimensionsAreWarnedAbout(t *testing.T) {
 	cfg := Config{Dimensions: []string{"http.method", "span.name", "http.method", "", "le"}}
 	warns := cfg.DimensionWarnings()
@@ -43,16 +35,15 @@ func TestDroppedDimensionsAreWarnedAbout(t *testing.T) {
 			t.Errorf("the warnings do not name %s:\n%s", want, all)
 		}
 	}
-	// And the generator drops exactly those: the report must describe what New
-	// keeps, which is why both come from one walk.
+	// The generator must drop exactly what the warnings describe.
 	g := New(cfg)
 	if len(g.extra) != 1 || g.extra[0] != "http.method" {
 		t.Errorf("extra dimensions = %q, want [http.method]", g.extra)
 	}
 }
 
-// New does not WARN about them itself: configWarnings does, on every start, so
-// a Warn here would print each line twice. It keeps a Debug trace.
+// configWarnings already warns on every start; a Warn from New would print each
+// line twice.
 func TestNewLogsDroppedDimensionsOnlyAtDebug(t *testing.T) {
 	log, dump := capturedLog()
 	New(Config{Dimensions: []string{"span.name", ""}, Logger: log})
@@ -77,9 +68,8 @@ func TestAcceptedDimensionsAreSilent(t *testing.T) {
 	}
 }
 
-// Validate refuses a bad staleAfter and -check-config runs it, so reaching New
-// with one means validation was bypassed — and the fallback silently applies a
-// DIFFERENT eviction policy than the one written down.
+// A start that got past Validate with a bad staleAfter must not apply a different
+// eviction policy silently.
 func TestUnparseableStaleAfterIsWarnedAbout(t *testing.T) {
 	log, dump := capturedLog()
 	New(Config{StaleAfter: "fifteen minutes", Logger: log})

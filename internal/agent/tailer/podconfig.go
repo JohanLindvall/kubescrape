@@ -2,11 +2,8 @@
 
 package tailer
 
-// Per-workload log configuration via a pod annotation: the workload declares
-// its own multiline behavior, drop/sample rules, extra attributes or a
-// service-name override — no agent config change, no restart. The annotation
-// arrives for free through the metadata resolution every containerd file
-// already performs; it is parsed once per file at resolve time.
+// Per-workload log configuration via a pod annotation, parsed once per file at
+// resolve time.
 
 import (
 	"encoding/json"
@@ -29,30 +26,23 @@ const LogAnnotation = "kubescrape.io/logs"
 
 // podLogConfig is the parsed annotation.
 type podLogConfig struct {
-	// Exclude skips this pod's log files entirely (like an excluded
-	// namespace, but self-service).
+	// Exclude skips this pod's log files entirely.
 	Exclude bool `json:"exclude,omitempty"`
 	// Multiline overrides the source's stack-trace joining for this pod.
 	Multiline *bool `json:"multiline,omitempty"`
 	// ServiceName overrides the derived service.name resource attribute.
 	ServiceName string `json:"serviceName,omitempty"`
-	// Attributes are additional resource attributes (overwriting — the
-	// workload is authoritative about itself).
+	// Attributes are additional resource attributes, overwriting others except
+	// the reserved ones (reservedAttr).
 	Attributes map[string]string `json:"attributes,omitempty"`
-	// Rules are keep/drop/sample rules evaluated BEFORE the global logs.rules
-	// (each chain is first-match-wins on its own; a pod-rule drop is final,
-	// a pod-rule keep still passes through the global chain).
+	// Rules are evaluated BEFORE the global logs.rules: a drop is final, a keep
+	// still passes through the global chain.
 	Rules []logline.LineRule `json:"rules,omitempty"`
 }
 
-// Bounds on what one pod may ask the agent to do per line. Unlike the agent's
-// own `logs.rules`, which an OPERATOR writes once for the node, these arrive
-// from a namespace-scoped annotation any workload author controls — and they
-// are evaluated on the SINGLE sweep goroutine that serves every log file on the
-// node, against every record, including the synthetic `__line__` key (the whole
-// raw body, up to MaxEntryBytes). A pod that ships fifty nested-quantifier
-// regexes therefore does not slow itself down; it stalls log collection for the
-// whole node. The bounds are far above any legitimate self-service use.
+// Bounds on what one pod may ask the agent to do per line. Any workload author
+// controls the annotation, and its rules run on the SINGLE sweep goroutine that
+// serves the whole node, so costly regexes would stall every other pod's logs.
 const (
 	maxPodRules         = 16
 	maxPodSelectors     = 16
@@ -90,31 +80,22 @@ func parsePodLogConfig(raw string) (*podLogConfig, *logline.LineFilter, error) {
 	return &cfg, rules, nil
 }
 
-// rejectPodConfig records a pod log annotation the file cannot honour. Counted
-// and kept on the file for /debug/tailer (podConfigError): the Warn line lands
-// on ONE node while the operator who edited the annotation is elsewhere, and
-// "I changed it and nothing happened" otherwise has no signal at all.
+// rejectPodConfig records a pod log annotation the file cannot honour. It is kept
+// on the file for /debug/tailer, because the Warn lands on one node only.
 func (t *Tailer) rejectPodConfig(f *file, err error) {
 	f.podConfigErr = err.Error()
 	obs.LogPodConfigInvalid.Inc()
 	t.log.Warn("ignoring unusable pod log annotation", "path", f.path, "annotation", LogAnnotation, "error", err)
 }
 
-// applyPodConfig applies the pod's annotation to a freshly resolved file.
-// A malformed annotation — or one the metadata service omitted for size — must
-// not lose logs: it is warned about (once — this runs once per file) and
-// ignored, everything else about the file proceeds.
+// applyPodConfig applies the pod's annotation to a freshly resolved file. An
+// unusable annotation must not lose logs: it is reported and ignored.
 func (t *Tailer) applyPodConfig(f *file, annotations map[string]string) {
 	raw, ok := annotations[LogAnnotation]
 	if !ok || raw == "" {
 		if kubemeta.AnnotationWasOmitted(annotations, LogAnnotation) {
-			// The metadata service REFUSED the annotation for size and served
-			// the pod without it. An absent key reads exactly like "no log
-			// config", so falling through here collected the pod with the
-			// source defaults — dropping its opt-out, its drop rules and its
-			// attributes — while the only evidence sat on the metadata service.
-			// It takes the malformed path instead: logs are still collected,
-			// and the refusal is counted, warned and on /debug/tailer.
+			// Omitted for size, which would otherwise read as "no log config" and
+			// silently ignore the pod's opt-out and drop rules.
 			t.rejectPodConfig(f, fmt.Errorf("the metadata service omitted the %s annotation for size "+
 				"(a value over %d bytes, or the pod's %d-byte annotation budget spent; the pod's %s annotation names it)",
 				LogAnnotation, kubemeta.MaxAnnotationValueBytes, kubemeta.MaxAnnotationBytes, kubemeta.OmittedAnnotation))
@@ -134,27 +115,17 @@ func (t *Tailer) applyPodConfig(f *file, annotations map[string]string) {
 	}
 	f.podRules = rules
 	if cfg.Multiline != nil && *cfg.Multiline != f.source.multiline {
-		// The pipeline was built at discovery from the source default, before
-		// this annotation was read (metadata resolves on the first sweep,
-		// after newPipeline). Rebuild it now so the override takes effect on
-		// the file's INITIAL pipeline — nothing has been fed yet (reads are
-		// gated on resolution), so the rebuild only clears empty stream state.
-		// Without this the override was ignored until the next rotation, and
-		// forever for a file that never rotates.
+		// The pipeline was built at discovery from the source default. Rebuilding
+		// is safe because nothing is fed before resolution.
 		f.multiline = cfg.Multiline
 		t.newPipeline(f)
 	}
-	// The vetting happens HERE, once per file, and only the RESULT is kept:
-	// buildResource re-applies these whenever it re-renders the resource (a
-	// node relabel), and re-vetting there would re-count obs.LogPodAttrsRefused
-	// and re-warn once per refresh, forever.
+	// Vet once, here, and keep only the result: buildResource re-applies it on
+	// every render, where vetting would re-count and re-warn each time.
 	f.podService = cfg.ServiceName
 	f.podAttrs = nil
 	for k, v := range cfg.Attributes {
 		if reservedAttr(k) {
-			// The workload is authoritative about its own DESCRIPTION, never
-			// about its IDENTITY or kubescrape's control-plane markers — see
-			// reservedAttr.
 			obs.LogPodAttrsRefused.WithLabelValues(k).Inc()
 			t.log.Warn("refusing a reserved pod-annotation attribute",
 				"path", f.path, "key", k, "value", v, "annotation", LogAnnotation)
@@ -168,18 +139,10 @@ func (t *Tailer) applyPodConfig(f *file, annotations map[string]string) {
 	f.applyPodResource(t.cfg.Attrs)
 }
 
-// applyPodResource stamps the pod annotation's vetted resource overrides onto
-// the file's current resource. The workload is authoritative about itself, so
-// these land last among the WRITERS — after the builder, the source statics and
-// the path captures — on every render of the resource, not just the first.
-//
-// The operator's resourceAttributes enable/disable filter still has the final
-// word, exactly as it does over the builder's output and a plain source's
-// statics (attrs.Builder.FilterResource): an annotation is TENANT-authored, and
-// stamping after the filter let anyone who can annotate a pod export resource
-// keys the operator's `disable` list drops, or that the `enable` allowlist —
-// the documented way to bound what reaches the backend — excludes. Nil-safe
-// builder; a file with no pod overrides pays nothing.
+// applyPodResource stamps the pod annotation's vetted overrides onto the file's
+// resource. They land last among the writers, but the operator's
+// resourceAttributes filter runs after them: the annotation is TENANT-authored and
+// must not export keys the operator drops.
 func (f *file) applyPodResource(b *attrs.Builder) {
 	if f.podService == "" && len(f.podAttrs) == 0 {
 		return
@@ -188,7 +151,6 @@ func (f *file) applyPodResource(b *attrs.Builder) {
 	if f.podService != "" {
 		a.PutStr("service.name", f.podService)
 	}
-	// Distinct keys, so the map's iteration order cannot change the result.
 	for k, v := range f.podAttrs {
 		a.PutStr(k, v)
 	}
@@ -196,19 +158,13 @@ func (f *file) applyPodResource(b *attrs.Builder) {
 }
 
 // reservedAttr reports whether a pod annotation may NOT set this resource
-// attribute. Two disjoint sets, both security boundaries, both single-homed in
-// internal/agent/attrs so a new key lands in one place:
+// attribute. Both sets are security boundaries:
 //
-//   - attrs.ReservedIdentity — resolved Kubernetes identity (k8s.namespace.name,
-//     k8s.pod.*, container.*, …): forging it steers a pod's telemetry to another
-//     tenant's route via the namespace glob, or forges series identity.
-//   - attrs.ReservedPlumbing — kubescrape's own control-plane markers
-//     (route.ScriptMarker, transform.DropMarker): the router honours the route
-//     marker BEFORE the namespace globs, so a pod-annotation copy steers this
-//     pod's logs to any route and its tenant headers — the DIRECT form of the
-//     same attack ReservedIdentity blocks indirectly, and the one the ingest
-//     listeners already strip (otlpingest.ReservedAttrs). This surface was the
-//     one that lacked the strip.
+//   - attrs.ReservedIdentity: forging Kubernetes identity steers a pod's
+//     telemetry to another tenant's route, or forges series identity.
+//   - attrs.ReservedPlumbing: the router honours kubescrape's own route marker
+//     before the namespace globs, so a copy steers logs to any route and its
+//     tenant headers.
 func reservedAttr(k string) bool {
 	return attrs.ReservedIdentity(k) || attrs.ReservedPlumbing(k)
 }

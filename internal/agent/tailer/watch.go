@@ -2,9 +2,8 @@
 
 package tailer
 
-// fsnotify plumbing: event dispatch, the per-file watch on the resolved
-// symlink target directory (acquire-before-release, reference-counted), and
-// the retry of scan-directory watches that failed to register.
+// fsnotify plumbing: event dispatch, the watch on each file's resolved target
+// directory, and retries of scan-directory watches.
 
 import (
 	"path/filepath"
@@ -17,11 +16,8 @@ import (
 func (t *Tailer) handleEvent(ev fsnotify.Event) bool {
 	dir := filepath.Dir(ev.Name)
 	if _, isScanDir := t.scanDirs[dir]; isScanDir {
-		// A file (or symlink) appeared/disappeared in a discovery directory:
-		// rediscover immediately. A recreated symlink names an already-tracked
-		// path — mark that file dirty too, or a RETARGETED link (new target
-		// dir, no events from the old one ever again) waits a full poll
-		// interval before the rotation is even noticed.
+		// Also mark a tracked path dirty: a RETARGETED symlink gets no more
+		// events from its old target directory.
 		if ev.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
 			if f, ok := t.files[ev.Name]; ok {
 				f.dirty = true
@@ -29,16 +25,14 @@ func (t *Tailer) handleEvent(ev fsnotify.Event) bool {
 			t.scanDir(nil, false)
 			return true
 		}
-		// The log file may live directly in the watched directory (no symlink
-		// indirection): treat writes like target-dir events.
+		// The log file may live directly in the watched directory.
 		if f, ok := t.files[ev.Name]; ok && ev.Op&fsnotify.Write != 0 {
 			f.dirty = true
 			return true
 		}
 		return false
 	}
-	// A write/create in a watched target directory: mark the files tailing
-	// that directory (rotation creates a new file there, too).
+	// Every file tailing that directory: rotation creates the new file there too.
 	dirty := false
 	for f := range t.byTargetDir[dir] {
 		f.dirty = true
@@ -47,18 +41,10 @@ func (t *Tailer) handleEvent(ev fsnotify.Event) bool {
 	return dirty
 }
 
-// retryScanWatches (re-)registers every discovery-directory watch on every
-// discovery pass — UNCONDITIONALLY, never skipping dirs it believes watched.
-// The kernel auto-removes an inotify watch when the watched directory itself
-// is deleted, moved or unmounted, and fsnotify drops it from its bookkeeping
-// without any event this side could key an invalidation on (the event's Name
-// is the dir itself, so handleEvent attributes it to the parent). A skip list
-// therefore turned one dir recreation into a permanent degradation to poll
-// cadence — under which sub-poll-interval rename rotations lose segments.
-// Add is idempotent on a live watch, so the steady state is one cheap
-// inotify_add_watch per dir per pass; watchedScan remains only to log
-// transitions once and to gate the startup "nothing watched" warning.
-// Failures stay at Debug — the startup Warn already named the directory once.
+// retryScanWatches registers every discovery-directory watch on every discovery
+// pass, including those believed watched: the kernel drops a watch when its
+// directory is deleted or unmounted, with no event to key an invalidation on. Add
+// is idempotent. Failures are Debug because the startup Warn named the directory.
 func (t *Tailer) retryScanWatches() {
 	if t.watcher == nil {
 		return
@@ -76,47 +62,30 @@ func (t *Tailer) retryScanWatches() {
 	}
 }
 
-// watchTarget resolves the file's log directory, caches it on the file and
-// registers it with the watcher.
+// watchTarget caches the file's resolved log directory and watches it.
 func (t *Tailer) watchTarget(f *file) {
 	target, err := filepath.EvalSymlinks(f.path)
 	if err != nil {
 		return // next open retries; any existing watch stays
 	}
 	dir := filepath.Dir(target)
-	// Cache the RESOLVED DIRECTORY unconditionally, before anything that can
-	// fail or return: findRotated locates a rotated segment's file by name in
-	// it, and by the time that runs the live path is frequently gone (a
-	// container GC'd after a CrashLoop restart takes the /var/log/containers
-	// symlink while its rotated files remain), so its EvalSymlinks fallback
-	// fails. Leaving targetDir empty for the file's whole life declared
-	// still-on-disk segments unrecoverable — counted obs.LogPrefixLost and
-	// retired. The nil-watcher branch was fixed for exactly that, and the
-	// watcher.Add FAILURE below reinstated the same state for as long as the
-	// failure lasts: a node that has exhausted fs.inotify.max_user_watches
-	// fails every Add, so EVERY newly opened file kept targetDir empty.
-	//
-	// Hence the cache is separate from f.watchedDir, which names the directory
-	// this file holds a watch REFERENCE on. They are usually equal; when the
-	// Add fails they are not, and conflating them would make the short-circuit
-	// below skip the retry the next open exists to make.
+	// Cached before anything can fail: findRotated needs it to locate rotated
+	// segments after the live path is gone. Separate from watchedDir, the
+	// directory this file holds a watch REFERENCE on: after a failed Add they
+	// differ, and the next open must retry.
 	f.targetDir = dir
 	if t.watcher == nil {
-		// releaseDir/unwatchTarget are refcount no-ops without a watcher, so
-		// the cache costs nothing else.
 		return
 	}
 	if dir == f.watchedDir {
 		return // unchanged (the common case for every reopen)
 	}
-	// Acquire the new directory's watch BEFORE releasing the old one: a
-	// rotation that retargets the symlink must never leave a window with no
-	// OS watch, or a second rotation inside one poll interval goes unseen
-	// and its segment is lost.
+	// Acquire the new directory's watch BEFORE releasing the old one: in a
+	// window with no watch a second rotation goes unseen and its segment is
+	// lost.
 	if t.watchRefs[dir] == 0 {
 		if err := t.watcher.Add(dir); err != nil {
-			// The file keeps whatever watch it already held (if any) and
-			// degrades to the poll cadence for this one; the next open retries.
+			// Keep any previous watch and poll meanwhile; the next open retries.
 			t.log.Debug("watching log target directory", "dir", dir, "error", err)
 			return
 		}
@@ -143,22 +112,16 @@ func (t *Tailer) unwatchTarget(f *file) {
 	f.targetDir = ""
 }
 
-// releaseDir drops one reference on a watched target directory and removes
-// f from its dirty-marking index.
+// releaseDir drops f's reference on a watched target directory.
 func (t *Tailer) releaseDir(f *file, dir string) {
 	if t.watcher == nil || dir == "" {
 		return
 	}
 	if t.watchRefs[dir]--; t.watchRefs[dir] <= 0 {
 		delete(t.watchRefs, dir)
-		// Never remove the watch on a discovery directory: those are watched
-		// unconditionally from Run and both discovery and same-dir tailing
-		// depend on their events. Under a rotation storm every file sharing
-		// the dir can be momentarily unregistered (between reopen and the
-		// next sweep's ensureOpen); dropping the OS watch then silences all
-		// events until a poll tick re-adds it — and the resulting event gap
-		// widens the unregistered windows, cascading into whole rotated
-		// segments being lost.
+		// Never remove a discovery directory's watch: discovery depends on it, and
+		// during rotations every file sharing the directory can be momentarily
+		// unregistered. The event gap would lose rotated segments.
 		if _, isScanDir := t.scanDirs[dir]; !isScanDir {
 			_ = t.watcher.Remove(dir)
 		}

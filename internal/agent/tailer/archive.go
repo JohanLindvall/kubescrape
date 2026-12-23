@@ -2,9 +2,8 @@
 
 package tailer
 
-// The one-shot compressed (gzip) archive path: bounded incremental reads
-// in decompressed-offset space, in-place-rewrite detection, and fd
-// retention for uncommitted archives.
+// Compressed (gzip) archives: bounded incremental reads in decompressed-offset
+// space, in-place-rewrite detection, and fd retention until everything commits.
 
 import (
 	"bufio"
@@ -20,22 +19,17 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// readArchive reads a gzip archive: bounded decompressed bytes per sweep, fed
-// through the same pipeline (offsets are decompressed positions). gzip is not
-// seekable, so on resume openArchive re-decompresses from the start and
-// discards what was already read. At the end of the stream the file is left
-// alone until it changes.
+// readArchive reads a bounded number of decompressed bytes per sweep into the
+// same pipeline. At the end of the stream the file is left alone until it
+// changes.
 func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 	if t.archiveReplaced(f) {
 		t.restartArchive(ctx, f, "rewritten in place")
 	}
-	// A paused (rate-limited) file first retries its retained pending bytes, also
-	// when the pause came with the end of the stream and nothing is left to read.
+	// Also when the pause came with the end of the stream and nothing is left
+	// to read.
 	if f.limited {
 		if t.consume(ctx, f, false) {
-			// A batch flush failed and rewound: rewind dropped the gzip reader
-			// (f.gz is nil) and re-armed the range, so the next sweep
-			// re-decompresses from the committed offset.
 			return nil
 		}
 	}
@@ -58,11 +52,8 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 		if n > 0 {
 			budget -= n
 			if t.ingestChunk(ctx, f, buf[:n], false) {
-				// A batch flush inside consume failed and rewound the archive:
-				// rewind CLOSES the gzip reader, so the loop's next f.gz.Read
-				// would dereference nil and take the sweep goroutine — and with
-				// it log collection for the whole node — down. The retained fd
-				// re-decompresses from committed on the next sweep.
+				// The failed flush rewound the file and dropped f.gz: another
+				// Read would dereference nil.
 				return nil
 			}
 		}
@@ -75,11 +66,10 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 }
 
 // restartArchive starts f over on the content that replaced its old stream.
-// Decompressed offsets mean nothing in the new content, so nothing of the old
-// stream may survive: a leftover fed boundary or withheld high would be
-// compared against positions of the new one.
+// Nothing of the old stream may survive, because its decompressed offsets mean
+// nothing in the new one.
 //
-// The old stream's remainder is lost unless it was read to its end (archiveEOF).
+// The old remainder is lost unless it was read to its end (archiveEOF).
 func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	obs.LogRotations.Inc()
 	if f.archiveEOF {
@@ -107,15 +97,15 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	t.newPipeline(f)
 }
 
-// endArchive records that the stream was read to its end, and err is how it
-// ended: io.EOF at its end marker, io.ErrUnexpectedEOF before it, and anything
-// else for a corrupt stream, whose remainder is lost.
+// endArchive records that the stream was read to its end. err is io.EOF at the
+// end marker, io.ErrUnexpectedEOF before it, and anything else for a corrupt
+// stream, whose remainder is lost.
 func (t *Tailer) endArchive(ctx context.Context, f *file, err error) {
 	f.gz = nil
 	f.archiveEOF = true
 	if errors.Is(err, io.ErrUnexpectedEOF) {
-		// The unfinished last line stays in pending and a buffered group in the
-		// pipeline, so reading resumes at readPos as if it had never stopped.
+		// pending and the pipeline are kept, so reading resumes at readPos if
+		// the file grows.
 		in := &f.incomplete
 		if !in.active || in.size != f.archiveSize {
 			*in = incompleteArchive{active: true, size: f.archiveSize, mod: f.archiveMod}
@@ -134,9 +124,8 @@ func (t *Tailer) endArchive(ctx context.Context, f *file, err error) {
 	t.stopPipeline(ctx, f)
 }
 
-// settleArchive waits, once an archive is read to its end, for what still needs
-// its descriptor, and then closes it. A file that took the path is only opened
-// after that.
+// settleArchive closes an archive read to its end once nothing needs its
+// descriptor. Only then is a file that took the path opened.
 func (t *Tailer) settleArchive(ctx context.Context, f *file) {
 	if f.f == nil {
 		return
@@ -201,9 +190,9 @@ func (t *Tailer) archiveChanged(f *file) bool {
 		(f.inode != 0 && inodeOf(st) != f.inode || st.Size() != f.archiveSize || !st.ModTime().Equal(f.archiveMod))
 }
 
-// archiveReader decompresses a gzip file, all its members as one stream. Bytes
-// after a member that cannot start another one are gzip.ErrHeader, which
-// gzip.Reader reports as an early end when there are fewer than ten.
+// archiveReader decompresses a gzip file, all its members as one stream.
+// Trailing bytes that cannot start a member are gzip.ErrHeader; gzip.Reader
+// itself reports fewer than ten of them as an early end.
 type archiveReader struct {
 	src    *bufio.Reader
 	member gzip.Reader
@@ -234,10 +223,8 @@ func (r *archiveReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// gzipAt opens a gzip reader over fh positioned past the first `skip`
-// decompressed bytes (gzip is not seekable, so positioning is decode-and-
-// discard). A header error is wrapped with the path; a mid-stream discard
-// error is returned as-is.
+// gzipAt opens a gzip reader over fh positioned past the first skip
+// decompressed bytes, by decoding and discarding them.
 func gzipAt(fh *os.File, path string, skip int64) (*archiveReader, error) {
 	gz := &archiveReader{src: bufio.NewReader(fh)}
 	err := gz.nextMember()
@@ -255,25 +242,23 @@ func gzipAt(fh *os.File, path string, skip int64) (*archiveReader, error) {
 	return gz, nil
 }
 
-// isGzipHeaderErr reports whether err is the wrapped not-a-gzip-file open
-// error (vs a mid-stream read failure).
+// isGzipHeaderErr reports whether err means the file is not gzip, rather than a
+// read failure mid-stream.
 func isGzipHeaderErr(err error) bool {
 	return errors.Is(err, gzip.ErrHeader)
 }
 
-// openArchive opens the gzip file and positions it at the committed offset by
-// discarding that many decompressed bytes.
+// openArchive opens the archive and positions it by discarding decompressed
+// bytes.
 func (t *Tailer) openArchive(ctx context.Context, f *file) error {
-	// A retained fd (uncommitted data, reader closed at EOF or by rewind) IS the
-	// archive — reuse it rather than re-opening by path: the file may already be
-	// unlinked, and that fd is then the only handle to the inode. gzip is not
-	// seekable, so rewind the fd itself and re-decompress from the start.
+	// Reuse a retained fd rather than the path: the file may be unlinked, and
+	// the fd is then the only handle to it.
 	if f.f != nil {
 		if _, err := f.f.Seek(0, 0); err != nil {
 			return err
 		}
 		// Taken before reading, so that anything appended meanwhile still shows
-		// as a change afterwards.
+		// as a change.
 		st, err := f.f.Stat()
 		if err != nil {
 			return err
@@ -293,14 +278,11 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 		t.extendFingerprint(f)
 		return nil
 	}
-	// openRegular, not os.Open: an open(2) on a FIFO that took the archive's
-	// name would block the sweep goroutine forever (see openRegular).
 	fh, st, err := openRegular(f.path)
 	if err != nil {
 		return err
 	}
 	inode := inodeOf(st)
-	// A replaced file (different inode or head fingerprint) restarts at zero.
 	if f.identityChanged(inode, fh) {
 		t.restartArchive(ctx, f, "replaced")
 	}
@@ -326,8 +308,8 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	return err // nil, or the early end of an incomplete archive
 }
 
-// quarantineArchive sets aside a file that is not gzip until it changes: it
-// would otherwise be re-opened and warned about on every sweep.
+// quarantineArchive sets a file that is not gzip aside until it changes, so
+// that it is not re-opened and warned about on every sweep.
 func (t *Tailer) quarantineArchive(f *file, st os.FileInfo) {
 	t.closeArchive(f)
 	f.incomplete = incompleteArchive{}
@@ -339,17 +321,12 @@ func (t *Tailer) quarantineArchive(f *file, st os.FileInfo) {
 	f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 }
 
-// archiveReplaced reports whether the archive we hold open has been REWRITTEN
-// IN PLACE (same inode, new content: `gzip -c > x.gz`, os.WriteFile). The
-// compressed path has no equivalent of the plain path's rotation detection, and
-// its offsets are DECOMPRESSED positions — so without this, a rewrite makes the
-// reader either resume at a stale offset in the new stream (skipping its prefix
-// and splitting a line) or trip over a corrupt stream mid-member.
+// archiveReplaced reports whether the archive we hold open was rewritten in
+// place, which would make its decompressed offsets meaningless.
 //
-// It is deliberately keyed on the fingerprint of the fd WE hold, not of the
-// path: when the old archive was unlinked and a different file took its name,
-// our fd still sees the original, intact content — that data is still owed and
-// must not be discarded. settleArchive then moves on to the new file.
+// It checks the fd we hold, not the path: if another file took the name, our fd
+// still has the original content, which is still owed. settleArchive then moves
+// on to the new file.
 func (t *Tailer) archiveReplaced(f *file) bool {
 	if f.f == nil {
 		return false
@@ -364,19 +341,13 @@ func (t *Tailer) archiveReplaced(f *file) bool {
 	return !f.fp.matches(f.f)
 }
 
-// drainArchive finishes reading a mid-read archive from its still-open fd
-// (the file may already be unlinked) so its remainder is not lost when the
-// file drops. It reports whether the drain reached the end of what the fd can
-// yield — drainFile's contract, and read by drainGone the same way: a cycle
-// that stopped early (a mid-drain flush failure, the per-drain cap, a reopen
-// that failed, a file that grew meanwhile) must not settle the file.
+// drainArchive finishes reading a vanished archive from its open fd. Like
+// drainFile it reports whether the drain reached the end of what the fd can
+// yield; if not, the file must not settle.
 func (t *Tailer) drainArchive(ctx context.Context, f *file) bool {
 	if f.f == nil {
-		// No handle: nothing can be re-read. Normally nothing is owed either
-		// (needsArchive), but an owed range that survives here anyway would
-		// keep goneEnd above committed and the entry pinned forever, so count
-		// it and settle. Pending bytes are deliverable from memory; drainGone
-		// feeds them right after this.
+		// Nothing can be re-read. An owed range would pin the entry forever, so
+		// count it and settle. drainGone still feeds pending from memory.
 		if f.goneEnd > f.committed {
 			obs.LogArchiveErrors.Inc()
 			t.log.Warn("archive gone with uncommitted data and no retained fd; remainder lost",
@@ -390,10 +361,8 @@ func (t *Tailer) drainArchive(ctx context.Context, f *file) bool {
 			t.endArchive(ctx, f, err)
 			f.goneEnd = f.committed // nothing past it can be read again
 		} else if err != nil {
-			// A failed reopen is a drain that ended in an error without
-			// reading anything: a corrupt committed prefix fails the CopyN
-			// discard identically every sweep, which is the same
-			// unreachable-goneEnd wedge chargeGoneStall bounds.
+			// A corrupt prefix fails the same way every sweep, so let
+			// chargeGoneStall bound it.
 			f.drainErred = true
 			t.log.Warn("re-opening archive to drain", "path", f.path, "error", err)
 			return false

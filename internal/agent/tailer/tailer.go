@@ -1,32 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-// Package tailer tails log files selected by configurable sources (see
-// sources.go) and exports the entries as OTLP logs. The default source is
-// containerd container logs under /var/log/containers, whose resource
-// attributes are fetched from the kubescrape metadata service; plain sources
-// tail arbitrary files with static resource attributes. Both use the same
-// rotation, offset and multi-line machinery.
+// Package tailer tails log files selected by configurable sources and exports
+// the entries as OTLP logs. Containerd sources take their resource attributes
+// from the kubescrape metadata service; plain sources from static config.
 //
-// Log lines flow through the two-stage github.com/JohanLindvall/multiline
-// pipeline: the cri stage parses the CRI format and rejoins partial-line
-// fragments (containerd sources only), and the multiline stage joins
-// application-level multi-line entries such as stack traces.
-//
-// Design: a single sweep goroutine reads all files (bounded bytes per file
-// per sweep), feeds the pipeline, and batches emitted entries. Sweeps are
-// triggered by fsnotify events (writes on the log directories, symlink
-// creation/removal) with a polling ticker as fallback; polling alone remains
-// available with Watch off. Export happens inline in the sweep with retries;
-// file offsets are only committed (and checkpointed) after a successful
-// export — never past lines still buffered in the pipeline — and on failure
-// the files are rewound to the committed offsets so the data is re-read:
+// One sweep goroutine reads every file (bounded bytes per file per sweep),
+// feeds the github.com/JohanLindvall/multiline pipeline (CRI fragment
+// rejoining, then multi-line joining) and exports inline. Offsets commit only
+// after a successful export, never past lines still buffered in the pipeline;
+// a failed export rewinds the files to the committed offsets. That gives
 // at-least-once delivery with no unbounded in-memory queue.
 //
-// Rotation handling: a file's identity is its inode plus a fingerprint (hash
-// of the first FingerprintBytes), so checkpoints never mis-resume into a
-// different file that reuses an inode. On rename rotation the old fd is
-// drained to EOF before switching to the new file; in-place truncation
-// restarts at offset zero; removed files are drained before being dropped.
+// A file's identity is its inode plus a fingerprint of its head, so a
+// checkpoint never resumes into a different file that reuses the inode. A
+// rotated or removed file is drained through its open fd before it is let go;
+// in-place truncation restarts at offset zero.
 package tailer
 
 import (
@@ -49,27 +37,19 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// maxReadWarnPaths bounds the distinct paths the read-failure warn throttles
-// by. logdedupe saturation SUPPRESSES rather than clearing, so the one
-// saturation line is what tells an operator the list is truncated; the counter
-// keeps moving regardless.
+// maxReadWarnPaths bounds the paths the read-failure warning is keyed by. Past
+// it logdedupe suppresses new paths, so sweep logs the saturation itself.
 const maxReadWarnPaths = 256
 
-// Throttle windows for the tailer's persisting-condition warnings. They are
-// all conditions that hold for as long as their cause does — an unreachable
-// metadata service, a collector outage, a file that cannot be attributed — so
-// the line is the CONTEXT a counter cannot carry (which file, which error) and
-// the counter beside it is the rate. One minute for the two that mean "data is
-// not moving right now", five for the aggregate that merely names how many
-// files are waiting.
+// Throttle windows for warnings about conditions that persist until their cause
+// is fixed. The line carries the context; the counter beside it is the rate.
 const (
 	metaWarnEvery       = time.Minute
 	exportWarnEvery     = time.Minute
 	unresolvedWarnEvery = 5 * time.Minute
 	// unresolvedWarnAfter is how long a file may sit unresolved before it is
-	// worth a warning. Every file is unresolved for its first sweep and a
-	// container genuinely racing the API server resolves within a second or
-	// two, so warning on the state itself would fire on every pod start.
+	// worth a warning: every file is unresolved for its first sweep, so warning
+	// on the state itself would fire on every pod start.
 	unresolvedWarnAfter = 2 * time.Minute
 )
 
@@ -78,116 +58,86 @@ type LogExporter interface {
 	ExportLogs(ctx context.Context, ld plog.Logs) error
 }
 
-// MetadataSource resolves container metadata; implemented by
-// metaclient.Client.
+// MetadataSource resolves container metadata.
 type MetadataSource interface {
 	Container(ctx context.Context, id string, wait time.Duration) (*kubemeta.ContainerMetadata, error)
 }
 
 // Config configures the tailer.
 type Config struct {
-	// Dir is the containerd log directory used to build the default source
-	// when Sources is empty (/var/log/containers).
+	// Dir is the containerd log directory the default source tails when
+	// Sources is empty (/var/log/containers).
 	Dir string
-	// Sources selects which files to tail and how (containerd vs plain). Empty
-	// means a single containerd source over Dir.
+	// Sources selects which files to tail and how.
 	Sources []Source
-	// Positions, when set, persists committed offsets (and, agent-wide, the
-	// journald cursor) to the shared positions store; nil disables
-	// persistence.
+	// Positions persists committed offsets; nil disables persistence.
 	Positions *positions.Store
-	// Watch uses fsnotify events to trigger reads and discovery; the poll
-	// ticker remains as a fallback for missed events.
+	// Watch triggers reads and discovery from fsnotify events; polling remains
+	// as a fallback for missed events.
 	Watch bool
-	// FingerprintBytes is the length of the file-head hash used (with the
-	// inode) as the file identity for checkpoint resumption and rewrite
-	// detection; 0 means the 1024-byte default, negative relies on the
-	// inode alone.
+	// FingerprintBytes is the length of the file-head hash used, with the
+	// inode, as the file identity. 0 means 1024; negative relies on the inode
+	// alone.
 	FingerprintBytes int
 	PollInterval     time.Duration
 	FlushInterval    time.Duration
 	BatchSize        int // flush after this many entries
 	MaxEntryBytes    int // cap on one assembled log entry
 	MaxBytesPerSweep int // per file; keeps one chatty container from starving others
-	// Multiline joins application-level multi-line entries (stack traces,
-	// ...); CRI partial-line rejoining is always on.
+	// Multiline joins application-level multi-line entries (stack traces);
+	// CRI partial-line rejoining is always on.
 	Multiline bool
-	// Chain is the per-record log chain every producer runs (scrub → lift →
-	// enrich → log-metrics → rules; see logchain.Config for each lever), the
-	// same levers in the same order as journald, events and azurediag. Here
-	// LogMetrics keys resolve against the record's attributes and the file's
-	// resolved resource attributes; Rules run after enrichment (severity is
-	// matchable via the synthetic __severity__ key) and after LogMetrics, so
-	// metrics still see every line, and a dropped record advances offsets like
-	// an exported one. A pod's own kubescrape.io/logs rules run before them.
+	// Chain is the per-record log chain every producer runs (see
+	// logchain.Config). A dropped record advances offsets like an exported one.
+	// A pod's own kubescrape.io/logs rules run before Chain's rules.
 	Chain logchain.Config
-	// FileAttributes stamps log.file.name (the file's basename) and
-	// log.file.position (the record's START byte offset) on every emitted
-	// record, for any file source. Opt-in.
+	// FileAttributes stamps log.file.name (the basename) and log.file.position
+	// (the record's START byte offset) on every record.
 	FileAttributes bool
-	// MultilineTimeout flushes buffered fragment runs and multi-line groups
-	// that have not completed within this duration.
+	// MultilineTimeout flushes fragment runs and multi-line groups that have
+	// not completed within this duration.
 	MultilineTimeout time.Duration
-	// ExcludeNamespaces lists namespaces whose container logs are not
-	// tailed (e.g. the observability namespace itself, to avoid feedback
-	// loops through the collector's own output).
+	// ExcludeNamespaces lists namespaces whose container logs are not tailed,
+	// such as the collector's own, which would form a feedback loop.
 	ExcludeNamespaces []string
-	// RateLimit caps each file at this many lines per second (token bucket,
-	// 0 disables). By default an exhausted file is PAUSED — reading stops
-	// until tokens refill, leaving the backlog on disk (no loss; a rotation
-	// drain bypasses the limiter). RateDrop discards excess lines instead.
+	// RateLimit caps each file at this many lines per second (0 disables). By
+	// default an exhausted file is PAUSED with its backlog left on disk; a
+	// rotation drain bypasses the limiter. RateDrop discards the excess instead.
 	RateLimit float64
-	// RateBurst is the token bucket size (default 2x RateLimit; floored at 1,
-	// the smallest bucket a whole-token grant can ever come out of).
+	// RateBurst is the token bucket size (default 2x RateLimit, floored at 1).
 	RateBurst float64
 	// RateDrop discards lines over the limit instead of pausing the file.
 	RateDrop bool
 
-	// IdleClose closes the file descriptor of a fully-caught-up file after
-	// this much inactivity. It bounds steady-state fd usage at one per ACTIVE
-	// file rather than one per tracked file — but it FORFEITS THE ZERO-LOSS
-	// GUARANTEE, so it is off (0) by default.
-	//
-	// The open fd is the only handle to an inode once its name is gone: it is
-	// what lets drainFile read the remainder of a rotated-away or unlinked
-	// file. With the fd released, lines written after the close and before the
-	// tailer next reads (a container's final lines, say, followed by the
-	// kubelet removing its log) are unrecoverable — the path no longer leads
-	// to that inode. Enable it only where bounding fds on a node with
-	// thousands of log files matters more than the tail of a dying file.
+	// IdleClose closes the fd of a fully-caught-up file after this much
+	// inactivity (0 = off, the default). It bounds fds by active files but
+	// FORFEITS THE ZERO-LOSS GUARANTEE: the fd is the only handle to a rotated
+	// or unlinked inode, so lines written between the close and the removal are
+	// unrecoverable.
 	IdleClose time.Duration
 
 	// UnknownFiles decides where a file present at startup WITHOUT a
-	// checkpoint entry starts: "end" (skip as pre-existing history), "start"
-	// (read whole), or "auto" (default: "start" when the checkpoint store
-	// already has entries — the file appeared while the agent was down, so
-	// its content is unshipped — and "end" on a first-ever run). Note "auto"
-	// and "start" mean adding a new source to a long-running agent ingests
-	// those files' existing content.
+	// checkpoint starts: "end" (skip as history), "start" (read whole), or
+	// "auto" (default: "start" when the store already has entries, since the
+	// file appeared while the agent was down, else "end"). With "auto" and
+	// "start", adding a source to a running deployment ingests its files'
+	// existing content.
 	UnknownFiles string
-	// Transform applies the exporter-seam log transform to a just-built batch
-	// IN PLACE, once, before the retry loop (nil = none; wired from
-	// transform.Wrapper.TransformLogs — a func field so the tailer needs no
-	// dependency on that package). When set, Exporter must be the chain BELOW
-	// the transform layer (transform.Wrapper.Inner()), or every retry would
-	// pay the wrapper's copy and re-run the script. The tailer owns the batch
-	// it just built, so no copy is needed; a batch transformed to nothing
-	// commits its offsets without a send, and a script error behaves like a
-	// failed export — the rewound bytes are re-read and re-transformed under
-	// whatever program is active by then. It REPORTS how many records the
-	// script dropped and the tailer counts them into
-	// kubescrape_transform_dropped_total{signal="logs"} when the batch commits
-	// (or is dropped as permanently rejected), never on a rewind, whose re-read
-	// drops the same records again.
+	// Transform applies the log transform to a just-built batch IN PLACE, once,
+	// before the retry loop (nil = none). Exporter must then be the chain BELOW
+	// the transform layer (transform.Wrapper.Inner()), or every retry re-runs
+	// the script. A batch transformed to nothing commits without a send; a
+	// script error behaves like a failed export. dropped is counted only when
+	// the batch commits or is permanently rejected, never on a rewind, whose
+	// re-read drops the same records again.
 	Transform func(ld plog.Logs) (dropped int, err error)
-	// ParseLine is the transforms file's parse: hook (a func field for the
-	// same no-dependency reason as Transform), consulted per line ONLY for
-	// plain sources flagged parseScript. ok=false leaves the line untouched.
+	// ParseLine is the transforms file's parse: hook, consulted per line only
+	// for sources flagged parseScript. ok=false leaves the line untouched.
 	ParseLine func(line string) (ParsedLine, bool)
 	// Attrs builds the exported resource attributes (nil = defaults).
 	Attrs *attrs.Builder
 	// NodeInfo supplies the agent node's metadata for attribute templates
-	// (nil = omitted; the pod's nodeName still fills k8s.node.name).
+	// (nil = omitted).
 	NodeInfo     func() *attrs.NodeInfo
 	MetadataWait time.Duration
 	Metadata     MetadataSource
@@ -195,129 +145,81 @@ type Config struct {
 	Logger       *slog.Logger
 }
 
-// Tailer tails the files matched by its configured sources (Config.Sources;
-// with none, one containerd source over Config.Dir): CRI container logs,
-// plain files and gzip archives alike. Every method except Status runs on the
-// single Run goroutine; Status reads an atomically published snapshot and is
-// safe from any goroutine.
+// Tailer tails the files matched by its configured sources. Every method except
+// Status runs on the single Run goroutine; Status reads an atomically published
+// snapshot and is safe from any goroutine.
 type Tailer struct {
 	cfg      Config
 	log      *slog.Logger
 	sources  []*compiledSource
 	scanDirs map[string]struct{} // fixed base dirs of all include globs, watched for new files
 	files    map[string]*file    // by path
-	// readWarn throttles the per-file "reading log file" warning. A
-	// persistently unreadable file (bad permissions, an SELinux denial, EIO on
-	// a failing disk) fails readFile on EVERY sweep — poll interval plus every
-	// fsnotify event — so an unthrottled warn is a flood proportional to the
-	// number of such files, the exact persisting-state complaint logdedupe
-	// exists to bound. Keyed by path, re-warned on a schedule.
+	// readWarn throttles the "reading log file" warning by path: an unreadable
+	// file fails on every sweep.
 	readWarn *logdedupe.Table
-	// metaWarn throttles the per-file "fetching container metadata" warning.
-	// The lookup BLOCKS server-side and is retried per file on its own backoff,
-	// so an unreachable metadata service made every tracked file on every node
-	// warn once a minute — a flood proportional to fleet size for one
-	// cluster-wide condition. Keyless: the condition is the metadata service,
-	// not the file, and the line carries one example path plus how many files
-	// are waiting, which is what an operator needs. The RATE is
-	// kubescrape_metadata_requests_total, which metaclient moves per attempt.
+	// metaWarn throttles the failed-lookup warning. Keyless: the condition is
+	// the metadata service, not the file. The rate is
+	// kubescrape_metadata_requests_total.
 	metaWarn logdedupe.Throttle
-	// budgetWarn throttles the resolve-budget-exhausted warning. Its OWN gate,
-	// not metaWarn's: the two conditions co-occur (a hanging metadata service
-	// makes lookups fail AND spends the budget), so sharing one throttle would
-	// let whichever fired first suppress the other for the window — and they
-	// say different things, one "the lookups are failing", the other "these
-	// files were never even asked about".
+	// budgetWarn throttles the resolve-budget warning. Not shared with metaWarn:
+	// the two conditions co-occur, and whichever fired first would suppress the
+	// other.
 	budgetWarn logdedupe.Throttle
 	// unresolvedWarn throttles publishStatus's "files waiting for metadata"
-	// warning, the aggregate half of the same condition (see
-	// obs.LogFilesUnresolved).
+	// warning.
 	unresolvedWarn logdedupe.Throttle
-	// exportOutage narrates a run of failed flushes: failBatch's first Error
-	// of a run, its throttled restatement (exportWarnEvery) carrying the run's
-	// failures and duration, and commitBatch's one recovery Info. A collector
-	// outage fails every flush for its whole duration — one line every couple
-	// of seconds per node — and the rate is already
-	// kubescrape_log_export_failures_total.
+	// exportOutage narrates a run of failed flushes: first Error, throttled
+	// restatement, one recovery Info.
 	exportOutage logdedupe.Outage
 	// skipped is the previous discovery pass's declined files (path -> reason),
-	// diffed by reportSkips so a skipped file is counted and logged once rather
-	// than once per pass.
+	// diffed by reportSkips so each is reported once.
 	skipped map[string]string
-	// positionsOutage narrates a run of failed positions-file writes:
-	// saveCheckpoints' first Warn of a run, at most one a minute after it, and
-	// one recovery Info. The save runs on a 10s cadence against a condition
-	// that does not change between attempts (a read-only mount, a full disk),
-	// so an unthrottled line was a permanent 6/minute/node flood for one fact;
-	// the rate lives in kubescrape_positions_save_errors_total. Its OWN run,
-	// not shared with any other condition — a shared gate lets whichever fired
-	// first suppress the other for the window. A run, not a bare throttle: a
-	// second outage opening within a minute of the first's last Warn must
-	// still announce itself.
+	// positionsOutage narrates a run of failed positions-file writes. A run
+	// rather than a bare throttle, so a second outage opening soon after the
+	// first still announces itself.
 	positionsOutage logdedupe.Outage
-	// statErrWarn throttles the Warn for a log file that could not be stat'd.
-	// Keyless: a wrongly-mounted log directory fails every file in it for the
-	// same reason and takes one remedy, so the line names one example and how
-	// many others shared the pass rather than minting a key per path.
+	// statErrWarn throttles the Warn for unstattable log files. Keyless: a
+	// wrongly-mounted directory fails every file in it for the same reason.
 	statErrWarn logdedupe.Throttle
-	// unmappedWarn throttles traceEmitFunc's discarded-entry Warn. Keyless: the
-	// condition is a broken multiline Lines-conservation contract, which is a
-	// property of the BUILD and not of any one file, so a key per file would
-	// mint an entry for every log file on the node for one fact. It fires on
-	// the per-entry emission path, so the counter is the rate and the line is
-	// the once-in-a-while explanation.
+	// unmappedWarn throttles traceEmitFunc's discarded-entry Warn. Keyless: a
+	// broken multiline Lines contract is a property of the build, not of a file.
 	unmappedWarn logdedupe.Throttle
 	batch        []entry
-	// flushed is the batch the CURRENT flush is exporting: flush swaps it out of
-	// batch (so batch is empty again the moment the export starts, as every
-	// caller's read loop requires) and walks it once more after the outcome, to
-	// record which of its entries a rewind could still bring back
-	// (file.observed / logchain.Input.Observed). The two slices ping-pong, so a
-	// flush costs no per-entry copy and no allocation; the price is one extra
-	// batch-sized array, cleared after every flush so it pins no bodies.
+	// flushed is the batch the current flush is exporting, swapped out of batch
+	// so batch is empty as soon as the export starts, which every caller's read
+	// loop requires. It is walked again after the outcome (file.observed). The
+	// two slices ping-pong to avoid allocation; flushed is cleared after every
+	// flush so it pins no bodies.
 	flushed       []entry
 	readBuf       []byte // reusable read scratch (single sweep goroutine)
 	warnedListing bool   // a glob-failure warning was already emitted
-	// lastListingOK reports whether the most recent scan actually listed the
-	// sources. Checkpoint pruning is gated on it: a failed glob must never let
-	// a save destroy the offsets of files it simply could not see.
+	// lastListingOK reports whether the most recent scan listed every source.
+	// Checkpoint pruning is gated on it: a failed glob must not destroy the
+	// offsets of files it could not see.
 	lastListingOK bool
-	// checkpoints holds the STORED positions that have not yet been matched to
-	// a discovered file. It is seeded from the positions store before the first
-	// scan and consulted by EVERY scan, not just that one: a startup glob that
-	// fails (an unreadable include base, a transient EIO — see
-	// compiledSource.glob) discovers nothing, and the files the 2s dirTicker
-	// then finds must still resume at their stored offsets, or the node
-	// re-ingests every log file from byte 0 with every Pending prefix thrown
-	// away and no counter moving. Applying an entry consumes it, and a listing that
-	// SUCCEEDED without seeing a path drops it — the same proof, and the same
-	// gate, that lets saveCheckpoints prune the store (a stale entry re-applied
-	// to a recreated path would skip its first bytes as if they had shipped).
+	// checkpoints holds the STORED positions not yet matched to a discovered
+	// file. Every scan consults it, not just the first: files found only after a
+	// failed startup glob must still resume at their stored offsets. Applying an
+	// entry consumes it, and a successful listing that did not see the path
+	// drops it; a stale entry applied to a recreated path would skip its first
+	// bytes as if they had shipped.
 	checkpoints map[string]checkpoint
-	// Whether discovery is still the STARTUP scan is per SOURCE
-	// (compiledSource.startingUp), not per tailer: one source's failing glob
-	// must not keep another's genuinely new files being skipped as history.
 
-	// hadStoredCheckpoints records whether the store held ANY entry at startup,
-	// which is what -logs-unknown-files=auto keys off ("the agent ran before").
-	// It is captured once rather than read from t.checkpoints, whose entries are
-	// consumed as files are discovered — mid-scan the map can already be empty
-	// while the run is plainly not a first one.
+	// hadStoredCheckpoints records whether the store held any entry at startup
+	// (-logs-unknown-files=auto). Captured once, because checkpoints is consumed
+	// as files are discovered.
 	hadStoredCheckpoints bool
 
-	// hopsUnsaved: at least one rotation hop this sweep recorded a segment that
-	// no save has persisted. The sweep saves once at its end rather than once
-	// per hop (see reopen).
+	// hopsUnsaved: a rotation hop this sweep recorded a segment that no save has
+	// persisted. The sweep saves once at its end (see noteHop).
 	hopsUnsaved bool
 
-	// goneDrains is the sweep's scratch list of vanished files drained this
-	// sweep, settled together after ONE flush (see sweep). Reused across
-	// sweeps and cleared after each, so it pins no file.
+	// goneDrains lists the vanished files drained this sweep, settled together
+	// after ONE flush. Cleared after each sweep, so it pins no file.
 	goneDrains []goneDrain
 
-	// discoveryUnsaved: a discovery pass claimed a file whose entry no save has
-	// persisted yet, because a save from less than discoverySaveWindow ago
-	// coalesced it. housekeeping flushes it once the window has elapsed.
+	// discoveryUnsaved: discovery claimed a file whose entry no save has
+	// persisted yet; housekeeping saves it once discoverySaveWindow has elapsed.
 	discoveryUnsaved bool
 
 	lastIdleScan   time.Time
@@ -329,30 +231,23 @@ type Tailer struct {
 	shutdownBudget time.Duration // ceiling on the final sweep+drain+flush
 	// stallLimit bounds how long a segment's replay, a vanished file's drain or
 	// an incomplete archive may make no progress before its remainder is given
-	// up on (stallSpent). A duration rather than a pass count because the pass
-	// rate is the sweep rate, which ranges from the poll interval to ~20/s under
-	// event-driven load.
+	// up on (stallSpent). A duration, not a pass count: the sweep rate varies
+	// with load.
 	stallLimit time.Duration
 	// drainCap bounds one drainReader call (see defaultDrainCap).
 	drainCap int64
-	// goneGrace is how long a gone verdict must hold before drainGone acts on
-	// it (see defaultGoneGrace).
+	// goneGrace is how long a gone verdict must hold before drainGone acts on it.
 	goneGrace time.Duration
-	// stopping is set for the final sweep: a vanished file is drained and
-	// settled at once rather than after goneGrace, because nothing sweeps
-	// again and the file cannot be re-read after a restart.
+	// stopping is set for the final sweep: a vanished file is drained and settled
+	// at once rather than after goneGrace, because nothing sweeps again.
 	stopping bool
-	// rateLimited is kubescrape_log_rate_limited_total for the configured
-	// action — see rateLimitedCounter.
+	// See rateLimitedCounter.
 	rateLimited *metrics.RegCounter
-	// initialScanned, when non-nil, is closed by Run right after its startup
-	// discovery pass — a TEST hook (startTailer waits on it so a file written
-	// afterwards is certainly new, not skipped to its end as pre-existing);
-	// nil in production.
+	// initialScanned, when non-nil, is closed right after the startup discovery
+	// pass. TEST hook: a file written afterwards is certainly new.
 	initialScanned chan struct{}
 
-	// status is the published per-file snapshot for /debug/tailer (written by
-	// the sweep goroutine in publishStatus, read from HTTP handlers).
+	// status is the published snapshot for /debug/tailer, read from HTTP handlers.
 	status      atomic.Pointer[[]FileStatus]
 	lastStatus  time.Time
 	statusEvery time.Duration // snapshot cadence (10s; tests shorten it)
@@ -360,23 +255,16 @@ type Tailer struct {
 	// Event-driven mode (nil watcher = pure polling).
 	watcher   *fsnotify.Watcher
 	watchRefs map[string]int // watched target directories, refcounted
-	// watchedScan tracks which discovery (scan) directories hold an OS watch.
-	// Registration is retried from every discovery pass, not attempted only at
-	// startup: an include base that appears later (a hostPath mounted after the
-	// agent, a directory another workload creates) would otherwise have its
-	// files discovered by polling but their writes produce no events — silently
-	// degrading that source to poll cadence, under which sub-poll-interval
-	// rename rotations lose segments.
+	// watchedScan tracks which discovery directories hold an OS watch, to log
+	// transitions once (see retryScanWatches).
 	watchedScan map[string]struct{}
-	// byTargetDir indexes files by their watched target directory so an
-	// fsnotify event marks only that directory's files dirty instead of
-	// scanning the whole files map per event.
+	// byTargetDir indexes files by watched target directory, so an event does
+	// not scan the whole files map.
 	byTargetDir map[string]map[*file]struct{}
 }
 
-// scratch returns the shared read buffer. The sweep goroutine owns all reads,
-// so one buffer serves every file — the previous per-file-per-sweep make was
-// files x 128KiB/s of steady-state garbage on idle directories.
+// scratch returns the read buffer shared by every file; only the sweep goroutine
+// may use it.
 func (t *Tailer) scratch() []byte {
 	if t.readBuf == nil {
 		t.readBuf = make([]byte, 64*1024)
@@ -388,33 +276,24 @@ func (t *Tailer) scratch() []byte {
 // before it gets on with reading the files it already knows about.
 const defaultResolveBudget = 5 * time.Second
 
-// defaultStallLimit is generous: an EMFILE or an EACCES from a runtime
-// mid-rotation, or a slow compressor, is worth waiting out, and the alternative
-// to waiting is losing those lines.
+// defaultStallLimit is generous: an EMFILE, an EACCES from a runtime
+// mid-rotation or a slow compressor is worth waiting out, because giving up
+// loses the lines.
 const defaultStallLimit = 2 * time.Minute
 
-// defaultDirScanEvery is the discovery pass cadence (the dirTicker in Run): how
-// long a new file waits to be noticed when no fsnotify event reports it. Read
-// through Tailer.dirScanEvery so the Run-driven tests, which run without a
-// watcher, do not wait it out for every file they create after start.
+// defaultDirScanEvery is how long a new file waits to be noticed when no
+// fsnotify event reports it.
 const defaultDirScanEvery = 2 * time.Second
 
-// defaultDrainCap bounds ONE drain call (drainReader), so a source that outruns
-// the drain cannot pin the single sweep goroutine indefinitely. It is not a
-// budget on what may be recovered: hitting it reports the drain UNFINISHED, and
-// the remainder is replayed as a segment (or re-drained next sweep, for a gone
-// file). A test-settable field rather than a const because the alternative for a
-// regression test is writing a gigabyte.
+// defaultDrainCap bounds ONE drainReader call, so a source that outruns the
+// drain cannot pin the sweep goroutine. It does not limit what is recovered: a
+// capped drain is UNFINISHED and its remainder is replayed or re-drained.
 const defaultDrainCap = 1 << 30
 
 // defaultGoneGrace is how long a file's absence must persist before drainGone
-// closes its pipeline. A rename rotation leaves the path absent until the new
-// file is created (the kubelet renames, then asks the runtime to reopen over
-// CRI), and a sweep landing in that gap used to close the multiline group
-// straddling the rotation: the trace shipped split, then the path came back and
-// was resurrected with an empty pipeline. Within the grace the gone branch's
-// stat resurrects the file first, and reopen carries the group across. A file
-// that is really gone is drained this much later, which loses nothing.
+// closes its pipeline. A rename rotation leaves the path absent until the runtime
+// creates the new file; closing in that gap would split the multiline group
+// straddling the rotation.
 const defaultGoneGrace = time.Second
 
 // New creates a Tailer.
@@ -438,14 +317,9 @@ func New(cfg Config) *Tailer {
 		cfg.RateBurst = 2 * cfg.RateLimit
 	}
 	if cfg.RateLimit > 0 && cfg.RateBurst < 1 {
-		// allowLine grants only whole tokens (tokens >= 1) and caps the
-		// bucket at RateBurst, so a bucket that cannot HOLD one token never
-		// grants: a sub-0.5 rate limit (burst derived as 2x) wedged every
-		// file in pause mode — or discarded 100% in drop mode — and
-		// -check-config passed it. The floor keeps fractional RATES exact
-		// (refill still accrues at RateLimit/s); only the burst is lifted to
-		// the smallest grantable bucket. validateConfig cannot carry this
-		// (it lives in cmd/kubescrape-agent), so the constructor does.
+		// allowLine grants only whole tokens and caps the bucket at RateBurst, so
+		// a bucket that cannot hold one token would never grant. Fractional RATES
+		// stay exact; only the burst is lifted.
 		cfg.RateBurst = 1
 	}
 	if cfg.MultilineTimeout <= 0 {
@@ -470,9 +344,7 @@ func New(cfg Config) *Tailer {
 	t := &Tailer{
 		cfg: cfg,
 		log: log,
-		// Until a scan runs, treat the listing as good: a save before any
-		// discovery has nothing to prune anyway, and starting false would make
-		// the very first save copy the whole stored map back.
+		// A save before any scan must not copy the whole stored map back.
 		lastListingOK:  true,
 		sources:        sources,
 		scanDirs:       scanDirs,
@@ -493,17 +365,10 @@ func New(cfg Config) *Tailer {
 	return t
 }
 
-// rateLimitedCounter is kubescrape_log_rate_limited_total for this tailer's
-// configured action (drop and pause are exclusive by configuration), resolved
-// ONCE rather than per refusal: in DROP mode a refusal is per discarded line,
-// and WithLabelValues takes the vec's mutex and a string-keyed map probe.
-//
-// New binds it when rate limiting is configured, which also publishes the
-// series at zero — the registry's contract that binding states what THIS
-// process is configured to do. Never a package-level var for the same reason:
-// that would publish {action="drop"} 0 from every agent, rate limiting off and
-// -logs=false included. It is bound on first use here for a tailer whose
-// config changed after New (tests do).
+// rateLimitedCounter is kubescrape_log_rate_limited_total for the configured
+// action, resolved once because in drop mode it moves per discarded line. New
+// binds it only when rate limiting is configured: binding publishes the series at
+// zero, which a package-level var would do from every agent.
 func (t *Tailer) rateLimitedCounter() *metrics.RegCounter {
 	if t.rateLimited == nil {
 		action := "pause"
@@ -533,11 +398,8 @@ func (t *Tailer) Run(ctx context.Context) {
 				t.watchedScan[dir] = struct{}{}
 			}
 			if len(t.watchedScan) == 0 {
-				// The watcher is kept even with nothing watched: an include
-				// base that does not exist YET (a hostPath mounted after
-				// startup) is retried on every discovery pass
-				// (retryScanWatches), and polling covers the meantime. Closing
-				// the watcher here made the degradation permanent.
+				// Keep the watcher: an include base that does not exist yet is
+				// retried on every discovery pass (retryScanWatches).
 				t.log.Warn("no log directories watched yet; polling until one can be watched")
 			}
 		}
@@ -559,13 +421,10 @@ func (t *Tailer) Run(ctx context.Context) {
 	defer dirTicker.Stop()
 	poll := time.NewTicker(t.cfg.PollInterval)
 	defer poll.Stop()
-	// debounce coalesces bursts of write events into one dirty sweep. It is
-	// armed by the first event of a burst and NOT re-armed by subsequent
-	// events (debouncePending): resetting per event would postpone the sweep
-	// indefinitely under sustained writes (a busy file emits events more
-	// often than the debounce interval), starving event-driven sweeps down
-	// to the poll fallback — under which sub-poll-interval rename rotations
-	// lose whole segments (the intermediate inode is never opened).
+	// debounce coalesces bursts of write events into one dirty sweep. It is NOT
+	// re-armed by later events: under sustained writes that would postpone the
+	// sweep indefinitely, and a rename rotation faster than the poll interval
+	// would lose its segment.
 	debounce := time.NewTimer(0)
 	if !debounce.Stop() {
 		<-debounce.C
@@ -576,19 +435,15 @@ func (t *Tailer) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			// The shutdown work is BOUNDED. context.Background() here meant a
-			// collector outage could hold the final sweep for as long as the
-			// export retries take (three attempts at -otlp-timeout each), while
-			// the kubelet's 30s grace runs out — and everything that salvages
-			// in-memory state (the final log-metrics window, span metrics,
-			// self-metrics, the buffer drain) runs AFTER this returns. A
-			// deadline is what makes those reachable; work that does not fit is
-			// re-read after the restart, which the offsets already guarantee.
+			// Bounded, because everything that salvages in-memory state (the final
+			// log-metrics window, self-metrics, the buffer drain) runs AFTER this
+			// returns, inside the kubelet's grace period. Work that does not fit
+			// is re-read after the restart.
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), t.shutdownBudget)
 			t.stopping = true
 			t.sweep(sctx, true)
-			// Drain the pipelines; the emitted entries' offsets commit with
-			// the final flush, so nothing is re-read after a restart.
+			// Drain the pipelines before the final flush, so the emitted entries'
+			// offsets commit with it.
 			for _, f := range t.files {
 				t.stopPipeline(sctx, f)
 			}
@@ -621,10 +476,6 @@ func (t *Tailer) housekeeping(ctx context.Context) {
 	if len(t.batch) > 0 && time.Since(t.lastFlush) >= t.cfg.FlushInterval {
 		t.flush(ctx)
 	}
-	// The 10-second cadence, plus the shorter window that flushes a discovery
-	// coalesced by saveDiscovery — housekeeping runs after every sweep, and a
-	// discovery always schedules one, so a deferred entry never waits for the
-	// cadence.
 	if t.checkpointing() && (time.Since(t.lastCheckpoint) >= 10*time.Second || t.discoverySaveDue()) {
 		t.saveCheckpoints()
 	}
@@ -634,17 +485,14 @@ func (t *Tailer) housekeeping(ctx context.Context) {
 	t.closeIdleFiles()
 }
 
-// closeIdleFiles releases the fds of fully-caught-up files that have been
-// inactive for Config.IdleClose. Only files with nothing unread, unbuffered
-// and uncommitted may close — a held fd is the only access to a rotated-away
-// inode's remainder, so anything in flight keeps its fd.
+// closeIdleFiles releases the fds of files inactive for Config.IdleClose. Only
+// files with nothing unread, buffered or uncommitted may close: a held fd is
+// the only access to a rotated-away inode's remainder.
 func (t *Tailer) closeIdleFiles() {
 	if t.cfg.IdleClose <= 0 {
 		return
 	}
-	// Housekeeping runs on every debounced sweep (up to 20x/s under load);
-	// a coarse inactivity timeout does not need scanning every file (and its
-	// watermark) that often.
+	// Housekeeping runs on every debounced sweep; scan far less often.
 	now := time.Now()
 	scanEvery := min(t.cfg.IdleClose/4, 30*time.Second)
 	if now.Sub(t.lastIdleScan) < scanEvery {
@@ -655,14 +503,9 @@ func (t *Tailer) closeIdleFiles() {
 		if f.f == nil || f.compressed || f.dirty || f.limited {
 			continue
 		}
-		// Caught up when everything FED has committed (fedEnd, not readPos):
-		// trailing bytes that never entered the pipeline — a blank line, a
-		// rate-DROPPED or oversize-discarded tail — can never produce a
-		// committing entry, so readPos != committed held forever for such
-		// files and their fds never closed. Every sibling completion decision
-		// (segment `to`, goneEnd) already compares against fedEnd for the same
-		// byte class; unread-on-disk bytes are the re-stat's job below, and
-		// un-fed bytes still buffered are the watermark's.
+		// Compare fedEnd, not readPos: trailing bytes that never entered the
+		// pipeline (a blank line, a rate-dropped tail) can never commit, so
+		// readPos would keep such a file open forever.
 		if len(f.pending) > 0 || f.fedEnd() > f.committed || len(f.segments) > 0 {
 			continue
 		}
@@ -672,11 +515,9 @@ func (t *Tailer) closeIdleFiles() {
 		if f.lastMod.IsZero() || now.Sub(f.lastMod) < t.cfg.IdleClose {
 			continue
 		}
-		// lastMod is the cached mtime from the last read; re-stat so a write
-		// the sweep has not consumed yet cannot have its fd pulled out from
-		// under it. Size compares against readPos (bytes READ), not fedEnd:
-		// consumed-but-never-fed trailing bytes were still read, and only
-		// bytes past readPos are unconsumed activity.
+		// Re-stat so a write the sweep has not consumed keeps its fd. Compare
+		// size with readPos (bytes READ), not fedEnd: consumed-but-never-fed
+		// bytes are not new activity.
 		st, err := os.Stat(f.path)
 		if err != nil || st.Size() != f.readPos || !st.ModTime().Equal(f.lastMod) {
 			continue
@@ -687,50 +528,31 @@ func (t *Tailer) closeIdleFiles() {
 	}
 }
 
-// sweep reads newly appended data; all sweeps every file (polling
-// fallback), otherwise only files marked dirty by events are read.
+// sweep reads newly appended data from every file (all, the polling fallback) or
+// only from files marked dirty by events.
 func (t *Tailer) sweep(ctx context.Context, all bool) {
-	// The heartbeat, counted on the way OUT: a sweep that wedges inside (an
-	// export retry loop, a blocking open) is exactly the one that must not
-	// count, and the lag gauges — published from this goroutine — freeze
-	// rather than move while it does (obs.LogSweeps).
+	// Counted on the way OUT: a sweep that wedges inside must not count.
 	defer obs.LogSweeps.Inc()
-	// Set lazily on the first unresolved file, so a sweep with nothing to
-	// resolve pays nothing.
+	// Set lazily, on the first unresolved file.
 	var resolveDeadline time.Time
-	// Files this sweep did not even ASK about because the shared resolve
-	// budget ran out. No request is issued, so kubescrape_metadata_requests_total
-	// cannot move for them and the files simply stay unresolved and unread:
-	// without this the state has no signal at all (see
-	// obs.LogMetadataBudgetExhausted).
+	// Files not even asked about because the resolve budget ran out. No request
+	// is issued, so kubescrape_metadata_requests_total cannot show them.
 	var budgetSkipped int
 	now := time.Now()
 	cutoff := now.Add(-t.cfg.MultilineTimeout)
 	for path, f := range t.files {
 		if f.gone {
-			// The regularity check matters as much as the stat: a FIFO taking
-			// the vanished path resurrects the file, and the readFile that
-			// follows would drain, see a new inode, and re-open it — an
-			// open(2) that blocks the sweep goroutine forever (openRegular
-			// guards the opens; this guard keeps the impostor on the gone
-			// path, where the old inode drains from our fd and settles).
+			// Regular files only: a FIFO at the vanished path must stay on the
+			// gone path, where the old inode drains from our fd.
 			if st, err := os.Stat(f.path); err == nil && st.Mode().IsRegular() {
-				// A listing raced a rename+recreate rotation: the path was
-				// momentarily absent but is alive again. Dropping now would
-				// discard the tailing state (and, on the next checkpoint
-				// save, its entry) and lose every inode rotated away before
-				// rediscovery; withdraw the verdict (file.resurrect owns what
-				// that entails) and let readFile's rotation detection handle
-				// the identity change instead.
+				// The path is alive again: a listing raced a rename+recreate
+				// rotation. Dropping the file would lose its tailing state;
+				// readFile's rotation detection handles the identity change.
 				f.resurrect()
 			} else {
-				// The file is gone from disk; its remaining bytes live only
-				// behind our fd. Drain, export, and only let the inode go once
-				// the offsets commit — a failed export must be able to re-read
-				// it (rewind seeks the still-open fd back), or a pod deleted
-				// during a collector outage would lose its final lines. The
-				// export and the settle decision happen once for the whole
-				// sweep, after this loop (settleGone).
+				// The remaining bytes live only behind our fd. Keep it until the
+				// offsets commit, since a failed export must re-read them; the
+				// flush and the settling happen once per sweep (settleGone).
 				t.goneDrains = append(t.goneDrains, goneDrain{
 					path: path, f: f, gen: f.rewindGen, committedBefore: f.committed,
 				})
@@ -742,12 +564,9 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 			continue
 		}
 		if !f.resolved {
-			// One shared budget for the whole sweep's resolutions. Each one can
-			// block server-side for -metadata-wait, and they all run on this
-			// single goroutine ahead of any reading, so without a ceiling a
-			// handful of unresolvable files decides how often every OTHER file
-			// on the node is read. Files not reached this sweep are retried on
-			// the next one — nothing is lost, the data waits on disk.
+			// One budget for the whole sweep's resolutions: each can block for
+			// -metadata-wait on this goroutine, ahead of reading any other file.
+			// Files not reached are retried next sweep.
 			if resolveDeadline.IsZero() {
 				resolveDeadline = time.Now().Add(t.resolveBudget)
 			}
@@ -759,17 +578,10 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 				continue
 			}
 		} else {
-			// The resource is not LATCHED at resolve: re-render it when the
-			// node-metadata provider has produced something new (a node
-			// relabel, or the first real fetch landing after the placeholder
-			// the agent seeds selfmeta.Poll with). One pointer compare per
-			// resolved file per sweep — see refreshNodeAttrs.
 			t.refreshNodeAttrs(f)
 		}
 		if f.excluded {
-			// The pod opted out via its annotation; nothing is read, the
-			// file stays tracked (cheap) so rediscovery does not re-resolve
-			// it every sweep.
+			// Stays tracked, so rediscovery does not resolve it again.
 			t.dropExcludedBacklog(f)
 			f.dirty = false
 			continue
@@ -777,25 +589,15 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 		f.dirty = false
 		if err := t.readFile(ctx, f); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				// The path no longer resolves. This is the gone-detection for
-				// every file discovery skips the stat for (claimPath /
-				// file.swept), and it covers a shape discovery's LISTING cannot
-				// see at all: /var/log/containers/*.log are symlinks, and a
-				// readdir-based glob keeps listing a dangling one forever. Take
-				// the gone path — drain what is left behind our fd, export it,
-				// and release once the offsets commit. A path merely absent for
-				// an instant (a rename+recreate rotation caught mid-sweep) is
-				// resurrected by the gone branch's own stat next sweep.
+				// The gone-detection for files discovery does not stat (claimPath),
+				// and for a dangling /var/log/containers symlink, which a glob
+				// keeps listing forever. If the path was only momentarily absent,
+				// the next sweep resurrects the file.
 				f.gone = true
 			} else {
 				obs.LogReadErrors.Inc()
-				// Throttled: a persistently unreadable file fails here on every
-				// sweep, and an unthrottled warn is a flood (see readWarn). The
-				// SATURATED flag is what keeps the throttle honest — past the
-				// table's cap a new path is suppressed outright, and without
-				// this line the condition would become invisible rather than
-				// merely quiet. Every other Table user in the tree consumes it;
-				// this one discarded it.
+				// Past the table's cap new paths are suppressed outright, so the
+				// saturation must be logged or the condition becomes invisible.
 				if allow, saturated := t.readWarn.Allow(path); allow {
 					t.log.Warn("reading log file", "path", path, "error", err)
 				} else if saturated {
@@ -805,23 +607,11 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 				}
 			}
 		}
-		// Age out fragment runs and multi-line groups that never completed.
-		//
-		// The cutoff is compared against the LINE's OWN timestamp (feedLine
-		// passes it to AddParsed/AddAt — the multiline package asks for the
-		// log's own clock precisely so replaying old logs still groups
-		// correctly). A wall-clock cutoff therefore does not measure "how long
-		// has this group waited for its continuation"; it measures "how far
-		// behind real time is this line". Any lag above MultilineTimeout — a
-		// backlog after a restart, a slow collector, a busy node, or simply
-		// reading a rotated file — made EVERY group instantly older than the
-		// cutoff, tearing CRI fragment runs and splitting stack traces exactly
-		// when the tailer is catching up.
-		//
-		// So while lines are still arriving, age out on the LOG's clock; once
-		// the file has been quiet for the timeout, fall back to the wall clock
-		// so a genuinely abandoned group still gets out. Live tailing is
-		// unchanged: there the two clocks agree.
+		// Age out fragment runs and multi-line groups that never completed. The
+		// pipeline stamps lines with the LOG's own clock, so while lines are
+		// arriving the cutoff must follow that clock: a wall-clock cutoff would
+		// split every group whenever the tailer lags. Once the file has been quiet
+		// for the timeout, the wall clock releases an abandoned group.
 		fc := cutoff
 		if !f.lastLineTime.IsZero() && now.Sub(f.lastFed) < t.cfg.MultilineTimeout {
 			if lc := f.lastLineTime.Add(-t.cfg.MultilineTimeout); lc.Before(fc) {
@@ -834,16 +624,14 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 		if f.traces != nil {
 			_ = f.traces.FlushBefore(ctx, fc)
 		}
-		// The backstop for entries the age-out flushes above emitted; the ones
-		// consume feeds are checked against the threshold per RECORD, where
-		// they are added. A rewind here needs no handling: this file's
-		// iteration is over.
+		// The backstop for entries the flushes above emitted; consume checks the
+		// threshold per record for its own. A rewind here needs no handling: this
+		// file's iteration is over.
 		_ = t.maybeFlush(ctx, f)
 	}
 	t.settleGone(ctx)
 	if budgetSkipped > 0 {
-		// ONCE PER SWEEP, not once per unreached file, so a rate is comparable
-		// with the sweep cadence — promscrape's ScrapeMetaBudgetExhausted rule.
+		// Once per SWEEP, so the rate compares with the sweep cadence.
 		obs.LogMetadataBudgetExhausted.Inc()
 		if t.budgetWarn.Allow(metaWarnEvery) {
 			t.log.Warn("the metadata-resolution budget ran out this sweep; these files are tracked but not read until a later sweep",
@@ -851,25 +639,17 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 		}
 	}
 	if t.hopsUnsaved {
-		// One save for every rotation this sweep handled, instead of one per
-		// hop — see reopen for why that still closes the crash window the
-		// per-hop save was added for.
+		// One save for every rotation this sweep handled (see noteHop).
 		t.saveCheckpoints()
 	}
 }
 
-// dropExcludedBacklog retires the checkpoint-restored segments of a file whose
-// resolve marked it excluded (pod annotation, or a source selector miss).
-// Exclusion is authoritative and reaches the backlog too: the sweep never
-// reads an excluded file, so restored segments (initFile) would never replay
-// and never retire — their stale Prefix entries rewritten by every checkpoint
-// save for the process lifetime — and a deletion would hand them to drainGone,
-// whose feed EXPORTS the very content the workload opted out of (drainGone
-// carries the matching guard). Dropped as intent, not loss: no counter moves.
-// The immediate save is what removes the Prefix entries; the plain offset
-// entry stays with the tracked file. Nothing else needs discarding — reads are
-// gated on resolution, so when exclusion is learned no byte of this file has
-// ever entered pending or the pipeline.
+// dropExcludedBacklog drops the checkpoint-restored segments of an excluded file.
+// The sweep never reads such a file, so they would never retire, and a deletion
+// would hand them to drainGone, EXPORTING content the workload opted out of.
+// Intent, not loss: no counter moves. The immediate save removes their stored
+// entries. Nothing else needs discarding, because no byte is read before the
+// exclusion is known.
 func (t *Tailer) dropExcludedBacklog(f *file) {
 	if len(f.segments) == 0 {
 		return
@@ -882,9 +662,8 @@ func (t *Tailer) dropExcludedBacklog(f *file) {
 	}
 }
 
-// ParsedLine is what the parse hook produced for one plain-source line
-// (mirrors transform.Parsed; a local type so the tailer needs no transform
-// dependency).
+// ParsedLine is what the parse hook produced for one plain-source line. It mirrors
+// transform.Parsed so the tailer does not depend on that package.
 type ParsedLine struct {
 	Body         string
 	HasBody      bool

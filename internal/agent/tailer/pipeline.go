@@ -2,8 +2,8 @@
 
 package tailer
 
-// Line ingestion: the per-file two-stage multiline pipeline (CRI rejoin +
-// trace joining), physical-line splitting, and the per-file rate limiter.
+// Line ingestion: physical-line splitting, the per-file rate limiter and the
+// two-stage multiline pipeline (CRI rejoin, then trace joining).
 
 import (
 	"bytes"
@@ -16,29 +16,19 @@ import (
 	"github.com/JohanLindvall/multiline/cri"
 )
 
-// maxGroupLines is the trace stage's retained-lines cap (WithMaxLines): a
-// group keeps at most this many lines; further continuation lines are
-// consumed but dropped from retention.
+// maxGroupLines is the trace stage's retained-lines cap; further continuation
+// lines are consumed but dropped.
 const maxGroupLines = 512
 
-// maxGroupBuffered bounds a NEVER-COMPLETING group. A workload continuously
-// emitting continuation-shaped lines (an exception header followed by endless
-// frame-shaped output) refreshes the group's staleness stamp on every line,
-// so FlushBefore never fires, while the stage keeps consuming past its caps —
-// the offset FIFO then grows by one item (~56 B) per line forever and
-// `committed` stays pinned at the group's start: the checkpoint freezes (a
-// crash re-ingests the whole window), idle-close is blocked and the lag
-// gauges climb. Past DOUBLE the retention cap the group has already been
-// truncated for maxGroupLines lines, so further buffering buys nothing:
-// boundGroup flushes it — the same truncated entry an eventual flush would
-// emit — and the remainder starts a fresh group. Stage 1 has the same wedge
-// through endless P fragments that never reach this FIFO at all; feedLine
-// bounds that run by CONSUMED BYTES (the force-close beside forceFinal).
+// maxGroupBuffered bounds a never-completing group. Endless continuation lines
+// keep refreshing the group's staleness stamp, so FlushBefore never fires, the
+// offset FIFO grows and `committed` stays pinned at the group's start. feedLine
+// bounds the stage-1 equivalent by bytes. Above maxGroupLines, so that a long but
+// finite group is cut by the library as one entry instead of being split.
 const maxGroupBuffered = 2 * maxGroupLines
 
-// boundGroup force-flushes a stream's trace-stage group once its offset FIFO
-// shows it consuming past maxGroupBuffered. Called after every trace-stage
-// feed; the comparison is the entire steady-state cost.
+// boundGroup force-flushes a stream's trace group at maxGroupBuffered. It must
+// follow every trace-stage feed.
 func (t *Tailer) boundGroup(ctx context.Context, f *file, st *streamState, key string) error {
 	if len(st.live()) < maxGroupBuffered {
 		return nil
@@ -46,28 +36,22 @@ func (t *Tailer) boundGroup(ctx context.Context, f *file, st *streamState, key s
 	return f.traces.Flush(ctx, key)
 }
 
-// newPipeline (re)creates the file's aggregation stages with empty state,
-// DISCARDING whatever the old ones buffered. Incomplete segments (if any) are
-// no longer present in the fresh pipeline and must be re-read (feedSegments)
-// before the current inode is consumed — purgeSegmentFeeds records exactly
-// that.
+// newPipeline (re)creates the file's aggregation stages, discarding whatever
+// the old ones buffered; the purge makes feedSegments re-read incomplete
+// segments before the current inode.
 func (t *Tailer) newPipeline(f *file) {
 	f.purgeSegmentFeeds()
 	t.rebuildPipeline(f)
 }
 
-// rebuildPipeline is newPipeline WITHOUT the segment purge: fresh stages and
-// stream states, the segments' feed state untouched. It is only correct for a
-// caller that DRAINED the old stages into the batch (stopPipeline) rather than
-// discarding them, so every line that was live is still live — reopen's
-// non-carry rotation, which purges nothing. Anything that discards the
-// pipeline (a rewind above all) must use newPipeline, or the segments it
-// purged are left claiming lines nothing will re-feed.
+// rebuildPipeline is newPipeline without the segment purge. Only correct after
+// the old stages were drained into the batch (stopPipeline); if they were
+// discarded, the segments would claim lines nothing re-feeds.
 func (t *Tailer) rebuildPipeline(f *file) {
 	if f.tail == 0 {
-		// First pipeline for this file: issue its tail segment id. Files
-		// restored from a checkpoint re-issue a higher tail in initFile,
-		// above their loaded segments' ids.
+		// First pipeline for this file. initFile issues a higher tail
+		// for a file restored from a checkpoint, above its loaded
+		// segments' ids.
 		f.newTail()
 	}
 	f.resetStreams()
@@ -93,10 +77,8 @@ func (t *Tailer) rebuildPipeline(f *file) {
 		f.traces = nil
 	}
 
-	// Containerd files run stage 1 (CRI P/F rejoin) ahead of the trace stage;
-	// plain files feed the trace stage (or emit) directly from feedLine.
-	// Emission is synchronous inside Add/Flush*, so the state's lastEnd is
-	// exactly the end offset of the line's last fragment.
+	// Emission is synchronous inside Add/Flush*, so lastEnd is exactly the
+	// end offset of the emitted line's last fragment.
 	if f.source.containerd {
 		f.criStage = cri.NewWithEmitter(t.criEmitFunc(f), multiline.WithMaxBytes(t.cfg.MaxEntryBytes))
 	} else {
@@ -104,31 +86,22 @@ func (t *Tailer) rebuildPipeline(f *file) {
 	}
 }
 
-// unmappedWarnEvery re-warns about entries the offset FIFO cannot position at
-// this cadence. See Tailer.unmappedWarn.
+// unmappedWarnEvery throttles Tailer.unmappedWarn.
 const unmappedWarnEvery = 5 * time.Minute
 
-// traceEmitFunc builds the trace (multiline) stage's emission callback for
-// one file: it maps the emitted logical entry back to the byte ranges owed by
-// the per-stream offset FIFO and appends the entry to the batch. Entry.Lines
-// charges even cap-dropped lines (multiline >= v0.0.11, sum(Lines) == lines
-// consumed, pinned upstream by FuzzCappedConservation), so the pop below
-// covers every pushed item exactly — the orphan head-drop and reconcileFifos
-// that compensated for the old undercount are gone with it.
+// traceEmitFunc builds the trace stage's emission callback: it maps an emitted
+// entry back to its byte range through the stream's offset FIFO. Entry.Lines
+// counts cap-dropped lines too (a multiline contract), so the pop covers every
+// pushed item exactly.
 func (t *Tailer) traceEmitFunc(f *file) func(context.Context, multiline.Entry[time.Time]) error {
 	return func(_ context.Context, e multiline.Entry[time.Time]) error {
 		st := f.stateFor(e.Key)
 		items := st.live()
 		n := min(e.Lines, len(items)) // Lines > len(items) must not happen; defensive
 		if n == 0 {
-			// Unreachable while the contract above holds, and NOT silent if it
-			// ever stops: the assembled body is dropped here without being
-			// exported, while the bytes' lastEnd has already advanced so the
-			// watermark stops holding them back and `committed` moves past them
-			// at the next commit — the exact silent shape every other give-up
-			// path in this package refuses to have. The counter is the rate;
-			// the throttled line says which file and stream, since this runs
-			// per emitted entry.
+			// Unreachable while that contract holds. The body is
+			// lost and `committed` will move past its bytes, so it
+			// must be counted and logged.
 			obs.LogEntriesUnmapped.Inc()
 			if t.unmappedWarn.Allow(unmappedWarnEvery) {
 				t.log.Warn("assembled log entry discarded: no buffered byte range to map it onto",
@@ -152,17 +125,10 @@ func (t *Tailer) traceEmitFunc(f *file) func(context.Context, multiline.Entry[ti
 	}
 }
 
-// criEmitFunc builds the CRI stage's emission callback for one file: it
-// resolves the emitted line's byte range from the per-stream run bookkeeping
-// and either emits directly or hands the line to the trace stage with its
-// offsets pushed onto the FIFO.
-//
-// Every emission happens within the fed line's own AddParsed (single F,
-// passthrough, and — since multiline v0.0.11's FinalMatcher — an F-closed
-// run) or within a Flush* of an unclosed run, so runStart/lastEnd always
-// still describe the emitted run: the old deferred-to-the-next-line emission
-// (closed/closedStart/closedEnd/nextStart/hasNext) is gone with the library
-// behaviour that needed it.
+// criEmitFunc builds the CRI stage's emission callback: it resolves the line's
+// byte range and emits it or hands it to the trace stage. Every emission
+// happens within the fed line's own AddParsed or a Flush* of an unclosed run,
+// so runStart/lastEnd still describe the emitted run.
 func (t *Tailer) criEmitFunc(f *file) cri.Emitter[pos] {
 	return func(ctx context.Context, e cri.Entry[pos]) error {
 		st := f.stateFor(e.Key)
@@ -170,15 +136,12 @@ func (t *Tailer) criEmitFunc(f *file) cri.Emitter[pos] {
 		if st.hasRun {
 			start = st.runStart
 		} else {
-			// A never-F-closed P-run flushes its retained lines one by
-			// one, and the first of those emissions spends hasRun — the
-			// rest resolve from the line's own feed-time position, which
-			// the stage carried as the payload. The position must be the
-			// one captured WHEN THE LINE WAS FED: a rotation carried
-			// since then has moved the tail id, and stamping the current
-			// tail here put the fragment in a segment newer than its
-			// bytes — the watermark clamp then read the old segment as
-			// unconstrained and retired it with lines still buffered.
+			// An unclosed P-run flushes its retained lines one by
+			// one and the first spends hasRun; the rest use their
+			// own feed-time position. Do not stamp the current
+			// tail: after a carried rotation it is newer than the
+			// bytes, and the old segment would retire with lines
+			// still buffered.
 			start = e.Data
 		}
 		st.hasRun = false
@@ -204,29 +167,21 @@ func (t *Tailer) emit(f *file, e entry) {
 	t.batch = append(t.batch, e)
 }
 
-// streamOf extracts the stream from a pipeline key ("<id>/<stream>"); ""
-// for non-CRI passthrough lines.
+// streamOf extracts the stream from a pipeline key ("<id>/<stream>"); "" for
+// non-CRI passthrough lines.
 func streamOf(key string) string {
 	_, stream, _ := strings.CutLast(key, "/")
 	return stream
 }
 
-// plainKey keys a plain file's single logical stream. It has no '/', so
-// streamOf yields "" (plain files have no CRI stream). Each file owns its own
-// pipeline, so one key per file is enough.
+// plainKey keys a plain file's single stream. It has no '/', so streamOf yields
+// "".
 const plainKey = "line"
 
 // feedLine pushes one raw physical line spanning [start, end) into the
-// pipeline. Containerd files go through the CRI stage; plain files feed the
-// trace stage (or emit) directly, sharing the same offset accounting so
-// rotation and cross-rotation multi-line joining work identically.
-//
-// fedAt is the caller's wall-clock reading for the whole chunk it is feeding,
-// not this line's own: it becomes f.lastFed, which is pure bookkeeping (see
-// consume). The PLAIN path deliberately ignores it and reads the clock per
-// line, because there the reading is also the RECORD's timestamp — giving a
-// whole 64 KiB read one timestamp would be a wire-visible change, not a
-// bookkeeping one.
+// pipeline. fedAt is the whole chunk's clock reading and only becomes
+// f.lastFed; the plain path reads its own clock because there it is the
+// record's timestamp.
 func (t *Tailer) feedLine(ctx context.Context, f *file, raw string, start, end int64, fedAt time.Time) {
 	if !f.source.containerd {
 		t.feedPlainLine(ctx, f, raw, start, end)
@@ -243,14 +198,11 @@ func (t *Tailer) feedLine(ctx context.Context, f *file, raw string, start, end i
 		default:
 			st = f.state(f.containerID + "/" + l.Stream)
 		}
-		// The clocks the multi-line age-out needs: the newest LOG timestamp
-		// this file fed, and the wall-clock instant it was fed at. sweep
-		// compares its cutoff against the former while lines are arriving and
-		// falls back to the latter once they stop. Stamped at FEED time, for
-		// every CRI line: a buffered P fragment reaches no emission callback,
-		// and either stage may hold lines with Multiline on or off — a
-		// wall-clock cutoff against the lines' own timestamps tears any run
-		// buffered across a sweep boundary during a backlog catch-up.
+		// The multi-line age-out needs both clocks: sweep uses the
+		// newest log timestamp while lines arrive and the wall clock
+		// once they stop. A wall-clock cutoff alone tears buffered runs
+		// during a backlog catch-up. Stamped at feed time because a
+		// buffered P fragment reaches no emission callback.
 		f.lastLineTime, f.lastFed = l.Time, fedAt
 	}
 	seg := f.curSeg()
@@ -261,39 +213,25 @@ func (t *Tailer) feedLine(ctx context.Context, f *file, raw string, start, end i
 		st.runBytes = 0
 	}
 	st.runBytes += end - start
-	// Bound a NEVER-COMPLETING stage-1 run — maxGroupBuffered's sibling one
-	// stage down. A workload writing one endless logical line (P fragments
-	// forever, no F) wedges the file without this: nothing reaches stage 2, so
-	// boundGroup sees nothing; every fragment refreshes the age-out stamps, so
-	// FlushBefore never fires; and the watermark pins at runStart — the
-	// checkpoint freezes (a crash re-ingests the whole window), idle-close is
-	// blocked, and every rotation carried adds a segment that can never
-	// retire. Past DOUBLE the retention cap the run has been truncating for a
-	// full cap of bytes and further buffering buys nothing: the fragment's tag
-	// flips to F so the stage closes the run ITSELF — one joined (truncated)
-	// entry, emitted synchronously inside this AddParsed where runStart and
-	// lastEnd still describe the run — and the remainder starts a fresh run,
-	// exactly as after a FlushBefore. The flip must rewrite the RAW line, not
-	// just the parse: with a run pending the stage classifies by re-splitting
-	// raw, and Line.Partial alone is consulted only on the buffer-free fast
-	// path.
+	// Bound a never-completing run (P fragments, no F): it refreshes the
+	// age-out stamps, never reaches boundGroup, and pins the watermark at
+	// runStart. Flipping the tag to F makes the stage close the run itself,
+	// inside this AddParsed. The raw line must be rewritten too: with a run
+	// pending the stage classifies by re-splitting raw.
 	if ok && l.Partial && st.runBytes >= 2*int64(t.cfg.MaxEntryBytes) {
 		raw = forceFinal(raw)
 		l.Partial = false
 	}
-	// AddParsed reuses this parse — the only one on the whole line's path.
-	// The payload is the SEGMENT-QUALIFIED start position: the stage may hold
-	// this line across a carried rotation and emit it under a newer tail id.
+	// The payload is the segment-qualified start: the stage may emit this
+	// line after a carried rotation, under a newer tail id.
 	if err := f.criStage.AddParsed(ctx, f.containerID, raw, l, ok, startPos); err != nil {
 		t.log.Warn("log pipeline", "path", f.path, "error", err)
 	}
 }
 
-// forceFinal rewrites a parsed CRI "P" fragment as the "F" line that closes
-// its run: the tag field of the "<ts> <stream> <tag> <content>" header flips.
-// Only called on a line cri.Parse accepted as Partial, so the two spaces and
-// the single-byte tag are guaranteed present; the guards keep a malformed
-// line unchanged (the wedge is preferable to corrupting a record).
+// forceFinal rewrites a CRI "P" fragment as the "F" line that closes its run. A
+// malformed line is returned unchanged: the wedge is preferable to corrupting a
+// record.
 func forceFinal(raw string) string {
 	i := strings.IndexByte(raw, ' ')
 	if i < 0 {
@@ -313,29 +251,23 @@ func forceFinal(raw string) string {
 }
 
 // feedPlainLine feeds one line of a non-containerd file. The record timestamp
-// is the ingest time (enrich may override it from the line in flush). There is
-// no stage-1 (CRI) buffer, so the fifo alone tracks the buffered lines and no
-// runStart bookkeeping is needed: the line lands in the fifo before it is fed,
-// so the watermark covers it until the trace stage emits it.
+// is the ingest time. There is no stage-1 buffer, so the fifo alone holds the
+// watermark: push before feeding.
 func (t *Tailer) feedPlainLine(ctx context.Context, f *file, raw string, start, end int64) {
 	when := time.Now()
 	seg := f.curSeg()
 	endPos := pos{seg, end}
-	// Advance the fed boundary exactly as feedLine does for CRI streams.
-	// fedEnd() (max lastEnd at the tail) is what a rename rotation reads to
-	// decide whether to record a segment for the drained-away inode; without
-	// this the plain stream's lastEnd stayed at zero, fedEnd()==committed, no
-	// segment was recorded, and any fed-but-uncommitted plain lines were lost
-	// on a rotation whose export failed (the old inode being the only copy).
+	// A rename rotation reads this through fedEnd() to decide whether to
+	// record a segment; without it fed but uncommitted plain lines are lost
+	// when their export fails.
 	f.stPlain.lastEnd = endPos
 	if f.traces == nil {
 		t.emit(f, entry{time: when, body: raw, start: pos{seg, start}, end: endPos})
 		return
 	}
 	f.stPlain.push(logItem{start: pos{seg, start}, end: endPos})
-	// A plain file's line time IS the feed time, so the two clocks coincide and
-	// the age-out behaves exactly as before; recorded anyway so sweep needs no
-	// special case.
+	// A plain line's time is its feed time, so the two age-out clocks
+	// coincide.
 	f.lastLineTime, f.lastFed = when, when
 	if err := f.traces.AddAt(ctx, plainKey, raw, when, when); err != nil {
 		t.log.Warn("log pipeline", "path", f.path, "error", err)
@@ -355,64 +287,46 @@ func (t *Tailer) stopPipeline(ctx context.Context, f *file) {
 	}
 }
 
-// oversizeSlack is the grace past MaxEntryBytes before an unterminated
-// physical line's accumulated prefix is discarded. consume (the live path) and
-// replaySegment (the checkpoint-replay path) must apply the SAME bound: a line
-// capped and discarded live is re-read on replay, and a different bound there
-// would feed as a record what the live path discarded (or vice versa).
+// oversizeSlack is the grace past MaxEntryBytes before an unterminated line's
+// accumulated prefix is discarded.
 const oversizeSlack = 4096
 
-// overCap reports whether an unterminated line of n carried bytes has passed
-// the oversize bound, so its accumulated prefix must be discarded. consume and
-// replaySegment both ask it, which is what keeps oversizeSlack's "the SAME
-// bound" true by construction rather than by two spellings of one sum.
+// overCap reports whether an unterminated line of n carried bytes must be
+// discarded. consume and replaySegment must share this bound, or a replay feeds
+// as a record what the live path discarded.
 func (t *Tailer) overCap(n int) bool { return n > t.cfg.MaxEntryBytes+oversizeSlack }
 
-// noteOversized records one discarded oversized LINE: the aggregate
-// kubescrape_log_oversized_dropped_total and this file's own tally, which
-// /debug/tailer and the status summary report because the aggregate cannot say
-// WHICH file. Called on the FIRST over-cap slab of a line only — consume runs
-// per read chunk, so counting every slab reported one 10 MiB line as ~10
-// dropped lines — by the live path and the segment replay alike: the replay
-// used to bump the aggregate alone, so a line dropped there moved the counter
-// while the file's Oversized stayed 0. Off the per-line path (one increment
-// per oversized line), so the allocation budgets are untouched.
+// noteOversized counts one discarded oversized line, in total and for this
+// file. Call it on the first over-cap slab of a line only, from the live path
+// and the segment replay alike.
 func (f *file) noteOversized() {
 	obs.LogOversizedDropped.Inc()
 	f.oversized++
 }
 
-// maxIdlePendingBytes caps the carry buffer a file keeps between reads. One
-// oversized line grows it to MaxEntryBytes+oversizeSlack plus a chunk; pinning
-// that per file forever (a node tracks thousands) costs more than re-growing it
-// the one time another such line shows up. Two 64 KiB read chunks is the
-// steady-state working set, so normal files never hit this path.
+// maxIdlePendingBytes caps the carry buffer a file keeps between reads, so that
+// one oversized line does not pin its memory for the file's life. Two read
+// chunks, the steady-state working set.
 const maxIdlePendingBytes = 128 * 1024
 
-// appendCompact appends one read chunk to a carry buffer consumed by
-// RE-SLICING (rem is the unconsumed tail of base's backing array). The
-// remainder is moved back to the front of base first — a memmove, since the two
-// slices alias — so the chunk lands in the capacity that frees up. Appending to
-// rem directly allocates a fresh array per READ once re-slicing has walked rem
-// to the end of its capacity. The caller keeps the result's full capacity as
-// the next call's base (buf[:0:cap(buf)]). Shared by the live carry
-// (appendPending) and a segment replay's pass-local one (replaySegment).
+// appendCompact appends one read chunk to a carry buffer consumed by re-slicing
+// (rem is the unconsumed tail of base's array). It moves rem to the front
+// first; appending to rem directly would allocate per read. The caller keeps
+// buf[:0:cap(buf)] as the next base.
 func appendCompact(base, rem, chunk []byte) []byte {
 	buf := append(base[:0], rem...) // in-place when it aliases
 	return append(buf, chunk...)
 }
 
-// appendPending appends one read chunk to the file's carry-over buffer,
-// reusing ONE array per file (see appendCompact).
+// appendPending appends one read chunk to the file's carry buffer.
 func (f *file) appendPending(chunk []byte) {
 	buf := appendCompact(f.pendingBase, f.pending, chunk)
 	f.pendingBase = buf[:0:cap(buf)]
 	f.pending = buf
 }
 
-// ingestChunk accounts one read chunk (byte counter, pending buffer, read
-// position) and consumes it — the shared body of every read/drain loop. It
-// passes consume's rewound verdict back to the caller.
+// ingestChunk accounts one read chunk and consumes it, returning consume's
+// rewound verdict.
 func (t *Tailer) ingestChunk(ctx context.Context, f *file, chunk []byte, draining bool) bool {
 	obs.LogBytes.Add(float64(len(chunk)))
 	f.appendPending(chunk)
@@ -421,64 +335,36 @@ func (t *Tailer) ingestChunk(ctx context.Context, f *file, chunk []byte, drainin
 		return true
 	}
 	if len(f.pending) == 0 && cap(f.pendingBase) > maxIdlePendingBytes {
-		// Everything read has been consumed and the buffer is oversized (an
-		// over-long line grew it): give it back instead of holding it for the
-		// life of the file.
 		f.pending, f.pendingBase = nil, nil
 	}
 	return false
 }
 
-// consume splits pending bytes into physical lines and feeds the pipeline.
+// consume splits pending bytes into physical lines and feeds the pipeline. It
+// reports whether a mid-loop flush failed and rewound the file; the caller must
+// then stop this pass, because the fd was seeked back.
 //
-// draining marks the passes that must read a doomed source to its end: a
-// rename/removal drain, and the pending-line salvage reopen and the archive
-// restart run before they rebuild the pipeline. Two things follow from it. The
-// per-file rate limit is bypassed, because pausing would lose the remainder
-// once the fd drops. And the batch is never flushed from inside this loop:
-// drainReader owns its own flush point together with the rewind check that must
-// follow it, while reopen and readArchive are mid-way through a restart
-// sequence whose state a rewind would purge under them — the rotation they were
-// about to record would then never be recorded at all.
-//
-// It reports whether a mid-loop flush FAILED and rewound the file. Pending, the
-// pipeline and the read position are all reset in that case, so the caller must
-// stop this pass instead of reading on from an fd that was seeked back.
+// draining marks passes that read a doomed source to its end. They bypass the
+// rate limit, since pausing would lose the remainder with the fd, and never
+// flush here: a rewind would purge state the caller's rotation or restart
+// sequence still needs.
 func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
-	// Bytes the loop below skips only become committable once every line fed
-	// ahead of them has exported, which is normally a later flush (advanceBatch
-	// calls this again). But in pure-drop mode nothing is ever fed, so no flush
-	// ever runs for this file and this is the only place the frontier can move.
+	// In pure-drop mode nothing is fed, so no flush runs for this file and
+	// only this call can move the frontier.
 	defer f.absorbSkipped()
-	// ONE clock read per chunk, not one per physical line. f.lastFed is read
-	// in exactly one place (sweep) and only ever answers "has this file been
-	// quiet for MultilineTimeout?", so its useful resolution is the sweep
-	// cadence — while time.Now() was a mid-single-digit PERCENT OF THE CPU
-	// PROFILE of BenchmarkIngestChunk (4-10% cumulative across four profiles
-	// of the pre-change tree, mean ~6%), paid on the highest-frequency path
-	// in the product (6000 lines/s/node measured on a live agent). The stamp
-	// is at most one chunk of feeding stale, which is orders of magnitude
-	// below the cutoff it is compared against.
-	//
-	// That figure is a PROFILE SHARE and it will not reproduce as a benchstat
-	// delta: BenchmarkIngestChunk's own run-to-run spread is wider than the
-	// effect, so an A/B of this change alone reads "~" (measured p=0.21). A
-	// review has already flagged the old point estimate for failing to
-	// reproduce by using the wrong instrument — the right one is `go tool
-	// pprof -cum` on the benchmark, and the right claim is a range.
+	// One clock read per chunk, not per line: time.Now() is measurable on
+	// this path, and sweep's idle test needs no finer resolution.
 	fedAt := time.Now()
 	for {
 		i := bytes.IndexByte(f.pending, '\n')
 		if i < 0 {
-			// Bound the carried incomplete physical line.
 			if t.overCap(len(f.pending)) {
 				f.lineStart += int64(len(f.pending))
 				f.pending = f.pending[:0]
-				// The line's REMAINDER (everything up to its eventual newline)
-				// is part of the same oversized line: without this flag it
-				// would be fed as a "line" of its own — an arbitrary mid-line
-				// suffix, exported as a garbage record. It is also what makes
-				// the count once-per-LINE (see noteOversized).
+				// The rest of the line, up to its newline,
+				// belongs to it: without this flag it would be
+				// exported as a garbage record, and the line
+				// counted once per slab.
 				if !f.discarding {
 					f.noteOversized()
 				}
@@ -487,38 +373,25 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			return false
 		}
 		if f.discarding {
-			// The tail of an oversized discarded line: its newline ends the
-			// discard window. Handled BEFORE the rate limiter, because this is
-			// not a line — it must neither spend a token nor be deferred by a
-			// pause, and in DROP mode the limiter's branch below consumed it
-			// while leaving f.discarding set, so the next GOOD line was
-			// swallowed by the discard window instead.
+			// The newline ends the discard window. Before the rate
+			// limiter: this is not a line, so it must not spend a
+			// token, and drop mode would leave f.discarding set and
+			// swallow the next good line.
 			f.pending = f.pending[i+1:]
 			f.lineStart += int64(i + 1)
 			f.discarding = false
-			// The whole oversized line is now behind us, on a line boundary:
-			// this is the first offset past it a checkpoint may name (its
-			// mid-line prefix frontier never is).
+			// The first offset past the oversized line that a
+			// checkpoint may name; a mid-line offset never is.
 			f.skipEnd = f.lineStart
 			continue
 		}
 		if i == 0 {
-			// A blank physical line produces no record, so nothing will ever
-			// commit its byte — same class as a dropped one. Handled BEFORE
-			// the rate limiter, for the discard tail's reason one arm up: this
-			// is not a line, so it must neither spend a bucket token nor defer
-			// the whole file's reading behind a pause (read.go's loop stops on
-			// f.limited), and in DROP mode the limiter counted it into
-			// kubescrape_log_rate_limited_total{action="drop"}, whose help says
-			// "lines discarded" — a non-record inflating the operator's loss
-			// signal, on a workload that pads with blank lines by the thousand.
-			//
-			// f.limited is never set on entry here: a pause returns with the
-			// refused NON-blank terminated line at pending[0], and the next
-			// pass leaves it only through the allow path (which clears the
-			// flag) or restartAt (likewise). FuzzIngestChunk pins that
-			// invariant ("limited implies pending begins with a whole,
-			// non-blank line"); the clear below is purely defensive.
+			// A blank line produces no record, so no entry commits
+			// its byte. Before the rate limiter: it must not spend
+			// a token, pause the file or count as a dropped line.
+			// Clearing f.limited is defensive: a pause leaves a
+			// non-blank line at pending[0] (pinned by
+			// FuzzIngestChunk).
 			f.limited = false
 			f.pending = f.pending[1:]
 			f.lineStart++
@@ -527,7 +400,8 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 		}
 		if !draining && !t.allowLine(f, fedAt) {
 			if !t.cfg.RateDrop {
-				// Pause: keep pending, stop reading until tokens refill.
+				// Pause: keep pending, stop reading until tokens
+				// refill.
 				if !f.limited {
 					f.limited = true
 					t.rateLimitedCounter().Inc()
@@ -547,40 +421,25 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 		f.pending = f.pending[i+1:]
 		f.lineStart += int64(i + 1)
 		t.feedLine(ctx, f, string(line), start, f.lineStart, fedAt)
-		// The batch threshold belongs HERE, where records are added. Checked
-		// once per file per sweep instead — after readFile had already consumed
-		// up to MaxBytesPerSweep and fed every line of it — -logs-batch-size
-		// ("flush after this many entries") was in practice "flush after a
-		// sweep's worth of them": measured at 10x the configured size on a
-		// backlog, and 90x with a small one.
+		// Checked per line, not per sweep, or a backlog overshoots
+		// BatchSize many times over.
 		batched := len(t.batch)
 		if !draining && t.maybeFlush(ctx, f) {
 			return true
 		}
 		if len(t.batch) < batched {
-			// A flush ran, and an export blocks for as long as its retries
-			// take: re-stamp, or the rest of this chunk would be fed with a
-			// reading from before an outage and sweep would read the file as
-			// idle — the wall-clock age-out branch, which is exactly what
-			// tears buffered groups during a catch-up. Two slice-length
-			// loads per line is what makes the hoist above safe rather than
-			// sloppy; TestLastFedIsRestampedAfterAMidChunkFlush pins it.
+			// A flush ran and may have blocked for its retries.
+			// Re-stamp, or sweep would read the file as idle and
+			// tear its buffered groups
+			// (TestLastFedIsRestampedAfterAMidChunkFlush).
 			fedAt = time.Now()
 		}
 	}
 }
 
-// allowLine takes one token from the file's rate-limit bucket, refilling it by
-// elapsed time first. Always true when rate limiting is off.
-//
-// `now` is the CALLER's clock reading, not one of its own: consume already
-// hoisted a single time.Now() out of its per-line loop (see the comment there
-// — the call was a mid-single-digit percent of BenchmarkIngestChunk's
-// cumulative profile at 6000 lines/s/node), and taking one here per physical
-// line put it straight back for every deployment with -logs-rate-limit set.
-// The cost is one refill granularity per 64 KiB read chunk, which is far below
-// the bucket's own useful resolution; consume re-stamps after a mid-chunk
-// flush, so an export outage cannot hand the bucket a stale reading either.
+// allowLine takes one token from the file's rate-limit bucket, refilling it
+// first. Always true when rate limiting is off. now is consume's per-chunk
+// reading, to avoid a clock read per line.
 func (t *Tailer) allowLine(f *file, now time.Time) bool {
 	if t.cfg.RateLimit <= 0 {
 		return true

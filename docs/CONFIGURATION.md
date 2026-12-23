@@ -4191,7 +4191,9 @@ case-folded class ranges and `\p{…}` classes expand while parsing: 8 KiB of
 `a{1000}` compiles to over a million instructions) and charged the same way:
 16k units per endpoint's chain, one rule over them refuses the endpoint
 (`metricRelabelings.regex(oversize)`) and rules that overflow them together
-keep the prefix. An 8 KiB metric-name allowlist measures about half that.
+keep the prefix. An 8 KiB metric-name allowlist measures about half that. The
+parsing half is estimated from the text, so a case-insensitive (`(?i)`) class
+range ending in a `\x` escape is always refused; write the character itself.
 Neither is
 reachable by an ordinary chain (kube-prometheus-stack's own monitors carry a
 handful of rules; a metric allowlist is normally one keep rule with a long

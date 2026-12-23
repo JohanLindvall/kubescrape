@@ -175,13 +175,9 @@ func FuzzFilterAnnotations(f *testing.F) {
 	})
 }
 
-// FuzzRelabelRegexCostAgreesWithCompile holds the three properties the parse
-// door and the agent rely on: RelabelRegexCost and regexp.Compile agree on
-// whether a string is a regex (so the door never admits a rule the agent
-// cannot compile, nor refuses one it can); its cost scan tokenises every regex
-// the parser accepts to the END (a scan that stops short stops charging, which
-// is the one way it could under-charge); and the cost it admits upper-bounds
-// the program the compiler builds.
+// FuzzRelabelRegexCostAgreesWithCompile holds what the parse door and the agent
+// rely on: RelabelRegexCost and regexp.Compile agree on whether a string is a
+// regex, and an admitted cost upper-bounds the program the compiler builds.
 func FuzzRelabelRegexCostAgreesWithCompile(f *testing.F) {
 	for _, seed := range []string{
 		"", "a)|(b", `(?i)[B-\x{1E942}]`, `[\pL\p{Greek}[:alpha:]\d-]`, `\QA[B\E`, `[\x{41}-\101]`,
@@ -201,9 +197,6 @@ func FuzzRelabelRegexCostAgreesWithCompile(f *testing.F) {
 			t.Fatalf("RelabelRegexCost error %v, regexp.Compile error %v", err, compileErr)
 		case err != nil:
 			return
-		}
-		if scanned, complete := parseCost(src, MaxRelabelRegexCost); !complete {
-			t.Fatalf("the cost scan stopped short (cost %d) on a regex the parser accepts", scanned)
 		}
 		if n := compiledInsts(t, regex); n > cost+2 {
 			t.Fatalf("compiles to %d instructions, but cost %d was admitted", n, cost)

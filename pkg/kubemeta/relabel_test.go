@@ -28,6 +28,7 @@ func TestRelabelRegexCostRefusesAmplifyingShapesWithoutCompilingThem(t *testing.
 		"case-folded ranges": "(?i)" + strings.Repeat(`[B-\x{1E942}]`, 500),
 		"merged unicode":     "[" + strings.Repeat(`\pL`, 2700) + "]",
 		"unicode classes":    strings.Repeat(`\pL`, 2700),
+		"negated unicode":    strings.Repeat(`\PL`, 2700),
 		"repeated literal":   "(?:abcdefghijklmnopq){1000}",
 	}
 	for name, regex := range cases {
@@ -63,7 +64,7 @@ func TestRelabelRegexCostAdmitsOrdinaryAndAllowlistRegexes(t *testing.T) {
 	allow := strings.Join(names, "|")
 	for _, regex := range []string{
 		"", ".*", "(.*)_total", "[a-z0-9_]+", `\p{L}+`, `[\p{L}\p{N}_]+`, "(?i)[a-z]+", "(?i)(get|post)",
-		"[0-9a-f]{64}", ".{1,1000}", "(?i)[\\x{0}-\\x{10FFFF}]", allow, "(?i)" + allow[:len(allow)-8],
+		"[0-9a-f]{64}", ".{1,1000}", "(?i)[^x]", allow, "(?i)" + allow[:len(allow)-8],
 	} {
 		cost, err := RelabelRegexCost(regex)
 		if err != nil {
@@ -73,8 +74,7 @@ func TestRelabelRegexCostAdmitsOrdinaryAndAllowlistRegexes(t *testing.T) {
 }
 
 // The parse door validates with RelabelRegexCost and the agent compiles with
-// CompileRelabelRegex; they must agree on what is a regex at all, including the
-// escapes, classes and edge cases the cost scan tokenises itself.
+// CompileRelabelRegex; they must agree on what is a regex at all.
 func TestRelabelRegexCostAgreesWithCompile(t *testing.T) {
 	for _, regex := range []string{
 		"a)|(b", "(", "[", "]", `\`, `\q`, `\_`, `\1`, `\8`, `\01`, `\0`, `\101`, `[\1]`, `[\01-\07]`,
@@ -82,34 +82,32 @@ func TestRelabelRegexCostAgreesWithCompile(t *testing.T) {
 		`[a-]`, `[-a]`, `[]a]`, `[^]a]`, `[^]`, `[]`, `[a-\d]`, `[\d-z]`, `[[:alpha:]]`, `[[:foo:]]`, `[[:alpha]`,
 		`\pL`, `\p{Greek}`, `\p{Foo}`, `\p`, `[\p`, `\p{L`, `[\pL-z]`, `\PL`, `\p{^L}`, `\QA[B\E`, `\Q[`,
 		`(?i)[a-z]`, `(?i:x)`, `(?P<n>x)`, `(?<n>x)`, `(?z)`, "\xff", "[\xff]", `[\b]`, `[\Q]`, `a{1001}`,
-		`(?i)[\x{100}-\x{17F}]`, `[\a\f\n\r\t\v]`, `[\z]`, `[\-]`, `[a\-z]`,
+		`(?i)[Ā-ſ]`, `[\a\f\n\r\t\v]`, `[\z]`, `[\-]`, `[a\-z]`,
 	} {
 		_, costErr := RelabelRegexCost(regex)
 		_, compileErr := regexp.Compile(anchoredRelabelRegex(regex))
 		if (costErr == nil) != (compileErr == nil) {
 			t.Errorf("%q: RelabelRegexCost error %v, regexp.Compile error %v", regex, costErr, compileErr)
 		}
-		if cost, complete := parseCost(anchoredRelabelRegex(regex), MaxRelabelRegexCost); compileErr == nil && !complete {
-			t.Errorf("%q: the cost scan stopped short (cost %d) on a regex the parser accepts", regex, cost)
-		}
 	}
 }
 
-// Under (?i) the parser folds every rune of a class range one at a time, so the
-// charge is the range's width — decoded from whatever escape spells its ends —
-// and the parser's own two shortcuts cost nothing.
-func TestFoldedClassRangeIsChargedByItsWidth(t *testing.T) {
+// Under (?i) the parser folds every rune of a class range one at a time.
+func TestOnlyWideFoldedClassRangesAreRefused(t *testing.T) {
 	cases := []struct {
 		regex string
 		over  bool
 	}{
 		{`(?i)[B-\x{1E942}]`, true},
 		{"(?i)[B-\U0001E942]", true},
-		{`(?i)[\101-\x{9FFF}]`, true},
-		{`(?i)[\x{0}-\x{10FFFF}]`, false}, // covers every foldable rune: one step
-		{`(?i)[\x{1F000}-\x{10FFFF}]`, false},
-		{`[B-\x{1E942}]`, false},     // no folding, no per-rune work
-		{`(?-i)[B-\x{1E942}]`, true}, // conservative: any flag group naming i
+		{`(?s-m:x)(?mi:[B-\x{1E942}])`, true},
+		{`[B-\x{1E942}]`, false}, // no folding
+		{"(?i)[à-ü]", false},
+		{`(?i)[a-z0-9_\w-\.]+-\d+`, false},
+		{"(?i)foo-日本", false}, // no class
+		{"(?i)" + strings.Repeat("[a-z]", 1600), false},
+		// Refused although cheap: the estimate does not read the escape.
+		{`(?i)[\x41-\x5A]`, true},
 	}
 	for _, c := range cases {
 		_, err := RelabelRegexCost(c.regex)

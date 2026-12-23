@@ -20,8 +20,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 )
 
-// -check-config is only useful if it rejects everything a real start rejects.
-// Both go through this one function, so they cannot drift.
+// -check-config must reject everything a real start rejects.
 func TestValidateConfigRejectsBadSections(t *testing.T) {
 	cases := []struct {
 		name string
@@ -46,10 +45,8 @@ func TestValidateConfigRejectsBadSections(t *testing.T) {
 			"namespaces are required",
 		},
 		{
-			// route("name") resolves to the FIRST route of a name, and every
-			// per-route series and failure line is keyed by it, so a second
-			// route of the same name is unreachable by script and
-			// indistinguishable everywhere an operator looks.
+			// route("name") resolves to the first route of a name and the per-route series
+			// are keyed by it.
 			"duplicate route name",
 			agentConfig{Routing: &route.Config{Routes: []route.Route{
 				{Name: "team", Namespaces: []string{"team-a-*"}, Headers: map[string]string{"X-Scope-OrgID": "a"}},
@@ -63,9 +60,7 @@ func TestValidateConfigRejectsBadSections(t *testing.T) {
 			"traceSampling",
 		},
 		{
-			// The policy list is COMPILED by the dry run, so a bad regex, an
-			// impossible rate allocation or (here) an unknown policy type fails
-			// -check-config rather than the first trace.
+			// The dry run compiles the policy list.
 			"unknown tail-sampling policy type",
 			agentConfig{TailSampling: &tailbuffer.Config{Config: tailsample.Config{
 				Policies: []tailsample.PolicyConfig{{Name: "x", Type: "sometimes"}}}}},
@@ -98,13 +93,9 @@ func TestValidateConfigAcceptsEmpty(t *testing.T) {
 	}
 }
 
-// A real start CONSUMES what compileConfig compiled instead of compiling each
-// section again behind error branches validation had already made unreachable.
-// So every section it compiles has to come back populated when present — a
-// field left nil would switch that section off at a real start while
-// -check-config went on calling it valid — and nil when absent, which is what
-// run() and the start functions test for. The kubelet endpoint comes back
-// NORMALISED, because startScraper no longer parses the flag at all.
+// A start uses what compileConfig returns, so a section left nil would be off
+// although -check-config accepts it. An absent section must be nil, which the
+// start functions test for.
 func TestCompileConfigHandsTheStartEverythingItCompiled(t *testing.T) {
 	restoreKubeletFlags(t)
 	dir := t.TempDir()
@@ -181,11 +172,9 @@ routing:
 	}
 }
 
-// typedFlags makes flagWasSet report exactly these flags as typed. The refusals
-// read the OPERATOR's command line, and a test cannot type one: flag.Set is the
-// only way into flag.Visit's record and there is no way out, so a typed flag
-// would leak into every later test in this package. The real command line is
-// covered by TestCheckConfigExitStatus, which parses one in a child process.
+// typedFlags makes flagWasSet report exactly these flags. flag.Set cannot be
+// undone in flag.Visit's record, so really typing one would leak into later
+// tests. TestCheckConfigExitStatus covers the real command line.
 func typedFlags(t *testing.T, names ...string) {
 	t.Helper()
 	old := flagWasSet
@@ -193,7 +182,6 @@ func typedFlags(t *testing.T, names ...string) {
 	flagWasSet = func(name string) bool { return slices.Contains(names, name) }
 }
 
-// restoreFlagValues restores the flag values a test overwrites in place.
 func restoreFlagValues(t *testing.T) {
 	t.Helper()
 	timeout, limit, burst := *scrapeTimeout, *logsRateLimit, *logsRateBurst
@@ -206,10 +194,6 @@ func restoreFlagValues(t *testing.T) {
 	})
 }
 
-// A flag value outside its closed set, or -ingest with nothing to bind, is
-// refused by validateConfig — the function -check-config and a real start
-// share — rather than only by run()'s prologue, where these used to live and
-// where no test could reach them. Typed or not: no default spells any of them.
 func TestValidateConfigRefusesUnknownFlagChoices(t *testing.T) {
 	mode, unknown, on, grpcAddr, httpAddr := *ingestMetrics, *logsUnknownFiles, *ingestOn, *ingestGRPC, *ingestHTTP
 	t.Cleanup(func() {
@@ -238,12 +222,8 @@ func TestValidateConfigRefusesUnknownFlagChoices(t *testing.T) {
 	}
 }
 
-// A flag value that can only ever be a mistake is REFUSED, not normalised. The
-// consumers still normalise (promscrape.New defaults the timeout, tailer.New
-// floors the burst) — that is the library guarantee for a zeroed field — but an
-// operator who typed the flag asked for something the process will not do, and
-// learning that from a warning scrolling past a rolling update is learning it
-// too late. Every message names the flag, the value and a usable one.
+// A typed value that can only be a mistake is refused, not normalised, and the
+// message names the flag, the value and a usable one.
 func TestValidateConfigRefusesTypedFlagNonsense(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -262,8 +242,7 @@ func TestValidateConfigRefusesTypedFlagNonsense(t *testing.T) {
 			[]string{"-scrape-timeout=-1s", "positive duration"},
 		},
 		{
-			// A bucket typed as a bucket: it can never hold the one whole token
-			// a line costs, so pause mode reads nothing, forever.
+			// It can never hold the one token a line costs, so pause mode reads nothing.
 			"burst below one whole token", "logs-rate-burst",
 			func() { *logsRateLimit, *logsRateBurst = 100, 0.5 },
 			[]string{"-logs-rate-burst=0.5", "burst of 1 or more"},
@@ -274,26 +253,21 @@ func TestValidateConfigRefusesTypedFlagNonsense(t *testing.T) {
 			[]string{"-logs-rate-burst=-1", "burst of 1 or more"},
 		},
 		{
-			// The neighbouring -otlp-max-send-bytes documents "negative
-			// disables", so a negative here reads as "no bound" and is in fact
-			// normalised to the built-in 32, which the effective-limits line
-			// then reports where the operator meant "unbounded".
+			// -otlp-max-send-bytes uses negative for "disabled", so a negative here would
+			// read as unbounded while the built-in 32 applies.
 			"negative ingest in-flight bound", "ingest-max-in-flight",
 			func() { *ingestMaxInFlight = -1 },
 			[]string{"-ingest-max-in-flight=-1", "0 for the default", "-otlp-max-send-bytes"},
 		},
 		{
-			// Same trap, the other flag: a negative silently runs at the 4 MiB
-			// default and every larger push is refused with ResourceExhausted
-			// while the cap looks disabled.
+			// As above: the 4 MiB default would apply while the cap looks disabled.
 			"negative ingest recv cap", "ingest-grpc-max-recv-bytes",
 			func() { *ingestGRPCMaxRecv = -1 },
 			[]string{"-ingest-grpc-max-recv-bytes=-1", "0 for the default"},
 		},
 		{
-			// One typed 0, three meanings: the scrape loop never runs, the
-			// cgroup sampler exports on a 30s window of its own, and the
-			// effective-limits line prints 0. None of them is "off".
+			// 0 is not "off": the scrape loop never runs, but the cgroup sampler exports on
+			// its own 30s window.
 			"zero scrape interval", "scrape-interval",
 			func() { *scrapeInterval = 0 },
 			[]string{"-scrape-interval=0s", "positive duration", "-metrics=false"},
@@ -304,7 +278,7 @@ func TestValidateConfigRefusesTypedFlagNonsense(t *testing.T) {
 			[]string{"-scrape-interval=-1s", "positive duration"},
 		},
 		{
-			// Observed at full per-line cost, never exported until shutdown.
+			// Observed for every line but not exported until shutdown.
 			"zero log-metrics interval", "logs-metrics-interval",
 			func() { *logsMetricsEvery = 0 },
 			[]string{"-logs-metrics-interval=0s", "positive duration", "logMetrics section"},
@@ -332,10 +306,7 @@ func TestValidateConfigRefusesTypedFlagNonsense(t *testing.T) {
 	}
 }
 
-// The refusal is about what an operator TYPED, which is why it reads
-// flag.Visit's record rather than comparing against the flag's default: a
-// non-positive bound arriving any other way — a default that changes later, a
-// value set programmatically — belongs to the constructors that normalise it.
+// Only typed values are refused; the constructors normalise the others.
 func TestValidateConfigRefusesOnlyTypedValues(t *testing.T) {
 	restoreFlagValues(t)
 	typedFlags(t) // nothing typed
@@ -346,8 +317,6 @@ func TestValidateConfigRefusesOnlyTypedValues(t *testing.T) {
 	}
 }
 
-// The usable shapes must keep passing, or the refusal is worse than the trap it
-// replaces.
 func TestValidateConfigAcceptsUsableTypedFlags(t *testing.T) {
 	restoreFlagValues(t)
 	typedFlags(t, "scrape-timeout", "logs-rate-limit", "logs-rate-burst", "scrape-interval", "logs-metrics-interval")
@@ -358,17 +327,14 @@ func TestValidateConfigAcceptsUsableTypedFlags(t *testing.T) {
 		t.Fatalf("refused usable values: %v", err)
 	}
 
-	// 0 is the documented sentinel for "2x -logs-rate-limit", and the chart
-	// passes it verbatim on every deployment that enables rate limiting, so
-	// reading it as a bucket size would refuse the stock config.
+	// 0 means "2x -logs-rate-limit", and the chart passes it.
 	*logsRateBurst = 0
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("refused the derive sentinel the chart passes: %v", err)
 	}
 
-	// A bucket DERIVED below one token is warned about (TestDerivedRateBurstWarns),
-	// never refused: the operator typed the rate, not the bucket, and the rate is
-	// delivered exactly.
+	// A derived bucket below one token is only warned about
+	// (TestDerivedRateBurstWarns).
 	*logsRateLimit = 0.2
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("refused a rate whose derived bucket the tailer floors: %v", err)
@@ -378,9 +344,7 @@ func TestValidateConfigAcceptsUsableTypedFlags(t *testing.T) {
 	}
 }
 
-// The two ingest bounds' documented spelling of "use the built-in default" is 0,
-// and it must keep passing — the chart and the manifests render it — as must a
-// positive bound. Only the negative is refused.
+// 0 means the built-in default, and the chart and manifests pass it.
 func TestValidateConfigAcceptsTheIngestBoundDefaults(t *testing.T) {
 	restoreFlagValues(t)
 	typedFlags(t, "ingest-max-in-flight", "ingest-grpc-max-recv-bytes")
@@ -395,14 +359,10 @@ func TestValidateConfigAcceptsTheIngestBoundDefaults(t *testing.T) {
 	}
 }
 
-// checkConfigArgsEnv carries the child process' command line.
 const checkConfigArgsEnv = "KUBESCRAPE_TEST_CHECK_CONFIG_ARGS"
 
-// Refusing rather than warning is only worth anything if -check-config EXITS
-// NON-ZERO on it: that exit status is what a CI job and a pre-rollout check
-// read. Exercised in a child process, which is also the only place the real
-// command line — flag.Parse, and so the real flagWasSet — is reachable: the
-// parent's os.Args belong to `go test`.
+// CI and pre-rollout checks read the exit status. It needs a child process, which
+// is also the only place flag.Parse sees a real command line.
 func TestCheckConfigExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -412,8 +372,7 @@ func TestCheckConfigExitStatus(t *testing.T) {
 	}{
 		{"typed zero scrape timeout", []string{"-scrape-timeout=0"}, true, "-scrape-timeout=0s"},
 		{"typed sub-token burst", []string{"-logs-rate-limit=100", "-logs-rate-burst=0.5"}, true, "-logs-rate-burst=0.5"},
-		// Warned, and the dry run still exits 0 — the operator typed the rate,
-		// and the rate is what they get.
+		// Warned about only.
 		{"derived sub-token bucket", []string{"-logs-rate-limit=0.2"}, false, "bucket of 0.4"},
 		{"usable values", []string{"-scrape-timeout=30s", "-logs-rate-limit=100", "-logs-rate-burst=200"}, false, ""},
 		{"nothing typed", nil, false, ""},
@@ -436,9 +395,8 @@ func TestCheckConfigExitStatus(t *testing.T) {
 	}
 }
 
-// TestCheckConfigChild is the child half of TestCheckConfigExitStatus: it runs
-// the real run(), so the exit status under test is the binary's own. Skipped
-// unless the parent asked for it.
+// TestCheckConfigChild is the child half of TestCheckConfigExitStatus. It runs
+// the real run().
 func TestCheckConfigChild(t *testing.T) {
 	argv := os.Getenv(checkConfigArgsEnv)
 	if argv == "" {
@@ -452,12 +410,9 @@ func TestCheckConfigChild(t *testing.T) {
 	os.Exit(0)
 }
 
-// -check-config is only trustworthy if it accepts EXACTLY what a real start
-// accepts, which means compiling with the SAME options (the name prefix
-// included). A nameless rule is rejected whatever the prefix — the prefix used
-// to mask the empty-name check, compiling a rule with no name into a metric
-// literally named the prefix, with two such rules silently sharing one series
-// — and a named rule must pass with the prefix applied through both paths.
+// The dry run must compile with the start's options, name prefix included. A
+// nameless rule is refused whatever the prefix, which would otherwise become the
+// metric's name.
 func TestValidateConfigUsesTheSameOptionsAsAStart(t *testing.T) {
 	nameless := agentConfig{LogMetrics: &metrics.DynamicConfig{Metrics: []metrics.Dynamic{{
 		Name: "", Type: metrics.CounterType, Value: "1",
@@ -482,15 +437,12 @@ func TestValidateConfigUsesTheSameOptionsAsAStart(t *testing.T) {
 	}
 }
 
-// With all three signals overridden, BuildExporter never constructs the
-// default chain — the collectorless case, where -otlp-endpoint still holds
-// the stock collector address nothing dials. Validating that base anyway made
-// -check-config (and, since run() calls it too, every real start) reject a
-// config the exporter accepts, CrashLooping the DaemonSet fleet-wide.
+// With all three signals overridden the default chain is never built, so an
+// unusable -otlp-endpoint must not be refused.
 func TestValidateConfigSkipsAnUnbuiltBase(t *testing.T) {
 	old := *otlpEndpoint
 	defer func() { *otlpEndpoint = old }()
-	*otlpEndpoint = "" // no default destination at all
+	*otlpEndpoint = "" // no default destination
 
 	full := &otlpexport.ExportConfig{
 		Logs:    &otlpexport.ExportOverride{Endpoint: "https://loki:443", Protocol: "http"},
@@ -501,17 +453,14 @@ func TestValidateConfigSkipsAnUnbuiltBase(t *testing.T) {
 		t.Fatalf("rejected a fully-overridden export config a real start accepts: %v", err)
 	}
 
-	// One signal short: the default IS built, so its base must still validate.
+	// One signal short, the default chain is built.
 	partial := &otlpexport.ExportConfig{Logs: full.Logs, Metrics: full.Metrics}
 	if err := validateConfig(agentConfig{Export: partial}, ""); err == nil {
 		t.Fatal("accepted an endpoint-less base that the default chain would be built from")
 	}
 }
 
-// -check-config must reject exactly what a real start rejects. It used to
-// check a route's name, namespaces and patterns and stop, so a scheme-less
-// route endpoint passed the dry run and CrashLooped the agent on start — the
-// one outcome the check exists to prevent.
+// The dry run must also check route destinations.
 func TestValidateConfigChecksRouteDestinations(t *testing.T) {
 	bad := agentConfig{Routing: &route.Config{Routes: []route.Route{{
 		Name: "tenant-a", Namespaces: []string{"a-*"},
@@ -519,7 +468,7 @@ func TestValidateConfigChecksRouteDestinations(t *testing.T) {
 	}}}}
 	oldProto, oldEP := *otlpProtocol, *otlpEndpoint
 	defer func() { *otlpProtocol, *otlpEndpoint = oldProto, oldEP }()
-	// A valid base, so the ROUTE endpoint is the only thing under test.
+	// A valid base, so only the route endpoint is under test.
 	*otlpProtocol, *otlpEndpoint = "http", "https://collector.example.com:4318"
 
 	if err := validateConfig(bad, ""); err == nil {
@@ -535,26 +484,18 @@ func TestValidateConfigChecksRouteDestinations(t *testing.T) {
 	}
 }
 
-// The `type: script` tail-sampling cross-check is TIER-ONLY, like every other
-// tier-only refusal in validateConfig. ONE ConfigMap is mounted into the
-// DaemonSet, the events/Azure singleton and the tier, and the chart renders
-// -transforms-file on none of them, so a check that fires wherever the section
-// is merely PRESENT makes a config that is valid exactly where it is read exit
-// every other workload 1 at startup — the singleton unrepairably, since its
-// template exposes no extraVolumes to mount a transforms file with.
+// The ConfigMap is shared and only the tier reads tailSampling, so the script
+// policy check must not be fatal elsewhere: the chart gives no workload a
+// transforms file.
 func TestScriptTailSamplingPolicyIsRefusedOnlyOnTheTier(t *testing.T) {
 	cfg := agentConfig{TailSampling: &tailbuffer.Config{Config: tailsample.Config{
 		Policies: []tailsample.PolicyConfig{{Name: "keep-interesting", Type: tailsample.TypeScript}},
 	}}}
-	// The DaemonSet / events singleton: the section is ignored here
-	// (the config summary's tierOnlySections line says so, at Info), so
-	// nothing about it may be fatal.
 	if err := validateConfig(cfg, ""); err != nil {
 		t.Fatalf("off the trace tier a script tail-sampling policy must not be fatal — the workload never reads the section: %v", err)
 	}
 
-	// On the tier it IS read, and a policy naming a decide(trace) the transforms
-	// file does not define can never be satisfied, so the refusal stays.
+	// On the tier, a policy with no decide(trace) can never be satisfied.
 	withServiceGraph(t)
 	token, listen := *serviceGraphToken, *serviceGraphListen
 	defer func() { *serviceGraphToken, *serviceGraphListen = token, listen }()

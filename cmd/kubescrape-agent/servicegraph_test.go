@@ -40,10 +40,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/otlpsplit"
 )
 
-// The trace tier costs a workload, an internal hop per span and a new metric
-// family. None of it may start because the binary did, and the defaults are also
-// the contract the chart and docs quote — the INTERNAL receiver port in
-// particular, which must never coincide with the tier's own application ports.
+// The tier must not start by default, and the chart and docs quote these
+// defaults.
 func TestServiceGraphIsOffByDefault(t *testing.T) {
 	if *serviceGraphOn {
 		t.Error("-service-graph defaults to on")
@@ -61,21 +59,16 @@ func TestServiceGraphIsOffByDefault(t *testing.T) {
 	if *serviceGraphIv != time.Minute {
 		t.Errorf("-service-graph-interval defaults to %v, want 1m", *serviceGraphIv)
 	}
-	// The two sides' defaults must be the SAME port. They are configured
-	// independently — the receiver from -service-graph-listen, the sending shard
-	// from the serviceGraphShards section's `port` — so a config naming neither
-	// has the hop dialling wherever servicegraph.DefaultShardPort points.
+	// The receiver and the sending shard take the port from different settings, so
+	// their defaults must match.
 	if _, port, err := net.SplitHostPort(*serviceGraphListen); err != nil {
 		t.Errorf("-service-graph-listen %q is not host:port: %v", *serviceGraphListen, err)
 	} else if port != strconv.Itoa(servicegraph.DefaultShardPort) {
 		t.Errorf("the internal receiver listens on %s by default but a hop dials %d: a config naming neither port talks to the wrong one",
 			port, servicegraph.DefaultShardPort)
 	}
-	// And the internal port must NOT be one of the application ports. A hop
-	// addressed to those would be re-enriched (against a peer that is a shard)
-	// and re-sharded on every pass — the amplification loop the forwarded marker
-	// exists to refuse. The marker turns it into a counter; distinct defaults
-	// keep it from happening at all.
+	// An internal hop sent to an application port would be enriched and sharded
+	// again. The forwarded marker refuses that; distinct defaults avoid it.
 	for _, app := range []string{*serviceGraphIngestGRPC, *serviceGraphIngestHTTP} {
 		if app == *serviceGraphListen {
 			t.Errorf("the internal receiver and an application listener share %q: an internal hop would re-enter the entry path", app)
@@ -101,8 +94,7 @@ func TestServiceGraphIsOffByDefault(t *testing.T) {
 	}
 }
 
-// A single-shard tier has nothing to re-shard, and must not be forced to name a
-// ring to say so: -service-graph-shards=1 is a complete, valid configuration.
+// A single-shard tier has nothing to re-shard, so it needs no ring.
 func TestSingleShardTierNeedsNoRing(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	*serviceGraphShards = 1
@@ -138,13 +130,9 @@ func TestValidateConfigAcceptsServiceGraphSections(t *testing.T) {
 	}
 }
 
-// The documented YAML must decode through the REAL path — loadAgentConfig's
-// sigs.k8s.io/yaml UnmarshalStrict — not merely through a Go struct literal.
-// That decode is YAML -> JSON -> encoding/json, which accepts only a raw
-// nanosecond integer for a time.Duration, and because the whole file is strict
-// a single undecodable field rejects EVERY section: the DaemonSet and the shard
-// StatefulSet both fail to start on a config the docs, the chart's values
-// comments and README all show verbatim.
+// The documented YAML must decode through loadAgentConfig. Decoding is strict and
+// goes through encoding/json, so one undecodable field (such as a time.Duration)
+// rejects the whole file on every workload.
 func TestServiceGraphDocumentedYAMLDecodes(t *testing.T) {
 	// Copied from docs/CONFIGURATION-TRACES.md and charts/kubescrape/values.yaml.
 	const doc = `
@@ -177,16 +165,13 @@ serviceGraphShards:
 	if err := validateConfig(*cfg, ""); err != nil {
 		t.Fatalf("validateConfig rejected the documented config: %v", err)
 	}
-	// And the values reach the objects a real start builds.
 	if got := servicegraph.NewProcessor(*cfg.ServiceGraph, nil, slog.New(slog.DiscardHandler)).Wait(); got != 10*time.Second {
 		t.Errorf("pairing window = %v, want 10s", got)
 	}
 }
 
-// -check-config is only useful if it rejects everything a real start rejects,
-// and both go through validateConfig. A half-configured shard set is the case
-// worth naming: it reads as configured, forwards nothing, and is otherwise
-// indistinguishable from the feature being off.
+// A half-configured shard set must be refused: it forwards nothing and looks the
+// same as the feature being off.
 func TestValidateConfigRejectsBadServiceGraph(t *testing.T) {
 	cases := []struct {
 		name string
@@ -248,11 +233,8 @@ func TestValidateConfigRejectsBadServiceGraph(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// The shard ring is read ONLY by the trace tier, so that is where
-			// its section is validated: off the tier the flags are empty and a
-			// half-filled template would otherwise be fatal on a workload that
-			// never reads it (one ConfigMap serves the DaemonSet, the
-			// singleton and the tier alike). See TestShardSectionIsIgnoredOffTheTier.
+			// The shard section is only validated on the tier
+			// (TestShardSectionIsIgnoredOffTheTier).
 			if tc.cfg.ServiceGraphShards != nil {
 				tierOn(t)
 			}
@@ -267,10 +249,8 @@ func TestValidateConfigRejectsBadServiceGraph(t *testing.T) {
 	}
 }
 
-// The tier's two export periods: a typed non-positive value used to reach
-// cumagg.Store.Run, which silently exported every minute while -check-config
-// and the startup lines printed the value typed. Refused like the cgroup
-// sampler's period, naming the flag and what "off" is spelled as.
+// cumagg.Store.Run would replace a non-positive period with a minute while the
+// startup lines print the typed value.
 func TestTraceTierExportIntervalsMustBePositive(t *testing.T) {
 	for _, tc := range []struct {
 		flag string
@@ -294,7 +274,6 @@ func TestTraceTierExportIntervalsMustBePositive(t *testing.T) {
 				}
 			}
 		}
-		// The default is legal.
 		typedFlags(t, tc.flag)
 		if err := validateConfig(agentConfig{}, ""); err != nil {
 			t.Fatalf("refused the default -%s=%s: %v", tc.flag, *tc.v, err)
@@ -302,11 +281,9 @@ func TestTraceTierExportIntervalsMustBePositive(t *testing.T) {
 	}
 }
 
-// The shard's receiver takes spans from every pod in the cluster, so it must
-// never be reachable unauthenticated. The chart deliberately renders
-// -service-graph WITHOUT the token flag when no Secret is configured, so this
-// refusal is the guard rail its values comments promise — and it has to fire in
-// validateConfig, which -check-config and every real start both run.
+// The receiver takes spans from every pod and must never be unauthenticated. The
+// chart omits the token flag when no Secret is configured and relies on this
+// refusal.
 func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	*serviceGraphOn = true
@@ -320,17 +297,14 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 		t.Fatalf("error %q does not name the missing flag", err)
 	}
 
-	// Shape only here: whether the file exists is the real start's business.
+	// Shape only: a dry run does not check that the file exists.
 	*serviceGraphToken = "/etc/kubescrape/service-graph/token"
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("rejected a shard config a real start accepts: %v", err)
 	}
 
-	// A shard with NO listener receives nothing, pairs nothing, and reports
-	// ready forever — the gate clears when the receiver binds, and there is
-	// nothing to bind. sgReceiver.Run refuses it, but only at the real start, so
-	// -check-config has to refuse it too or it passes a config that CrashLoops
-	// the StatefulSet.
+	// A shard with no listener receives nothing, so -check-config must refuse it as
+	// the start does.
 	*serviceGraphListen, *serviceGraphHTTPListen = "", ""
 	err = validateConfig(agentConfig{}, "")
 	if err == nil {
@@ -339,7 +313,6 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 	if !strings.Contains(err.Error(), "-service-graph-listen") {
 		t.Fatalf("error %q does not name the missing flag", err)
 	}
-	// Either listener alone is enough.
 	*serviceGraphHTTPListen = ":4320"
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("the HTTP receiver alone was rejected: %v", err)
@@ -349,9 +322,8 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 		t.Fatalf("the gRPC receiver alone was rejected: %v", err)
 	}
 
-	// And the start is where an unreadable or empty file is fatal — the dry run
-	// cannot see the filesystem, so the listener must refuse to open rather
-	// than come up with an empty accept set.
+	// A start must refuse an unreadable token file, not listen with no accepted
+	// token.
 	*serviceGraphToken = filepath.Join(t.TempDir(), "not-there")
 	ctx, p := testPipelines(t)
 	if err := p.startServiceGraph(ctx); err == nil {
@@ -362,14 +334,9 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 	}
 }
 
-// ACQUIRE BEFORE SERVING. The internal receiver feeds the owner chain, whose
-// tail buffer acks a sibling's push BEFORE deciding it, and the resharder is
-// the one step after the token read that can fail. It used to be built after
-// the receiver was already spawned, so a failing ring config returned out of
-// run() — never reaching the shutdown sequence's Flush — with spans a sibling
-// had been told had landed still buffered, and no counter moving. A start that
-// fails there must fail before the receiver exists: no readiness gate, nothing
-// bound.
+// The internal receiver acks spans before the tail buffer decides them, so every
+// step that can fail must run before it is served. A later failure would skip the
+// shutdown Flush and lose spans already acked.
 func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	tokenFile := filepath.Join(t.TempDir(), "token")
@@ -379,8 +346,7 @@ func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	*serviceGraphOn, *serviceGraphToken = true, tokenFile
 	*serviceGraphListen, *serviceGraphHTTPListen = freeAddr(t), ""
 	*serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP = true, freeAddr(t), ""
-	// A two-shard ring addressed by a URL: serviceGraphShardConfig refuses it
-	// (validateConfig would too — this drives the start path's own refusal).
+	// serviceGraphShardConfig refuses a URL; this drives the start path's refusal.
 	*serviceGraphShards, *serviceGraphEndpoint = 2, "http://sg.monitoring.svc:4319"
 
 	ctx, p := testPipelines(t)
@@ -398,9 +364,8 @@ func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	}
 }
 
-// The chart configures the agent half through flags alone, so the exact string
-// it renders — the GOVERNING HEADLESS Service — must derive the template the
-// ring expands to per-pod addresses.
+// The chart configures the ring through flags alone, passing the headless
+// Service, from which the per-pod addresses must be derived.
 func TestServiceGraphEndpointFlagDerivesTheShardTemplate(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 
@@ -410,8 +375,7 @@ func TestServiceGraphEndpointFlagDerivesTheShardTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the chart's own endpoint was rejected: %v", err)
 	}
-	// One label feeds both: the StatefulSet's pods are named after it, and its
-	// governing Service carries the same name by convention (and in the chart).
+	// The StatefulSet and its governing Service share one name.
 	if cfg.StatefulSet != "kubescrape-servicegraph" || cfg.Service != "kubescrape-servicegraph" {
 		t.Errorf("statefulSet/service = %q/%q, want kubescrape-servicegraph", cfg.StatefulSet, cfg.Service)
 	}
@@ -425,8 +389,7 @@ func TestServiceGraphEndpointFlagDerivesTheShardTemplate(t *testing.T) {
 		t.Errorf("the flag-derived config does not validate: %v", err)
 	}
 
-	// A fully-qualified name keeps only the first two labels; shardTargets
-	// re-renders the .svc suffix itself.
+	// Only the first two labels are kept; shardTargets adds the .svc suffix.
 	*serviceGraphEndpoint = "sg.mon.svc.cluster.local:4319"
 	if cfg, err = serviceGraphShardConfig(nil); err != nil {
 		t.Fatalf("a fully-qualified endpoint was rejected: %v", err)
@@ -435,15 +398,14 @@ func TestServiceGraphEndpointFlagDerivesTheShardTemplate(t *testing.T) {
 		t.Errorf("statefulSet/namespace = %q/%q, want sg/mon", cfg.StatefulSet, cfg.Namespace)
 	}
 
-	// No namespace label: resolved at start from the agent's own.
+	// No namespace label: the agent's own is resolved at start.
 	*serviceGraphEndpoint = "sg:4319"
 	if cfg, err = serviceGraphShardConfig(nil); err != nil || cfg.Namespace != "" {
 		t.Fatalf("bare host: cfg.Namespace = %q, err = %v; want empty (the agent's own namespace resolves at start)", cfg.Namespace, err)
 	}
 }
 
-// Half a flag pair addresses either nothing or a shard set of unknown size,
-// and both forward silently into a graph that never fills.
+// Half a pair addresses nothing, or a ring of unknown size.
 func TestServiceGraphFlagPairsMustBeComplete(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 
@@ -459,7 +421,7 @@ func TestServiceGraphFlagPairsMustBeComplete(t *testing.T) {
 		t.Fatalf("an endpoint with no shard count: err = %v, want one naming -service-graph-shards", err)
 	}
 
-	// A URL would end up inside a DNS name and fail far from its cause.
+	// A URL would end up inside a DNS name.
 	*serviceGraphShards = 2
 	*serviceGraphEndpoint = "http://sg.mon.svc:4319"
 	if _, err := serviceGraphShardConfig(nil); err == nil {
@@ -467,10 +429,8 @@ func TestServiceGraphFlagPairsMustBeComplete(t *testing.T) {
 	}
 }
 
-// The section is the richer form (a tier outside Kubernetes, TLS, tokens per
-// shard); the flags are what the chart renders. Where both are set the section
-// wins, or reaching for it would be impossible in exactly the deployment that
-// renders the flags.
+// The section wins over the flags, or it could not be used in a deployment whose
+// chart renders the flags.
 func TestServiceGraphSectionWinsOverTheFlags(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	*serviceGraphEndpoint = "kubescrape-servicegraph.monitoring.svc:4319"
@@ -491,28 +451,21 @@ func TestServiceGraphSectionWinsOverTheFlags(t *testing.T) {
 	if cfg.BearerTokenFile != "/section/token" {
 		t.Errorf("bearerTokenFile = %q, want the section's", cfg.BearerTokenFile)
 	}
-	// What the section leaves unset still comes from the flags.
 	if cfg.Replicas != 2 {
 		t.Errorf("replicas = %d, want the flag's 2", cfg.Replicas)
 	}
 
-	// And with no section at all the token flag serves both roles: the shard's
-	// listener credential and the agent's.
+	// With no section the token flag is both the listener's credential and the
+	// sender's.
 	sec = nil
 	if cfg, err = serviceGraphShardConfig(sec); err != nil || cfg.BearerTokenFile != "/flag/token" {
 		t.Fatalf("bearerTokenFile = %q, err = %v; want the flag's on both sides", cfg.BearerTokenFile, err)
 	}
 }
 
-// The whole internal hop, both transports: a shard's own exporter against a
-// sibling's receiver. It proves the two halves agree on the wire (gzip, the OTLP
-// trace service, the `authorization: Bearer` header) and that an unauthenticated
-// push reaches neither the owner chain nor an ack.
-//
-// The authentication is not decoration. What this port accepts is treated as
-// FINAL — never enriched, never re-sharded — so an unauthenticated one would let
-// anything that can reach the pod put unattributed spans straight into the
-// collector under whatever resource it chose.
+// A shard's exporter against a sibling's receiver, on both transports. An
+// unauthenticated push must reach neither the owner chain nor an ack: this port's
+// input is final, so its resource attributes are never corrected.
 func TestServiceGraphReceiverAuthenticatesAndPairs(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "token")
@@ -603,9 +556,6 @@ func TestServiceGraphReceiverAuthenticatesAndPairs(t *testing.T) {
 	}
 }
 
-// --- the receive path's two roles ---
-
-// captureTraces records what the owner chain was handed.
 type captureTraces struct {
 	mu  sync.Mutex
 	got []ptrace.Traces
@@ -632,15 +582,9 @@ func (c *captureTraces) spans() int {
 	return n
 }
 
-// A payload carrying the forwarded marker on the APPLICATION port means an
-// internal hop was addressed to the wrong port. Accepting it would re-enrich it
-// (against a peer that is now a kubescrape shard) and re-shard it again, on
-// every pass, until the cluster's network is the incident.
-//
-// It must be refused PERMANENTLY: a retryable refusal would have the sending
-// shard re-push the same payload forever, which is the same loop at a slower
-// rate. And it must be counted, because a bounded failure nobody can see is
-// still a silent one.
+// A forwarded marker on the application port means a misaddressed internal hop,
+// which would be re-sharded on every pass. The refusal is permanent, or the
+// sending shard would re-push it forever, and it is counted.
 func TestApplicationPortRefusesAForwardedPayload(t *testing.T) {
 	owner := &captureTraces{}
 	resharder := servicegraph.NewResharderWithClients("sg-0", nil, 0, slog.New(slog.DiscardHandler))
@@ -667,8 +611,6 @@ func TestApplicationPortRefusesAForwardedPayload(t *testing.T) {
 	}
 }
 
-// The ordinary application push: no marker, so it is re-sharded (here a
-// single-shard tier owns everything) and handed to the owner chain exactly once.
 func TestApplicationPortRunsTheOwnerChainOnce(t *testing.T) {
 	owner := &captureTraces{}
 	entry := &sgEntry{resharder: nil, owner: owner} // single-shard tier
@@ -681,11 +623,8 @@ func TestApplicationPortRunsTheOwnerChainOnce(t *testing.T) {
 	}
 }
 
-// The INTERNAL receiver is terminal: it strips the transport marker and runs the
-// owner chain, and it never re-shards. The marker must not survive to the
-// collector — it is kubescrape's plumbing, and it would land as a resource
-// attribute on every application span in the cluster (and as a target_info
-// dimension downstream).
+// The internal receiver never re-shards, and it strips the marker, which would
+// otherwise reach the collector as a resource attribute.
 func TestInternalReceiverStripsTheMarkerAndIsTerminal(t *testing.T) {
 	owner := &captureTraces{}
 	consume := ownerReceive(owner)
@@ -703,9 +642,8 @@ func TestInternalReceiverStripsTheMarkerAndIsTerminal(t *testing.T) {
 	}
 }
 
-// A failing owner chain must reach the sender. The receiving shard holds the
-// only copy of those spans once it acks, so an ack it cannot honour is a silent
-// deletion — and the sender's retry is the entire recovery mechanism.
+// The receiving shard holds the only copy once it acks, so an owner chain failure
+// must reach the sender.
 func TestOwnerChainFailurePropagates(t *testing.T) {
 	owner := &captureTraces{err: errors.New("collector unreachable")}
 	if err := ownerReceive(owner)(context.Background(), oneClientSpan()); err == nil {
@@ -717,12 +655,8 @@ func TestOwnerChainFailurePropagates(t *testing.T) {
 	}
 }
 
-// --- peer-IP attribution ---
-
-// The correctness trap of the whole topology: a peer address that resolves to
-// one of the tier's own pods was rewritten in flight, and attributing an
-// application's traces to a kubescrape shard would be confident, plausible and
-// wrong on every span in the cluster.
+// A peer address that resolves to one of the tier's own pods was rewritten in
+// flight, and would attribute an application's traces to a shard.
 func TestPeerIsOurOwnWorkload(t *testing.T) {
 	self := &kubemeta.Pod{
 		Name: "kubescrape-servicegraph-0", Namespace: "monitoring", UID: "uid-self",
@@ -737,8 +671,7 @@ func TestPeerIsOurOwnWorkload(t *testing.T) {
 		Owners: []kubemeta.Owner{{Kind: "ReplicaSet", Name: "checkout-7d9f", UID: "rs-uid"},
 			{Kind: "Deployment", Name: "checkout", UID: "deploy-uid"}},
 	}
-	// A pod in OUR namespace that is not our workload: the metadata service and
-	// the DaemonSet live there too, and refusing them would be over-broad.
+	// In our namespace but not our workload.
 	neighbour := &kubemeta.Pod{
 		Name: "kubescrape-agent-abcde", Namespace: "monitoring", UID: "uid-ds",
 		Owners: []kubemeta.Owner{{Kind: "DaemonSet", Name: "kubescrape-agent", UID: "ds-uid"}},
@@ -763,9 +696,7 @@ func TestPeerIsOurOwnWorkload(t *testing.T) {
 		})
 	}
 
-	// Before the self lookup lands — and with -self-attributes off — nothing is
-	// refused. The check exists to prevent a confident lie; inventing one from a
-	// lookup that has not happened would be the same mistake reversed.
+	// Before the self lookup lands nothing is refused, since ownership is unknown.
 	unknown := &pipelines{selfPod: func() *kubemeta.Pod { return nil }}
 	if unknown.peerIsOurOwnWorkload(sibling) {
 		t.Error("refused an attribution before this process knew its own pod")
@@ -775,10 +706,7 @@ func TestPeerIsOurOwnWorkload(t *testing.T) {
 	}
 }
 
-// --- helpers ---
-
-// testPipelines is the minimum a start function needs: lifecycle, logger,
-// readiness and the fatal slot. Nothing here acquires anything.
+// testPipelines is the minimum a start function needs.
 func testPipelines(t *testing.T) (context.Context, *pipelines) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -794,16 +722,12 @@ func testPipelines(t *testing.T) (context.Context, *pipelines) {
 	}
 }
 
-// restoreServiceGraphFlags snapshots the package-level flags this feature
-// reads and returns the restore func (they are process-global, and the other
-// tests in this package read them too).
+// restoreServiceGraphFlags snapshots the process-global flags this feature reads
+// and returns the restore func.
 func restoreServiceGraphFlags(t *testing.T) func() {
 	t.Helper()
 	on, listen, httpListen := *serviceGraphOn, *serviceGraphListen, *serviceGraphHTTPListen
 	token, shards, endpoint := *serviceGraphToken, *serviceGraphShards, *serviceGraphEndpoint
-	// The application listeners too: they are half of what the listener
-	// cross-check reads, and a test that moved one without restoring it would
-	// hand every later test in this package a tier bound to the wrong ports.
 	ingest, igrpc, ihttp := *serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP
 	return func() {
 		*serviceGraphOn, *serviceGraphListen, *serviceGraphHTTPListen = on, listen, httpListen
@@ -812,9 +736,8 @@ func restoreServiceGraphFlags(t *testing.T) func() {
 	}
 }
 
-// freeAddr reserves a loopback port and releases it. The listeners under test
-// bind their own addresses (that is what the readiness gate reports on), so a
-// pre-bound listener cannot be injected.
+// freeAddr reserves a loopback port and releases it, because the listeners under
+// test bind their own addresses.
 func freeAddr(t *testing.T) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -828,8 +751,7 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-// oneClientSpan is the smallest payload the forwarder would ever send: one
-// CLIENT span, which is half of an edge.
+// oneClientSpan is one CLIENT span, half of an edge.
 func oneClientSpan() ptrace.Traces {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -843,15 +765,10 @@ func oneClientSpan() ptrace.Traces {
 	return td
 }
 
-// --- exactly once, across the internal hop ---
-
-// The guarantee the whole two-hop shape has to hold: every pushed span reaches
-// exactly ONE owner chain. Counting a span on the entry shard as well as on the
-// owner would inflate the graph and the RED metrics by one copy per hop, and
-// counting it on neither would lose it outright.
+// A span counted on both the entry shard and its owner would inflate the metrics;
+// one counted on neither would be lost.
 func TestEverySpanReachesExactlyOneOwnerChain(t *testing.T) {
-	// The sibling shard: its "client" is really the sibling's own owner chain,
-	// reached over the wire in production and directly here.
+	// The sibling's owner chain, reached directly instead of over the wire.
 	siblingOwner := &captureTraces{}
 	sibling := &siblingShard{owner: siblingOwner}
 	resharder := servicegraph.NewResharderWithClients("shard-0",
@@ -860,11 +777,8 @@ func TestEverySpanReachesExactlyOneOwnerChain(t *testing.T) {
 	localOwner := &captureTraces{}
 	entry := &sgEntry{resharder: resharder, owner: localOwner}
 
-	// Enough distinct traces that the ring splits them across both shards.
-	//
-	// Built per push, never reused: Reshard CONSUMES the payload it splits (it
-	// MOVES each span into its owner's share rather than copying it), which is
-	// what a receiver hands it — one freshly decoded request per push.
+	// Enough traces to split across both shards. Built per push because Reshard
+	// consumes its payload.
 	const traces = 200
 	push := func() ptrace.Traces {
 		td := ptrace.NewTraces()
@@ -889,23 +803,19 @@ func TestEverySpanReachesExactlyOneOwnerChain(t *testing.T) {
 	if got := localOwner.spans() + siblingOwner.spans(); got != traces {
 		t.Errorf("owner chains saw %d spans in total, want exactly %d", got, traces)
 	}
-	// And the sibling's owner chain saw the marker stripped, exactly as the
-	// internal receiver does it.
 	for _, batch := range siblingOwner.got {
 		if servicegraph.IsForwarded(batch) {
 			t.Fatal("the sibling's owner chain saw kubescrape's internal marker")
 		}
 	}
-	// The internal hop is a real hop: its failure must fail the push, or the
-	// entry shard would ack spans it is the only copy of.
+	// The entry shard holds the only copy, so a failed hop must fail the push.
 	sibling.err = errors.New("shard down")
 	if err := entry.ExportTraces(context.Background(), push()); err == nil {
 		t.Fatal("the entry shard acked a push whose internal hop failed; those spans have no other copy")
 	}
 }
 
-// siblingShard stands in for the network plus the sibling's internal receiver:
-// it does what sgReceiver does with what it is handed.
+// siblingShard stands in for the network and the sibling's internal receiver.
 type siblingShard struct {
 	owner *captureTraces
 	err   error
@@ -1074,19 +984,9 @@ func TestRefusedSharesAreCountedAndLoggedByShard(t *testing.T) {
 	}
 }
 
-// THE DRIFT the shared body reader resolves: this receiver had its own copy of
-// the OTLP/HTTP body reader, and the fix that makes an over-cap GZIP report 413
-// landed only in otlpingest's. The copy wrapped the compressed body in an
-// io.LimitReader — the exact shape that fix replaced — so truncating an
-// oversized gzip at the cap produced `unexpected EOF` from the decompressor and
-// answered 400 "malformed OTLP traces payload" for a payload that was merely
-// too big.
-//
-// 400 is not a cosmetic difference on THIS hop. The sender is another
-// kubescrape: otlpexport.IsPermanent reads 400 as a definitive rejection, so
-// the sending shard drops the batch (and the application's spans with it)
-// instead of surfacing something its own retry or split could act on. 413 is
-// the honest answer, and it is what both receivers give now.
+// An over-cap gzip body must answer 413 and not fail decompression as a malformed
+// 400. The sending shard drops the batch on either, but only a 413 makes it report
+// the size limit to change (otlpexport.Diagnose).
 func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
 	rcv := &sgReceiver{
 		httpAddr: freeAddr(t),
@@ -1126,8 +1026,7 @@ func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
 		return resp.StatusCode
 	}
 
-	// Incompressible data: the COMPRESSED body itself exceeds the cap, so the
-	// reader's own truncation is what the decompressor trips over.
+	// Incompressible, so the compressed body itself exceeds the cap.
 	raw := make([]byte, sgMaxRecvBytes()+(1<<20))
 	rnd := mathrand.New(mathrand.NewSource(1))
 	_, _ = rnd.Read(raw)
@@ -1142,8 +1041,7 @@ func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
 		t.Errorf("oversized compressed body status = %d, want 413 (400 tells a kubescrape sender to drop the batch)", code)
 	}
 
-	// Zip bomb: tiny compressed, decompresses beyond the cap. This one was
-	// already 413 and must stay so.
+	// Zip bomb: small compressed, over the cap decompressed.
 	var bomb bytes.Buffer
 	zw = gzip.NewWriter(&bomb)
 	_, _ = zw.Write(make([]byte, sgMaxRecvBytes()+2))
@@ -1152,8 +1050,7 @@ func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
 		t.Errorf("zip-bomb status = %d, want 413", code)
 	}
 
-	// An unsupported media type stays 415, and a genuinely malformed payload
-	// stays 400: the fix must not turn every read failure into 413.
+	// Not every read failure is a 413.
 	req, _ := http.NewRequest(http.MethodPost, "http://"+rcv.httpAddr+"/v1/traces", bytes.NewReader([]byte("x")))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer s3cr3t")
@@ -1172,13 +1069,8 @@ func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
 	}
 }
 
-// One ConfigMap is shared by the DaemonSet, the events/Azure singleton and the
-// trace tier. A `serviceGraphShards:` section is read ONLY by the tier, so a
-// section that is valid where it is read must not be fatal where it is not:
-// off the tier the shard FLAGS are empty, and a section supplying one half of
-// the template (replicas without statefulSet, or the reverse) tripped the
-// half-filled-template refusal on every workload that never reads it —
-// CrashLoopBackOff for logs, scraped metrics and cadvisor across the fleet.
+// One ConfigMap serves every workload, but the shard flags are set only on the
+// tier. A section completed by those flags must not be fatal elsewhere.
 func TestShardSectionIsIgnoredOffTheTier(t *testing.T) {
 	old := *serviceGraphOn
 	*serviceGraphOn = false
@@ -1199,15 +1091,13 @@ func TestShardSectionIsIgnoredOffTheTier(t *testing.T) {
 		})
 	}
 
-	// ...and it is still refused ON the tier, where it IS read.
 	tierOn(t)
 	if err := validateConfig(agentConfig{ServiceGraphShards: &servicegraph.ReshardConfig{StatefulSet: "sg"}}, ""); err == nil {
 		t.Error("the tier must still refuse a half-filled shard template")
 	}
 }
 
-// tierOn puts the process in trace-tier shape for the duration of the test:
-// the flag plus the two things the tier refuses to start without.
+// tierOn enables the tier, with the token it refuses to start without.
 func tierOn(t *testing.T) {
 	t.Helper()
 	on, tok := *serviceGraphOn, *serviceGraphToken
@@ -1215,11 +1105,8 @@ func tierOn(t *testing.T) {
 	t.Cleanup(func() { *serviceGraphOn, *serviceGraphToken = on, tok })
 }
 
-// The internal hop's receive floor is derived with the sender's default split
-// cap as a lower bound (sgMaxRecvFloor), so raising otlpsplit.DefaultMaxBytes
-// can never silently out-size what a sibling shard will accept. Today the
-// historical 4 MiB dominates; this pin makes any future change of the FLOOR's
-// value a deliberate test update rather than a side effect.
+// The floor must admit the sender's default split cap, or the internal hop
+// rejects default-sized parts. A change of its value should be deliberate.
 func TestSGMaxRecvFloorValue(t *testing.T) {
 	if sgMaxRecvFloor != 4<<20 {
 		t.Fatalf("sgMaxRecvFloor = %d, want %d (4 MiB): if otlpsplit.DefaultMaxBytes grew past 4 MiB this is expected — update the pin deliberately", sgMaxRecvFloor, 4<<20)
@@ -1229,11 +1116,8 @@ func TestSGMaxRecvFloorValue(t *testing.T) {
 	}
 }
 
-// A negative -otlp-max-send-bytes disables splitting, so the sending shard
-// forwards whole enriched payloads with no cap of its own; the internal hop's
-// receive cap is disabled with it. Reading the negative form as "use the
-// floor" turned every over-floor share into a deterministic ring rejection
-// that the application's SDK then retried until its budget dropped the spans.
+// A negative -otlp-max-send-bytes disables splitting, so the receive cap must go
+// too, or every share over the floor is rejected on each retry.
 func TestSGMaxRecvBytesNegativeDisablesTheCapWithTheSplitting(t *testing.T) {
 	old := *otlpMaxSendBytes
 	defer func() { *otlpMaxSendBytes = old }()
@@ -1242,20 +1126,16 @@ func TestSGMaxRecvBytesNegativeDisablesTheCapWithTheSplitting(t *testing.T) {
 	if got := sgMaxRecvBytes(); got != math.MaxInt32 {
 		t.Fatalf("sgMaxRecvBytes() with splitting disabled = %d, want unlimited (MaxInt32): a finite cap under an uncapped sender re-creates the rejection", got)
 	}
-	// A raised split cap past everything the application ports admit is the
-	// one case the flag itself decides the cap.
+	// The flag decides the cap only once it exceeds what the application ports admit.
 	*otlpMaxSendBytes = 32 << 20
 	if got := sgMaxRecvBytes(); got != 32<<20 {
 		t.Fatalf("sgMaxRecvBytes() = %d, want the raised flag value 32 MiB", got)
 	}
 }
 
-// A split cap is not an upper bound on a part: otlpsplit ships a single span
-// over it ALONE, so an entry shard forwards whatever one application push
-// admitted (plus its enrichment) as one message. The internal hop used to be
-// sized from -otlp-max-send-bytes alone — 4 MiB at the default — so a 5 MiB
-// span was refused when a SIBLING owned its trace and delivered when this shard
-// did: delivery decided by the trace id.
+// otlpsplit sends a single span over the split cap alone, so the internal hop
+// must accept anything an application port admits. Otherwise delivery depends on
+// which shard owns the trace.
 func TestSGMaxRecvBytesAdmitsEverythingTheApplicationPortsAdmit(t *testing.T) {
 	oldSend, oldRecv := *otlpMaxSendBytes, *ingestGRPCMaxRecv
 	defer func() { *otlpMaxSendBytes, *ingestGRPCMaxRecv = oldSend, oldRecv }()
@@ -1272,7 +1152,7 @@ func TestSGMaxRecvBytesAdmitsEverythingTheApplicationPortsAdmit(t *testing.T) {
 	} {
 		*otlpMaxSendBytes, *ingestGRPCMaxRecv = tc.send, tc.recv
 		got := sgMaxRecvBytes()
-		// The enrichment the entry shard adds rides on top of what it admitted.
+		// Enrichment adds to what the entry shard admitted.
 		if want := tc.atLeast + sgEnrichHeadroom; got < want {
 			t.Errorf("%s: sgMaxRecvBytes() = %d, below the %d an entry shard can forward as ONE part: a sibling-owned trace carrying one big span is refused while a locally-owned one is not", tc.name, got, want)
 		}
@@ -1282,27 +1162,15 @@ func TestSGMaxRecvBytesAdmitsEverythingTheApplicationPortsAdmit(t *testing.T) {
 	}
 }
 
-// --- the loop guard's position in the receive path ---
-
-// The marker's refusal has to be reached BEFORE enrichment, and this is the
-// assertion that says so: a marked payload must cost the metadata service
-// nothing.
-//
-// Enrichment is one lookup per resource and one
-// kubescrape_ingest_resources_total tick per resource, spent on traffic that is
-// then thrown away — and on this port what it would deduce is wrong twice over,
-// since the connection's peer is the sibling SHARD that misaddressed the hop,
-// not an application. The refusal must also stay PERMANENT: a retryable one has
-// the sending shard re-push it forever, which is the amplification loop at a
-// slower rate.
-//
-// It runs through startServiceGraphIngest — the production wiring — because
-// what regresses is the hook being SET, not the guard's verdict.
+// A marked payload must be refused before enrichment, which would spend metadata
+// lookups on it, against a peer that is a shard. The refusal must be permanent,
+// or the sending shard re-pushes forever. Uses startServiceGraphIngest, because
+// the hook has to be set there.
 func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	var lookups atomic.Int64
 	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lookups.Add(1)
-		http.NotFound(w, r) // resolving is irrelevant; being ASKED is the signal
+		http.NotFound(w, r) // only being asked matters
 	}))
 	defer metaSrv.Close()
 
@@ -1312,7 +1180,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	}(*serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP, *serviceGraphShards, *serviceGraphEndpoint)
 	*serviceGraphIngest = true
 	*serviceGraphIngestGRPC, *serviceGraphIngestHTTP = freeAddr(t), freeAddr(t)
-	*serviceGraphShards, *serviceGraphEndpoint = 0, "" // a single-shard tier: nothing to re-shard
+	*serviceGraphShards, *serviceGraphEndpoint = 0, "" // a single-shard tier
 
 	builders, err := buildAttrs(nil)
 	if err != nil {
@@ -1342,7 +1210,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 		for range 100 {
 			_, lastErr = grpcClient.Export(context.Background(), ptraceotlp.NewExportRequestFromTraces(td))
 			if status.Code(lastErr) != codes.Unavailable {
-				return lastErr // bound: this is the server's own answer
+				return lastErr // bound: the server's own answer
 			}
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -1367,8 +1235,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 		return 0
 	}
 
-	// A container id the enricher WOULD look up, so a lookup count of zero is
-	// evidence of the ordering rather than of an idless payload.
+	// A container id the enricher would look up, so zero lookups proves the ordering.
 	marked := func() ptrace.Traces {
 		td := oneClientSpan()
 		a := td.ResourceSpans().At(0).Resource().Attributes()
@@ -1392,8 +1259,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 		t.Errorf("a refused payload reached the owner chain (%d spans)", owner.spans())
 	}
 
-	// The same payload unmarked: accepted, and the enricher IS consulted — which
-	// is what makes the zero above mean an ordering and not a dead enricher.
+	// Unmarked, the same payload does consult the enricher.
 	unmarked := func() ptrace.Traces {
 		td := oneClientSpan()
 		td.ResourceSpans().At(0).Resource().Attributes().PutStr("container.id", "cafe01")
@@ -1413,11 +1279,8 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	}
 }
 
-// The internal port is the OTHER half of the marker's contract: what a sibling
-// shard forwards arrives marked BY DESIGN, so this port strips it and accepts.
-// Refusing here would break re-sharding outright, and letting the marker survive
-// would put a kubescrape resource attribute on every application span in the
-// cluster.
+// A sibling's payload arrives marked, so this port must accept it and strip the
+// marker, which would otherwise reach every exported span.
 func TestInternalPortStripsTheMarkerAndAccepts(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenPath, []byte("s3cr3t\n"), 0o600); err != nil {

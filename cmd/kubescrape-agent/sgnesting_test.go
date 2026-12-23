@@ -2,14 +2,9 @@
 
 package main
 
-// The wire-SHAPE guard on the trace tier's INTERNAL receiver.
-//
-// pdata's decoder recurses per nesting level, and the decode happens before any
-// interceptor, so only the codec can refuse a message for its depth first.
-// otlpingest.Server wires the guard itself; this receiver assembles its own
-// grpc.Server, which is why the option form exists and why the wiring needs a
-// test of its own: the port is authenticated, but a token holder is a sibling
-// shard, and a shard that OOMs takes every trace it was routed with it.
+// pdata's decoder recurses per nesting level before any interceptor runs, so the
+// codec must refuse deep messages. The internal receiver builds its own
+// grpc.Server, so it has to wire that guard itself.
 
 import (
 	"context"
@@ -26,9 +21,8 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// rawTraceProto carries pre-built protobuf bytes through pdata's codec
-// unchanged: SizeProto/MarshalProto/UnmarshalProto are the interface the codec
-// dispatches on, so a payload no encoder would produce can still be sent.
+// rawTraceProto passes pre-built bytes through pdata's codec unchanged, so a
+// payload no encoder would produce can be sent.
 type rawTraceProto struct{ b []byte }
 
 func (r *rawTraceProto) SizeProto() int              { return len(r.b) }
@@ -38,7 +32,6 @@ func (r *rawTraceProto) UnmarshalProto(b []byte) error {
 	return nil
 }
 
-// protoField appends one length-delimited field.
 func protoField(dst []byte, field int, payload []byte) []byte {
 	dst = binary.AppendUvarint(dst, uint64(field)<<3|2)
 	dst = binary.AppendUvarint(dst, uint64(len(payload)))
@@ -46,8 +39,7 @@ func protoField(dst []byte, field int, payload []byte) []byte {
 }
 
 // nestedAnyValue builds AnyValue{array_value: {values: [AnyValue{...}]}} to the
-// requested depth — the shape pdata recurses on, and a shape a real SDK could
-// in principle emit, so the payload is one the decoder would happily accept.
+// requested depth.
 func nestedAnyValue(levels int) []byte {
 	v := []byte{1<<3 | 2, 0} // AnyValue{string_value: ""}
 	for range levels {
@@ -94,15 +86,13 @@ func TestServiceGraphInternalReceiverRefusesADeeplyNestedPush(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Authenticated, so the payload gets past the tap and reaches the decode —
-	// which is the whole point: the credential does not bound the shape.
+	// Authenticated, so the payload reaches the decoder.
 	rpcCtx, rpcCancel := context.WithTimeout(
 		metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer s3cr3t"), 10*time.Second)
 	defer rpcCancel()
 
-	// 48 array levels is a few hundred bytes, one level past the guard and still
-	// inside pdata's own recursion limit: anything deeper is refused by the
-	// decoder too, and would pass here with the guard unwired.
+	// One level past the guard and still inside pdata's own limit; deeper would be
+	// refused even with the guard unwired.
 	deep := &rawTraceProto{b: deepTraceRequest(48)}
 	if err := ptraceotlp.NewExportRequest().UnmarshalProto(deep.b); err != nil {
 		t.Fatalf("pdata itself refuses the fixture (%v), so its refusal below would not prove the guard is wired", err)
@@ -112,8 +102,6 @@ func TestServiceGraphInternalReceiverRefusesADeeplyNestedPush(t *testing.T) {
 		t.Fatal("a payload past the nesting bound was decoded on the internal hop: the guard is not wired into its codec")
 	}
 
-	// And an ordinary push still lands: the guard must be a targeted refusal,
-	// not a codec that broke the hop.
 	td := ptrace.NewTraces()
 	td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans().AppendEmpty().SetName("ok")
 	if _, err := ptraceotlp.NewGRPCClient(conn).Export(rpcCtx, ptraceotlp.NewExportRequestFromTraces(td)); err != nil {

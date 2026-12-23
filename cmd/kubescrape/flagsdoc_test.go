@@ -10,8 +10,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/docscheck"
 )
 
-// harnessFlags are this test binary's own flags, which the binary does not
-// register and the docs therefore do not cover (docscheck.DocumentedFlags).
+// harnessFlags are this test binary's own flags, which the docs do not cover.
 var harnessFlags = []string{"update-flags-doc"}
 
 var updateFlagsDoc = flag.Bool("update-flags-doc", false, "rewrite this binary's generated section of docs/FLAGS.md")
@@ -22,10 +21,7 @@ const (
 	flagsEndMark   = "<!-- END GENERATED: kubescrape flags -->"
 )
 
-// The agent's section of docs/FLAGS.md is generated from the registered flag
-// set, so a new flag, a rename, or a changed default fails here until the doc
-// is regenerated — defaults in the doc cannot drift, because they are read
-// from the same registrations the binary parses.
+// This binary's section of docs/FLAGS.md is generated from the registered flags.
 func TestFlagsDocIsCurrent(t *testing.T) {
 	doc, err := os.ReadFile(flagsDocPath)
 	if err != nil {
@@ -48,10 +44,7 @@ func TestFlagsDocIsCurrent(t *testing.T) {
 	t.Errorf("docs/FLAGS.md is stale for kubescrape; regenerate with:\n  go test ./cmd/kubescrape -run TestFlagsDocIsCurrent -update-flags-doc")
 }
 
-// Every registered flag must be at least MENTIONED in the configuration guide
-// (docs/CONFIGURATION*.md) — the narrative doc is where an operator learns what
-// a flag is for, and a flag that exists only in the generated inventory is a
-// feature nobody can find.
+// A flag only in the generated inventory is one an operator cannot learn about.
 func TestFlagsAreMentionedInConfigurationDoc(t *testing.T) {
 	doc, err := docscheck.ConfigurationGuide("../../docs")
 	if err != nil {

@@ -11,21 +11,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// extraArgs is operator free text rendered into an args list, so it must reach
-// the container VERBATIM whatever it contains. The DaemonSet and the metadata
-// service rendered it as `- {{ . }}`, a bare plain scalar: "-x=a: b" became a
-// MAP (which the API server rejects for args) and "-x=y #z" was silently cut at
-// the comment marker, while the two singletons, which used toYaml, were right.
-// This renders all four workloads with the two hostile shapes and requires each
-// container's args to END with exactly the strings supplied.
+// extraArgs must reach the container verbatim. As a bare plain scalar "-x=a: b"
+// becomes a map, which the API server rejects, and "-x=y #z" is cut at the comment
+// marker.
 func TestExtraArgsReachEveryWorkloadVerbatim(t *testing.T) {
 	helm := helmBin(t)
 	want := []string{"-foo=a: b", "-bar=x #y", `-baz="quoted" 'too'`}
 	var set []string
 	for _, key := range []string{"agent", "service", "events", "serviceGraph"} {
 		for i, v := range want {
-			// --set-string would still split at commas; index each element so
-			// helm sees one scalar per entry, spelled exactly as given.
+			// --set splits at commas, so each element is set by index.
 			set = append(set, key+".extraArgs["+string(rune('0'+i))+"]="+v)
 		}
 	}

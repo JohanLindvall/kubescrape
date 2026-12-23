@@ -20,29 +20,15 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 )
 
-// /v1/self refuses a request that carries a forwarding header, because a hop
-// that sets one is saying the connection is not its caller's. That refusal is
-// paid for by a deployment shape where the connection IS the caller's: a
-// same-network-namespace sidecar (a mesh proxy on the agent's own pod) appends
-// X-Forwarded-For without changing the source address at all, so an agent that
-// was answered 200 — correctly — is now answered 404.
-//
-// The whole argument for accepting that cost is that the agent falls back to a
-// lookup BY NAME and ends up with the same pod. This test is that claim
-// VERIFIED rather than assumed: it runs the REAL metadata-service handler over
-// a real store, with a transport standing in for the sidecar, and requires the
-// agent's resolver to come out the other side holding its own identity.
-//
-// Both halves are here on purpose. The first is the deployment the refusal
-// regresses (no header, answered by peer address) — without it a future change
-// could satisfy the second by refusing everything. The second is the sidecar.
+// /v1/self refuses a request with a forwarding header, so an agent behind a
+// same-network-namespace sidecar that appends X-Forwarded-For must resolve itself
+// by name. Runs the real metadata handler. The direct half proves the peer lookup
+// works, so the sidecar half cannot pass by refusing everything.
 func TestSelfResolveSurvivesASidecarThatAppendsForwardedFor(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "monitoring")
 	t.Setenv("POD_NAME", "kubescrape-agent-xyz")
 
-	// The pod owns the loopback address, because that is the source address an
-	// httptest connection actually arrives from: the peer-IP lookup has to be
-	// able to succeed here, or the "correct 200 today" half proves nothing.
+	// httptest connections arrive from loopback, so the pod owns that address.
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -87,8 +73,6 @@ func TestSelfResolveSurvivesASidecarThatAppendsForwardedFor(t *testing.T) {
 			"route exists for is not being produced, so the sidecar half below proves nothing", n)
 	}
 
-	// …and now the same agent, behind a sidecar that appends the header and
-	// changes nothing else.
 	viaSidecar := metaclient.New(metaclient.Config{
 		Base: srv.URL, Timeout: 5 * time.Second,
 		Transport: appendForwardedFor{http.DefaultTransport},
@@ -111,18 +95,14 @@ func TestSelfResolveSurvivesASidecarThatAppendsForwardedFor(t *testing.T) {
 	}
 }
 
-// nullResolver is the enrichment the pod routes call for. Owners and namespace
-// metadata are not what this test is about; the identity is.
 type nullResolver struct{}
 
 func (nullResolver) Resolve(string, []metav1.OwnerReference) ([]kubemeta.Owner, int) { return nil, 0 }
 func (nullResolver) Namespace(string) *kubemeta.ObjectMeta                           { return nil }
 func (nullResolver) Node(string) *kubemeta.ObjectMeta                                { return nil }
 
-// appendForwardedFor is the sidecar: it adds the header a mesh proxy adds and
-// touches nothing else — in particular NOT the source address, which stays the
-// caller's own, which is exactly why the refusal costs this deployment its
-// peer-address answer.
+// appendForwardedFor is the sidecar: it adds the header and leaves the source
+// address unchanged.
 type appendForwardedFor struct{ inner http.RoundTripper }
 
 func (a appendForwardedFor) RoundTrip(r *http.Request) (*http.Response, error) {

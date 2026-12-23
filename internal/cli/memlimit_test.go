@@ -11,11 +11,9 @@ import (
 	"testing"
 )
 
-// soleLimit runs SetMemoryLimit from a clean slate — the runtime unlimited and
-// GOMEMLIMIT absent, unless the test says otherwise before calling — and
-// returns the limit it left behind plus what it logged. The process-wide soft
-// limit is restored afterwards, which is also why none of these tests may run
-// in parallel.
+// soleLimit runs SetMemoryLimit with the runtime limit set to before, and returns
+// the resulting limit and the log. The limit is process-wide, so these tests
+// cannot run in parallel.
 func soleLimit(t *testing.T, before int64) (int64, string) {
 	t.Helper()
 	prev := debug.SetMemoryLimit(-1)
@@ -26,7 +24,6 @@ func soleLimit(t *testing.T, before int64) (int64, string) {
 	return debug.SetMemoryLimit(-1), buf.String()
 }
 
-// The ordinary case: 90% of this container's own limit.
 func TestSetMemoryLimitAppliesTheShareOfTheCgroupLimit(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "")
 	fakeCgroup(t, "0::/\n", map[string]string{"memory.max": "536870912\n"})
@@ -37,11 +34,8 @@ func TestSetMemoryLimitAppliesTheShareOfTheCgroupLimit(t *testing.T) {
 	}
 }
 
-// GOMEMLIMIT=off is the operator saying "no soft limit", and it must win like
-// any other value. The runtime reads "off" as math.MaxInt64 — the same value it
-// reports when the variable is unset — so a check of the runtime's value alone
-// took the explicit opt-out for silence and installed 0.9 x the cgroup limit
-// anyway, then logged "set GOMEMLIMIT to override".
+// The runtime reports "off" as math.MaxInt64, the same as unset, so the variable
+// itself must be read or the operator's opt-out is ignored.
 func TestGOMEMLIMITOffIsNotOverridden(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "off")
 	fakeCgroup(t, "0::/\n", map[string]string{"memory.max": "536870912\n"})
@@ -54,8 +48,7 @@ func TestGOMEMLIMITOffIsNotOverridden(t *testing.T) {
 	}
 }
 
-// A limit set in CODE is invisible to any environment check, which is what the
-// runtime-value check is still there for.
+// A limit set in code shows only in the runtime's value.
 func TestProgrammaticLimitIsLeftAlone(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "")
 	fakeCgroup(t, "0::/\n", map[string]string{"memory.max": "536870912\n"})
@@ -64,8 +57,7 @@ func TestProgrammaticLimitIsLeftAlone(t *testing.T) {
 	}
 }
 
-// Uncapped is a deliberate shape (the metadata service ships that way): no
-// limit, and nothing above Debug.
+// The metadata service ships uncapped on purpose, so that is no warning.
 func TestUncappedSetsNoLimitQuietly(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "")
 	fakeCgroup(t, "0::/\n", map[string]string{"memory.max": "max\n"})
@@ -79,15 +71,9 @@ func TestUncappedSetsNoLimitQuietly(t *testing.T) {
 	}
 }
 
-// The node's cgroup hierarchy bind-mounted OVER the container's own (the
-// cgroup-stats pipeline's hostPath at /sys/fs/cgroup): inside a cgroup
-// namespace /proc/self/cgroup says "/", which now names the NODE's root, whose
-// memory.max does not exist — so a capped agent read as uncapped and ran
-// without the soft limit, reporting it only at Debug. Measured in a container
-// with --memory 256m: limit found with the default mounts, nothing found with
-// the host's /sys/fs/cgroup mounted there, and mountinfo showing root /../..
-// for it. The limit is still unreadable (the container's own directory has a
-// name nothing here can learn), but it is no longer silent.
+// With the node's cgroup hierarchy mounted over the container's own,
+// /proc/self/cgroup's "/" names the node's root and the limit cannot be found. That
+// must be a warning, since a capped agent then runs without a soft limit.
 func TestShadowedCgroupMountWarns(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "")
 	fakeCgroup(t, "0::/\n", map[string]string{})
@@ -101,8 +87,7 @@ func TestShadowedCgroupMountWarns(t *testing.T) {
 	}
 }
 
-// The share is what stands between Go's accounting and everything the cgroup
-// charges that Go cannot see. Pinned so a change to it is a deliberate one.
+// The rest is for memory the cgroup charges and Go does not count.
 func TestShareLeavesHeadroom(t *testing.T) {
 	if memLimitShare <= 0 || memLimitShare >= 1 {
 		t.Fatalf("memLimitShare = %v; must leave headroom for non-Go memory", memLimitShare)

@@ -9,9 +9,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// As for the agent: a flag the manifests pass but the binary does not define
-// stops the metadata service from starting at all, and with it every agent's
-// attribution. See package manifestcheck.
+// A manifest that passes an unknown flag stops the service at startup, and with
+// it every agent's attribution.
 func TestManifestFlagsAreDefined(t *testing.T) {
 	byFile, err := manifestcheck.Flags(manifestcheck.Dirs, false)
 	if err != nil {
@@ -29,10 +28,8 @@ func TestManifestFlagsAreDefined(t *testing.T) {
 	}
 }
 
-// As for the agent's: a flag a manifest OFFERS commented out must exist, since
-// uncommenting it is how an operator enables it. The service manifests carry
-// no offer today, so there is no vacuity floor here — this is the guard for
-// the first one. See manifestcheck.OfferedFlags.
+// Uncommenting an offered flag is how an operator enables it. The service
+// manifests may have no offers, so finding none is not an error.
 func TestManifestFlagOffersAreDefined(t *testing.T) {
 	byFile, err := manifestcheck.OfferedFlags(manifestcheck.Dirs, false)
 	if err != nil {
@@ -48,9 +45,8 @@ func TestManifestFlagOffersAreDefined(t *testing.T) {
 	}
 }
 
-// As for the agent's: the chart's RENDERED goldens carry every flag a template
-// emits, including those a range loop or a computed define produces, which the
-// line-by-line source scan cannot see.
+// The rendered goldens include flags emitted by a loop or a computed define,
+// which the source scan misses.
 func TestRenderedChartFlagsAreDefined(t *testing.T) {
 	byFile, err := manifestcheck.Flags(manifestcheck.RenderedDirs, false)
 	if err != nil {

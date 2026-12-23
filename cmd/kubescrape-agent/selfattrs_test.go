@@ -53,10 +53,8 @@ func attrOf(t *testing.T, m pcommon.Map, key string) string {
 	return v.AsString()
 }
 
-// The agent's build maps its own pod through the default k8s attribute set
-// plus the derived Mimir identity.
 func TestSelfBuildDefaults(t *testing.T) {
-	a := built(t, nil, nil) // nil builder: defaults, no filter
+	a := built(t, nil, nil) // nil builder: defaults
 	for _, tc := range []struct{ key, want string }{
 		{"k8s.namespace.name", "monitoring"},
 		{"k8s.pod.name", "kubescrape-agent-xyz"},
@@ -71,15 +69,15 @@ func TestSelfBuildDefaults(t *testing.T) {
 			t.Errorf("%s = %q, want %q", tc.key, got, tc.want)
 		}
 	}
-	// Which container of the pod this process is cannot be known; guessing
-	// would mislabel every self-metric.
+	// The process cannot know which container it is, and a guess would mislabel
+	// every self-metric.
 	if got := attrOf(t, a, "k8s.container.name"); got != "" {
 		t.Errorf("k8s.container.name = %q; want none", got)
 	}
 }
 
-// The configured `self` pipeline applies: static attributes (a cluster name,
-// typically) and templates reach the agent's own metrics too.
+// The `self` pipeline's static attributes and templates reach the agent's own
+// metrics.
 func TestSelfBuildAppliesConfiguredPipeline(t *testing.T) {
 	b, err := attrs.NewBuilders(&attrs.Config{
 		Static: map[string]string{"k8s.cluster.name": "prod-eu"},
@@ -102,7 +100,6 @@ func TestSelfBuildAppliesConfiguredPipeline(t *testing.T) {
 	}
 }
 
-// metricsCapture keeps the last payload an export chain delivered.
 type metricsCapture struct{ md pmetric.Metrics }
 
 func (c *metricsCapture) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
@@ -110,13 +107,9 @@ func (c *metricsCapture) ExportMetrics(_ context.Context, md pmetric.Metrics) er
 	return nil
 }
 
-// -self-attributes-refresh=0 disables the LOOKUP, not the stamp. The pod source
-// used to stay nil there, and selfmeta.Wrap returns the sink unwrapped for a nil
-// source — so the `self` pipeline's static attributes (a cluster name, the
-// label an alert on the agent's own metrics selects by) silently vanished from
-// every self-metric and span-metric export, which neither the flag nor its docs
-// said. The node pipelines keep theirs with -node-metadata-refresh=0; so must
-// this one.
+// -self-attributes-refresh=0 disables the lookup, not the stamp. selfmeta.Wrap
+// does not wrap for a nil pod source, so returning nil would lose the `self`
+// pipeline's static attributes.
 func TestSelfAttributesRefreshZeroKeepsTheStaticAttributes(t *testing.T) {
 	defer func(on bool, refresh, intv time.Duration) {
 		*selfAttrsOn, *selfAttrsRefresh, *selfMetricsIntv = on, refresh, intv
@@ -148,16 +141,14 @@ func TestSelfAttributesRefreshZeroKeepsTheStaticAttributes(t *testing.T) {
 		t.Fatalf("k8s.cluster.name = %q with -self-attributes-refresh=0, want prod-eu: the static attributes must not depend on the lookup", got)
 	}
 
-	// And the stamp stays off where it should: -self-attributes=false.
+	// -self-attributes=false disables the stamp.
 	*selfAttrsOn = false
 	if startSelfPod(context.Background(), nil, slog.New(slog.DiscardHandler)) != nil {
 		t.Fatal("-self-attributes=false must stamp nothing")
 	}
 }
 
-// selfDescribing decides whether this process resolves its own pod at all. It
-// is the gate on a background lookup and a published gauge, and used to be an
-// inline boolean in a 600-line run() where a wrong edit was untestable.
+// selfDescribing gates the own-pod lookup and a published gauge.
 func TestSelfDescribing(t *testing.T) {
 	set := func(selfMetrics time.Duration, tier, ingest bool) {
 		*selfMetricsIntv, *serviceGraphOn, *ingestOn = selfMetrics, tier, ingest
@@ -170,9 +161,8 @@ func TestSelfDescribing(t *testing.T) {
 		tier, ingest, want bool
 	}{
 		{"self-metrics on", time.Minute, false, false, true},
-		// The trace tier emits span metrics and edge metrics under its OWN
-		// identity (the described services are data-point labels), so it always
-		// describes itself even with the self-metrics push off.
+		// The tier emits span and edge metrics under its own identity, whether or not
+		// self-metrics are pushed.
 		{"the trace tier", 0, true, false, true},
 		{"a plain agent with logs/metrics ingest", 0, false, true, false},
 		{"nothing self-describing", 0, false, false, false},
@@ -186,9 +176,8 @@ func TestSelfDescribing(t *testing.T) {
 	}
 }
 
-// A cluster-singleton (-events / -azure-diagnostics) runs the same binary
-// under the same service.name as the per-node DaemonSet: taking the node as
-// its instance would put two processes on one (job, instance).
+// A singleton shares the DaemonSet's service.name, so taking the node as its
+// instance would put two processes on one (job, instance).
 func TestAgentSelfResourceSingletonInstance(t *testing.T) {
 	defer func(e, a, l, m, c, n, j, i bool) {
 		*eventsOn, *azureOn = e, a
@@ -201,9 +190,8 @@ func TestAgentSelfResourceSingletonInstance(t *testing.T) {
 		t.Errorf("per-node agent instance = %q; want the node", v.AsString())
 	}
 
-	// -events on the DAEMONSET (agent.extraArgs, a supported escape hatch) is
-	// not the singleton: keying on the flag alone flipped every node's
-	// instance from the stable node name to a per-restart pod name.
+	// -events on the DaemonSet (agent.extraArgs) is not the singleton. Keying on the
+	// flag alone would make the instance a pod name that changes per restart.
 	*eventsOn = true
 	*logsOn = true
 	res = agentSelfResource("node1")
@@ -211,8 +199,7 @@ func TestAgentSelfResourceSingletonInstance(t *testing.T) {
 		t.Errorf("node agent with -events instance = %q; want the node", v.AsString())
 	}
 
-	// The real singleton: a cluster-scoped pipeline with every per-node one
-	// off, exactly what the events Deployment renders.
+	// The singleton shape: a cluster-scoped pipeline with every per-node one off.
 	*logsOn, *metricsOn, *cadvisorOn, *nodeOn, *journaldOn, *ingestOn = false, false, false, false, false, false
 	res = agentSelfResource("node1")
 	v, _ := res.Attributes().Get("service.instance.id")
@@ -224,12 +211,9 @@ func TestAgentSelfResourceSingletonInstance(t *testing.T) {
 	}
 }
 
-// A hostNetwork singleton with no $POD_NAME has no pod name to use as its
-// instance (selfPodName is ""). It must NOT stamp an EMPTY service.instance.id:
-// attrs.Identity treats a present key as set and returns early, so the empty
-// string would stick and merge this process onto (job, instance="") with every
-// other empty-instance process. Leaving the key absent lets Identity derive its
-// node fallback instead — worse-labelled but not colliding.
+// Without a pod name, service.instance.id must stay absent, not empty:
+// attrs.Identity treats a present key as set, so an empty value would merge every
+// such process onto (job, instance="").
 func TestAgentSelfResourceSingletonEmptyPodName(t *testing.T) {
 	defer func(e, a, l, m, c, n, j, i bool) {
 		*eventsOn, *azureOn = e, a
@@ -237,8 +221,7 @@ func TestAgentSelfResourceSingletonEmptyPodName(t *testing.T) {
 	}(*eventsOn, *azureOn, *logsOn, *metricsOn, *cadvisorOn, *nodeOn, *journaldOn, *ingestOn)
 	defer func(f func() string) { selfInstanceName = f }(selfInstanceName)
 
-	// The real singleton shape (a cluster-scoped pipeline, every per-node one
-	// off) with no resolvable pod name — the hostNetwork-without-$POD_NAME case.
+	// The singleton shape with no resolvable pod name.
 	*eventsOn, *azureOn = true, false
 	*logsOn, *metricsOn, *cadvisorOn, *nodeOn, *journaldOn, *ingestOn = false, false, false, false, false, false
 	selfInstanceName = func() string { return "" }
@@ -253,9 +236,8 @@ func TestAgentSelfResourceSingletonEmptyPodName(t *testing.T) {
 	}
 }
 
-// The namespace half of the Prometheus job must be present from the FIRST
-// export: deriving it later, when /v1/self answers, renames the job of
-// already-running cumulative series.
+// The namespace is half of the Prometheus job, so it must be present from the
+// first export: adding it later renames the job of running cumulative series.
 func TestAgentSelfResourceNamespaceAtStartup(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "monitoring")
 	res := agentSelfResource("node1")
@@ -271,23 +253,16 @@ func TestAgentSelfResourceNamespaceAtStartup(t *testing.T) {
 	}
 }
 
-// The hostname names the pod for an ordinary pod and the NODE for a
-// hostNetwork one, and the node name is what tells them apart. The /proc
-// comparison this replaced asked whether pid 1 shares our network namespace,
-// which every realistic non-hostPID way of not being pid 1 answers yes to —
-// shareProcessNamespace's pause container and an init wrapper (tini,
-// dumb-init, a shell entrypoint) are both in the POD's namespace — so it read
-// EVERY pod as hostNetwork and cost each one the by-name fallback: a singleton
-// or shard then took the node as its service.instance.id and collided with that
-// node's DaemonSet agent.
+// A hostNetwork pod's hostname is the node's, which only the node name reveals.
+// Rejecting other hostnames would cost ordinary pods the by-name fallback, and a
+// singleton would then share the node's instance with its DaemonSet agent.
 func TestPodHostnameRejectsOnlyTheNodesOwnName(t *testing.T) {
 	for _, tc := range []struct{ name, hostname, node, want string }{
 		{"an ordinary pod", "kubescrape-agent-xyz", "node1", "kubescrape-agent-xyz"},
 		{"hostNetwork: the hostname IS the node", "node1", "node1", ""},
 		{"case differences are still the node", "Node1", "node1", ""},
-		// A kubelet whose --hostname-override differs from the registered node
-		// name keeps the hostname: the lookup 404s and is reported, where a wrong
-		// "hostNetwork" would silently skip it.
+		// With a kubelet --hostname-override the lookup 404s and is reported; reading it
+		// as hostNetwork would skip the lookup silently.
 		{"a hostname the node name does not match", "node1.internal", "node1", "node1.internal"},
 		{"no node name to compare against", "node1", "", "node1"},
 	} {
@@ -299,8 +274,6 @@ func TestPodHostnameRejectsOnlyTheNodesOwnName(t *testing.T) {
 	}
 }
 
-// The same rule through selfPodName, which is what the resolver calls: with no
-// $POD_NAME, this process's real hostname is a pod name unless it is the node's.
 func TestSelfPodNameUsesTheHostnameUnlessItIsTheNode(t *testing.T) {
 	t.Setenv("POD_NAME", "")
 	host, err := os.Hostname()
@@ -323,11 +296,8 @@ func TestSelfPodNameUsesTheHostnameUnlessItIsTheNode(t *testing.T) {
 	}
 }
 
-// The peer-address lookup cannot work for every deployment — a hostNetwork
-// agent shares the node IP, a NAT hop or proxy replaces the source address,
-// and a dual-stack pod may connect from the family status.podIP does not carry
-// — so a 404 falls back to a lookup BY NAME rather than leaving the process
-// unattributed for its lifetime.
+// The peer-address lookup fails for hostNetwork, behind NAT or a proxy, and for a
+// dual-stack pod's other family, so a 404 falls back to a lookup by name.
 func TestSelfResolveFallsBackToPodByName(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "monitoring")
 	t.Setenv("POD_NAME", "kubescrape-agent-xyz")
@@ -359,8 +329,7 @@ func TestSelfResolveFallsBackToPodByName(t *testing.T) {
 	}
 }
 
-// With no identity to fall back to, the original peer-address error stands —
-// the resolver must not invent a pod.
+// Without a name to fall back to, the peer-address error stands.
 func TestSelfResolveWithoutIdentity(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -374,7 +343,6 @@ func TestSelfResolveWithoutIdentity(t *testing.T) {
 	}
 }
 
-// recordingExporter is a stand-in for one link of the export chain.
 type recordingExporter struct{ metrics int }
 
 func (r *recordingExporter) ExportLogs(context.Context, plog.Logs) error { return nil }
@@ -383,32 +351,22 @@ func (r *recordingExporter) ExportMetrics(context.Context, pmetric.Metrics) erro
 	return nil
 }
 
-// The agent's own metrics keep the PRE-ROUTING (buffered) chain
-// unconditionally: the router fans out by k8s.namespace.name, which these
-// resources only acquired when self-attributes started stamping it, so a route
-// covering the agent's own namespace would move the fleet's health signal onto
-// an unbuffered tenant destination — and the debug tap sits with the router,
-// so a bypass gated on "any route configured" made /debug/otlp show the
-// agent's own metrics exactly when no routing section existed and omit them
-// once one was added.
+// Self-metrics skip the router and the debug tap. The router matches on
+// k8s.namespace.name, so a route covering the agent's namespace would move them
+// to an unbuffered tenant destination.
 func TestSelfSinkBypassesTheRouterAndTheTap(t *testing.T) {
 	routedChain, defaultChain := &recordingExporter{}, &recordingExporter{}
 	md := pmetric.NewMetrics()
-	// A real gauge with a data point: this test is about WHICH chain the
-	// payload takes, and an untyped shell would be pruned as an empty metric
-	// before either chain saw it (transform.pruneDataPoints).
+	// A gauge with a data point: transforms prune an empty metric.
 	up := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	up.SetName("kubescrape_up")
 	up.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
 
-	// No transforms: the pre-routing chain itself, not whatever the routed
-	// chain grew into (tap, router).
 	if got := selfSink(defaultChain, nil); got != selfmeta.Exporter(defaultChain) {
 		t.Fatal("selfSink must hand the self chain the pre-routing exporter")
 	}
 
-	// Transforms on: still the pre-routing chain, still transformed. The fork
-	// must aim at preRoute, never at the wrapper's own routed inner.
+	// Still the pre-routing chain, now transformed; not the wrapper's routed inner.
 	prog, err := transform.Compile([]byte("metrics: |\n  def transform(batch):\n      for m in batch:\n          m.name = \"renamed\"\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -427,7 +385,6 @@ func TestSelfSinkBypassesTheRouterAndTheTap(t *testing.T) {
 	}
 }
 
-// countingTransport counts the requests that travel through it.
 type countingTransport struct {
 	next http.RoundTripper
 	n    atomic.Int64
@@ -438,11 +395,8 @@ func (c *countingTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return c.next.RoundTrip(r)
 }
 
-// The self-pod lookup keeps its own CLIENT (no Observe hook, its own cache)
-// but must ride the transport run() hands it — the one the shared client uses.
-// With a transport of its own, its 1m refresh (inside both the client's 90s
-// and the service's 120s idle timeouts) held one extra keep-alive connection,
-// and a server goroutine, open on the metadata-service singleton per agent.
+// The self-pod lookup has its own client but must use the transport it is given.
+// Its own would hold one more idle connection per agent on the metadata service.
 func TestSelfPodLookupRidesTheSharedMetadataTransport(t *testing.T) {
 	defer func(on bool, refresh, intv time.Duration, url string) {
 		*selfAttrsOn, *selfAttrsRefresh, *selfMetricsIntv, *metadataURL = on, refresh, intv, url
@@ -454,7 +408,7 @@ func TestSelfPodLookupRidesTheSharedMetadataTransport(t *testing.T) {
 
 	rt := &countingTransport{next: metaclient.NewTransport()}
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel() // stop the lookup BEFORE the deferred server Close and flag restore; t.Context() ends after them
+	defer cancel() // stop the lookup before the server Close and flag restore; t.Context() ends after them
 	if startSelfPod(ctx, rt, slog.New(slog.DiscardHandler)) == nil {
 		t.Fatal("the lookup was not started")
 	}

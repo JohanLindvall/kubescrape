@@ -14,23 +14,11 @@ import (
 	"google.golang.org/grpc/grpclog"
 )
 
-// The last hole the "one format" guarantee had: grpc-go's grpclog. Its DEFAULT
-// logger writes stdlib log lines straight to os.Stderr at its default severity
-// — no env var needed — so on the collector-misconfiguration path (the OTLP
-// exporter's client, the ingest listeners, the trace tier's three) the stream
-// carried records with no time=, no level= and no msg= at all. These tests run
-// the REAL wiring, through the package global grpclog.SetLoggerV2 writes, so
-// they fail if SetupLogging stops routing it.
-//
-// captureStderr (logfmt_test.go) is the harness they share with the klog and
-// stdlib-log routing tests.
+// grpc-go's default logger writes plain text to stderr, which would break the
+// logfmt stream. These tests go through the global that SetupLogging sets, so they
+// fail if it stops routing grpclog.
 
-// The line an operator reads on a first live run when the collector address is
-// wrong. Before the routing it was
-//
-//	2026/08/29 12:49:08 ERROR: [core] ... connection refused
-//
-// which has no fields at all.
+// What an operator sees when the collector address is wrong.
 func TestGRPCLogsGoThroughTheProcessLoggerAsLogfmt(t *testing.T) {
 	line := captureStderr(t, func() {
 		if _, err := SetupLogging("info"); err != nil {
@@ -55,14 +43,9 @@ func TestGRPCLogsGoThroughTheProcessLoggerAsLogfmt(t *testing.T) {
 	}
 }
 
-// The severity mapping, against what the stream ALREADY carried rather than
-// against the class names. grpc's Info is per-channel state chatter that its
-// default logger discards, so it maps to DEBUG — promoting it would make every
-// agent's steady state noisier for something nobody reads until an incident.
-// Warning maps to DEBUG for the same baseline reason plus a sharper one: grpc's
-// default logger discards that class too, and part of it is peer-driven (see
-// TestGRPCPeerDrivenWarningsAreNotWarn). Only the Error class was ever on
-// stderr, so only it stays at a level the default prints.
+// Only grpc's Error class is on stderr by default, so only it keeps a level the
+// default prints. Info is channel state chatter, and Warning is partly
+// peer-driven (TestGRPCPeerDrivenWarningsAreNotWarn).
 func TestGRPCSeveritiesMapOntoTheProcessLevels(t *testing.T) {
 	for _, tc := range []struct {
 		level string
@@ -95,8 +78,7 @@ func TestGRPCSeveritiesMapOntoTheProcessLevels(t *testing.T) {
 	}
 }
 
-// An *ln message must not carry Println's trailing newline into the record: it
-// would be escaped into msg="...\n" — parseable, and noise in every grep.
+// Println's trailing newline would end up in the message as an escaped \n.
 func TestGRPCLineMethodsDoNotCarryATrailingNewline(t *testing.T) {
 	line := captureStderr(t, func() {
 		if _, err := SetupLogging("info"); err != nil {
@@ -113,9 +95,7 @@ func TestGRPCLineMethodsDoNotCarryATrailingNewline(t *testing.T) {
 	}
 }
 
-// spyArg reports whether it was rendered. fmt renders a Stringer only when it
-// actually formats the verb, so this is how "the argument was evaluated" is
-// observed.
+// spyArg records whether fmt rendered it.
 type spyArg struct{ rendered *bool }
 
 func (s spyArg) String() string {
@@ -123,10 +103,8 @@ func (s spyArg) String() string {
 	return "rendered"
 }
 
-// slog evaluates arguments eagerly, so a Debug whose arguments cost more than a
-// field read has to be guarded — grpc's Infof is exactly that call, made per
-// channel state change, and it maps to Debug. Unguarded, every agent would pay
-// the Sprintf at the DEFAULT level for a record the handler throws away.
+// grpc calls Infof on every channel state change, so its arguments must not be
+// formatted at a level that discards the record.
 func TestGRPCVerboseArgumentsAreNotFormattedWhenNothingWouldPrintThem(t *testing.T) {
 	var rendered bool
 	arg := spyArg{&rendered}
@@ -144,8 +122,6 @@ func TestGRPCVerboseArgumentsAreNotFormattedWhenNothingWouldPrintThem(t *testing
 	if len(out) != 0 {
 		t.Errorf("grpc Info reached the stream at -log-level=info: %q", out)
 	}
-	// And at debug it is genuinely delivered — the guard must gate the cost,
-	// not the feature.
 	rendered = false
 	out = captureStderr(t, func() {
 		if _, err := SetupLogging("debug"); err != nil {
@@ -161,10 +137,8 @@ func TestGRPCVerboseArgumentsAreNotFormattedWhenNothingWouldPrintThem(t *testing
 	}
 }
 
-// V is the only thing between the stream and grpc's per-RPC chatter: its
-// verbose sites are `if logger.V(n)` guards. The default must answer no, debug
-// must answer yes up to the level grpc actually uses, and a hypothetical V(9)
-// site must not be able to make a debug capture unreadable.
+// grpc guards its per-RPC logging with V(n). It must be off by default, and
+// bounded at debug.
 func TestGRPCVerbosityGateIsQuietByDefaultAndBoundedAtDebug(t *testing.T) {
 	var buf bytes.Buffer
 	at := func(l slog.Level) grpcLogger {
@@ -181,18 +155,9 @@ func TestGRPCVerbosityGateIsQuietByDefaultAndBoundedAtDebug(t *testing.T) {
 	}
 }
 
-// grpc's Warning class is PEER-DRIVEN in part, and the members that are cost
-// nothing to trigger: internal/transport/http2_server.go renders "Failed to
-// decode metadata header (%q, %q)" — the header NAME and VALUE verbatim — for
-// any header any client sends, before any application code runs, on listeners
-// this repo documents as unauthenticated and whose grpc-go default header list
-// size is 16 MiB.
-//
-// So the class must not reach a level the default prints: at -log-level=info
-// the record must not be written AND the peer's bytes must not even be
-// formatted, which is the eager-argument rule applied to somebody else's input.
-// grpc's own default logger discards this class, so nothing an operator had is
-// lost — the line is one -log-level=debug away.
+// Any client can trigger part of grpc's Warning class before application code
+// runs: a bad metadata header is logged verbatim, and may be 16 MiB. At the
+// default level the record must not be written nor the peer's bytes formatted.
 func TestGRPCPeerDrivenWarningsAreNotWarn(t *testing.T) {
 	var rendered bool
 	arg := spyArg{&rendered}
@@ -210,8 +175,6 @@ func TestGRPCPeerDrivenWarningsAreNotWarn(t *testing.T) {
 	if len(out) != 0 {
 		t.Errorf("grpc's peer-driven Warning class reached the stream at -log-level=info: %q", out)
 	}
-	// And at debug it is genuinely delivered: the mapping moves the level, it
-	// does not remove the line an operator turns debug on to read.
 	out = captureStderr(t, func() {
 		if _, err := SetupLogging("debug"); err != nil {
 			t.Fatal(err)
@@ -227,24 +190,16 @@ func TestGRPCPeerDrivenWarningsAreNotWarn(t *testing.T) {
 	}
 }
 
-// grpc hands this adapter an already-rendered string, and several of the
-// strings it renders embed bytes that came off the wire with nothing in this
-// process bounding them. Debug is a level an operator turns ON during an
-// incident, which is exactly when a 16 MiB msg= would stop the stream being a
-// stream — so the record is clipped whatever the level.
-//
-// This one routes through the grpclog global into a BUFFER rather than through
-// captureStderr's pipe: an unclipped megabyte fills the pipe's 64 KiB and
-// blocks the writer forever, since captureStderr only reads after f returns —
-// so a regression here would HANG the package's tests instead of failing them.
+// Some messages embed unbounded bytes from the wire, so the record is clipped at
+// every level. This writes to a buffer because an unclipped message would fill
+// captureStderr's pipe and hang the test instead of failing it.
 func TestGRPCMessagesAreClippedIntoTheRecord(t *testing.T) {
 	var buf bytes.Buffer
 	old := slog.Default()
 	setGRPCLogger(slog.New(NewLogfmtHandler(&buf, slog.LevelDebug)))
 	t.Cleanup(func() { setGRPCLogger(old) })
 
-	// A header value the size the default header list bound permits, with a
-	// distinctive tail so the assertion can prove the tail did NOT ship.
+	// The tail shows whether the message was clipped.
 	huge := strings.Repeat("A", 1<<20) + "TAILOFTHEPEERSBYTES"
 	grpclog.Warningf("Failed to decode metadata header (%q, %q): %v", "x-junk-bin", huge, "illegal base64")
 
@@ -263,16 +218,14 @@ func TestGRPCMessagesAreClippedIntoTheRecord(t *testing.T) {
 	if !bytes.Contains(msg, []byte("clipped")) {
 		t.Errorf("a clipped message does not say so, so it cannot be told from a short one: %q", msg[:min(len(msg), 120)])
 	}
-	// The head is what carries the diagnosis, so it must still be there.
+	// The head carries the diagnosis.
 	if !bytes.Contains(msg, []byte("Failed to decode metadata header")) {
 		t.Error("clipping ate the head of the message, which is the half that says what happened")
 	}
 }
 
-// The clip cuts on a RUNE boundary: half a rune is a replacement character in
-// whatever reads the line, and the message goes into a logfmt value.
 func TestGRPCMessageClipCutsOnARuneBoundary(t *testing.T) {
-	// Multi-byte runes straddling the ceiling from every offset.
+	// Two-byte runes, so the cut falls inside one at some offsets.
 	for pad := range 4 {
 		s := strings.Repeat("x", pad) + strings.Repeat("é", maxGRPCMessageBytes)
 		got := clipMessage(s)

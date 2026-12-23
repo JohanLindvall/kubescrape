@@ -12,10 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
-// The tailer, journald, events and Azure take ONE logchain.Config, built once
-// by pipelines.logChain. A lever added to logchain.Config that the construction
-// forgets would reach none of the four, silently: every field must be set from
-// the pipeline's compiled state.
+// A logchain.Config field that pipelines.logChain forgets would silently reach
+// none of the producers.
 func TestLogChainCarriesEveryLever(t *testing.T) {
 	old := *enrichOn
 	defer func() { *enrichOn = old }()

@@ -23,27 +23,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The /stats/summary cost figure is a MEASUREMENT quoted in three places an
-// operator reads before turning the scrape on — the -kubelet-summary flag help,
-// charts/kubescrape/values.yaml and deploy/agent.yaml — and three copies of a
-// number drift. The first version of them said "two thirds of them volumes"
-// where volumes are just over half, which is the sort of claim nothing but the
-// code can settle.
-//
-// So the code settles it: this scrapes a synthetic node of the shape the three
-// copies NAME, counts what comes out, and requires each of them to quote that
-// count. The shape is part of the claim — a bare "2550 data points" means
-// nothing without the pods, containers and volumes it assumes — so the pod
-// count is checked in the text too.
+// The scrape's cost is quoted in the flag help, values.yaml and deploy/agent.yaml.
+// This measures a synthetic node of the shape they name and requires each to
+// quote the result, pod count included, since the shape is part of the claim.
 const (
 	costPods       = 110 // a node at the default max-pods
 	costContainers = 2   // an app and a sidecar
 	costVolumes    = 2   // the projected token every pod mounts, plus one PVC
 )
 
-// costCopies are the three places the figure is written down. Paths are
-// relative to this package; the test fails loudly rather than skipping if one
-// moves, since a silently-skipped guard is how the "two thirds" survived.
+// costCopies are the files that quote the figure; the test fails if one moves.
 var costCopies = []string{
 	"../../charts/kubescrape/values.yaml",
 	"../../deploy/agent.yaml",
@@ -52,9 +41,7 @@ var costCopies = []string{
 func TestKubeletSummaryCostFigureMatchesTheCode(t *testing.T) {
 	total, volumes := measureSummaryPoints(t, nil)
 
-	// Volumes are the pipeline's cardinality lever and every copy says so in
-	// words. The words have to keep matching the arithmetic: at six points per
-	// measured volume the share moves as soon as the metric set does.
+	// The copies also state the volume share in words.
 	share := float64(volumes) / float64(total)
 	if share < 0.45 || share > 0.55 {
 		t.Errorf("volume points are %d of %d (%.0f%%); the flag help, the chart and the manifest all call that %q — rewrite the words as well as the numbers",
@@ -80,14 +67,8 @@ func TestKubeletSummaryCostFigureMatchesTheCode(t *testing.T) {
 	}
 }
 
-// values.yaml prints a worked drop rule under it — the pipeline's only
-// cardinality lever, since the toggle is all or nothing — and quotes what the
-// rule saves. A config example is the kind of prose that is copied verbatim and
-// never run: a label key spelled k8s_volume_name instead of k8s.volume.name
-// matches nothing, drops nothing and looks exactly like a rule that works.
-//
-// So it is run. The rules here are the ones in the comment, and the comment has
-// to keep containing them; the numbers are what the scrape actually loses.
+// Runs the drop rule that values.yaml prints and checks what it saves: a
+// misspelled label key drops nothing and looks like a rule that works.
 func TestKubeletSummaryChartDropExampleSavesWhatItSays(t *testing.T) {
 	rules := []promscrape.FilterRule{
 		{Action: "drop", Metrics: `k8s\.volume\..+`, Labels: map[string]string{"k8s.volume.name": "kube-api-access-.*"}},
@@ -98,8 +79,7 @@ func TestKubeletSummaryChartDropExampleSavesWhatItSays(t *testing.T) {
 		t.Fatalf("the documented rules do not compile: %v", err)
 	}
 
-	// Half the volume points (one of the two volumes per pod is the token) and
-	// every pod's process count.
+	// Half the volume points (the token volume) and every pod's process count.
 	const (
 		wantTotal   = 1780
 		wantVolumes = 660
@@ -126,8 +106,6 @@ func TestKubeletSummaryChartDropExampleSavesWhatItSays(t *testing.T) {
 	}
 }
 
-// flagHelp is the registered usage string, which is what -help prints and what
-// docs/FLAGS.md is generated from.
 func flagHelp(t *testing.T, name string) string {
 	t.Helper()
 	f := flag.Lookup(name)
@@ -137,11 +115,9 @@ func flagHelp(t *testing.T, name string) string {
 	return f.Usage
 }
 
-// measureSummaryPoints runs one real summary scrape of a synthetic node through
-// filters (nil = keep everything) and returns the data points exported and how
-// many of them are volume series. It goes through the exported Scraper rather
-// than reimplementing the conversion: a count this package computed for itself
-// would agree with the documentation and with nothing else.
+// measureSummaryPoints runs one summary scrape of a synthetic node through
+// filters (nil keeps everything) and returns the exported data points and how
+// many are volume series.
 func measureSummaryPoints(t *testing.T, filters *promscrape.MetricFilters) (total, volumes int) {
 	t.Helper()
 
@@ -162,8 +138,7 @@ func measureSummaryPoints(t *testing.T, filters *promscrape.MetricFilters) (tota
 		Node:     "node1",
 		Interval: time.Hour, // one cycle, then park
 		Timeout:  30 * time.Second,
-		// Only the summary scrape: annotation targets and the other two kubelet
-		// endpoints would add points the figure does not claim.
+		// Other scrapes would add points the figure does not claim.
 		DisableTargets: true,
 		HealthMetrics:  false,
 		Filters:        filters,
@@ -205,11 +180,8 @@ func measureSummaryPoints(t *testing.T, filters *promscrape.MetricFilters) (tota
 	return total, volumes
 }
 
-// summaryDocument renders a kubelet /stats/summary body. It carries the blocks
-// a real kubelet sends and this pipeline deliberately ignores — cpu, memory,
-// network, and the pod/container ephemeral available/capacity/inodes numbers
-// the kubelet copies verbatim from the node's rootfs — so the count measured
-// here is the count of what is EXPORTED, not of what was offered.
+// summaryDocument renders a kubelet /stats/summary body, including the blocks the
+// pipeline ignores, so that the test counts what is exported.
 func summaryDocument(pods, containers, volumes int) []byte {
 	const ts = `"time":"2026-08-13T10:00:00Z"`
 	var b strings.Builder
@@ -232,9 +204,7 @@ func summaryDocument(pods, containers, volumes int) []byte {
 		b.WriteString(`"cpu":{` + ts + `,"usageNanoCores":2500000,"usageCoreNanoSeconds":812345678},` +
 			`"memory":{` + ts + `,"workingSetBytes":52428800},` +
 			`"network":{` + ts + `,"name":"eth0","rxBytes":9876,"txBytes":5432},` +
-			// available/capacity/inodes/inodesFree here are the NODE's rootfs
-			// numbers, copied onto every pod; only usedBytes and inodesUsed are
-			// the pod's own and only those two are exported.
+			// Only usedBytes and inodesUsed are the pod's own; the rest are the node's.
 			`"ephemeral-storage":{` + ts + `,"availableBytes":40000000000,"capacityBytes":50000000000,"usedBytes":38912,"inodesFree":2900000,"inodes":3000000,"inodesUsed":18},` +
 			`"process_stats":{"process_count":6},"containers":[`)
 		for c := range containers {
@@ -253,8 +223,7 @@ func summaryDocument(pods, containers, volumes int) []byte {
 			if v > 0 {
 				b.WriteByte(',')
 			}
-			// v == 0 is the kube-api-access-* projected token volume every pod
-			// mounts; the rest are PVC-backed.
+			// v == 0 is the projected token volume every pod mounts; the rest are PVCs.
 			name := fmt.Sprintf("kube-api-access-%05d", p)
 			pvc := ""
 			if v > 0 {
@@ -270,8 +239,7 @@ func summaryDocument(pods, containers, volumes int) []byte {
 	return []byte(b.String())
 }
 
-// costMetaSource resolves every pod the document names, so the measurement runs
-// the production (resolved) path.
+// costMetaSource resolves every pod, so the measurement runs the resolved path.
 type costMetaSource struct{}
 
 func (costMetaSource) PodByName(_ context.Context, namespace, name string) (*kubemeta.Pod, error) {
@@ -293,7 +261,6 @@ func (costMetaSource) Container(context.Context, string, time.Duration) (*kubeme
 	return nil, errors.New("not found")
 }
 
-// countingExporter keeps every exported payload and signals the first one.
 type countingExporter struct {
 	mu   sync.Mutex
 	got  []pmetric.Metrics
@@ -317,7 +284,6 @@ func (e *countingExporter) batches() []pmetric.Metrics {
 	return append([]pmetric.Metrics(nil), e.got...)
 }
 
-// testWriter routes the scraper's log through the test's output.
 type testWriter struct{ t *testing.T }
 
 func (w *testWriter) Write(p []byte) (int, error) {

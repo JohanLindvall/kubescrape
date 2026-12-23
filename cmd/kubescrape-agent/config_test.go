@@ -2,9 +2,6 @@
 
 package main
 
-// -check-config is the promise that a config which passes will start. These
-// pin the places where the dry run drifted from what a real start does.
-
 import (
 	"bytes"
 	"log/slog"
@@ -15,11 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 )
 
-// -check-config must validate what BuildExporter actually BUILDS, not just the
-// section's shape and the flag base. Every rule that only becomes checkable
-// after the per-signal merge was invisible to the dry run, so the check whose
-// purpose is preventing a fleet-wide CrashLoop passed configs that produced
-// one at `creating OTLP exporter`.
+// Some export rules are only checkable after the per-signal merge, so
+// -check-config must validate the merged destinations BuildExporter builds.
 func TestCheckConfigValidatesMergedExportDestinations(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -27,8 +21,7 @@ func TestCheckConfigValidatesMergedExportDestinations(t *testing.T) {
 		want string
 	}{
 		{
-			// TLS material on a destination that inherits plaintext gRPC from
-			// the flags: only visible after the merge.
+			// TLS material on a destination that inherits plaintext gRPC from the flags.
 			name: "ca file on an inherited plaintext destination",
 			cfg: agentConfig{Export: &otlpexport.ExportConfig{
 				Logs: &otlpexport.ExportOverride{Endpoint: "loki:4317", CAFile: "/etc/ca.pem"},
@@ -48,11 +41,7 @@ func TestCheckConfigValidatesMergedExportDestinations(t *testing.T) {
 	}
 }
 
-// The -check-config summary answers "is this what I meant?", so a section it
-// does not print reads as "not configured". Its list was thirteen hand-spelled
-// lines beside the reflect-derived one the -config help uses — the drift that
-// walk was added to end. Both come from the struct now, and this asserts the
-// PRINTED list is the declared one.
+// An unprinted section reads as "not configured" to the operator.
 func TestSummaryPrintsEveryDeclaredSection(t *testing.T) {
 	cfg := agentConfig{}
 	v := reflect.ValueOf(&cfg).Elem()
@@ -62,7 +51,7 @@ func TestSummaryPrintsEveryDeclaredSection(t *testing.T) {
 			t.Fatalf("field %q is not a pointer; a section's presence is its nil-ness",
 				v.Type().Field(i).Name)
 		}
-		f.Set(reflect.New(f.Type().Elem())) // every section present
+		f.Set(reflect.New(f.Type().Elem()))
 	}
 
 	var buf bytes.Buffer

@@ -15,12 +15,10 @@ var updateConfigSchema = flag.Bool("update-config-schema", false, "rewrite docs/
 
 const configSchemaPath = "../../docs/agent-config.schema.json"
 
-// docs/agent-config.schema.json is generated from the agentConfig struct tree
-// — the very types -config decodes into — so editors validating against it
-// (yaml-language-server) and CI reject exactly what UnmarshalStrict would.
-// Any config-surface change fails here until the schema is regenerated:
+// The schema is generated from the types -config decodes into, so it rejects
+// what UnmarshalStrict would. Regenerate after any config-surface change:
 //
-//	go test ./cmd/kubescrape-agent -run TestConfigSchemaIsCurrent -update-config-schema
+// go test ./cmd/kubescrape-agent -run TestConfigSchemaIsCurrent -update-config-schema
 func TestConfigSchemaIsCurrent(t *testing.T) {
 	want, err := docscheck.ConfigSchema(agentConfig{},
 		"kubescrape-agent -config",

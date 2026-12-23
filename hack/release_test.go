@@ -9,10 +9,8 @@ import (
 	"testing"
 )
 
-// TestEveryBuildStampsTheVersion pins VERSION reaching the link step of every
-// target that builds a binary. Nothing else would notice it going missing: a
-// binary without it still builds, starts and passes every test, and reports
-// "unknown" — in an image always, because the image build cannot see .git.
+// Every build must stamp VERSION. Without it a binary passes every other test but
+// reports "unknown".
 func TestEveryBuildStampsTheVersion(t *testing.T) {
 	const stamp = "-X github.com/JohanLindvall/kubescrape/internal/obs.Version=v1.2.3"
 	for _, tc := range []struct {
@@ -22,12 +20,10 @@ func TestEveryBuildStampsTheVersion(t *testing.T) {
 	}{
 		{"build", 2, nil},
 		{"image", 0, []string{"--build-arg VERSION=v1.2.3"}},
-		{"dist", 1, []string{ // one go build, in the per-binary loop
-			// The chart: SemVer version, appVersion the image tag it then pins.
+		{"dist", 1, []string{ // one go build, in a loop
 			"package charts/kubescrape --version 1.2.3 --app-version v1.2.3",
-			// The manifests, pinned to the same image.
 			"s#ghcr.io/johanlindvall/kubescrape:latest#ghcr.io/johanlindvall/kubescrape:v1.2.3#",
-			// The binaries: the static variant, stripped like the images.
+			// The static variant.
 			`-tags "azure,events"`,
 			`-ldflags "-s -w ` + stamp + `"`,
 			"sha256sum",
@@ -38,7 +34,7 @@ func TestEveryBuildStampsTheVersion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("make -n %s: %v\n%s", tc.target, err, out)
 			}
-			// Join backslash-continued lines, so one command is one line.
+			// Join continued lines, so one command is one line.
 			var builds int
 			for line := range strings.SplitSeq(strings.ReplaceAll(out, "\\\n", " "), "\n") {
 				if !strings.Contains(line, "go build") {
@@ -61,10 +57,8 @@ func TestEveryBuildStampsTheVersion(t *testing.T) {
 	}
 }
 
-// TestDistRefusesANonReleaseVersion: the release assets pin the image tag
-// VERSION names and package the chart as a SemVer version, so a `git describe`
-// value (a bare commit, a -dirty tree) must be refused before anything is
-// built, not discovered as a Helm error halfway through or, worse, published.
+// The assets pin the image tag and the chart's SemVer version, so a `git
+// describe` value must be refused before anything is built.
 func TestDistRefusesANonReleaseVersion(t *testing.T) {
 	for _, v := range []string{"54f1172", "v1.2.3-4-g54f1172-dirty x", "1.2.3", "v1.2", ""} {
 		out, err := makeDryRun(t, "dist", "VERSION="+v)
@@ -79,9 +73,8 @@ func TestDistRefusesANonReleaseVersion(t *testing.T) {
 	}
 }
 
-// makeDryRun is `make -n <args>` from the repository root, with the variables
-// these tests set stripped from the inherited environment (see
-// TestImageTargetsBuildTheDockerfileTheirTagsNeed for why).
+// makeDryRun is `make -n <args>` from the repository root, without inherited
+// variables that would override the ones under test.
 func makeDryRun(t *testing.T, args ...string) (string, error) {
 	t.Helper()
 	makeBin := lookPathOrSkip(t, "make")

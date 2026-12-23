@@ -11,11 +11,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/azurediag"
 )
 
-// The readiness gate keeps its historical BARE name while there is one
-// consumer — deploy manifests, runbooks and the /readyz body all refer to it —
-// and is qualified only once several consumers exist, where an unqualified
-// name would let the first hub to poll satisfy the gate for a sibling nobody
-// can read.
+// With one consumer the gate keeps its bare name, which manifests and /readyz
+// refer to. With several, each is qualified, or the first hub to poll would
+// satisfy the gate for a sibling that cannot be read.
 func TestAzureGateName(t *testing.T) {
 	one := azurediag.KafkaConfig{
 		Brokers: []string{"ns.servicebus.windows.net:9093"}, Topics: []string{"azure"},
@@ -45,9 +43,7 @@ func TestAzureGateName(t *testing.T) {
 	}
 }
 
-// The SHAPE half of the multi-source rules must fail -check-config, which runs
-// validateAzureFlags before anything is acquired — a rollout should not be the
-// thing that discovers an unresolvable namespace/connection-string mix.
+// -check-config must refuse an unresolvable namespace/connection-string mix.
 func TestValidateAzureFlagsRejectsAmbiguousNamespaces(t *testing.T) {
 	restore := func(on bool, ns, conn, start string) {
 		*azureOn, *azureNamespace, *azureConnFile, *azureStart = on, ns, conn, start
@@ -66,17 +62,15 @@ func TestValidateAzureFlagsRejectsAmbiguousNamespaces(t *testing.T) {
 		t.Fatalf("a single namespace override was refused: %v", err)
 	}
 
-	// Several namespaces with NO connection string is the managed-identity
-	// multi-namespace shape, which is exactly what this change enables.
+	// Several namespaces with no connection string is the managed-identity shape.
 	restore(true, "a.example,b.example", "", "end")
 	if err := validateAzureFlags(); err != nil {
 		t.Fatalf("the managed-identity namespace list was refused: %v", err)
 	}
 }
 
-// An empty consumer group is decidable from the flags, so -check-config must
-// refuse it: kgo only refuses it once the consumer opens, after a rollout, as a
-// Warn per backoff and a readiness gate that never clears.
+// -check-config must refuse an empty group: kgo only refuses it once the
+// consumer opens, as a repeated Warn and a gate that never clears.
 func TestValidateAzureFlagsRejectsAnEmptyGroup(t *testing.T) {
 	defer func(on bool, ns, group string) { *azureOn, *azureNamespace, *azureGroup = on, ns, group }(*azureOn, *azureNamespace, *azureGroup)
 	*azureOn, *azureNamespace, *azureGroup = true, "a.example", ""

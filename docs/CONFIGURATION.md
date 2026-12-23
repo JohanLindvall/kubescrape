@@ -76,8 +76,8 @@ bounds, templates).
 
 ## Toolchain and build floor
 
-**Building kubescrape needs Go 1.27.5 or newer.** `go.mod` says `go 1.27.5`,
-and nothing in the source needs that language version — it is a **security
+**Building kubescrape needs the Go version in [go.mod](../go.mod) or newer.**
+Nothing in the source needs that language version — it is a **security
 and CI-parity floor**. It was first raised (to 1.26.6) because `govulncheck` at
 `go 1.26.3` reported ten reachable standard-library advisories, six of them
 with no earlier fix:
@@ -120,12 +120,11 @@ The 2026-12-23 scan found eight more on 1.27.3 and the modules pinned with it:
 | [GO-2026-6865](https://pkg.go.dev/vuln/GO-2026-6865) | `github.com/klauspost/compress` — panic on two-block zstd frames | v1.20.2 |
 
 `actions/setup-go` installs exactly the version the directive names, and both
-images build from `golang:1.27.5-bookworm`, so CI tests the toolchain that ships.
+images build from the `golang:` tag of that same version, so CI tests the toolchain that ships.
 Re-run `govulncheck` (`make vulncheck` runs
 exactly that, over the build's `TAGS`) rather than trusting the directive.
-`go.mod` is the only ENFORCED statement of the floor, but not the only one:
-move it together with the Dockerfiles' `golang:` tag, README's build line and
-this section, which all quote the version.
+`go.mod` is the one statement of the floor; the Dockerfiles' `golang:` tags have
+to match it, and a test in `hack/` fails when they do not.
 
 **Moving the directive changes runtime defaults, not only the toolchain.** The
 `go` line selects the binaries' default `GODEBUG` settings. The move from 1.26
@@ -135,9 +134,9 @@ is opt-in via `GRPC_GO_SERVER_GOROUTINE_LABELS`). Read the release's `GODEBUG`
 history (`$(go env GOROOT)/doc/godebug.md`) whenever the minor version moves.
 
 **The directive is enforced, and it fails loudly rather than silently.** Under
-the default `GOTOOLCHAIN=auto` a machine holding an older Go downloads 1.27.5
+the default `GOTOOLCHAIN=auto` a machine holding an older Go downloads that one
 and re-execs into it; with `GOTOOLCHAIN=local` the build is refused outright
-(`go.mod requires go >= 1.27.5`). There is no configuration in which an older
+(`go.mod requires go >= …`). There is no configuration in which an older
 toolchain quietly produces a binary carrying those standard-library issues. What the directive does
 **not** govern is everything that is not Go — see
 [Accepted security residuals](#accepted-security-residuals) for the floating
@@ -647,14 +646,14 @@ least loud — every render becomes `additional properties … not allowed`, and
 loose is caught by nothing until a cluster rejects the object.
 
 **4. The container base images float.** Both `Dockerfile` and
-`Dockerfile.static` build `FROM golang:1.27.5-bookworm`, and the runtime is
+`Dockerfile.static` build `FROM golang:<version>-bookworm`, and the runtime is
 `gcr.io/distroless/base-debian12` (`static-debian12` for the static image) —
 tags, not digests. The **Go** half of the supply chain is nailed down anyway by
-`go.mod`'s `go 1.27.5` (see [Toolchain and build floor](#toolchain-and-build-floor)):
+`go.mod`'s `go` line (see [Toolchain and build floor](#toolchain-and-build-floor)):
 an older toolchain either upgrades itself or refuses to build. The half that
 floats is everything else, and it is not only the runtime base: the default
 (journald) image COPIES `libsystemd` plus its six transitive `.so` files out of
-the **build** stage, so a cached or mirrored `golang:1.27.5-bookworm` layer puts
+the **build** stage, so a cached or mirrored `golang:` layer puts
 that library into a shipped image whose Go binary is current, while glibc and
 the CA bundle come from the equally floating distroless base. Two builds of the
 same commit are therefore not guaranteed to produce the same image. Pin the bases by digest in your own build

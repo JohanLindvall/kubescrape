@@ -24,8 +24,8 @@ vulnerabilities belong in the [private reporting channel](SECURITY.md).
 
 ## Set up a development environment
 
-Use Linux with Git, GNU Make and **Go 1.27.5 or newer** (the enforced floor is
-in [go.mod](go.mod)). The default agent build also needs a C compiler and
+Use Linux with Git, GNU Make and the Go version in
+[go.mod](go.mod) or newer. The default agent build also needs a C compiler and
 libsystemd headers. On Debian or Ubuntu:
 
 ```sh
@@ -97,9 +97,8 @@ you could not run; do not describe an unrun check as passing.
 Dependabot checks Go modules, GitHub Actions and Docker images weekly through
 [its configuration](.github/dependabot.yml), including the collector and
 workload fixtures. Kubernetes and OpenTelemetry modules are grouped so related
-packages move together. When reviewing a Go toolchain update, keep `go.mod`,
-both Dockerfiles and the documented build requirements aligned as described
-in the [development guide](docs/AGENTS-DEVELOPMENT.md#toolchain-and-optional-builds).
+packages move together. When reviewing a Go toolchain update, keep `go.mod`
+and both Dockerfiles aligned as described in the [development guide](docs/AGENTS-DEVELOPMENT.md#toolchain-and-optional-builds).
 Tool versions pinned in the Makefile and shell scripts still need manual updates.
 
 ## Submit a pull request

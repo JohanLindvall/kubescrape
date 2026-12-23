@@ -40,8 +40,9 @@ the relevant subsystem guides:
   API changes against a real cluster.
 - Document accepted security residuals at the code and, when an operator can
   act on them, in [the configuration roster](docs/CONFIGURATION.md#accepted-security-residuals).
-- Keep this guidance about current contracts and where to verify them. Put
-  change history in commits and release notes, rather than these guides.
+- Write guides and code comments about the current contract: the constraint, and
+  what breaks without it. Put change history in commits and release notes, and
+  trim it from the comments of code you touch.
 
 The default log-scrubbing set is `bearer`, `basic-auth`, `secret-kv`, `aws-key`,
 `private-key` and `url-userinfo`. `email` and `credit-card` are opt-in.
@@ -54,6 +55,7 @@ configuration guide aligned with `logscrub.defaultSet`.
 make build             # both binaries; default tags: journald,azure,events
 make quick PKG=./internal/server   # vet and test only these packages, quietly; get it green first
 make check             # formatting, vet, lint, chart lint, tests, tag checks
+make check-all         # check plus race, tag-less tests and vulncheck, in parallel
 make race              # whole tree with the shipped tags
 make e2e               # local kind smoke test; leaves the cluster running
 make cluster-down      # remove that cluster

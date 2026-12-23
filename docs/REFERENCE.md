@@ -446,7 +446,7 @@ They carry no `internal/` dependencies, so they are usable outside this module.
 
 ## Running
 
-**Building needs Go 1.27.5 or newer.** That is a security and CI-parity
+**Building needs the Go version in [go.mod](../go.mod) or newer.** That is a security and CI-parity
 floor, not a language one: it includes the standard-library security fixes
 reported by the current vulnerability scan (see
 [Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor)

@@ -12,7 +12,10 @@ RUN apt-get update \
 	&& rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+# The cache mounts keep modules and compiled packages between builds on one
+# builder, shared by both Dockerfiles, so a source change recompiles only what it
+# touches. They never enter a layer, and a fresh builder (CI) starts empty.
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 # Optional pipelines ride POSITIVE build tags and the default here is the full
 # set, so this image is exactly what it has always been (see the Makefile's
@@ -34,9 +37,11 @@ ARG VERSION=""
 # traces are UNAFFECTED — the runtime reads pclntab, which -s/-w never remove
 # (only external debuggers like delve/gdb lose out). `make build` stays
 # unstripped for local debugging.
-RUN CGO_ENABLED=0 go build -trimpath -tags "$TAGS" \
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+	CGO_ENABLED=0 go build -trimpath -tags "$TAGS" \
 	-ldflags="-s -w -X github.com/JohanLindvall/kubescrape/internal/obs.Version=$VERSION" -o /kubescrape ./cmd/kubescrape
-RUN case "$TAGS" in *journald*) CGO=1 ;; *) CGO=0 ;; esac; \
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+	case "$TAGS" in *journald*) CGO=1 ;; *) CGO=0 ;; esac; \
 	CGO_ENABLED=$CGO go build -trimpath -tags "$TAGS" \
 	-ldflags="-s -w -X github.com/JohanLindvall/kubescrape/internal/obs.Version=$VERSION" -o /kubescrape-agent ./cmd/kubescrape-agent
 

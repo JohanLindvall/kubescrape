@@ -5,81 +5,31 @@ package otlpingest
 // Wire-SHAPE admission: how deeply a pushed payload nests, decided BEFORE the
 // protobuf decoder sees it.
 //
-// The decoder has a limit of its own as well: pdata v1.73 fails a decode past
-// 100 nested AnyValue/ArrayValue/KeyValueList/KeyValue messages
-// (internal/proto RecursionLimit). This guard stays in front of it because it
-// refuses before anything is decoded or charged, answers and counts the refusal
-// as too_deep rather than malformed, bounds what the scrub has to walk
-// (maxBodyScrubDepth), and does not rest on an unexported constant of a
-// dependency. It is also slightly the stricter of the two, since it counts the
-// OTLP envelope: a few depths are refused here that pdata would decode, and
-// those are what the tests use to tell the two apart.
+// The decoder recurses per level (an AnyValue holding an ArrayValue calls back
+// into AnyValue) at ~619-674 B of stack each, so without a bound 1.6 MB of legal
+// body, inside every byte cap here, costs 128 MiB of stack for ONE decode, on
+// listeners that are unauthenticated by design. maxBodyScrubDepth cannot help: it
+// walks an already-decoded value.
 //
-// What unbounded recursion costs, measured on pdata v1.65, which had no limit:
-// an AnyValue holding an ArrayValue calls back into AnyValue
-// (internal/generated_proto_anyvalue.go -> generated_proto_arrayvalue.go), and
-// nothing on either side counted. One legal, small body therefore bought an
-// unbounded goroutine stack: measured at ~619-674 B of stack per nesting level,
-// so 200k levels (1.6 MB on the wire, inside every cap this receiver has) peaks
-// at 128 MiB of stack for ONE decode and 435k levels at 256 MiB — several of
-// which fit inside the byte budget and the in-flight count at once. The
-// outcome is an OOM-kill of the DaemonSet (or trace-tier) pod with NO counter
-// moving, because nothing survives the decode to move one; at Go's default
-// 1 GiB max stack a large enough body is an outright `fatal error: stack
-// overflow`. Both listeners are unauthenticated by design, so the shape has to
-// be refused before it is decoded — a guard AFTER the decode is a guard that
-// runs on the far side of the crash.
+// pdata (v1.73) has a limit of its own, 100 nested value messages (internal/proto
+// RecursionLimit). This guard stays in front of it because it refuses before
+// anything is decoded or charged, counts the refusal as too_deep rather than
+// malformed, bounds what the scrub has to walk, and does not rest on a
+// dependency's unexported constant. It is slightly stricter, since it counts the
+// OTLP envelope; the tests use the depths in between to tell the two apart.
 //
-// The existing depth bound (maxBodyScrubDepth, scrub.go) does not help and
-// says so where it is used: it walks an ALREADY-DECODED pcommon.Value. The
-// decode is the unbounded step.
+// The walk is O(len(body)), allocation-free and schema-free. It cannot tell a
+// nested message from a string that parses as one, which can only make it
+// stricter, and the bound is far above any real payload.
 //
-// The walk here is O(len(body)), allocation-free, and reads only the protobuf
-// wire format — no schema, because it must judge a body the decoder has not
-// looked at yet. It therefore cannot tell a nested MESSAGE from a string that
-// happens to parse as one; that is fine in the direction that matters, since
-// counting a string as a level can only make the guard stricter, and the bound
-// is far above where any real payload's strings sit (see maxNestingDepth).
-//
-// WHAT O(len(body)) COSTS, spelled out because "linear and allocation-free"
-// names no constant and an attacker multiplies the constant by compressing. The
-// worst shape is a body carrying no length-delimited field ANYWHERE: nothing is
-// ever refused (so the walk runs to the last byte), nothing is ever pruned (the
-// prune only skips a sub-payload too short to hold the remaining levels), and
-// every two-byte field is a position the decoder could read, so every one must
-// be parsed. Measured on a 13th-gen i7 over a 15 MiB body of that shape
-// (BenchmarkNestingWalkFlatBody, 100 `field 1, LEN` wrappers around a flat run
-// of varint fields): 23-31 ms, i.e. ~500-700 MB/s — quote the RANGE and
-// re-measure, since the two ends of it are the same binary on the same machine
-// under different load. It is near-pure repetition and gzips ~1000:1, so
-// ~15 KiB of upload inflates to 15 MiB in ~5.5 ms and then costs that here,
-// against the ~6 ms pdata spends before rejecting the same bytes (it stops
-// descending a few levels in and copies the rest out as one string). So this
-// guard roughly TRIPLES the CPU that compressed byte buys.
-//
-// That is a worsening of an already-bounded path, not a new door. Every byte
-// walked is a byte already charged to the raw budget and still held (HTTP: the
-// body is charged as it is read and released when the handler returns; gRPC:
-// the tap's reservation is taken before the decode the codec's walk rides), so
-// maxBufferBytes bounds ALL concurrent walks at once — 64 MiB at ~500-700 MB/s
-// is ~0.1 s of CPU however a sender splits it into requests. admit.go's own doc
-// sizes the far larger heap inflation that same upload already buys, which is
-// the bound that actually binds. The walk cannot simply move behind the
-// in-flight semaphore, where -ingest-max-in-flight would bound it instead: on
-// gRPC there is no "behind the semaphore" still in front of the decode (grpc-go
-// unmarshals before the interceptor runs, which is the whole reason the guard
-// rides the codec), and on HTTP the door is BodyReader — shared with the trace
-// tier's internal hop, which has no semaphore at all — where the read
-// deliberately precedes the slot, holding one across a trickled 16 MiB upload
-// being the denial of service the slot exists to prevent.
-//
-// The prune cannot be made to fire more often on that shape and stay sound: the
-// cost is a long FLAT run of fields at ONE depth, and a length bound says
-// nothing about a buffer that is plainly long enough — the prune only ever
-// skips a sub-payload too SHORT to hold the levels that would break the bound.
-// The CONSTANT was cut instead: consumeVarint's one-byte fast path, worth
-// ~1.3-1.6x on the fixture above (interleaved A/B, n=5, minimum of 3 per arm),
-// which is where the upper end of the throughput range comes from.
+// COST: the worst shape has no length-delimited field below the wrappers, so
+// nothing is refused or pruned and every field is parsed: 23-31 ms for 15 MiB on
+// a 13th-gen i7 (BenchmarkNestingWalkFlatBody; re-measure before quoting). That
+// body gzips ~1000:1, so the guard roughly triples the CPU a compressed byte buys.
+// It stays bounded: every byte walked is already charged to the raw budget
+// (maxBufferBytes). The walk cannot move behind the in-flight semaphore: grpc-go
+// decodes before the interceptor runs, and BodyReader deliberately reads before
+// taking a slot, so a trickled upload cannot hold one.
 
 import (
 	"errors"
@@ -130,31 +80,20 @@ func checkNesting(b []byte) error {
 // nestingOver reports whether b — the payload of a message at `depth` — holds a
 // length-delimited chain that reaches deeper than max.
 //
-// Everything it cannot parse is a LEAF, never an error: this is a shape probe,
-// not a validator. A body that is malformed protobuf is the decoder's to reject
-// (and it answers the same 400), and a string field that does not happen to
-// look like a message simply stops the walk where it stands.
+// THE INVARIANT every arm is written against: THE WALK MUST NEVER STOP EARLY ON A
+// PAYLOAD PDATA WOULD STILL DECODE, or the bytes behind the stop are admitted
+// unwalked and any prefix producing the stop bypasses the guard. So each arm is
+// matched against pdata's own wire reader (internal/proto/unmarshal.go:
+// ConsumeTag, ConsumeVarint, ConsumeLen, ConsumeUnknown), and where the two could
+// disagree the walk keeps going.
 //
-// THE INVARIANT, and the one every arm below is written against: THE WALK MUST
-// NEVER STOP EARLY ON A PAYLOAD PDATA WOULD STILL DECODE. Any byte sequence the
-// walk declines to examine must also be one the decoder refuses — otherwise the
-// bytes behind the stop are admitted unwalked, which is the whole guard
-// bypassed by whatever prefix produced the stop. So each arm is matched against
-// pdata's own wire reader (internal/proto/unmarshal.go: ConsumeTag,
-// ConsumeVarint, ConsumeLen, ConsumeUnknown) rather than against what a
-// reasonable protobuf parser might do, and where the two could disagree the
-// walk keeps going rather than admit bytes it has not looked at. Both directions
-// of that were once wrong here and both were reachable from the unauthenticated
-// door: see the group arm and consumeVarint.
+// Bytes it cannot parse are a LEAF, never an error: a malformed body is the
+// decoder's to reject, and a string that does not look like a message ends its own
+// branch.
 //
-// Two properties keep it cheap. It aborts at the first chain over the bound, so
-// the hostile shape is refused after ~2 bytes per level and never touches the
-// rest of the body. And it does not descend into a sub-payload too SHORT to
-// hold the remaining levels — each level costs at least two bytes (a key and a
-// length), so a leaf string shorter than 2x(max-depth) cannot possibly carry
-// them. That prune is what keeps ordinary log bodies from being re-scanned.
-//
-// Its own recursion is bounded by limit for the same reason the bound exists.
+// It stays cheap by aborting at the first chain over the bound, and by skipping a
+// sub-payload too SHORT to hold the remaining levels at two bytes (key and length)
+// each, which is what keeps ordinary log bodies from being re-scanned.
 func nestingOver(b []byte, depth, limit int) bool {
 	for len(b) > 0 {
 		key, n := consumeVarint(b)
@@ -188,27 +127,14 @@ func nestingOver(b []byte, depth, limit int) bool {
 			}
 			b = b[4:]
 		case 3, 4: // START_GROUP / END_GROUP
-			// A group tag carries no payload of its own, so the walk keeps
-			// scanning tags — which is exactly what the decoder does, and the
-			// reason it must: PDATA DOES NOT REJECT GROUPS. ConsumeUnknown
-			// counts group depth iteratively and RETURNS to the field loop,
-			// which then decodes every field after the group. This arm used to
-			// `return false` for wire types 3 and 4, so two four-byte tags —
-			// `field 100 START_GROUP` then `field 100 END_GROUP` — in front of
-			// a 200 000-level body abandoned the walk of the ENTIRE remaining
-			// buffer while pdata decoded it: the unbounded stack recursion was
-			// fully available on the HTTP door, on the gRPC codec and on the
-			// trace tier's internal hop, behind a 4-byte prefix.
+			// PDATA DOES NOT REJECT GROUPS: ConsumeUnknown skips one and RETURNS to
+			// the field loop, which decodes every field after it. So the walk scans on;
+			// stopping here would let a four-byte group prefix hide the whole body.
+			// That visits every position the decoder does, plus the group's own fields.
 			//
-			// Refusing a group outright would honour the invariant too, and it
-			// is tempting (no OTLP encoder emits one). It cannot be done HERE:
-			// the walk is schema-free and descends into strings, and `{` (0x7b)
-			// is field 15 START_GROUP — so every JSON log body past the prune
-			// threshold would be answered 400. Scanning on is the superset
-			// instead: pdata reads a tag stream inside a group as well, so
-			// every position the decoder visits the walk visits, at the same
-			// offsets, plus the group's own length-delimited fields, which
-			// pdata's skip returns out of rather than descending into.
+			// Refusing groups outright is not possible in a schema-free walk that
+			// descends into strings: `{` (0x7b) is field 15 START_GROUP, so JSON log
+			// bodies would be answered 400.
 		case 2: // length-delimited: a submessage, a string or bytes
 			l, n := consumeVarint(b)
 			if n == 0 {
@@ -250,31 +176,15 @@ func nestingOver(b []byte, depth, limit int) bool {
 // consumeVarint reads one varint off the front of b, reporting its value and
 // the bytes consumed — 0 meaning the decoder fails on these bytes too.
 //
-// It exists because encoding/binary.Uvarint is STRICTER than the decoder, and a
-// walk that stops where the decoder does not is the bypass above in another
-// costume. Go reports overflow for a 10-byte encoding whose last byte is > 1;
-// pdata's ConsumeVarint bounds only the LENGTH — shifts 0..63, i.e. ten bytes —
-// and lets the top byte's excess bits shift harmlessly out. So `field 100,
-// VARINT` spelled non-canonically as A0 86 80 80 80 80 80 80 80 02 ended the
-// walk at byte zero while pdata read it as a field, skipped it, and decoded
-// everything after it; the same slack applies to a field's varint VALUE and to
-// a length prefix, and each of the three was an independent way in.
-//
-// It agrees with pdata in the stopping direction too: an 11th continuation byte
-// (shift 70) is ErrIntOverflow there and a varint running off the end of the
-// buffer is ErrUnexpectedEOF, so returning 0 for either hides no bytes the
-// decoder would read. Allocation-free, like the walk it serves.
+// encoding/binary.Uvarint is STRICTER than the decoder, which would break
+// nestingOver's invariant: Go reports overflow for a 10-byte encoding whose last
+// byte is > 1, while pdata's ConsumeVarint bounds only the LENGTH (ten bytes) and
+// shifts the excess bits out. An 11th continuation byte and a varint running off
+// the buffer fail in both.
 func consumeVarint(b []byte) (uint64, int) {
-	// The one-byte case, spelled out rather than left to the loop, because this
-	// is the walk's entire inner loop and the header quotes its throughput as a
-	// bound on what an unauthenticated sender can buy per compressed byte: a
-	// tag with field number < 16 and any value below 128 is one byte, which is
-	// every byte of the worst-case shape, and the loop's setup costs more than
-	// the work. It is EXACTLY what the loop returns on its first iteration
-	// (shift 0 < 64, i 0 < len(b), c < 0x80 so c&0x7f == c), so the two cannot
-	// disagree — and disagreeing with pdata about a varint is how this function
-	// was a bypass before, which is why the equivalence is spelled out here
-	// rather than assumed. Worth ~1.6x on that shape.
+	// The one-byte case is this walk's inner loop, and spelling it out is worth
+	// ~1.6x on the worst-case shape. It must return EXACTLY what the loop's first
+	// iteration does (TestConsumeVarintFastPathMatchesTheLoop).
 	if len(b) > 0 && b[0] < 0x80 {
 		return uint64(b[0]), 1
 	}

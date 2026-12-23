@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -255,6 +256,7 @@ func systemTools(t *testing.T, root string, names ...string) string {
 
 func copyScript(t *testing.T, name, dir string) string {
 	t.Helper()
+	mustMkdir(t, dir)
 	dst := filepath.Join(dir, name)
 	copyFile(t, name, dst, 0o755)
 	return dst
@@ -280,5 +282,111 @@ func mustMkdir(t *testing.T, dir string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCheckAllStopsBeforeTheSlowStage pins check-all's two promises: a failure
+// in the first stage is reported and keeps the second from starting, and a
+// failure in the second still fails the run.
+func TestCheckAllStopsBeforeTheSlowStage(t *testing.T) {
+	bash := lookPathOrSkip(t, "bash")
+	for _, tc := range []struct {
+		name, broken string
+		ok, slow     bool
+	}{
+		{"all pass", "none", true, true},
+		{"first stage fails", "lint", false, false},
+		{"second stage fails", "race", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			script := copyScript(t, "check-all.sh", filepath.Join(root, "hack"))
+			stubDir := filepath.Join(root, "stubs")
+			mustMkdir(t, stubDir)
+			// make --no-print-directory <target> ...
+			writeFile(t, filepath.Join(stubDir, "make"), fmt.Sprintf(
+				"#!/bin/sh\necho \"$2\" >>%q\n[ \"$2\" != %s ] || { echo broken-detail; exit 2; }\n",
+				filepath.Join(root, "ran"), tc.broken), 0o755)
+			cmd := exec.Command(bash, script)
+			cmd.Env = []string{
+				"PATH=" + stubDir + string(os.PathListSeparator) + systemTools(t, root, "dirname", "mktemp", "touch", "grep", "cut", "head", "getconf", "rm"),
+				"TMPDIR=" + root,
+			}
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != tc.ok {
+				t.Fatalf("err = %v, want success %v:\n%s", err, tc.ok, out)
+			}
+			if !tc.ok && (!strings.Contains(string(out), "FAIL  "+tc.broken) || !strings.Contains(string(out), "broken-detail")) {
+				t.Errorf("the failure is not reported with its output:\n%s", out)
+			}
+			ran, err := os.ReadFile(filepath.Join(root, "ran"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range []string{"race", "vulncheck", "verify-tags"} {
+				if got := slices.Contains(strings.Fields(string(ran)), target); got != tc.slow {
+					t.Errorf("%s ran = %v, want %v", target, got, tc.slow)
+				}
+			}
+		})
+	}
+}
+
+// TestVulncheckKeepsAdvisoriesAndDropsTraces: the advisory and its fixed
+// version print, the traces go to the log (all of it prints in CI), and the
+// scan's failure is the script's.
+func TestVulncheckKeepsAdvisoriesAndDropsTraces(t *testing.T) {
+	bash := lookPathOrSkip(t, "bash")
+	for _, ci := range []string{"", "true"} {
+		root := t.TempDir()
+		script := copyScript(t, "vulncheck.sh", filepath.Join(root, "hack"))
+		stubDir := filepath.Join(root, "stubs")
+		mustMkdir(t, stubDir)
+		writeFile(t, filepath.Join(stubDir, "go"), `#!/bin/sh
+echo "Vulnerability #1: GO-2026-0001"
+echo "    Fixed in: net/http@go1.99"
+echo "    Example traces found:"
+echo "      #1: a.go:1:2: pkg.F calls http.Get"
+exit 1
+`, 0o755)
+		cmd := exec.Command(bash, script)
+		cmd.Env = []string{
+			"PATH=" + stubDir + string(os.PathListSeparator) + systemTools(t, root, "mktemp", "grep", "cat", "rm"),
+			"TMPDIR=" + root, "CI=" + ci,
+		}
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Errorf("CI=%q: a scan with findings exited 0", ci)
+		}
+		for _, want := range []string{"GO-2026-0001", "go1.99", "full output"} {
+			if !strings.Contains(string(out), want) {
+				t.Errorf("CI=%q: output lacks %q:\n%s", ci, want, out)
+			}
+		}
+		if got := strings.Contains(string(out), "pkg.F"); got != (ci != "") {
+			t.Errorf("CI=%q: call traces printed = %v:\n%s", ci, got, out)
+		}
+	}
+}
+
+// TestDockerfilesBuildWithGoModsVersion keeps the images on the toolchain CI
+// tests, which setup-go installs from go.mod.
+func TestDockerfilesBuildWithGoModsVersion(t *testing.T) {
+	read := func(path string, re string) string {
+		b, err := os.ReadFile(filepath.Join("..", path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := regexp.MustCompile(re).FindSubmatch(b)
+		if m == nil {
+			t.Fatalf("%s: nothing matches %s", path, re)
+		}
+		return string(m[1])
+	}
+	want := read("go.mod", `(?m)^go (\S+)$`)
+	for _, f := range []string{"Dockerfile", "Dockerfile.static"} {
+		if got := read(f, `(?m)^FROM golang:([0-9.]+)-`); got != want {
+			t.Errorf("%s builds with Go %s, go.mod says %s", f, got, want)
+		}
 	}
 }

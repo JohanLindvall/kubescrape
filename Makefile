@@ -5,40 +5,24 @@ IMAGE   ?= ghcr.io/johanlindvall/kubescrape
 TAG     ?= latest
 GOFLAGS := -trimpath
 
-# Optional pipelines are behind POSITIVE build tags, and THIS variable is what
-# makes the shipped binaries contain them: `make build`, `make test`, `make
-# vet`, `make lint` and `make image` all pass -tags $(TAGS), so the default
-# below reproduces exactly the binaries and image this repo has always built.
+# Optional pipelines are behind POSITIVE build tags. This default is what the
+# shipped binaries and image contain, and every build, test, vet and lint target
+# passes it.
 #
-#   journald  the systemd journal reader. It is the SOLE reason the agent needs
-#             cgo: it links libsystemd through coreos/go-systemd/sdjournal, and
-#             the image carries libsystemd + six transitive .so files on
-#             distroless/base for it. Drop the tag and the agent is CGO-free
-#             and fully static (see Dockerfile.static / `make image-static`).
-#   azure     the Azure diagnostics consumer (Event Hubs over Kafka). Eleven
-#             franz-go packages, in every DaemonSet image, for a feature that
-#             only ever runs in the one-replica singleton Deployment.
-#   events    the Kubernetes events reader and its leader election, which are
-#             the ONLY reason the agent links k8s.io/client-go — almost all of
-#             its k8s.io/ + sigs.k8s.io/ dependency packages and MORE THAN HALF
-#             the stripped agent binary (cmd/kubescrape-agent/buildtags.go
-#             carries the dated measurement), on every node, for a pipeline
-#             that (like azure) only ever runs in the one-replica singleton
-#             Deployment.
+#   journald  the systemd journal reader: the SOLE reason the agent needs cgo
+#             and the image carries libsystemd. Without it the agent is static
+#             (Dockerfile.static / `make image-static`).
+#   azure     the Azure diagnostics consumer; links franz-go.
+#   events    the Kubernetes events reader and its leader election: the only
+#             reason the agent links client-go, more than half the stripped
+#             binary (measurement in cmd/kubescrape-agent/buildtags.go).
 #
-#   make build                 # all three, i.e. today's binaries
-#   make build TAGS=azure,events   # no journald: CGO_ENABLED=0, static agent
-#   make build TAGS=journald,events # no franz-go
-#   make build TAGS=journald,azure  # no client-go: the smallest DaemonSet agent
-#   make build TAGS=           # none of them
+#   make build TAGS=azure,events    # no journald: CGO_ENABLED=0, static agent
+#   make build TAGS=                # none of them
 #
-# NOTE: a bare `go build ./cmd/kubescrape-agent/` passes no tags and therefore
-# produces an agent with NONE of them. `make build` is the supported path.
-# Such a binary still DEFINES -journald, -azure-diagnostics and -events (the
-# manifests pass them and internal/manifestcheck guards that), but enabling one is a
-# startup error naming the tag — and -check-config reports it too, along with
-# an "optionalPipelines" field on the startup log line saying which binary you
-# have.
+# A bare `go build ./cmd/kubescrape-agent/` passes no tags and has NONE of them.
+# It still defines their flags, but enabling one is a startup (and
+# -check-config) error naming the tag.
 TAGS     ?= journald,azure,events
 TAGFLAGS := $(if $(strip $(TAGS)),-tags $(TAGS),)
 # What `make image-static` builds: everything except journald, which is what
@@ -58,34 +42,30 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null)
 endif
 LDFLAGS_VERSION := -X github.com/JohanLindvall/kubescrape/internal/obs.Version=$(VERSION)
 
-# The linter analyzes the standard library of the INSTALLED Go, not go.mod's, so
-# a toolchain upgrade can break lint on its own: v2.13.2 cannot decode Go
-# 1.27.3's version-5 export data (its importer supports only version 4).
+# The linter analyzes the standard library of the INSTALLED Go, so a toolchain
+# upgrade can break lint on its own and need a newer version here.
 GOLANGCI_LINT_VERSION := v2.15.0
 # Under hack/bin like helm, never GOPATH/bin: the pin is enforced by
 # reinstalling, and a developer's own golangci-lint must not be the binary that
 # gets replaced.
 GOLANGCI_LINT         := hack/bin/golangci-lint
 
-.PHONY: all build test quick race vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check cluster-up cluster-down e2e chaos clean
+.PHONY: all build test quick race vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check check-all cluster-up cluster-down e2e chaos clean
 
 all: build
 
-# Everything a pre-merge check runs, ordered to fail fastest: formatting
-# (reported, not rewritten — `make fmt` fixes), then static analysis, then the
-# chart (helm-lint also bootstraps helm into hack/bin, which the chart golden
-# tests in internal/chartcheck pick up), then the test suite and the build-tag
-# guard.
+# The local pre-merge check, ordered to fail fastest. helm-lint also bootstraps
+# the helm the chart golden tests need, so it comes before test.
 #
-# What one green `make check` covers, stated exactly, because it was documented
-# as "the whole local CI story" while a whole file went uncompiled: the DEFAULT
-# tag set is vetted, linted and TESTED, and EVERY variant's stubs are COMPILED
-# (verify-tags, below). What CI adds on top is the tag-less variant's TEST run
-# (`make build test TAGS=`), `make race` — the WHOLE tree under the race
-# detector, default tags — `make vulncheck`, and a build of both images with
-# each binary started inside its base. `make e2e` needs docker/kind and is
-# deliberately separate from both.
+# It tests the DEFAULT tag set and compiles every variant's stubs. CI adds the
+# tag-less test run, `make race`, `make vulncheck` and both images; `make e2e`
+# needs docker/kind and is separate from both.
 check: fmt-check vet lint helm-lint test verify-tags
+
+# `check` plus CI's race, tag-less and vulnerability runs, in parallel; the slow
+# half starts only once the fast half passes. It needs the network (vulncheck).
+check-all:
+	@./hack/check-all.sh
 
 # Local build: unstripped, so delve/gdb work. The release IMAGE strips with
 # -ldflags="-s -w" (see Dockerfile) for a ~30% smaller binary; that does not
@@ -94,12 +74,12 @@ build:
 	CGO_ENABLED=0 go build $(GOFLAGS) $(TAGFLAGS) -ldflags "$(LDFLAGS_VERSION)" -o bin/$(BINARY) ./cmd/kubescrape
 	CGO_ENABLED=$(AGENT_CGO) go build $(GOFLAGS) $(TAGFLAGS) -ldflags "$(LDFLAGS_VERSION)" -o bin/$(BINARY)-agent ./cmd/kubescrape-agent
 
-# The tags are passed here too, deliberately: without them the cmd tests would
-# exercise the stub halves only, and every variant's tests would look green
-# because the real code was never compiled. Test a variant the same way you
-# build it (make test TAGS=azure).
+# Tagged like the build: without the tags the cmd tests exercise only the stubs.
+# Test a variant the way you build it (make test TAGS=azure). TESTFLAGS adds go
+# test flags, here and to race.
+TESTFLAGS ?=
 test:
-	go test $(TAGFLAGS) ./...
+	go test $(TAGFLAGS) $(TESTFLAGS) ./...
 
 # The inner loop: vet, then test, the packages under change and nothing else.
 # Passing tests here log real warnings, which bury a failure, so the log records
@@ -113,16 +93,11 @@ quick:
 		grep -vE '^time=|^[0-9]{4}/[0-9]{2}/[0-9]{2} |\[no test files\]' $$log; \
 		if [ $$rc -eq 0 ]; then rm -f $$log; else echo "full log: $$log"; fi; exit $$rc
 
-# The whole tree under the race detector, with the shipped tags. The WHOLE tree
-# and not a hand-picked list: CI's list named six packages and skipped the ones
-# whose lock discipline was most recently reworked into chunked, lock-releasing
-# passes (cumagg, servicegraph, spanmetrics, tailbuffer) or lock-dropped reads
-# (bearer), plus otlpexport, the tailer and the server — and their stall tests
-# can only catch a data race when the detector is on. The allocation-budget and
-# pool-identity tests skip themselves under -race (internal/testrace), so
-# nothing has to be excluded by hand. cgo is required by the detector itself.
+# The WHOLE tree under the race detector, with the shipped tags: a package list
+# would silently miss newly reworked locking. Allocation and pool-identity tests
+# skip themselves under -race (internal/testrace). The detector needs cgo.
 race:
-	CGO_ENABLED=1 go test -race $(TAGFLAGS) ./...
+	CGO_ENABLED=1 go test -race $(TAGFLAGS) $(TESTFLAGS) ./...
 
 vet:
 	go vet $(TAGFLAGS) ./...
@@ -132,7 +107,7 @@ vet:
 # the network (it fetches govulncheck and the vulnerability database), so it is
 # a CI job and a pre-bump check rather than part of `make check`.
 vulncheck:
-	go run golang.org/x/vuln/cmd/govulncheck@latest $(TAGFLAGS) ./...
+	./hack/vulncheck.sh $(TAGFLAGS)
 
 fmt:
 	gofmt -w .
@@ -146,10 +121,8 @@ helm-lint:
 tidy:
 	go mod tidy
 
-# The version is checked on every run, not only when the binary is absent: a
-# golangci-lint already in GOPATH/bin at another version silently ran a
-# different rule set from CI's — passing locally on rules CI refuses, or the
-# reverse — and the file target below can only see that the binary exists.
+# The version is checked on every run, not only when the binary is absent: an
+# older binary would run a different rule set from CI's.
 lint: $(GOLANGCI_LINT)
 	@v="$$($(GOLANGCI_LINT) version --short 2>/dev/null || $(GOLANGCI_LINT) version 2>/dev/null)"; \
 		case "$$v" in *$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))*) ;; \
@@ -160,27 +133,12 @@ lint: $(GOLANGCI_LINT)
 $(GOLANGCI_LINT):
 	mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
 
-# The guard for the build tags: that the agent WITHOUT journald really is
-# CGO-free (a stray import of internal/agent/journald would fail this build,
-# not merely re-add a dependency) and that the agent WITHOUT azure really has
-# dropped franz-go. Cheap enough for CI.
+# The guard for the build tags: no cgo without journald, no franz-go without
+# azure, no client-go without events.
 #
-# The LAST command — the tag-less `go build ./cmd/kubescrape-agent` at the foot
-# of the recipe — is not about linking at all: it is the only step of `make
-# check` that TYPE-CHECKS two of the three stubs. (It was the third until the
-# client-go guard was inserted above it; count from the bottom, not the top.)
-# The first command, `-tags azure,events`, compiles journald_disabled.go (its
-# `!journald` constraint holds) and nothing else of the three; the franz-go and
-# client-go halves are `go list -deps`, which resolves imports WITHOUT
-# type-checking; and fmt-check, vet, lint and test all run the DEFAULT tags,
-# whose constraints exclude every stub. So azure_disabled.go (`//go:build
-# !azure`) and events_disabled.go (`//go:build !events`) are compiled by no
-# other step of `make check`: a broken edit to either passes the whole suite and
-# fails only in CI's `make build test TAGS=`. The tag-less build compiles all
-# three stubs (journald_disabled.go, azure_disabled.go, events_disabled.go),
-# needs no cgo and no libsystemd, and costs a few seconds. Do not "simplify" it
-# away as redundant with the -tags azure,events build above: they cover
-# different files.
+# Keep the LAST command, the tag-less build: it is the only step of `make check`
+# that type-checks azure_disabled.go and events_disabled.go. `go list -deps`
+# does not type-check, and the first build covers only journald_disabled.go.
 verify-tags:
 	CGO_ENABLED=0 go build $(GOFLAGS) -tags azure,events -o /dev/null ./cmd/kubescrape-agent
 	@n=$$(go list -deps -tags journald,events ./cmd/kubescrape-agent | grep -c franz-go || true); \
@@ -194,33 +152,17 @@ run: build
 	./bin/$(BINARY)
 
 # The Dockerfile follows TAGS the way `build`'s CGO_ENABLED does (AGENT_CGO):
-# with journald the default Dockerfile (cgo agent, distroless/base plus
-# libsystemd and its .so files), without it Dockerfile.static — a TAGS without
-# journald used to build the cgo-free agent onto distroless/base anyway,
-# shipping libsystemd for nothing. The TAG is NOT suffixed here: hack/e2e.sh
-# runs `make image IMAGE=… TAG=…` and then loads exactly $IMAGE:$TAG, so a
-# `make e2e TAGS=azure,events` (TAGS reaches this sub-make through the
-# environment) must produce that name or e2e silently tests a stale image.
-# Each Dockerfile still decides the same thing for itself, because a direct
-# `docker build` never sees this variable.
+# with journald the cgo Dockerfile, without it Dockerfile.static. The TAG is not
+# suffixed: hack/e2e.sh loads exactly $IMAGE:$TAG, so another name would make
+# e2e test a stale image.
 image:
 	docker build -f $(if $(filter 1,$(AGENT_CGO)),Dockerfile,Dockerfile.static) --build-arg TAGS=$(TAGS) --build-arg VERSION=$(VERSION) -t $(IMAGE):$(TAG) .
 
-# Static variant: no journald, hence no cgo, hence no libsystemd — so both
-# binaries fit distroless/static instead of distroless/base + seven .so files.
-# The Azure consumer is kept (it is cgo-free); pass TAGS_STATIC= to drop it too.
-# It is `image` with TAGS_STATIC and a `-static` tag suffix, so `make image
-# image-static` builds both without the two names colliding.
-#
-# TAGS_STATIC, not TAGS: this target deliberately does not read TAGS, because
-# TAGS defaults to journald,azure,events and journald is the whole reason the
-# static image cannot exist. The comment used to say `TAGS=`, which silently did
-# nothing and left franz-go in the image the operator was trying to slim.
-#
-# A TAGS_STATIC carrying journald is REFUSED here, before delegating: `image`
-# follows journald to the cgo Dockerfile, so it would build the distroless/base
-# image and tag it `-static`, and Dockerfile.static's own refusal would never
-# run. (No commas in the message: they would split the $(if) arguments.)
+# Static variant: `image` with TAGS_STATIC and a `-static` tag suffix. It does not
+# read TAGS, whose default carries journald, which the static base cannot run. A
+# TAGS_STATIC carrying journald is refused here, since `image` would build the cgo
+# Dockerfile and tag it `-static`. (No commas in the message: they would split the
+# $(if) arguments.)
 image-static:
 	$(if $(findstring journald,$(TAGS_STATIC)),$(error image-static cannot carry journald (TAGS_STATIC=$(TAGS_STATIC)): it needs cgo and libsystemd; build that image with make image))
 	$(MAKE) image TAGS=$(TAGS_STATIC) TAG=$(TAG)-static

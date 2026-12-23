@@ -14,12 +14,13 @@ Run commands from the repository root.
 | `make vet fmt tidy` | Vet, format Go source and tidy modules |
 | `make lint` | Use the golangci-lint version pinned in the Makefile |
 | `make race` | Run the whole tree under the race detector with default tags |
-| `make vulncheck` | Scan reachable vulnerabilities with the shipped tags |
+| `make vulncheck` | Scan reachable vulnerabilities with the shipped tags; call traces go to a log whose path is printed |
 | `make image` | Build the image selected by `TAGS` |
 | `make image-static` | Build with `TAGS_STATIC`; this must exclude journald |
 | `make verify-tags` | Verify excluded dependencies and compile every stub |
 | `make dist VERSION=vX.Y.Z` | Package chart, manifests, binaries and checksums |
 | `make check` | Formatting → vet → lint → Helm lint → tests → tag verification |
+| `make check-all` | `make check` plus CI's race, tag-less and vulnerability runs, in parallel, printing only failures. Use it for the final pass over a change |
 | `make e2e` | Build, deploy and exercise the kind test pipeline |
 | `make chaos` | Run the scenarios against the deployment left by e2e |
 
@@ -41,11 +42,11 @@ goldens.
 
 ## Toolchain and optional builds
 
-Go **1.27.5** is the security and CI-parity floor, enforced by `go.mod`.
-When changing it, update both Dockerfiles' `golang:` tags, the README,
-CONTRIBUTING.md and REFERENCE.md build requirements, this guide and
-[Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor)
-together. Review the selected toolchain's `doc/godebug.md` and run
+The `go` line in `go.mod` is the security and CI-parity floor. Move both
+Dockerfiles' `golang:` tags with it (`TestDockerfilesBuildWithGoModsVersion`),
+and record newly fixed advisories in
+[Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor).
+Other documents point at `go.mod` instead of quoting the version. Review the selected toolchain's `doc/godebug.md` and run
 `make vulncheck`. Container base tags float; a current Go binary alone does
 not ensure current native libraries in cached image layers.
 

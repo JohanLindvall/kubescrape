@@ -7,7 +7,6 @@ package tailer
 // path shares (restartAt, beginIncarnation).
 
 import (
-	"compress/gzip"
 	"os"
 	"syscall"
 	"time"
@@ -64,7 +63,7 @@ type file struct {
 	// compressed reads the file as a gzip archive (read once to completion via
 	// readArchive, offsets in decompressed space) rather than tailing it.
 	compressed bool
-	gz         *gzip.Reader
+	gz         *archiveReader
 	// goneEnd is the EOF offset of a vanished file, captured when it is
 	// drained. committed and readPos both rewind on a failed export, so they
 	// cannot tell whether the drained bytes were ever exported; this can.
@@ -79,17 +78,18 @@ type file struct {
 	// this the rewound file settled and released the ONLY handle to the
 	// unlinked inode with every line past the rewind still behind it.
 	goneDrained bool
-	// archiveDone marks a compressed file read to completion; size/mod pin
-	// the on-disk identity so sweeps skip it until the file changes.
-	archiveDone bool
-	// archiveEOF: the archive has been read to EOF in this pass, so readPos is
-	// its true end. Distinguishes "delivered" from the post-rewind state, where
-	// readPos == committed == 0 makes any offset comparison trivially true —
-	// closing the fd there would drop an unlinked archive's only handle.
+	// archiveEOF: an archive's stream was read to its end, as the file was at
+	// archiveSize/archiveMod, or the file is not gzip. Nothing is left to read
+	// until it changes. A rewind clears it.
 	archiveEOF  bool
 	archiveSize int64
 	archiveMod  time.Time
-	inode       uint64
+	incomplete  incompleteArchive
+	// inode is recorded at discovery, before the first open. 0 means none is
+	// known (between a rotation and the next open, or a quarantined archive).
+	inode uint64
+	// opened: an open of this file succeeded at least once.
+	opened bool
 	// fp is the identity fingerprint: a hash of the first fp.Len bytes.
 	// Together with the inode it prevents a checkpoint from resuming into a
 	// different file (inode reuse, replaced content).
@@ -327,6 +327,17 @@ func (f *file) stateFor(key string) *streamState {
 	return f.state(key)
 }
 
+// incompleteArchive describes the early end of a compressed stream that lacks
+// its end marker. It outlives a rewind: re-reading the same bytes to the same
+// end is still the same loss.
+type incompleteArchive struct {
+	active  bool
+	size    int64
+	mod     time.Time
+	since   time.Time // when the file was first seen unchanged (stallSpent)
+	counted bool
+}
+
 type entry struct {
 	file      *file
 	time      time.Time
@@ -373,10 +384,7 @@ func (f *file) restartAt(off int64) {
 // incarnation's EOF and describes nothing about this one.
 //
 // Every door where the path turns out to name different content goes through
-// here — reopen, ensureOpen's replaced/truncated arm, readArchive's in-place
-// rewrite — for restartAt's reason one level up: these resets were written
-// inline at each door, and the archive restart once drifted from reopen by
-// omitting two of them. What it deliberately leaves to the caller:
+// here, so that none omits a reset. What it deliberately leaves to the caller:
 //
 //   - exportedHighs. reopen's are keyed by the OLD tail id, which is exactly
 //     the id of the segment reopen just recorded, and they are the only thing

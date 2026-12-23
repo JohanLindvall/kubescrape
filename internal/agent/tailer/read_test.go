@@ -853,3 +853,121 @@ func TestTruncationArmReopensImmediately(t *testing.T) {
 		t.Fatalf("kubescrape_log_rotations_total moved by %v, want 2 (the truncation and the rename)", got)
 	}
 }
+
+// breakReads makes every read of f's descriptor fail: a write-only handle on the
+// same inode stands in for an EIO on a failing disk.
+func breakReads(t *testing.T, f *file) (repair func()) {
+	t.Helper()
+	wo, err := os.OpenFile(f.path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := f.f
+	t.Cleanup(func() { _ = good.Close() })
+	f.f = wo
+	return func() {
+		_ = wo.Close()
+		f.f = good
+	}
+}
+
+// An unreadable file must not hide the healthy one that has replaced it. The old
+// one's unread rest is lost, and says so once.
+func TestReadErrorDoesNotHideARotation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		before []string // read before the errors start
+	}{
+		{"nothing read yet", nil},
+		{"partly read", []string{"one"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			tl := driveTailer(dir, exp)
+			tl.scanDir(tl.loadCheckpoints(), true)
+			writeLog(t, dir)
+			for _, body := range tc.before {
+				writeLog(t, dir, timeNowCRI()+" stdout F "+body)
+			}
+			pass(ctx, tl, 2)
+			path := filepath.Join(dir, logName)
+			breakReads(t, tl.files[path])
+			time.Sleep(10 * time.Millisecond) // the append must move the mtime
+			writeLog(t, dir, timeNowCRI()+" stdout F unreadable")
+			rotateAway(t, dir, 1)
+			writeLog(t, dir, timeNowCRI()+" stdout F healthy")
+
+			drainErrors := obs.LogDrainErrors.WithLabelValues("file")
+			readErrs, drainErrs := obs.LogReadErrors.Value(), drainErrors.Value()
+			delta := lossDelta()
+			pass(ctx, tl, 5)
+			if got, want := exp.get(), append(slices.Clone(tc.before), "healthy"); !slices.Equal(got, want) {
+				t.Fatalf("exported %v, want %v", got, want)
+			}
+			if r, d := obs.LogReadErrors.Value()-readErrs, drainErrors.Value()-drainErrs; r != 1 || d != 1 {
+				t.Fatalf("read errors %v, drain errors %v, want 1 and 1", r, d)
+			}
+			wantLoss(t, delta, losses{rotations: 1})
+		})
+	}
+}
+
+// The path can be absent for a while during a rotation. That is not an in-place
+// rewrite, which would drop the unreadable rest without a count.
+func TestReadErrorWhileThePathIsAbsentIsNotARewrite(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(tl.loadCheckpoints(), true)
+	writeLog(t, dir, timeNowCRI()+" stdout F one")
+	pass(ctx, tl, 2)
+	breakReads(t, tl.files[filepath.Join(dir, logName)])
+	time.Sleep(10 * time.Millisecond) // the append must move the mtime
+	writeLog(t, dir, timeNowCRI()+" stdout F unreadable")
+	rotateAway(t, dir, 1)
+
+	drainErrors := obs.LogDrainErrors.WithLabelValues("file")
+	before := drainErrors.Value()
+	delta := lossDelta()
+	tl.sweep(ctx, true)
+	writeLog(t, dir, timeNowCRI()+" stdout F healthy")
+	pass(ctx, tl, 5)
+	if got, want := exp.get(), []string{"one", "healthy"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %v, want %v", got, want)
+	}
+	if got := drainErrors.Value() - before; got != 1 {
+		t.Fatalf("drain errors %v, want 1 for the unreadable rest", got)
+	}
+	wantLoss(t, delta, losses{rotations: 1})
+}
+
+func TestReadErrorWithoutARotationIsRetried(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(tl.loadCheckpoints(), true)
+	writeLog(t, dir)
+	pass(ctx, tl, 1)
+	repair := breakReads(t, tl.files[filepath.Join(dir, logName)])
+	writeLog(t, dir, timeNowCRI()+" stdout F one")
+
+	readErrs, drainErrs := obs.LogReadErrors.Value(), obs.LogDrainErrors.WithLabelValues("file").Value()
+	delta := lossDelta()
+	pass(ctx, tl, 3)
+	if got := obs.LogReadErrors.Value() - readErrs; got != 3 {
+		t.Fatalf("read errors %v, want one per sweep", got)
+	}
+	repair()
+	pass(ctx, tl, 1)
+	if got := exp.get(); !slices.Equal(got, []string{"one"}) {
+		t.Fatalf("exported %v, want the line once it could be read", got)
+	}
+	if got := obs.LogDrainErrors.WithLabelValues("file").Value() - drainErrs; got != 0 {
+		t.Fatalf("drain errors %v for a passing read error, want 0", got)
+	}
+	wantLoss(t, delta, losses{})
+}

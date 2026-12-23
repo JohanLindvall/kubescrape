@@ -480,3 +480,22 @@ func rateLines(t *testing.T, dir string, from, n int) {
 	}
 	writeLog(t, dir, lines...)
 }
+
+// pass runs n rounds of discovery, sweep and flush on a synchronously-driven
+// tailer.
+func pass(ctx context.Context, tl *Tailer, n int) {
+	for range n {
+		tl.scanDir(nil, false)
+		tl.sweep(ctx, true)
+		tl.flush(ctx)
+	}
+}
+
+// replaceArchive renames a new archive over the one at path.
+func replaceArchive(t *testing.T, path string, lines ...string) {
+	t.Helper()
+	writeGzip(t, path+".new", lines...)
+	if err := os.Rename(path+".new", path); err != nil {
+		t.Fatal(err)
+	}
+}

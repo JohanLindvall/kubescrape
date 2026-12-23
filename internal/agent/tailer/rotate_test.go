@@ -1367,20 +1367,20 @@ func TestSegmentShorterThanRangeRetires(t *testing.T) {
 	posPath := filepath.Join(t.TempDir(), "pos.json")
 	pos := mustOpenPositions(t, posPath)
 	path := filepath.Join(dir, logName)
-	line := timeNowCRI() + " stdout F short"
-	writeLog(t, dir, line) // the "rotated" content: one short line
-	ino := inodeOfPath(t, path)
+	writeLog(t, dir, timeNowCRI()+" stdout F short")
+	rotated := inodeOfPath(t, path)
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F shipped")
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The checkpointed identity matches the live file (tail caught up at its
-	// size), and the Pending segment claims its range ran to offset 1000 —
-	// far past the file's actual EOF (the rotated source was truncated while
-	// the agent was down; findRotated resolves the inode to this short file).
+	// The live file is caught up, and the Pending segment claims its range ran
+	// to offset 1000, far past the rotated file's end (it was truncated while
+	// the agent was down).
 	if err := pos.SetLogs(map[string]positions.LogPos{path: {
-		Offset: st.Size(), Inode: ino,
-		Pending: []positions.Prefix{{Inode: ino, From: 0, To: 1000}},
+		Offset: st.Size(), Inode: inodeOf(st),
+		Pending: []positions.Prefix{{Inode: rotated, From: 0, To: 1000}},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -1668,7 +1668,7 @@ func TestUnreadableSegmentEventuallyReleasesTheTailGate(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.segmentStallLimit = 10 * time.Millisecond
+	tl.stallLimit = 10 * time.Millisecond
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	f, ok := tl.files[path]
@@ -1705,8 +1705,8 @@ func TestGoneDrainStableErrorBoundarySettles(t *testing.T) {
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := newArchiveTailer(dir, exp)
-	tl.segmentStallLimit = 10 * time.Millisecond // any two charged cycles would give up
-	tl.cfg.MaxBytesPerSweep = 6                  // exactly "a-one\n" decompressed
+	tl.stallLimit = 10 * time.Millisecond // any two charged cycles would give up
+	tl.cfg.MaxBytesPerSweep = 6           // exactly "a-one\n" decompressed
 
 	path := filepath.Join(dir, "app.log.gz")
 	tl.scanDir(tl.loadCheckpoints(), true)
@@ -1763,7 +1763,7 @@ func TestGoneDrainRegressingErrorBoundaryGivesUp(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.segmentStallLimit = 10 * time.Millisecond
+	tl.stallLimit = 10 * time.Millisecond
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	path := filepath.Join(dir, logName)

@@ -89,10 +89,12 @@ var (
 		"Log content given up on as unrecoverable: a rotated-away segment that could not be re-read "+
 			"(the file was deleted or compressed before its lines were exported, and no open fd survived "+
 			"a restart) or that turned out SHORTER than its checkpointed range (its missing tail), a "+
-			"segment or vanished file whose reads kept erring without progress past the stall budget, the "+
-			"checkpointed segments of a file deleted before its metadata resolved (their lines can no "+
-			"longer be attributed), a compressed archive rewritten or replaced — in-process or across a "+
-			"restart — before its old stream fully shipped, or a log file found rewritten in place (same "+
+			"segment whose file could not be looked up or read, or a vanished file whose reads kept erring, "+
+			"without progress past the stall budget, the "+
+			"rotated-away segments of a file deleted before its metadata resolved (their lines can no "+
+			"longer be attributed), a file whose metadata resolved but which was deleted before it was first "+
+			"opened (counted even if it was empty, which nothing can tell any more), a compressed archive rewritten or replaced — before its first open, "+
+			"in-process or across a restart — before its old stream fully shipped, or a log file found rewritten in place (same "+
 			"inode, different head) when it was reopened after a restart, before its checkpointed remainder "+
 			"was read. One count per given-up segment/file/archive, whatever its size; these lines are lost.")
 	LogEnriched = Registry.CounterVec("kubescrape_log_enriched_total",
@@ -163,9 +165,11 @@ var (
 	LogScrubbed = Registry.CounterVec("kubescrape_log_scrubbed_total",
 		"Log bodies redacted by a scrub pattern (one bump per pattern per record, not per match).", "pattern")
 	LogArchiveErrors = Registry.Counter("kubescrape_log_archive_errors_total",
-		"Compressed log files whose remainder was lost: the stream failed to decode mid-read (truncated gzip, "+
-			"trailing garbage), or the file vanished with uncommitted data and no retained fd. What decoded "+
-			"before the failure is delivered; the remainder is unrecoverable and the archive settles.")
+		"Compressed log files whose remainder was lost: the stream could not be decoded (a corrupt archive: a "+
+			"damaged block, trailing garbage), it ended before its end marker (an incomplete archive) and the file "+
+			"then stayed unchanged for 2 minutes, was deleted or was replaced, or the file vanished with uncommitted "+
+			"data and no retained fd. What decoded is delivered. An incomplete archive is counted once each time it "+
+			"stops growing, and is still read if it grows again.")
 	LogDrainErrors = Registry.CounterVec("kubescrape_log_drain_errors_total",
 		"Reads that failed part-way through DRAINING a file incarnation that is going away (a rotated inode, a "+
 			"compressed archive). The drain cannot be retried — the next sweep would fail identically while "+

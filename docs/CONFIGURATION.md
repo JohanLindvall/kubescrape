@@ -1041,7 +1041,7 @@ hop or an authenticating proxy.
 | `-logs-fingerprint-bytes` | `1024` | file-head hash length used with the inode as file identity (guards against inode reuse and in-place rewrites); negative = inode only |
 | `-logs-batch-size` | `1024` | flush after this many entries |
 | `-logs-flush-interval` | `2s` | flush at least this often |
-| `-logs-max-entry-bytes` | `1MiB` | truncate assembled entries beyond this |
+| `-logs-max-entry-bytes` | `1MiB` | truncate assembled entries beyond this: a line the runtime split into fragments (measured with their CRI prefixes) and a joined multi-line entry. A record that was cut, or that contains a cut line, carries `log.truncated` |
 | `-logs-multiline` | `true` | join stack traces (Go, Java, .NET, Node.js, Python, Ruby, Rust, PHP, Elixir) via [multiline](https://github.com/JohanLindvall/multiline) |
 | `-logs-multiline-timeout` | `1s` | flush incomplete multi-line groups after this long |
 | `-enrich` | `true` | one switch for every log-producing pipeline (container logs, journald, Kubernetes events, Azure diagnostics, pushed OTLP log bodies): parse per-line metadata via [enrich](https://github.com/JohanLindvall/enrich): a timestamp in the line replaces the CRI time, an explicit level sets the severity, trace/span IDs fill the OTLP trace fields, exception/template/source-context details become record attributes. JSON, logfmt and common plain-text formats are recognized; the body is never modified, and plain-text stack traces are not duplicated into `exception.stacktrace`. Hit rates: `kubescrape_log_enriched_total{format}` in the self-metrics |
@@ -1684,6 +1684,10 @@ signal for that.
   **archives** — read once to completion, not tailed — so, unlike plain
   tailing, pre-existing ones *are* ingested; scope `include` to avoid re-reading
   unwanted history. A partially-read archive resumes correctly across a restart.
+  One that is still being written is read as it grows; if it stops growing
+  unfinished for two minutes, or is deleted or replaced first, its missing
+  remainder is counted in `kubescrape_log_archive_errors_total`. An
+  abandoned one is counted again after an agent restart.
 
 - `pathAttributes` (plain sources) derives **per-file** resource attributes
   from the file's path — a build agent's diagnostic tree encodes job identity

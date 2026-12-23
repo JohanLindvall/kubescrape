@@ -23,7 +23,7 @@ func (t *Tailer) drainFile(ctx context.Context, f *file) bool {
 	if f.f == nil {
 		return true
 	}
-	return t.drainReader(ctx, f, f.f, "file")
+	return t.drainReader(ctx, f, f.f, "file") != nil
 }
 
 // drainReader reads r to EOF into f, consuming and flushing as it goes, so a
@@ -34,9 +34,10 @@ func (t *Tailer) drainFile(ctx context.Context, f *file) bool {
 // backlogs); the cap is only a circuit breaker against a source that outruns the
 // drain forever (a writer holding the rotated fd open, or a gzip bomb).
 //
-// It reports false when the drain did NOT reach the end of the source, which is
-// two cases and both mean "the caller must not treat this incarnation as fully
-// drained":
+// It returns the error that ended the source: io.EOF, io.ErrUnexpectedEOF for an
+// incomplete archive, or a read error, which it has then counted as a loss. nil
+// means the drain did NOT reach the end of the source, which is two cases and
+// both mean "the caller must not treat this incarnation as fully drained":
 //
 //   - a mid-drain flush FAILED and rewound this file: the rewind seeks the very
 //     fd being drained back to the committed offset, so continuing would re-read
@@ -70,7 +71,7 @@ func (t *Tailer) drainFile(ctx context.Context, f *file) bool {
 // followed is the data being produced — and it is bounded from below by
 // chargeStall only for a replay making NO progress. The alternative on offer was
 // discarding gigabytes with every loss counter flat.
-func (t *Tailer) drainReader(ctx context.Context, f *file, r io.Reader, what string) bool {
+func (t *Tailer) drainReader(ctx context.Context, f *file, r io.Reader, what string) error {
 	drainCap := t.drainCap
 	if drainCap <= 0 {
 		// New always sets it; a zero here would read as "drain nothing", which
@@ -94,24 +95,16 @@ func (t *Tailer) drainReader(ctx context.Context, f *file, r io.Reader, what str
 			// the drain has to make.
 			t.ingestChunk(ctx, f, buf[:n], true)
 			if t.maybeFlush(ctx, f) {
-				return false // flush failed and rewound the drained fd
+				return nil // flush failed and rewound the drained fd
 			}
 		}
 		if err != nil {
-			// EOF is the drain succeeding. Anything else is the drain ENDING
-			// EARLY on bytes that exist and cannot be read — an EIO on the
-			// rotated inode, a corrupt gzip member — and the caller is about to
-			// record this incarnation as fully fed, retiring its segment and
-			// advancing past a remainder nobody read. That is a data loss, and
-			// returning the same `true` as EOF made it an invisible one.
-			//
-			// It still returns true: the read cannot be retried into success
-			// (the next sweep would fail identically while holding the fd, a
-			// hot loop on the single sweep goroutine), so the honest handling
-			// is to give up on the remainder and SAY SO. false is reserved for
-			// "a flush failed and rewound this fd", which is genuinely
-			// retryable.
-			if !errors.Is(err, io.EOF) {
+			// Anything but an end is the drain ENDING EARLY on bytes that exist
+			// and cannot be read — an EIO on the rotated inode, a corrupt gzip
+			// member. The read cannot be retried into success (the next sweep
+			// would fail identically while holding the fd), so give up on the
+			// remainder and SAY SO.
+			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 				obs.LogDrainErrors.WithLabelValues(what).Inc()
 				// The gone path's stall accounting keys on this: a drain that
 				// ERRORED without commit progress is what can leave goneEnd
@@ -120,7 +113,7 @@ func (t *Tailer) drainReader(ctx context.Context, f *file, r io.Reader, what str
 				t.log.Error("reading failed mid-drain; the unread remainder of this file is unrecoverable",
 					"path", f.path, "source", what, "drained", drained, "error", err)
 			}
-			return true
+			return err
 		}
 	}
 	// Not an Error any more: the remainder is owed, not lost. It stays visible
@@ -130,7 +123,7 @@ func (t *Tailer) drainReader(ctx context.Context, f *file, r io.Reader, what str
 	// up on: the caller records the un-drained remainder as a segment.
 	t.log.Warn("source still yielding after draining the per-drain cap; the remainder is replayed as a segment",
 		"path", f.path, "source", what, "drained", drained)
-	return false
+	return nil
 }
 
 // reopen switches to the file now at the path and resets the byte position so
@@ -408,9 +401,7 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 //
 // Call it only once f's in-memory state is CONSISTENT — the new identity
 // adopted, `committed` reset, the old incarnation's segment appended: the
-// forced save writes exactly what it sees. reopen and ensureOpen are the two
-// callers, and they used to carry two copies of this block, one of which ran
-// BEFORE its reset and persisted the new inode paired with the old offset.
+// forced save writes exactly what it sees.
 func (t *Tailer) noteHop(f *file) {
 	if !t.checkpointing() {
 		return
@@ -447,12 +438,10 @@ func (t *Tailer) rewind(f *file) {
 	if f.compressed {
 		// gzip is not seekable: drop the reader so openArchive re-decompresses
 		// from the committed offset next sweep. The fd is RETAINED (the archive
-		// may be unlinked before the retry — see closeArchiveReader).
-		// archiveDone must reset with it: the rewound range needs re-reading
-		// even though the file is unchanged.
-		t.closeArchiveReader(f)
-		f.archiveDone = false
-		f.archiveEOF = false // the tail is owed again; see the release gate
+		// may be unlinked before the retry), and archiveEOF resets although the
+		// file is unchanged: the rewound range is owed again.
+		f.gz = nil
+		f.archiveEOF = false
 		f.restartAt(f.committed)
 		t.newPipeline(f)
 		return

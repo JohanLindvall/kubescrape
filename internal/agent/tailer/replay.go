@@ -76,8 +76,8 @@ func (t *Tailer) feedSegments(ctx context.Context, f *file) {
 // that is making no progress.
 //
 // readFile refuses to read the tail while a replay is unfinished, and
-// openSegmentSource deliberately does not retire a segment whose file is still
-// there but will not open — EACCES on a rotated file, EMFILE at RLIMIT_NOFILE,
+// openSegmentSource deliberately does not retire a segment whose file may still
+// be there but could not be looked up or opened — EACCES on a rotated file, EMFILE at RLIMIT_NOFILE,
 // EIO on a failing disk. Those are transient by CLASS and frequently permanent
 // in fact, and while one persists this file collects nothing at all: it is the
 // tailer's only silent stop, since obs.LogPrefixLost covers the permanent
@@ -105,16 +105,14 @@ func (t *Tailer) chargeStall(f *file, sg *segment, gen int, progressBefore int64
 }
 
 // stallSpent advances one stall clock by a pass and reports whether its budget
-// (segmentStallLimit) is spent. reset is the caller's "this pass does not
+// (stallLimit) is spent. reset is the caller's "this pass does not
 // charge the stall" — progress, a rewind that purged the pipeline under the
 // pass, a clean end — and zeroes the clock. Otherwise the first charging pass
 // arms it and a later one returns how long it has been stalled, spent once that
 // reaches the limit.
 //
-// ONE state machine for both clocks — chargeStall's per-segment one and
-// chargeGoneStall's per-file one — because the gone path's doc promises "the
-// same budget applies", and two hand-written copies were the only thing
-// keeping that true. The clock is read only on a charging pass, as before.
+// Shared by chargeStall, chargeGoneStall and chargeIncomplete, so that the same
+// budget applies to all three.
 func (t *Tailer) stallSpent(since *time.Time, reset bool) (stalled time.Duration, spent bool) {
 	if reset {
 		*since = time.Time{}
@@ -126,7 +124,7 @@ func (t *Tailer) stallSpent(since *time.Time, reset bool) (stalled time.Duration
 		return 0, false
 	}
 	stalled = now.Sub(*since)
-	return stalled, stalled >= t.segmentStallLimit
+	return stalled, stalled >= t.stallLimit
 }
 
 // openSegmentSource resolves the readable handle for a segment's replay: the
@@ -145,8 +143,8 @@ func (t *Tailer) openSegmentSource(f *file, p *segment) (fh *os.File, path strin
 	if p.fd != nil {
 		return p.fd, f.path, func() {}, true, false
 	}
-	path, found := t.findRotated(f, p)
-	if !found {
+	opened, err := t.findRotated(f, p)
+	if errors.Is(err, os.ErrNotExist) {
 		obs.LogPrefixLost.Inc()
 		// The owed range is the MAGNITUDE of the loss, which
 		// kubescrape_log_prefix_lost_total (one count per given-up segment)
@@ -159,23 +157,16 @@ func (t *Tailer) openSegmentSource(f *file, p *segment) (fh *os.File, path strin
 		f.retire(p)
 		return nil, "", nil, false, true // retired: nothing to open, nothing owed
 	}
-	opened, err := os.Open(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) { // pruned between findRotated and open
-			obs.LogPrefixLost.Inc()
-			f.retire(p)
-			t.log.Warn("opening rotated segment", "path", path, "error", err)
-			return nil, "", nil, false, true
-		}
-		// EACCES, EMFILE, EIO: the file is still there and may open next
+		// EACCES, EMFILE, EIO: the file may still be there and open next
 		// sweep. The segment stays on the list — and the caller must report
 		// the pass UNFINISHED, or segmentsFed strands it until an unrelated
 		// rewind or a restart re-arms the replay, pinning an fd and a
 		// checkpoint Pending entry that never clears.
-		t.log.Warn("opening rotated segment", "path", path, "error", err)
+		t.log.Warn("looking for a rotated segment's source failed; retrying", "path", f.path, "inode", p.inode, "error", err)
 		return nil, "", nil, false, false
 	}
-	return opened, path, func() { _ = opened.Close() }, true, false
+	return opened, opened.Name(), func() { _ = opened.Close() }, true, false
 }
 
 // replaySegment re-reads one segment's owed [committed,to) range and feeds
@@ -424,39 +415,72 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 	return true
 }
 
-// findRotated locates the rotated-away file matching p's identity in the log's
-// resolved target directory (where the runtime keeps rotated files).
-func (t *Tailer) findRotated(f *file, p *segment) (string, bool) {
+// findRotated opens the rotated-away file matching p's identity in the log's
+// resolved target directory (where the runtime keeps rotated files). An error
+// matching os.ErrNotExist means the file is absent; any other means the lookup
+// itself failed, which says nothing about the file.
+func (t *Tailer) findRotated(f *file, p *segment) (*os.File, error) {
+	if p.fp.Len == 0 && f.inodeReused(p) {
+		return nil, os.ErrNotExist
+	}
 	dir := f.targetDir
 	if dir == "" {
-		if target, err := filepath.EvalSymlinks(f.path); err == nil {
-			dir = filepath.Dir(target)
+		target, err := filepath.EvalSymlinks(f.path)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if dir == "" {
-		return "", false
+		dir = filepath.Dir(target)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", false
+		return nil, err
 	}
+	var failed error
 	for _, de := range entries {
-		full := filepath.Join(dir, de.Name())
-		st, err := os.Stat(full)
-		// The regularity check covers inode reuse by a non-file: opening a
-		// FIFO to fingerprint it would block the sweep goroutine forever.
-		if err != nil || !st.Mode().IsRegular() || inodeOf(st) != p.inode {
-			continue
+		fh, err := p.openIfMatch(filepath.Join(dir, de.Name()))
+		if fh != nil {
+			return fh, nil
 		}
-		fh, err := os.Open(full)
-		if err != nil {
-			continue
-		}
-		match := p.fp.matches(fh)
-		_ = fh.Close()
-		if match {
-			return full, true
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			failed = err
 		}
 	}
-	return "", false
+	if failed != nil {
+		return nil, failed
+	}
+	return nil, os.ErrNotExist
+}
+
+// inodeReused reports whether a later incarnation of the file has p's inode, so
+// that p's own file must be gone. An unrelated file that took the inode is not
+// noticed: without a fingerprint it is replayed as p.
+func (f *file) inodeReused(p *segment) bool {
+	return p.inode == f.inode || slices.ContainsFunc(f.segments, func(sg *segment) bool {
+		return sg.id > p.id && sg.inode == p.inode
+	})
+}
+
+// openIfMatch opens path if it holds the segment's incarnation; nil without an
+// error means it holds another one.
+func (p *segment) openIfMatch(path string) (*os.File, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() || inodeOf(st) != p.inode {
+		return nil, nil
+	}
+	fh, st, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	// The name may have been taken by another file since the stat.
+	if inodeOf(st) == p.inode {
+		var same bool
+		if same, err = p.fp.check(fh); same {
+			return fh, nil
+		}
+	}
+	_ = fh.Close()
+	return nil, err
 }

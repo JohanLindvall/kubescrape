@@ -506,6 +506,7 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 		// goneEnd it left behind made a replaced archive report a lost
 		// remainder it had in fact delivered (see resurrect).
 		known.resurrect()
+		t.noteUnopenedRotation(known, st)
 		return false
 	}
 	f := &file{
@@ -517,12 +518,56 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 		dirty:       true, // read on the first (event-driven) sweep
 	}
 	t.newPipeline(f)
-	t.initFile(f)
+	t.initFile(f, st)
 	t.files[path] = f
 	return true
 }
 
-// initFile seeds a newly discovered file's checkpoint/starting offset.
+// noteUnopenedRotation compares the file at the path with the identity recorded
+// for f, until f is first opened and readFile takes over. A different inode is a
+// rotation nothing else would see: metadata may take minutes to resolve, and
+// each incarnation that passes meanwhile would be lost uncounted.
+//
+// The old incarnation becomes an open-ended segment, which feedSegments replays
+// or counts lost. That includes one with nothing committed: all of it is owed.
+func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
+	inode := inodeOf(st)
+	if f.opened || f.inode == 0 || f.inode == inode {
+		return
+	}
+	recorded := false
+	switch {
+	case f.excluded: // never read, so nothing is lost
+	case f.compressed:
+		// Segments need plain offsets, so an archive has no replay.
+		obs.LogRotations.Inc()
+		obs.LogPrefixLost.Inc()
+		t.log.Warn("archive replaced before it was opened; its content is lost",
+			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.committed)
+	default:
+		obs.LogRotations.Inc()
+		t.log.Debug("log file rotated before it was opened; recording it for replay",
+			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.committed)
+		f.segments = append(f.segments, &segment{
+			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed, to: -1,
+		})
+		f.segmentsFed = false
+		// The replay may run after the path is gone, when it can no longer be
+		// resolved to the directory holding the rotated file.
+		if target, err := filepath.EvalSymlinks(f.path); err == nil {
+			f.targetDir = filepath.Dir(target)
+		}
+		recorded = true
+	}
+	f.beginIncarnation(0)
+	f.inode, f.fp = inode, fingerprint{}
+	if recorded {
+		t.noteHop(f)
+	}
+}
+
+// initFile seeds a newly discovered file's identity and checkpoint/starting
+// offset. st is the discovery stat, so both describe the same file.
 //
 // The stored position is applied on WHATEVER pass discovers the file, not only
 // the first: a startup glob that fails discovers nothing, and the files the 2s
@@ -532,7 +577,7 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 // -logs-unknown-files governs the startup set (f.source.startingUp, which lasts
 // until THAT SOURCE's listing succeeds), while a file appearing after that is
 // new and is read whole.
-func (t *Tailer) initFile(f *file) {
+func (t *Tailer) initFile(f *file, st os.FileInfo) {
 	if cp, ok := t.checkpoints[f.path]; ok {
 		// Consumed: the tailer's own offset is authoritative from here, and a
 		// re-application after the file is dropped and its path recreated would
@@ -541,9 +586,9 @@ func (t *Tailer) initFile(f *file) {
 		f.committed = cp.Offset
 		f.inode = cp.Inode
 		f.fp = fingerprint{Len: cp.FingerprintLen, Hash: cp.FingerprintHash}
-		// Segments belong to the incremental path only, exactly like the
-		// open-ended synthesis below: readArchive never calls feedSegments, so a
-		// segment restored onto a COMPRESSED file is owed forever — settledGone
+		// Segments belong to the incremental path only, as in
+		// noteUnopenedRotation: readArchive never calls feedSegments, so a segment
+		// restored onto a COMPRESSED file is owed forever — settledGone
 		// can never be true and saveCheckpoints rewrites the stale Pending list
 		// on every save for the life of the process. (Reachable when a path with
 		// Pending entries is later matched by a `compressed: true` source.)
@@ -563,43 +608,17 @@ func (t *Tailer) initFile(f *file) {
 				})
 			}
 		}
-		// A rotation that happened while the agent was DOWN: the path now
-		// names a DIFFERENT incarnation than the checkpoint. The checkpointed
-		// identity + offset are everything needed to recover the old tail's
-		// remainder from the rotated file — synthesize an open-ended segment
-		// (to = -1: feedSegments reads it to EOF via findRotated and pins the
-		// range, or counts obs.LogPrefixLost and retires it if the runtime
-		// already pruned the file). Previously this remainder was lost
-		// silently and uncounted.
-		// There is deliberately no `f.committed > 0` guard: committed == 0
-		// means NOTHING was ever shipped from that incarnation — a checkpoint
-		// is persisted as soon as a file is discovered, so an export failing
-		// since startup leaves exactly this state — which is the MAXIMUM-loss
-		// case, not a no-op. (A file skipped as history under
-		// -logs-unknown-files=end checkpoints at its SIZE, not 0, so it is
-		// unaffected.) Identity is pinned by the exact inode in findRotated,
-		// so an empty fingerprint (a file discovered at size 0) cannot
-		// mismatch onto some other file.
-		if !f.compressed && f.inode != 0 {
-			if st, err := os.Stat(f.path); err == nil && inodeOf(st) != f.inode {
-				// Handled like any rotation this process observed live, so
-				// counted like one (kubescrape_log_rotations_total).
-				obs.LogRotations.Inc()
-				f.segSeq++
-				f.segments = append(f.segments, &segment{
-					id:        f.segSeq,
-					inode:     f.inode,
-					fp:        f.fp,
-					committed: f.committed,
-					to:        -1,
-				})
-				f.committed = 0
-				f.inode = 0
-				f.fp = fingerprint{}
-			}
+		if f.inode == 0 {
+			f.inode = inodeOf(st)
 		}
 		f.newTail()
-	} else if f.source.startingUp && !f.compressed {
+		// The path may name another file than the checkpoint: it rotated while
+		// the agent was down.
+		t.noteUnopenedRotation(f, st)
+		return
+	}
+	f.inode = inodeOf(st)
+	if f.source.startingUp && !f.compressed {
 		// Present at startup with no checkpoint entry. Where to start is
 		// configurable (Config.UnknownFiles): "end" skips it as pre-existing
 		// history; "start" reads it whole; "auto" (default) reads from the
@@ -629,22 +648,20 @@ func (t *Tailer) initFile(f *file) {
 			}
 		}
 		if mode == "end" {
-			if st, err := os.Stat(f.path); err == nil {
-				f.committed = st.Size()
-				// The single most consequential silent decision in this
-				// package: everything already in this file is declared
-				// history and will never be exported. It is correct — that is
-				// what the mode means — and it is also the most common "the
-				// agent is collecting nothing" report on a first live run,
-				// because `auto` resolves HERE whenever the positions store is
-				// empty. No counter: skipping history is not a failure and a
-				// rate would page on every fresh volume. The size is what says
-				// how much was skipped. Arguments are field reads and a stat
-				// already taken, so no Enabled guard is warranted.
-				t.log.Debug("existing log file skipped to its end as history",
-					"path", f.path, "bytes", st.Size(), "reason", mode,
-					"flag", "-logs-unknown-files")
-			}
+			f.committed = st.Size()
+			// The single most consequential silent decision in this
+			// package: everything already in this file is declared
+			// history and will never be exported. It is correct — that is
+			// what the mode means — and it is also the most common "the
+			// agent is collecting nothing" report on a first live run,
+			// because `auto` resolves HERE whenever the positions store is
+			// empty. No counter: skipping history is not a failure and a
+			// rate would page on every fresh volume. The size is what says
+			// how much was skipped. Arguments are field reads and a stat
+			// already taken, so no Enabled guard is warranted.
+			t.log.Debug("existing log file skipped to its end as history",
+				"path", f.path, "bytes", st.Size(), "reason", mode,
+				"flag", "-logs-unknown-files")
 		}
 	}
 }

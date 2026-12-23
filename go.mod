@@ -9,7 +9,7 @@ require (
 	github.com/JohanLindvall/haste v0.1.40
 	github.com/JohanLindvall/lightning v0.0.109
 	github.com/JohanLindvall/logfmt v0.0.26
-	github.com/JohanLindvall/multiline v0.0.16
+	github.com/JohanLindvall/multiline v0.0.17
 	github.com/bmatcuk/doublestar/v4 v4.10.7
 	github.com/coreos/go-systemd/v22 v22.8.0
 	github.com/fsnotify/fsnotify v1.10.1

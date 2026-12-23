@@ -35,7 +35,8 @@ Enrichment does not modify the body.
 
 The tailer has one sweep goroutine; exports and retries are synchronous.
 Metadata resolves before consuming container data, with bounded, jittered
-backoff. Count unresolved loss and exhausted metadata budgets separately.
+backoff. Count unresolved loss and exhausted metadata budgets separately. A
+resolved file deleted before its first open counts as a lost prefix.
 fsnotify drives discovery with polling fallback; retain the resolved target
 directory even if adding a watch fails.
 
@@ -43,7 +44,9 @@ CRI parsing rejoins partial fragments before application multiline joining.
 Stage emission inside Add/Flush is synchronous. `Entry.Lines` accounts for
 every consumed line and pops offset-range FIFOs; unmatched emissions are
 dropped with a counter and throttled warning. Bound never-ending groups by
-FIFO size and CRI partial runs by consumed bytes.
+FIFO size and CRI partial runs by consumed bytes. Either stage may cut at
+`MaxEntryBytes`; carry the CRI stage's `Truncated` through the FIFO so that an
+entry containing a cut line is marked `log.truncated`.
 
 Offsets commit only after successful export and never beyond a buffered
 stream's watermark. A transient failure rewinds to committed positions and
@@ -65,7 +68,8 @@ store causes replay. Persist discoveries and segment records promptly.
 - File identity is inode plus head fingerprint. Verify before reads after
   modification, extend fingerprints only while their existing prefix matches,
   and treat truncation/rewrite as a new incarnation.
-- Rename rotation drains the old file and immediately opens its replacement.
+- Rename rotation drains the old file and immediately opens its replacement,
+  also when the old file can no longer be read.
   Keep the multiline pipeline across observed renames. Truncation resets it.
   Apply the gone-file grace before finalizing a deletion; final shutdown skips
   that wait. Only observed rotations can be joined.
@@ -77,8 +81,14 @@ store causes replay. Persist discoveries and segment records promptly.
   drain complete while work remains. Live-tail reads wait while replay is owed.
 - Checkpoint incomplete segments and discard progress. Reconstruct them on
   restart through inode/fingerprint matching; count and retire missing prefixes.
-  Bound retained descriptors and stall retries. Discarding pipeline rebuilds
-  clear their feed/discard state; a completed rename does not.
+  Until a file is first opened, discovery compares the inode at its path with the
+  recorded one and records each replaced plain file as such a segment; a replaced
+  archive is counted lost, and an excluded file is neither recorded nor counted.
+  A lookup that fails does not prove a prefix missing: keep the segment and retry.
+  Bound retained descriptors and stall retries. The stall limit applies to each
+  unfindable segment in turn, so several can hold the live file for that long each.
+  Discarding pipeline rebuilds clear their feed/discard state; a completed rename
+  does not.
 - Idle descriptors close only when fed data has committed. A reopened file
   must be re-identified, including a rotation while its descriptor was closed.
 - Remember exported high positions when another stream clamps the watermark,
@@ -118,7 +128,11 @@ or omitted annotation values warn and are ignored, rather than losing logs.
 Compressed source offsets are in decompressed bytes. Keep the archive open
 across EOF and retries until every fed record commits, including an unfinished
 final fragment. Detect replacement by fingerprint; quarantine non-gzip inputs
-and count lost archives. Plain files skip CRI parsing but share rotation and
+and count lost archives. A corrupt archive is counted and settled at once. An
+incomplete one (see [the glossary](../GLOSSARY.md)) holds back its unfinished
+last line and resumes when the file grows, without re-feeding lines that await
+their commit; count its loss once per stop, after the stall limit or when it is
+deleted or replaced. Plain files skip CRI parsing but share rotation and
 offset machinery; blank lines are discarded.
 
 `logscrub.defaultSet` is authoritative; its documented enumeration is in

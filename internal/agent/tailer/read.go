@@ -27,7 +27,7 @@ import (
 // annotation-excluded (those are never opened), so the sweep reaches readFile;
 // a live file always ends at the path stat, either the segment gate's or the
 // post-read one. A compressed file takes readArchive, which short-circuits on
-// archiveDone without statting, and a file already marked gone is handled ahead
+// archiveEOF without a path check, and a file already marked gone is handled ahead
 // of readFile and needs a stat to be resurrected at all.
 func (f *file) swept() bool { return f.f != nil && !f.compressed && !f.gone }
 
@@ -112,7 +112,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 	if f.readPos > 0 {
 		if st, err := f.f.Stat(); err == nil &&
 			st.Size() >= f.readPos &&
-			!st.ModTime().Equal(f.lastMod) && !f.fp.matches(f.f) {
+			!st.ModTime().Equal(f.lastMod) && f.rewrittenInPlace() {
 			// Named like handleRotation's arms: this is the same copytruncate,
 			// caught before the read instead of after it, and the reason line
 			// is the only thing that tells it from a clean rename.
@@ -161,6 +161,12 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
+				// A file that cannot be read must not hide the one that has
+				// replaced it. Without a replacement the read is retried.
+				if st, moved := f.replacedAtPath(); moved {
+					t.handleRotation(ctx, f, st, read, readFrom+int64(read), true)
+					f.lastMod = st.ModTime()
+				}
 				return err
 			}
 			break
@@ -213,6 +219,26 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		f.lastMod = st.ModTime()
 	}
 	return nil
+}
+
+// replacedAtPath reports whether the path names another file than the open one,
+// and that file's stat.
+func (f *file) replacedAtPath() (os.FileInfo, bool) {
+	st, err := os.Stat(f.path)
+	return st, err == nil && inodeOf(st) != f.inode
+}
+
+// rewrittenInPlace reports whether the open file's head no longer matches its
+// fingerprint. An unreadable head counts as a mismatch only while the path still
+// names this file: otherwise it was renamed away or deleted, and taking it for a
+// rewrite would drop its unread remainder uncounted.
+func (f *file) rewrittenInPlace() bool {
+	same, err := f.fp.check(f.f)
+	if err != nil {
+		st, statErr := os.Stat(f.path)
+		return statErr == nil && inodeOf(st) == f.inode
+	}
+	return !same
 }
 
 // handleRotation classifies what happened to the file on disk since the last
@@ -416,6 +442,7 @@ func (t *Tailer) ensureOpen(f *file) error {
 	// in-place arm below.
 	wasIdleClosed := f.idleClosed
 	f.f = fh
+	f.opened = true
 	f.inode = inode
 	f.fp = fp
 	f.idleClosed = false // open again: the idle-close stat gate no longer applies

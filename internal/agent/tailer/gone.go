@@ -44,12 +44,27 @@ func (t *Tailer) settleGone(ctx context.Context) {
 	t.flush(ctx)
 	for _, g := range t.goneDrains {
 		if t.settledGone(g.f) || t.chargeGoneStall(g.f, g.gen, g.committedBefore) {
+			t.countNeverOpened(g.f)
 			t.release(g.f)
 			delete(t.files, g.path)
 		}
 	}
 	clear(t.goneDrains)
 	t.goneDrains = t.goneDrains[:0]
+}
+
+// countNeverOpened reports a file deleted before its first open as lost. It may
+// have been empty, which nothing can tell any more. An unresolved file was
+// counted by drainGone, and one without an inode is a quarantined non-gzip file.
+//
+// Called on release, so it counts once and never for a file whose path came back.
+func (t *Tailer) countNeverOpened(f *file) {
+	if f.opened || !f.resolved || f.excluded || f.inode == 0 {
+		return
+	}
+	obs.LogPrefixLost.Inc()
+	t.log.Warn("log file deleted before it was opened; its content is lost",
+		"path", f.path, "inode", f.inode, "committed", f.committed)
 }
 
 // drainGone reads whatever the vanished file still holds into the batch. The
@@ -158,36 +173,11 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		// is stamped below, only by a cycle that reached the end.
 		//
 		// Not feeding pending here is deliberate too: with bytes still owed,
-		// pending is a fragment with more of its line to come, not the
-		// unterminated final line the block below exists for.
+		// pending is a fragment with more of its line to come, not an
+		// unterminated final line.
 		return
 	}
-	if len(f.pending) > 0 {
-		// An unterminated final line (a process killed mid-write) can never be
-		// completed — the file is gone — and settledGone's pending check would
-		// otherwise hold the fd and the files-map entry forever. Feed it
-		// directly, ending at the REAL EOF: a synthetic terminator advanced
-		// readPos past the file's true size, so every offset downstream named
-		// a byte the file never had — a resurrected (listing-race) file of
-		// unchanged size read as truncated and re-ingested whole, and a
-		// checkpointed offset one past EOF did the same across a restart.
-		// (consume already ran, so pending holds no newline: it IS one
-		// unterminated line.)
-		if f.discarding {
-			// The tail of an oversized discarded line: not a record, so no
-			// entry will ever commit its bytes. Record the boundary the
-			// frontier may cross to (file.skipEnd) like every other never-fed
-			// line, so the flush of this drain's own entries carries the
-			// checkpoint over it.
-			f.discarding = false
-			f.skipEnd = f.readPos
-		} else {
-			t.feedLine(ctx, f, string(f.pending), f.lineStart, f.readPos, time.Now())
-		}
-		f.pending = f.pending[:0]
-		f.lineStart = f.readPos
-	}
-	t.stopPipeline(ctx, f)
+	t.feedRemaining(ctx, f)
 	// The settle target is the FED boundary, not readPos: trailing consumed-
 	// but-never-fed bytes (a blank final line, a rate-DROPPED or oversized-
 	// discarded tail) can never produce a committing entry, and a goneEnd
@@ -195,6 +185,30 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 	// rewind-proof — a failed export must not lower an already-drained end).
 	f.goneEnd = max(f.goneEnd, f.fedEnd())
 	f.goneDrained = true
+}
+
+// feedRemaining feeds what is left in pending of content that can no longer
+// grow, its unterminated final line included, and drains the pipeline.
+func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
+	if len(f.pending) > 0 {
+		// A rate-limit pause may have left whole lines here.
+		t.consume(ctx, f, true)
+	}
+	// consume left at most one unterminated line, which is now known to be a
+	// whole record. It ends at the real EOF: with a synthetic terminator, its
+	// offset would lie past the file's end and read as a truncation later.
+	switch {
+	case f.discarding:
+		// The end of an oversized dropped line is not a record. skipEnd lets the
+		// commit frontier cross it.
+		f.discarding = false
+		f.skipEnd = f.readPos
+	case len(f.pending) > 0:
+		t.feedLine(ctx, f, string(f.pending), f.lineStart, f.readPos, time.Now())
+	}
+	f.pending = f.pending[:0]
+	f.lineStart = f.readPos
+	t.stopPipeline(ctx, f)
 }
 
 // chargeGoneStall bounds how long a vanished file may stay pinned behind a

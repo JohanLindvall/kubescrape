@@ -421,8 +421,8 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.cfg.BatchSize = 1                         // flush (and so rewind) inside the replay pass
-	tl.segmentStallLimit = 10 * time.Millisecond // any two charged passes would give up
+	tl.cfg.BatchSize = 1                  // flush (and so rewind) inside the replay pass
+	tl.stallLimit = 10 * time.Millisecond // any two charged passes would give up
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	// The collector is down for several passes; each one is purged by the
@@ -458,9 +458,9 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 // run on — a segment replay's (chargeStall) and a gone file's drain
 // (chargeGoneStall), whose doc promises "the same budget applies". A resetting
 // pass zeroes it, the first charging pass only arms it, and a charging pass
-// finding it at least segmentStallLimit old reports it spent.
+// finding it at least stallLimit old reports it spent.
 func TestStallClockIsOneStateMachine(t *testing.T) {
-	tl := &Tailer{segmentStallLimit: time.Minute}
+	tl := &Tailer{stallLimit: time.Minute}
 	var since time.Time
 	if _, spent := tl.stallSpent(&since, false); spent || since.IsZero() {
 		t.Fatalf("first charging pass: spent=%v armed=%v, want armed and not spent", spent, !since.IsZero())
@@ -474,5 +474,152 @@ func TestStallClockIsOneStateMachine(t *testing.T) {
 	}
 	if _, spent := tl.stallSpent(&since, true); spent || !since.IsZero() {
 		t.Fatalf("a resetting pass: spent=%v cleared=%v, want not spent and cleared", spent, since.IsZero())
+	}
+}
+
+// rotatedLookup restores a checkpoint that owes "rotated-line" from a rotated
+// file and "tail-one" from the live one. The files live in targetDir, behind the
+// symlink the source globs, so its permissions do not affect discovery.
+func rotatedLookup(t *testing.T) (tl *Tailer, exp *fakeExporter, targetDir, rotated string) {
+	t.Helper()
+	dir, targetDir := t.TempDir(), t.TempDir()
+	live := filepath.Join(targetDir, "0.log")
+	rotated = live + ".1"
+	writeLines(t, rotated, timeNowCRI()+" stdout F rotated-line")
+	writeLines(t, live, timeNowCRI()+" stdout F tail-one")
+	path := filepath.Join(dir, logName)
+	if err := os.Symlink(live, path); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(rotated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
+	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+		Inode:   inodeOfPath(t, path),
+		Pending: []positions.Prefix{{Inode: inodeOf(st), To: st.Size()}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	exp = &fakeExporter{}
+	tl = driveTailer(dir, exp)
+	tl.cfg.Positions = pos
+	tl.scanDir(tl.loadCheckpoints(), true)
+	return tl, exp, targetDir, rotated
+}
+
+// chmod skips the test as root, whom permissions do not bind.
+func chmod(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A failure to look for a rotated file says nothing about whether it exists:
+// its lines wait, and so does the live file, until the lookup works again.
+func TestRotatedFileLookupFailureIsRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		broken, working os.FileMode
+		target          func(dir, rotated string) string
+	}{
+		{"unlistable directory", 0o311, 0o755, func(dir, _ string) string { return dir }},
+		{"unopenable file", 0, 0o644, func(_, rotated string) string { return rotated }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tl, exp, dir, rotated := rotatedLookup(t)
+			target := tc.target(dir, rotated)
+			chmod(t, target, tc.broken)
+			t.Cleanup(func() { chmod(t, target, tc.working) })
+
+			lost := obs.LogPrefixLost.Value()
+			for range 3 {
+				tl.sweep(ctx, true)
+				tl.flush(ctx)
+			}
+			if got := obs.LogPrefixLost.Value() - lost; got != 0 {
+				t.Fatalf("a failed lookup counted %v lost segments, want 0", got)
+			}
+			if got := exp.get(); len(got) != 0 {
+				t.Fatalf("exported %v ahead of the rotated file's lines", got)
+			}
+
+			chmod(t, target, tc.working)
+			driveUntil(t, ctx, tl, func() bool { return len(exp.get()) >= 2 }, "both files delivered")
+			if got := exp.get(); !slices.Equal(got, []string{"rotated-line", "tail-one"}) {
+				t.Fatalf("exported %v, want the rotated line and then the live one", got)
+			}
+			if got := obs.LogPrefixLost.Value() - lost; got != 0 {
+				t.Fatalf("a recovered segment was counted lost %v times", got)
+			}
+		})
+	}
+}
+
+func TestRotatedFileLookupFailureIsBounded(t *testing.T) {
+	ctx := context.Background()
+	tl, exp, dir, _ := rotatedLookup(t)
+	tl.stallLimit = 10 * time.Millisecond
+	chmod(t, dir, 0o311)
+	t.Cleanup(func() { chmod(t, dir, 0o755) })
+
+	lost := obs.LogPrefixLost.Value()
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
+	if got := exp.get(); len(got) != 0 {
+		t.Fatalf("exported %v before the stall limit", got)
+	}
+	driveUntil(t, ctx, tl, func() bool { return slices.Contains(exp.get(), "tail-one") }, "the live file collected again")
+	for range 3 {
+		tl.sweep(ctx, true)
+		tl.flush(ctx)
+	}
+	if got := obs.LogPrefixLost.Value() - lost; got != 1 {
+		t.Fatalf("the segment given up on was counted %v times, want 1", got)
+	}
+}
+
+// An entry that vanishes during the lookup is not a failure to look, so a file
+// that is really gone does not hold the live one back.
+func TestAbsentRotatedFileIsReportedAtOnce(t *testing.T) {
+	ctx := context.Background()
+	tl, exp, dir, rotated := rotatedLookup(t)
+	if err := os.Remove(rotated); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "nowhere"), filepath.Join(dir, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	lost := obs.LogPrefixLost.Value()
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
+	if got := obs.LogPrefixLost.Value() - lost; got != 1 {
+		t.Fatalf("counted %v lost segments, want 1", got)
+	}
+	if got := exp.get(); !slices.Equal(got, []string{"tail-one"}) {
+		t.Fatalf("exported %v, want the live file read in the same sweep", got)
+	}
+}
+
+// An entry that cannot be checked matters only when no other entry matches.
+func TestUncheckableNeighbourDoesNotHideTheRotatedFile(t *testing.T) {
+	ctx := context.Background()
+	tl, exp, dir, _ := rotatedLookup(t)
+	closed := t.TempDir()
+	chmod(t, closed, 0)
+	t.Cleanup(func() { chmod(t, closed, 0o755) })
+	if err := os.Symlink(filepath.Join(closed, "x"), filepath.Join(dir, "0-first")); err != nil {
+		t.Fatal(err)
+	}
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
+	if got := exp.get(); !slices.Equal(got, []string{"rotated-line", "tail-one"}) {
+		t.Fatalf("exported %v, want both files in one sweep", got)
 	}
 }

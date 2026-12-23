@@ -89,6 +89,7 @@ type file struct {
 	archiveEOF  bool
 	archiveSize int64
 	archiveMod  time.Time
+	incomplete  incompleteArchive
 	inode       uint64
 	// fp is the identity fingerprint: a hash of the first fp.Len bytes.
 	// Together with the inode it prevents a checkpoint from resuming into a
@@ -325,6 +326,17 @@ func (f *file) stateFor(key string) *streamState {
 		return f.stStderr
 	}
 	return f.state(key)
+}
+
+// incompleteArchive describes the early end of a compressed stream that lacks
+// its end marker. It outlives a rewind: re-reading the same bytes to the same
+// end is still the same loss.
+type incompleteArchive struct {
+	active  bool
+	size    int64
+	mod     time.Time
+	since   time.Time // when the file was first seen unchanged (stallSpent)
+	counted bool
 }
 
 type entry struct {

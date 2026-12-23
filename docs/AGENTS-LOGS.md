@@ -118,7 +118,11 @@ or omitted annotation values warn and are ignored, rather than losing logs.
 Compressed source offsets are in decompressed bytes. Keep the archive open
 across EOF and retries until every fed record commits, including an unfinished
 final fragment. Detect replacement by fingerprint; quarantine non-gzip inputs
-and count lost archives. Plain files skip CRI parsing but share rotation and
+and count lost archives. A corrupt archive is counted and settled at once. An
+incomplete one (see [the glossary](../GLOSSARY.md)) holds back its unfinished
+last line and resumes when the file grows, without re-feeding lines that await
+their commit; count its loss once per stop, after the stall limit or when it is
+deleted or replaced. Plain files skip CRI parsing but share rotation and
 offset machinery; blank lines are discarded.
 
 `logscrub.defaultSet` is authoritative; its documented enumeration is in

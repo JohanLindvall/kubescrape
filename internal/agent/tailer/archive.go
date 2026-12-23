@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
@@ -59,10 +60,28 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 		// or not the archive is marked done — when the path was replaced under
 		// us archiveDone was deliberately left false, and this is what lets
 		// the next openArchive see the replacement.
-		if f.f != nil && f.archiveEOF && f.committed >= f.fedEnd() && len(f.pending) == 0 {
-			t.closeArchive(f)
+		//
+		// An incomplete archive keeps its fd until its loss is counted: the
+		// remainder may still arrive, even after the path is gone.
+		grown := f.incomplete.active && t.archiveChanged(f)
+		if f.f != nil && f.archiveEOF && !grown {
+			replaced := t.archivePathTaken(f)
+			if f.incomplete.active {
+				if replaced {
+					t.loseIncomplete(f, "replaced")
+				} else {
+					t.chargeIncomplete(f)
+				}
+			}
+			if replaced {
+				t.feedRemaining(ctx, f)
+			}
+			if f.committed >= f.fedEnd() && len(f.pending) == 0 &&
+				(!f.incomplete.active || f.incomplete.counted && !f.discarding) {
+				t.closeArchive(f)
+			}
 		}
-		if f.archiveEOF && f.f != nil {
+		if f.archiveEOF && !grown && (f.f != nil || f.incomplete.active) {
 			// Read to EOF with the batch not yet committed (the retained fd is
 			// the proof — the gate above releases it once everything commits).
 			// The data is fed and merely awaiting its flush: reopening here
@@ -70,7 +89,8 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 			// sitting in the batch, once per sweep until the flush interval
 			// landed — several duplicate copies delivered in one export. Only
 			// a rewind (which clears archiveEOF: the range is owed again)
-			// re-arms reading.
+			// re-arms reading. An incomplete archive that has not grown has
+			// nothing more to read either, held or not.
 			return nil
 		}
 		// A fully-consumed archive would otherwise be reopened and
@@ -86,7 +106,10 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 			// append or touch must not trigger a full duplicate re-ingest.
 			f.archiveDone = false
 		}
-		if err := t.openArchive(ctx, f); err != nil {
+		if err := t.openArchive(ctx, f); endsEarly(err) {
+			t.archiveEndedEarly(f)
+			return nil
+		} else if err != nil {
 			return err
 		}
 	}
@@ -110,7 +133,11 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 				t.finishArchive(ctx, f)
 				return nil
 			}
-			// A corrupt stream (truncated gzip tail, trailing garbage) is
+			if endsEarly(err) {
+				t.archiveEndedEarly(f)
+				return nil
+			}
+			// A corrupt stream (a damaged block, trailing garbage) is
 			// unrecoverable: the retained reader would return the same error
 			// every sweep forever — fd and reader held, nothing progressing,
 			// nothing reported. Deliver what decoded, count the loss, and
@@ -135,7 +162,11 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 // a rewind or a restart of the agent leaves a stream without it.
 func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	obs.LogRotations.Inc()
-	if !f.archiveEOF {
+	if f.archiveEOF {
+		if f.incomplete.active {
+			t.loseIncomplete(f, how)
+		}
+	} else {
 		obs.LogPrefixLost.Inc()
 		t.log.Warn("archive "+how+" with its content not fully shipped; the old stream's remainder is lost",
 			"path", f.path, "committed", f.committed, "read", f.readPos)
@@ -152,6 +183,7 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	// that for a non-gzip replacement, and the next one must not count again.
 	f.inode, f.fp = 0, fingerprint{}
 	f.archiveDone, f.archiveEOF = false, false
+	f.incomplete = incompleteArchive{}
 	t.newPipeline(f)
 }
 
@@ -162,6 +194,7 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 func (t *Tailer) finishArchive(ctx context.Context, f *file) {
 	t.stopPipeline(ctx, f) // drain a trailing multi-line group
 	f.archiveEOF = true
+	f.incomplete = incompleteArchive{}
 	if f.committed >= f.readPos {
 		t.closeArchive(f)
 	} else {
@@ -180,6 +213,65 @@ func (t *Tailer) finishArchive(ctx context.Context, f *file) {
 		f.archiveSize = st.Size()
 		f.archiveMod = st.ModTime()
 	}
+}
+
+// endsEarly reports whether err says the compressed stream stopped before its
+// end marker. io.EOF does so only from gzipAt, for a file still empty; from a
+// read it is the end marker and is handled first.
+func endsEarly(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// archiveEndedEarly records that the archive is incomplete. The unfinished last
+// line stays in pending and a buffered group in the pipeline, so reading
+// resumes at readPos as if it had never stopped.
+func (t *Tailer) archiveEndedEarly(f *file) {
+	t.closeArchiveReader(f)
+	f.archiveEOF = true
+	in := &f.incomplete
+	if !in.active || in.size != f.archiveSize {
+		*in = incompleteArchive{active: true, size: f.archiveSize, mod: f.archiveMod}
+	} else if !in.mod.Equal(f.archiveMod) {
+		in.mod, in.since = f.archiveMod, time.Time{}
+	}
+	t.chargeIncomplete(f)
+}
+
+// chargeIncomplete gives the remainder up for lost once the file has stayed
+// unchanged for the stall limit. Later growth is still read.
+func (t *Tailer) chargeIncomplete(f *file) {
+	if _, spent := t.stallSpent(&f.incomplete.since, false); spent {
+		t.loseIncomplete(f, "no longer growing")
+	}
+}
+
+// loseIncomplete counts the missing remainder of an incomplete archive, once.
+func (t *Tailer) loseIncomplete(f *file, why string) {
+	if f.incomplete.counted {
+		return
+	}
+	f.incomplete.counted = true
+	obs.LogArchiveErrors.Inc()
+	t.log.Warn("incomplete archive "+why+"; the remainder of its stream is lost",
+		"path", f.path, "offset", f.readPos, "bytes", f.incomplete.size)
+}
+
+// archiveChanged reports whether the archive differs from what openArchive saw
+// before reading it: the held file, or the path when none is held.
+func (t *Tailer) archiveChanged(f *file) bool {
+	stat := func() (os.FileInfo, error) { return os.Stat(f.path) }
+	if f.f != nil {
+		stat = f.f.Stat
+	}
+	st, err := stat()
+	return err == nil &&
+		(inodeOf(st) != f.inode || st.Size() != f.archiveSize || !st.ModTime().Equal(f.archiveMod))
+}
+
+// archivePathTaken reports whether the path names another file than the one held.
+func (t *Tailer) archivePathTaken(f *file) bool {
+	st, err := os.Stat(f.path)
+	return err == nil && inodeOf(st) != f.inode
 }
 
 // gzipAt opens a gzip reader over fh positioned past the first `skip`
@@ -218,18 +310,25 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 		if _, err := f.f.Seek(0, 0); err != nil {
 			return err
 		}
-		gz, err := gzipAt(f.f, f.path, f.committed)
+		// Taken before reading, so that anything appended meanwhile still shows
+		// as a change afterwards.
+		st, err := f.f.Stat()
 		if err != nil {
 			return err
 		}
-		f.gz = gz
-		// restartAt also clears `limited`: the wiped pending is re-read from
-		// committed and re-metered by allowLine. Leaving the flag set with
-		// pending empty wedges the file forever (nothing else clears it).
-		f.restartAt(f.committed)
-		if st, err := os.Stat(f.path); err == nil {
-			f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
+		f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
+		f.archiveEOF = false
+		// readPos is the committed offset after a rewind, and where the stream
+		// ended early for an archive that has grown since.
+		gz, err := gzipAt(f.f, f.path, f.readPos)
+		if err != nil {
+			if isGzipHeaderErr(err) {
+				t.quarantineArchive(f, st)
+			}
+			return err
 		}
+		f.gz = gz
+		t.extendFingerprint(f)
 		return nil
 	}
 	// openRegular, not os.Open: an open(2) on a FIFO that took the archive's
@@ -244,17 +343,10 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 		t.restartArchive(ctx, f, "replaced")
 	}
 	gz, err := gzipAt(fh, f.path, f.committed)
-	if err != nil {
+	if err != nil && !endsEarly(err) {
 		_ = fh.Close()
 		if isGzipHeaderErr(err) {
-			// Quarantine under the file's current identity: a stray non-gzip
-			// file matched by a compressed source would otherwise be re-opened
-			// and warn-logged EVERY sweep forever. archiveDone's stat
-			// short-circuit skips it until the content changes, which clears
-			// the mark and retries (a rewritten-valid archive recovers on its
-			// own).
-			f.archiveDone = true
-			f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
+			t.quarantineArchive(f, st)
 		}
 		return err
 	}
@@ -268,7 +360,20 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	f.archiveEOF = false // a retained EOF mark must not outlive a fresh open
 	f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 	t.watchTarget(f)
-	return nil
+	return err // nil, or the early end of an incomplete archive
+}
+
+// quarantineArchive sets aside a file that is not gzip until it changes: it
+// would otherwise be re-opened and warned about on every sweep.
+func (t *Tailer) quarantineArchive(f *file, st os.FileInfo) {
+	t.closeArchive(f)
+	f.incomplete = incompleteArchive{}
+	if f.committed == 0 {
+		// Nothing was read, so a replacement loses nothing.
+		f.inode, f.fp = 0, fingerprint{}
+	}
+	f.archiveDone = true
+	f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 }
 
 // archiveReplaced reports whether the archive we hold open has been REWRITTEN
@@ -336,10 +441,18 @@ func (t *Tailer) drainArchive(ctx context.Context, f *file) bool {
 		// and every path that clears archiveEOF clears archiveDone with it
 		// save a fresh open, which runs with archiveDone already false. The
 		// old `|| committed >= readPos && archiveDone` was unreachable.
-		if f.archiveEOF {
+		if f.archiveEOF && !(f.incomplete.active && t.archiveChanged(f)) {
+			if f.incomplete.active {
+				t.loseIncomplete(f, "deleted")
+			}
 			return true // everything fed; only its flush is pending
 		}
-		if err := t.openArchive(ctx, f); err != nil {
+		if err := t.openArchive(ctx, f); endsEarly(err) {
+			t.archiveEndedEarly(f)
+			t.loseIncomplete(f, "deleted")
+			f.goneEnd = f.committed // nothing past it can be read again
+			return true
+		} else if err != nil {
 			// A failed reopen is a drain that ended in an error without
 			// reading anything: a corrupt committed prefix fails the CopyN
 			// discard identically every sweep, which is the same

@@ -162,6 +162,19 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		// unterminated final line the block below exists for.
 		return
 	}
+	t.feedRemaining(ctx, f)
+	// The settle target is the FED boundary, not readPos: trailing consumed-
+	// but-never-fed bytes (a blank final line, a rate-DROPPED or oversized-
+	// discarded tail) can never produce a committing entry, and a goneEnd
+	// covering them held the fd and the files-map entry forever (max keeps it
+	// rewind-proof — a failed export must not lower an already-drained end).
+	f.goneEnd = max(f.goneEnd, f.fedEnd())
+	f.goneDrained = true
+}
+
+// feedRemaining feeds what is left in pending of content that can no longer
+// grow, its unterminated final line included, and drains the pipeline.
+func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 	if len(f.pending) > 0 {
 		// An archive paused by the rate limit at its EOF still holds whole
 		// lines here: drainArchive had nothing left to read.
@@ -193,13 +206,6 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 		f.lineStart = f.readPos
 	}
 	t.stopPipeline(ctx, f)
-	// The settle target is the FED boundary, not readPos: trailing consumed-
-	// but-never-fed bytes (a blank final line, a rate-DROPPED or oversized-
-	// discarded tail) can never produce a committing entry, and a goneEnd
-	// covering them held the fd and the files-map entry forever (max keeps it
-	// rewind-proof — a failed export must not lower an already-drained end).
-	f.goneEnd = max(f.goneEnd, f.fedEnd())
-	f.goneDrained = true
 }
 
 // chargeGoneStall bounds how long a vanished file may stay pinned behind a

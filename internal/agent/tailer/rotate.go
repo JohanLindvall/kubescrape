@@ -98,6 +98,11 @@ func (t *Tailer) drainReader(ctx context.Context, f *file, r io.Reader, what str
 			}
 		}
 		if err != nil {
+			if f.compressed && errors.Is(err, io.ErrUnexpectedEOF) {
+				t.archiveEndedEarly(f)
+				t.loseIncomplete(f, "deleted")
+				return true
+			}
 			// EOF is the drain succeeding. Anything else is the drain ENDING
 			// EARLY on bytes that exist and cannot be read — an EIO on the
 			// rotated inode, a corrupt gzip member — and the caller is about to

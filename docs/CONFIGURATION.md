@@ -1684,6 +1684,9 @@ signal for that.
   **archives** — read once to completion, not tailed — so, unlike plain
   tailing, pre-existing ones *are* ingested; scope `include` to avoid re-reading
   unwanted history. A partially-read archive resumes correctly across a restart.
+  One that is still being written is read as it grows; if it stops growing
+  unfinished for two minutes, or is deleted or replaced first, its missing
+  remainder is counted in `kubescrape_log_archive_errors_total`.
 
 - `pathAttributes` (plain sources) derives **per-file** resource attributes
   from the file's path — a build agent's diagnostic tree encodes job identity

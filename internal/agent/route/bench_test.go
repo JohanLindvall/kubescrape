@@ -2,12 +2,9 @@
 
 package route
 
-// The router is in EVERY export chain, twice: main builds a destination-less
-// `preRoute` for the self-metrics fork and a second Router for the producers,
-// so a payload with no routing configured is scanned by two of them. These
-// measure that scan against the resource counts real payloads carry — a KSM
-// split (thousands), a cadvisor batch (one per pod on the node), a tailer flush
-// (one per file).
+// The router is in every export chain twice (the self-metrics fork and the
+// producers), so even a payload with no routing configured is scanned by two of
+// them. These measure that scan at the resource counts real payloads carry.
 
 import (
 	"context"
@@ -19,17 +16,15 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// nopExporter is the default chain's stand-in: the benchmark measures the
-// router, not the wire.
+// nopExporter stands in for the default chain, so only the router is measured.
 type nopExporter struct{}
 
 func (nopExporter) ExportLogs(context.Context, plog.Logs) error          { return nil }
 func (nopExporter) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// enrichedResource is the attribute set attrs.Build stamps on a cadvisor or
-// split resource: eighteen entries, with k8s.namespace.name in the middle of
-// them. Both the marker probe and the namespace probe are linear scans over
-// this, which is what the per-resource cost of a routing decision is made of.
+// enrichedResource has the attributes attrs.Build stamps, with
+// k8s.namespace.name in the middle: the marker and namespace probes are linear
+// scans over them.
 func enrichedResource(a pcommon.Map, i int) {
 	a.PutStr("k8s.node.name", "node1")
 	a.PutStr("k8s.namespace.name", fmt.Sprintf("team-%d", i%16))
@@ -62,9 +57,8 @@ func routedMetrics(resources int) pmetric.Metrics {
 	return md
 }
 
-// The DEFAULT deployment: no routing section, so both Routers hold zero
-// destinations and every export takes the uncopied fast path. This is what the
-// scan costs a config that does not use the feature.
+// The default deployment: no routing section, so every export takes the
+// uncopied fast path.
 func BenchmarkRouterNoDestinations(b *testing.B) {
 	ctx := context.Background()
 	for _, n := range []int{1, 100, 4000} {
@@ -81,10 +75,8 @@ func BenchmarkRouterNoDestinations(b *testing.B) {
 	}
 }
 
-// Routes configured that nothing matches: every resource's namespace is
-// resolved and falls to the default. Without the namespace memo this walked
-// every pattern of every route per resource, so it is measured at the route
-// counts a tenant-per-route config reaches.
+// Routes that nothing matches, at the route counts a tenant-per-route config
+// reaches: every namespace is resolved and falls to the default.
 func BenchmarkRouterNoMatch(b *testing.B) {
 	ctx := context.Background()
 	for _, routes := range []int{1, 16, 64} {
@@ -108,8 +100,7 @@ func BenchmarkRouterNoMatch(b *testing.B) {
 	}
 }
 
-// Every resource to ONE route: forwarded uncopied, like the all-default fast
-// path. This shape used to take the split and copy every resource.
+// Every resource goes to one route, so the payload is forwarded uncopied.
 func BenchmarkRouterSingleDestination(b *testing.B) {
 	ctx := context.Background()
 	dests := []Destination{{Name: "tenant-a", Namespaces: []string{"team-*"}, Exporter: nopExporter{}}}
@@ -123,8 +114,8 @@ func BenchmarkRouterSingleDestination(b *testing.B) {
 	}
 }
 
-// The split path, for scale: a payload spanning the default chain and a route,
-// so every resource is COPIED into its destination's part.
+// A payload spanning the default chain and a route, so every resource is copied
+// into its destination's part.
 func BenchmarkRouterSplit(b *testing.B) {
 	ctx := context.Background()
 	// team-1 and team-10..team-15 of routedMetrics' sixteen namespaces.

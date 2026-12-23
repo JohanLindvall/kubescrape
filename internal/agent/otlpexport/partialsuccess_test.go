@@ -2,12 +2,9 @@
 
 package otlpexport
 
-// The OTLP/HTTP partial-success flow lives ONCE (Client.httpExport) and is
-// shared by all six HTTP sends — the three pdata sends and rawsend.go's raw
-// (spooled-bytes) siblings. These tests pin the shared behavior per signal and
-// per path: a 2xx whose body carries partial_success counts the rejected
-// records into obs.ExportRejected WITHOUT failing the export, and an
-// undecodable 2xx body is advisory noise, never a failure.
+// A 2xx whose body carries partial_success counts the rejected records in
+// obs.ExportRejected without failing the export, on both the pdata and the raw
+// (spooled bytes) sends.
 
 import (
 	"context"
@@ -79,7 +76,6 @@ func TestHTTPPartialSuccessCountsRejectedRecords(t *testing.T) {
 		return obs.ExportRejected.WithLabelValues(signal).Value()
 	}
 
-	// The pdata sends: partial_success counts, the export still succeeds.
 	before := rejected("logs")
 	if err := c.ExportLogs(ctx, testLogsPayload()); err != nil {
 		t.Fatalf("logs: %v", err)
@@ -102,8 +98,7 @@ func TestHTTPPartialSuccessCountsRejectedRecords(t *testing.T) {
 		t.Fatalf("ExportRejected{traces} delta = %v, want 7", got)
 	}
 
-	// The raw (spooled-bytes) sends share the same flow — a divergence here is
-	// exactly what folding the six copies into httpExport forecloses.
+	// The raw sends must behave the same.
 	lf, mf, tf, _ := c.rawSingleAttemptSends()
 	for _, tc := range []struct {
 		signal string
@@ -129,8 +124,8 @@ func TestHTTPPartialSuccessCountsRejectedRecords(t *testing.T) {
 	}
 }
 
-// An undecodable 2xx body reads as NO partial_success and never as a failure:
-// the request was accepted, and the response is only advisory.
+// An undecodable 2xx body is not a failure: the request was accepted and the
+// response is only advisory.
 func TestHTTPUndecodablePartialSuccessBodyIsIgnored(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte{0xff}) // wire type 7: never a valid ExportResponse

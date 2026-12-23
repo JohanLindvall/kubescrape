@@ -8,8 +8,8 @@ import (
 	"time"
 )
 
-// cancelled lets Sleep return immediately so the delay arithmetic is testable
-// without sleeping.
+// cancelled lets Sleep return at once, so the arithmetic is testable without
+// waiting.
 func cancelled() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -67,9 +67,7 @@ func TestSleepHonorsContext(t *testing.T) {
 	}
 }
 
-// The cap bounds EVERY wait, the first included, and the waits never shrink.
-// An initial above Cap used to wait that long once and then "double" down to
-// Cap: -otlp-retry-backoff=1m waited 1m, 30s, 30s.
+// The cap bounds every wait, the first included, and the waits never shrink.
 func TestAnInitialAboveTheCapStartsAtTheCap(t *testing.T) {
 	ctx := cancelled()
 	b := New(time.Minute)

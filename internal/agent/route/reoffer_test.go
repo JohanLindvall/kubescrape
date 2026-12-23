@@ -19,16 +19,15 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 )
 
-// nopInner is the buffered chain's collector; the drain never runs in these
-// tests, so it is never reached.
+// nopInner is the buffered chain's collector, never reached because the drain
+// does not run.
 type nopInner struct{}
 
 func (nopInner) ExportLogs(context.Context, plog.Logs) error          { return nil }
 func (nopInner) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// spoolingRouter is the residual's worst shape: the default chain is a disk
-// buffer (which "succeeds" by spooling, collector or no collector) and one
-// tenant route is down.
+// spoolingRouter has a disk buffer as the default chain, which accepts by
+// spooling, and one tenant route that is down.
 func spoolingRouter(t *testing.T, routeErr error) (*Router, *otlpexport.Buffered) {
 	t.Helper()
 	buf, err := otlpexport.OpenBuffer(t.TempDir(), 0)
@@ -42,8 +41,8 @@ func spoolingRouter(t *testing.T, routeErr error) (*Router, *otlpexport.Buffered
 	return New(def, []Destination{{Name: "team-a", Namespaces: []string{"team-a-*"}, Exporter: down}}), def
 }
 
-// offerUntilGivenUp drives a producer's retry loop the way the tailer's
-// exportWithRetry does, cycles times over, and returns the last error.
+// offerUntilGivenUp retries like the tailer's exportWithRetry, cycles times
+// over, and returns the last error.
 func offerUntilGivenUp(ctx context.Context, r *Router, cycles int) error {
 	var err error
 	for range cycles {
@@ -54,12 +53,10 @@ func offerUntilGivenUp(ctx context.Context, r *Router, cycles int) error {
 	return err
 }
 
-// A producer that re-offers its batch until it lands (Reoffer) must not spool a
-// copy of the default share per attempt while a tenant route is down: every
-// copy replays to the default backend on recovery and meanwhile spends the
-// -buffer-max-bytes every producer on the node shares. Unmarked, the router
-// keeps sending every share every attempt — the single-shot producers depend on
-// it, since they never re-send.
+// A producer that re-offers its batch until it lands must not spool the default
+// share on every attempt while a route is down: each copy is a duplicate that
+// also uses up the shared -buffer-max-bytes. Unmarked producers never send
+// again, so for them every share goes out on every attempt.
 func TestReofferedPayloadDoesNotSpoolTheDefaultSharePerAttempt(t *testing.T) {
 	transient := errors.New("connection refused")
 
@@ -73,7 +70,6 @@ func TestReofferedPayloadDoesNotSpoolTheDefaultSharePerAttempt(t *testing.T) {
 			"the retry would deliver it, so every copy is a duplicate", got)
 	}
 
-	// CONTROL: unmarked, the default share goes out on every attempt.
 	r, buffered = spoolingRouter(t, transient)
 	if err := offerUntilGivenUp(context.Background(), r, 5); err == nil {
 		t.Fatal("the route is down; the export must fail")
@@ -83,10 +79,8 @@ func TestReofferedPayloadDoesNotSpoolTheDefaultSharePerAttempt(t *testing.T) {
 	}
 }
 
-// A PERMANENTLY rejected route share withholds nothing: no retry can deliver
-// it, the producer will drop the batch on that verdict, and the default share
-// must already be on its way. Once the routes succeed, the default share goes
-// out too.
+// No retry can deliver a permanently rejected route share, and the producer
+// will drop the batch, so the default share must not be withheld.
 func TestReofferedPayloadStillDeliversTheDefaultShareWhenNoRetryCanHelp(t *testing.T) {
 	r, buffered := spoolingRouter(t, &otlpexport.HTTPStatusError{Code: 400})
 	err := r.ExportLogs(Reoffer(context.Background()), nsLogs("default", "team-a-web"))
@@ -108,7 +102,7 @@ func TestReofferedPayloadStillDeliversTheDefaultShareWhenNoRetryCanHelp(t *testi
 	}
 }
 
-// The marker survives the detaching wrappers every shutdown flush uses.
+// Every shutdown flush uses these wrappers.
 func TestReofferSurvivesDetachedContexts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(Reoffer(context.Background())), time.Second)
 	defer cancel()
@@ -120,13 +114,10 @@ func TestReofferSurvivesDetachedContexts(t *testing.T) {
 	}
 }
 
-// The roster in reoffer.go is presented as exhaustive ("Who marks" / "Who must
-// NOT mark", each checked against its failure path). This pins WHERE the marks
-// are, per file: a count that moves is a new promise that a producer re-offers
-// the records of a failed export until they land — precisely the moment to
-// re-read the roster, since a wrong promise withholds a default share nobody
-// will send again. Verify the new marker's failure path, add it to reoffer.go's
-// list, then update the map.
+// The roster in reoffer.go ("Who marks" / "Who must NOT mark") claims to be
+// exhaustive, so this pins the marks per file. A wrong mark withholds a default
+// share nobody will send again: verify a new marker's failure path, add it to
+// that list, then update the map.
 var reofferMarkers = map[string]struct {
 	n      int
 	roster string

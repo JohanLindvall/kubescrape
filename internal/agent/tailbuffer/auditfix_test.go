@@ -18,12 +18,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// --- the send's context -----------------------------------------------------
-
-// ctxCapture is a downstream that HONOURS its context, which the shared capture
-// deliberately does not. Everything in this section is about what a cancelled or
-// an expired context does to a send whose payload nobody else holds a copy of,
-// so an exporter that ignores the context would prove nothing.
+// ctxCapture honours its context, which the shared capture does not.
 type ctxCapture struct {
 	mu    sync.Mutex
 	spans int
@@ -47,11 +42,9 @@ func (c *ctxCapture) got() (spans int, owned bool) {
 	return c.spans, c.owned
 }
 
-// A sweep's export must survive the caller's cancellation. By the time the send
-// runs, decide() has removed those traces from the buffer and cached their
-// verdicts, so the shutdown Flush cannot re-decide them: cancelling the send
-// there is not a retry, it is the loss the package doc says only a hard kill
-// causes.
+// By the time the send runs the traces have left the buffer, so the shutdown
+// Flush cannot decide them again: a send cancelled with its caller would lose
+// them.
 func TestDecidedKeepsSurviveTheCallersCancellation(t *testing.T) {
 	next := &ctxCapture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1s"}, next)
@@ -79,13 +72,9 @@ func TestDecidedKeepsSurviveTheCallersCancellation(t *testing.T) {
 	}
 }
 
-// The same guarantee for keeps a BOUND forced out inside an application's push.
-// Those spans came out of the buffer — their senders were acked when they were
-// buffered — so they are just as much the only copy as a sweep's, and a
-// cancelled sender context (the application gave up on its RPC) must not be
-// what destroys them. They used to leave on the SENDER's context, one attempt,
-// so the delivery guarantee for an acked trace depended on which path decided
-// it.
+// Keeps that a bound forces out inside a push come from the buffer too, with
+// their senders already acked, so a cancelled sender context must not destroy
+// them.
 func TestEarlyDecidedKeepsSurviveTheSendersCancellation(t *testing.T) {
 	next := &ctxCapture{}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 1}, next)
@@ -94,8 +83,8 @@ func TestEarlyDecidedKeepsSurviveTheSendersCancellation(t *testing.T) {
 	}
 	lost0 := counter(obs.TailSampleSpans.WithLabelValues("lost"))
 
-	// The second push makes maxTraces bind: trace 403 is decided early and
-	// leaves inside THIS push, whose sender has already cancelled.
+	// The second push makes maxTraces bind, so trace 403 leaves inside a push
+	// whose sender has already cancelled.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 404, span: 1, end: 5})); err != nil {
@@ -113,7 +102,7 @@ func TestEarlyDecidedKeepsSurviveTheSendersCancellation(t *testing.T) {
 	}
 }
 
-// failFirst refuses its first n exports with a TRANSIENT error, then delivers.
+// failFirst refuses its first n exports with a transient error, then delivers.
 type failFirst struct {
 	mu        sync.Mutex
 	n         int
@@ -146,11 +135,9 @@ func (f *failFirst) ExportTraces(_ context.Context, td ptrace.Traces) error {
 	return nil
 }
 
-// A keep a bound forced out inside a push is RETRIED like a sweep's keep: one
-// transient blip must not destroy an acked trace. It used to get a single
-// attempt, so the same blip that a sweep's retry absorbs counted the trace lost
-// (the sender's retransmission re-buffers only its OWN spans, never the early-
-// decided trace it happened to carry out).
+// An early-decided keep is retried like a sweep's: one transient failure must
+// not destroy an acked trace, and the sender's retransmission carries only its
+// own spans.
 func TestEarlyDecidedKeepsSurviveATransientFailure(t *testing.T) {
 	next := &failFirst{n: 1}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 1}, next)
@@ -178,9 +165,9 @@ func TestEarlyDecidedKeepsSurviveATransientFailure(t *testing.T) {
 	}
 }
 
-// Detaching from the caller's CANCELLATION must not detach from its BUDGET: the
-// shutdown path hands Flush a deadline precisely so a dead collector cannot hold
-// the final pass past the pod's termination grace.
+// The send is detached from the caller's cancellation but not from its
+// deadline, or a dead collector could hold the final pass past the pod's
+// termination grace.
 func TestDrainKeepsTheCallersDeadline(t *testing.T) {
 	next := &ctxCapture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1s"}, next)
@@ -190,7 +177,6 @@ func TestDrainKeepsTheCallersDeadline(t *testing.T) {
 	}
 	clk.advance(2 * time.Second)
 
-	// A shutdown step whose budget is already spent.
 	fctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	start := time.Now()
@@ -204,8 +190,8 @@ func TestDrainKeepsTheCallersDeadline(t *testing.T) {
 	}
 }
 
-// blockingCapture holds its FIRST export until released, so a test can park the
-// Run loop inside a sweep while the ticker's next tick becomes ready.
+// blockingCapture holds its first export until released, so a test can park Run
+// inside a sweep while the next tick becomes ready.
 type blockingCapture struct {
 	mu      sync.Mutex
 	spans   int
@@ -225,11 +211,9 @@ func (c *blockingCapture) ExportTraces(_ context.Context, td ptrace.Traces) erro
 	return nil
 }
 
-// Once its context is cancelled, Run must leave the remaining traces to Flush —
-// the pass that runs on the shutdown step's own budget. A tick that came ready
-// while the previous sweep was exporting is still in the ticker's one-slot
-// channel at that moment, and a select with two ready cases picks at random, so
-// one pass proves nothing: each iteration here is one coin flip.
+// Once cancelled, Run must leave the remaining traces to Flush, which has its
+// own budget. A tick may already be waiting, and a select with two ready cases
+// picks at random, so one pass proves nothing.
 func TestRunDoesNotSweepOnceItsContextIsCancelled(t *testing.T) {
 	for i := range 8 {
 		next := &blockingCapture{entered: make(chan struct{}), release: make(chan struct{})}
@@ -245,8 +229,8 @@ func TestRunDoesNotSweepOnceItsContextIsCancelled(t *testing.T) {
 		go func() { b.Run(ctx); close(done) }()
 		<-next.entered // the loop is inside a sweep now, blocked in the export
 
-		// A second due trace, then long enough for the next tick to land in the
-		// ticker's one-slot channel while the sweep is still blocked.
+		// A second due trace, then long enough for the next tick to become
+		// ready while the sweep is blocked.
 		if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: uint64(600 + i), span: 2, end: 5})); err != nil {
 			t.Fatal(err)
 		}
@@ -263,19 +247,14 @@ func TestRunDoesNotSweepOnceItsContextIsCancelled(t *testing.T) {
 	}
 }
 
-// --- decide's scratch -------------------------------------------------------
-
-// decide's scratch used to be resliced (`[:0]`), not cleared, so its tail kept
-// pdata handles into the last decision's trace — one span message plus its
-// group's resource attributes each. On a DROP that was the payload the drop
-// branch goes out of its way to release. decide now clear()s it; this pins that.
+// decide's scratch must be cleared, not resliced, or its tail keeps handles
+// into the last decided trace, including the payload a drop releases.
 func TestDecideDoesNotRetainTheDecidedTracesSpans(t *testing.T) {
 	next := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "1s"}, next)
 	ctx := context.Background()
 
-	// A wide trace with no ERROR span: DROPPED, which is a tail sampler's normal
-	// mode and so its steady state.
+	// Dropped, a tail sampler's usual verdict.
 	specs := make([]spanSpec, 0, 8)
 	for i := uint64(1); i <= 8; i++ {
 		specs = append(specs, spanSpec{trace: 700, span: i, end: 5})
@@ -286,8 +265,8 @@ func TestDecideDoesNotRetainTheDecidedTracesSpans(t *testing.T) {
 	clk.advance(2 * time.Second)
 	b.Sweep(ctx)
 
-	// A narrow one behind it: its shorter fill overwrites only the front, so
-	// whatever the wide one left beyond that is what stays reachable.
+	// A narrower trace overwrites only the front of the scratch, so what the
+	// wide one left behind it is what could stay reachable.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 701, span: 9, end: 5})); err != nil {
 		t.Fatal(err)
 	}
@@ -301,17 +280,12 @@ func TestDecideDoesNotRetainTheDecidedTracesSpans(t *testing.T) {
 	}
 }
 
-// --- the memory budget ------------------------------------------------------
-
-// The maxSpansPerTrace floor can raise a DERIVED ceiling back over the whole
-// memory limit. As arms of one switch the guards below the lowering could not
-// see that, so the config was accepted with a single log line saying it had been
-// lowered "to fit". It is refused now, and it names the field that BINDS:
-// lowering maxSpans would change nothing, since maxSpans is not what produced
-// the number.
+// The maxSpansPerTrace floor can raise a derived ceiling back over the whole
+// memory limit. That is refused, naming maxSpansPerTrace: lowering maxSpans
+// would change nothing.
 func TestDerivedCeilingFlooredAboveTheWholeLimitIsRefused(t *testing.T) {
 	log, out := testLog(t)
-	// 128 MiB: a quarter affords 32768 spans, but one trace may hold 150000.
+	// A quarter of 128 MiB affords 32768 spans, but one trace may hold 150000.
 	s := settings{maxSpans: defaultMaxSpans, maxSpansPerTrace: 150_000}
 	err := applyMemoryBudget(&s, false, 128<<20, "test", log)
 	if err == nil {
@@ -323,12 +297,10 @@ func TestDerivedCeilingFlooredAboveTheWholeLimitIsRefused(t *testing.T) {
 	}
 }
 
-// The milder half of the same hole, and the one reachable with a single field at
-// the chart's own default limit: the floored ceiling fits the limit but not the
-// budget share, so it must be said out loud like any other over-budget ceiling.
+// A floored ceiling that fits the limit but not the budget share only warns.
 func TestDerivedCeilingFlooredAboveTheBudgetShareWarns(t *testing.T) {
 	log, out := testLog(t)
-	// 512 MiB: a quarter affords 131072 spans, the floor holds it at 150000.
+	// A quarter of 512 MiB affords 131072 spans; the floor holds it at 150000.
 	s := settings{maxSpans: defaultMaxSpans, maxSpansPerTrace: 150_000}
 	if err := applyMemoryBudget(&s, false, 512<<20, "test", log); err != nil {
 		t.Fatal(err)

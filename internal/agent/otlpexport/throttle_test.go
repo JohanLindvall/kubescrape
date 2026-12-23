@@ -13,9 +13,9 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// OTLP defines 408/429/5xx as RETRYABLE. A collector answering them while it
-// accepts other batches is back-pressuring, not rejecting this payload — so
-// they must not count as poison evidence and get a good batch dropped.
+// OTLP defines 408, 429 and 5xx as retryable. A collector answering them is
+// back-pressuring, not rejecting this payload, so they must not get a good
+// batch dropped.
 func TestProbeThrottlingIsNotPoisonEvidence(t *testing.T) {
 	for _, code := range []int{408, 429, 500, 502, 503, 504} {
 		if respondedError(&HTTPStatusError{Code: code}) {
@@ -31,14 +31,9 @@ func TestProbeThrottlingIsNotPoisonEvidence(t *testing.T) {
 	_ = http.StatusOK
 }
 
-// The gRPC spelling of the same rule. OTLP's retryable gRPC statuses include a
-// ResourceExhausted that carries RetryInfo — the gRPC form of HTTP 429 — plus
-// Aborted, OutOfRange and DataLoss, and the poison gate used to exclude only
-// Unavailable/DeadlineExceeded/Canceled: under partial gRPC throttling a good
-// batch spent its poison budget and was dropped, where the identical throttle
-// over HTTP never counted. A BARE ResourceExhausted (grpc-go's over-limit
-// refusal of this message) is the poison the budget exists for, and still
-// counts.
+// The same rule over gRPC, where ResourceExhausted with RetryInfo is the form
+// of HTTP 429. A bare ResourceExhausted (grpc-go's over-limit refusal of this
+// message) is the poison the budget exists for and still counts.
 func TestGRPCThrottlingIsNotPoisonEvidence(t *testing.T) {
 	throttled, err := status.New(codes.ResourceExhausted, "collector overloaded").
 		WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})

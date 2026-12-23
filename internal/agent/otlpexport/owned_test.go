@@ -12,10 +12,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// traceSender is a fakeSender that also takes traces, with an injectable
-// failure so the difference between "spooled" and "passed through" is visible:
-// a spooled payload is accepted while the collector is down, a passed-through
-// one is not.
+// traceSender is a fakeSender that also takes traces and can be set down: a
+// spooled payload is accepted while it is, a passed-through one is not.
 type traceSender struct {
 	fakeSender
 	mu       sync.Mutex
@@ -70,11 +68,9 @@ func openTraceBuffered(t *testing.T, dir string, send *traceSender) (*Buffered, 
 	return NewBuffered(send, nil, nil, tb, 10*time.Millisecond, nil), tb
 }
 
-// An OWNED traces payload — a tail-sampling decision, whose senders were acked
-// when their spans were buffered — is spooled: it is accepted while the
-// collector is down and delivered once it comes back. Without the ownership
-// check in ExportTraces this passes straight through and the export fails, so
-// the accept below is exactly what the feature buys.
+// An owned payload is a tail-sampling decision whose senders were already
+// acked, so it is spooled: accepted while the collector is down and delivered
+// later.
 func TestOwnedTracesAreSpooled(t *testing.T) {
 	send := &traceSender{}
 	send.setDown(true)
@@ -98,9 +94,9 @@ func TestOwnedTracesAreSpooled(t *testing.T) {
 	waitFor(t, func() bool { return len(send.got()) == 1 }, "the spooled trace to be delivered")
 }
 
-// A plain FORWARDED trace keeps the old contract: it is passed through, and a
-// failed send comes back to the pushing application, whose SDK retries. Acking
-// it into a spool would remove the only other copy.
+// A forwarded trace is passed through, so a failed send reaches the pushing
+// application, whose SDK retries. Spooling it would ack away the only other
+// copy.
 func TestForwardedTracesArePassedThrough(t *testing.T) {
 	send := &traceSender{}
 	send.setDown(true)
@@ -123,8 +119,7 @@ func TestForwardedTracesArePassedThrough(t *testing.T) {
 	}
 }
 
-// The point of the spool: a decided trace survives the process. Enqueue with the
-// collector down, close everything, reopen the queue, and it is still there.
+// An owned trace survives a restart of the process.
 func TestOwnedTracesSurviveARestart(t *testing.T) {
 	dir := t.TempDir()
 	send := &traceSender{}
@@ -149,9 +144,8 @@ func TestOwnedTracesSurviveARestart(t *testing.T) {
 	}
 }
 
-// With no traces spool open, an owned payload still passes through: the marker
-// asks for durability where it is available, it does not require it (a tier
-// without -buffer-dir must keep working).
+// The marker asks for durability where it is available and does not require it:
+// a tier without -buffer-dir must keep working.
 func TestOwnedTracesPassThroughWithoutASpool(t *testing.T) {
 	send := &traceSender{}
 	b := NewBuffered(send, nil, nil, nil, 10*time.Millisecond, nil)
@@ -163,8 +157,6 @@ func TestOwnedTracesPassThroughWithoutASpool(t *testing.T) {
 	}
 }
 
-// Own is idempotent and Owned is false for a bare context — the marker must not
-// be something a caller can half-apply.
 func TestOwnedMarker(t *testing.T) {
 	ctx := context.Background()
 	if Owned(ctx) {

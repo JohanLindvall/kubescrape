@@ -23,8 +23,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// audit_test.go: targeted tests from the 2026-07 audit.
-
 // failSender always rejects with a fixed error and counts the attempts.
 type failSender struct {
 	err      error
@@ -49,9 +47,8 @@ func (f *failSender) ExportMetrics(_ context.Context, md pmetric.Metrics) error 
 	return nil
 }
 
-// IsPermanent classification against the statuses/codes a real collector
-// returns. Pins the deliberate choices (auth + 404 transient) and the ones that
-// matter for the drain's liveness.
+// The statuses and codes a real collector returns. Auth failures and 404 are
+// deliberately transient.
 func TestIsPermanentClassification(t *testing.T) {
 	cases := []struct {
 		name string
@@ -67,18 +64,15 @@ func TestIsPermanentClassification(t *testing.T) {
 		{"http 429 throttled", &HTTPStatusError{Code: 429}, false},
 		{"http 502", &HTTPStatusError{Code: 502}, false},
 		{"http 503", &HTTPStatusError{Code: 503}, false},
-		// 501: the OTLP/HTTP twin of gRPC Unimplemented (the signal's pipeline
-		// is not configured), and classified permanent like it. Transient, the
-		// same misconfiguration was a counted drop over gRPC and an unbounded
-		// rewind-and-rebuild loop over OTLP/HTTP. 404 above stays transient
-		// deliberately (routes reprogram during a collector rollout).
+		// The OTLP/HTTP twin of gRPC Unimplemented: this signal has no
+		// pipeline. Transient, it would loop forever.
 		{"http 501 not implemented", &HTTPStatusError{Code: 501}, true},
 		{"grpc InvalidArgument", status.Error(codes.InvalidArgument, "bad"), true},
 		{"grpc Unimplemented", status.Error(codes.Unimplemented, "no logs pipeline"), true},
-		// ...except the Unimplemented grpc-go SYNTHESIZES from a plain HTTP
-		// 404 (a proxy that is not gRPC-aware): the collector never said it,
-		// and 404 stays transient on both protocols. The wording is pinned
-		// against a real h2c peer by TestGRPC404FromANonGRPCProxyIsTransient.
+		// grpc-go synthesizes this Unimplemented from a proxy's plain HTTP 404,
+		// and 404 is transient on both protocols.
+		// TestGRPC404FromANonGRPCProxyIsTransient pins the wording against a
+		// real peer.
 		{"grpc 404 from a non-gRPC proxy", status.Error(codes.Unimplemented,
 			`unexpected HTTP status code received from server: 404 (Not Found); transport: received unexpected content-type "text/html"`), false},
 		// The trace tier wraps the hop's error with the shard's name.
@@ -141,12 +135,10 @@ func TestJoinErrsClassification(t *testing.T) {
 	}
 }
 
-// A batch the collector will never accept, whose rejection is (correctly)
-// classified transient — the classic case is a payload above the collector's
-// gRPC recv limit, returned as codes.ResourceExhausted, retryable per the OTLP
-// failure table — must not circle the spool forever. It is dropped and counted
-// once it has failed repeatedly WHILE THE COLLECTOR IS ACCEPTING OTHER BATCHES,
-// which is what distinguishes a poison payload from an outage.
+// A rejection classified transient (a payload over the collector's gRPC receive
+// limit is a retryable ResourceExhausted) must not circle the spool forever. It
+// is dropped and counted once it keeps failing while the collector accepts
+// other batches, which tells poison from an outage.
 func TestPoisonBatchIsDroppedOnceCollectorTakesOthers(t *testing.T) {
 	send := &selectiveSender{reject: "huge", err: status.Error(codes.ResourceExhausted, "grpc: received message larger than max")}
 	dir := t.TempDir()
@@ -171,11 +163,8 @@ func TestPoisonBatchIsDroppedOnceCollectorTakesOthers(t *testing.T) {
 	defer cancel() // stop Run BEFORE the queue Closes deferred above; t.Context() alone ends after them
 	go b.Run(ctx)
 
-	// Good data behind it, produced CONTINUOUSLY as a live agent does. The
-	// evidence that the collector is alive has to be re-established on every
-	// lap the poison batch fails: a single early delivery is not licence to
-	// keep spending the budget while nothing else is getting through, which is
-	// what turned a pure back-pressure event into data loss.
+	// Good data behind it, produced continuously: every failed lap needs fresh
+	// evidence that the collector is accepting other batches.
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -198,10 +187,8 @@ func TestPoisonBatchIsDroppedOnceCollectorTakesOthers(t *testing.T) {
 	}
 }
 
-// The counterpart, and the reason the drop is conditional: during a collector
-// OUTAGE every batch fails exactly like a poison one. Dropping then would
-// breach the zero-loss guarantee for logs, so nothing may be given up on while
-// nothing at all is getting through — the data waits for the collector.
+// In an outage every batch fails exactly like a poison one, so nothing may be
+// dropped while nothing at all is getting through.
 func TestOutageNeverDropsBufferedData(t *testing.T) {
 	send := &failSender{err: status.Error(codes.Unavailable, "collector down")}
 	dir := t.TempDir()
@@ -248,8 +235,7 @@ func TestOutageNeverDropsBufferedData(t *testing.T) {
 	}
 }
 
-// selectiveSender accepts every batch except the one metric it is told to
-// reject — a live collector refusing one poison payload.
+// selectiveSender accepts every batch except the one it is told to reject.
 type selectiveSender struct {
 	reject string
 	err    error
@@ -276,8 +262,7 @@ func (s *selectiveSender) delivered() int {
 	return len(s.ok)
 }
 
-// A permanently-rejected batch must not block the batches behind it (pinned:
-// this is the path that DOES terminate).
+// A permanently rejected batch must not block the batches behind it.
 func TestPermanentRejectionDoesNotBlockQueue(t *testing.T) {
 	send := &fakeSender{}
 	b, ls, ms := openBuffer(t, t.TempDir(), send, 0)

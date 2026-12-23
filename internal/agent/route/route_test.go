@@ -96,7 +96,8 @@ func TestRouteFailureFailsExport(t *testing.T) {
 	if err := r.ExportLogs(context.Background(), nsLogs("team-x", "other")); err == nil {
 		t.Fatal("route failure must propagate for the producer's retry")
 	}
-	// The default part was still attempted (at-least-once per destination).
+	// The default part is still attempted: delivery is at least once per
+	// destination.
 	if got := bodies(def.logs); len(got) != 1 || got[0] != "from other" {
 		t.Fatalf("default got %v", got)
 	}
@@ -118,11 +119,8 @@ func TestTracesRouting(t *testing.T) {
 	}
 }
 
-// The router must NOT mutate its input: the tailer retries its batch in place
-// (reaching the router through transform.Wrapper.Inner, below the per-attempt
-// copy), the tail sampler's drain re-offers its payload, and the spanmetrics
-// tap Consumes it after the forward — an in-place split loses the retried
-// batch and blinds the tap.
+// The router must not mutate its input: the tailer and the tail sampler offer
+// the same payload again, and the spanmetrics tap reads it after the forward.
 func TestRouterDoesNotMutateInput(t *testing.T) {
 	t.Parallel()
 	def, teamA := &capDest{}, &capDest{}
@@ -135,8 +133,7 @@ func TestRouterDoesNotMutateInput(t *testing.T) {
 	if ld.ResourceLogs().Len() != 2 {
 		t.Fatalf("input emptied: %d resources left of 2", ld.ResourceLogs().Len())
 	}
-	// A second export of the SAME object (a producer's in-place retry) must
-	// re-split identically, not forward an emptied payload.
+	// A second export of the same object must split identically.
 	def2, teamA2 := &capDest{}, &capDest{}
 	r2 := New(def2, []Destination{{Name: "team-a", Namespaces: []string{"team-a-*"}, Exporter: teamA2}})
 	if err := r2.ExportLogs(context.Background(), ld); err != nil {
@@ -147,10 +144,9 @@ func TestRouterDoesNotMutateInput(t *testing.T) {
 	}
 }
 
-// One route's permanent rejection must not condemn the whole payload: the
-// tailer DROPS a permanently rejected batch and advances, so classifying a
-// mixed failure permanent discarded the default-destined records a retry
-// would have delivered.
+// One route's permanent rejection must not make a mixed failure permanent: the
+// tailer drops such a batch, losing default-chain records a retry would
+// deliver.
 func TestMixedFailureIsNotPermanent(t *testing.T) {
 	t.Parallel()
 	def := &capDest{err: errors.New("connection refused")} // transient
@@ -165,16 +161,15 @@ func TestMixedFailureIsNotPermanent(t *testing.T) {
 		t.Error("a mixed failure classified permanent; the default chain's records would be dropped unsent")
 	}
 
-	// Every destination permanent: the verdict IS the payload's.
+	// When every destination is permanent, so is the payload.
 	def.err = &otlpexport.HTTPStatusError{Code: 413}
 	if err := r.ExportLogs(context.Background(), nsLogs("default", "team-a-web")); !otlpexport.IsPermanent(err) {
 		t.Error("an all-permanent failure classified transient; the batch would retry forever")
 	}
 }
 
-// The message reaches http.Error and status.Error verbatim. errors.Join
-// separates with newlines, which is a malformed HTTP header value and an
-// unreadable gRPC status message.
+// The message goes verbatim into HTTP and gRPC errors, where the newlines of
+// errors.Join are malformed or unreadable.
 func TestPartialFailureMessageIsSingleLine(t *testing.T) {
 	t.Parallel()
 	def := &capDest{err: errors.New("connection refused")}
@@ -186,14 +181,12 @@ func TestPartialFailureMessageIsSingleLine(t *testing.T) {
 	if strings.ContainsAny(msg, "\n\r") {
 		t.Errorf("the multi-destination error is multi-line, and it is written to an HTTP body and a gRPC status: %q", msg)
 	}
-	// Both causes must still be readable in it.
 	if !strings.Contains(msg, "connection refused") || !strings.Contains(msg, "400") {
 		t.Errorf("the flattened message lost a cause: %q", msg)
 	}
 }
 
-// A newline INSIDE one destination's own error must be flattened too — a
-// joined error from a nested router, or an upstream body echoed back.
+// A newline inside one destination's own error is flattened too.
 func TestPartialFailureFlattensNestedNewlines(t *testing.T) {
 	t.Parallel()
 	def := &capDest{err: errors.New("first line\nsecond line")}

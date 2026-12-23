@@ -10,19 +10,15 @@ import (
 	"testing"
 )
 
-// The rest of this package's tests and benchmarks configure deliberately extreme
-// bounds (MaxSpans: 1<<22 and the like) to exercise the FIFO rather than the
-// memory budget, and they must not depend on how much RAM the machine running
-// them has. Unknown-limit is the neutral setting: memory.go then neither derives
-// nor refuses, it only reports. Every test that is ABOUT the budget supplies its
-// own limit.
+// The other tests use extreme bounds and must not depend on the machine's RAM.
+// With an unknown limit memory.go neither derives nor refuses; tests about the
+// budget set their own.
 func TestMain(m *testing.M) {
 	memLimit = func() (int64, string) { return 0, "unknown (test)" }
 	os.Exit(m.Run())
 }
 
-// testLog collects warnings so a test can assert that a sizing problem was said
-// out loud rather than merely handled.
+// testLog collects the log output.
 func testLog(t *testing.T) (*slog.Logger, func() string) {
 	t.Helper()
 	var sb strings.Builder
@@ -32,12 +28,12 @@ func testLog(t *testing.T) (*slog.Logger, func() string) {
 
 const gib = int64(1) << 30
 
-// A DEFAULT ceiling that the container cannot afford is lowered rather than left
-// to be discovered by the OOM killer.
+// A default ceiling the container cannot afford is lowered, not left for the
+// OOM killer to find.
 func TestDefaultMaxSpansIsLoweredToFitTheMemoryLimit(t *testing.T) {
 	log, out := testLog(t)
 	s := settings{maxSpans: defaultMaxSpans, maxSpansPerTrace: 1000}
-	// 256 MiB: a quarter is 64 MiB, which affords 65536 spans.
+	// A quarter of 256 MiB is 64 MiB, which affords 65536 spans.
 	if err := applyMemoryBudget(&s, false, 256<<20, "test", log); err != nil {
 		t.Fatal(err)
 	}
@@ -49,9 +45,8 @@ func TestDefaultMaxSpansIsLoweredToFitTheMemoryLimit(t *testing.T) {
 	}
 }
 
-// The derived ceiling never falls below maxSpansPerTrace: New refuses that
-// combination, so a derivation producing it would turn a memory limit into a
-// startup failure.
+// New refuses a ceiling below maxSpansPerTrace, so deriving one would turn a
+// memory limit into a startup failure.
 func TestDerivedMaxSpansStaysAboveMaxSpansPerTrace(t *testing.T) {
 	log, _ := testLog(t)
 	s := settings{maxSpans: defaultMaxSpans, maxSpansPerTrace: 5000}
@@ -63,7 +58,6 @@ func TestDerivedMaxSpansStaysAboveMaxSpansPerTrace(t *testing.T) {
 	}
 }
 
-// A limit that comfortably affords the default changes nothing.
 func TestDefaultMaxSpansIsKeptWhenItFits(t *testing.T) {
 	log, _ := testLog(t)
 	s := settings{maxSpans: defaultMaxSpans, maxSpansPerTrace: 1000}
@@ -75,8 +69,7 @@ func TestDefaultMaxSpansIsKeptWhenItFits(t *testing.T) {
 	}
 }
 
-// An EXPLICIT ceiling above the budget share is honoured — the operator asked —
-// but it is said out loud.
+// An explicit ceiling above the budget share is honoured, with a warning.
 func TestExplicitMaxSpansAboveTheBudgetWarns(t *testing.T) {
 	log, out := testLog(t)
 	s := settings{maxSpans: 500_000, maxSpansPerTrace: 1000} // ~500 MiB
@@ -91,9 +84,8 @@ func TestExplicitMaxSpansAboveTheBudgetWarns(t *testing.T) {
 	}
 }
 
-// An explicit ceiling whose spans alone need the WHOLE limit is refused: that
-// config cannot reach its own bound without being OOM-killed first, and the OOM
-// loses every buffered span.
+// An explicit ceiling that needs the whole limit is refused: it would be
+// OOM-killed before reaching its own bound, losing every buffered span.
 func TestExplicitMaxSpansThatCannotFitIsRefused(t *testing.T) {
 	log, _ := testLog(t)
 	s := settings{maxSpans: 2_000_000, maxSpansPerTrace: 1000} // ~2 GiB
@@ -108,9 +100,8 @@ func TestExplicitMaxSpansThatCannotFitIsRefused(t *testing.T) {
 	}
 }
 
-// With no readable limit nothing is derived or refused — a sizing rule whose
-// inputs cannot be read must not become a startup failure — but the estimate is
-// still reported so the number is in the log.
+// With no readable limit nothing is derived or refused, but the estimate is
+// still logged.
 func TestUnknownLimitOnlyReports(t *testing.T) {
 	log, out := testLog(t)
 	s := settings{maxSpans: 10_000_000, maxSpansPerTrace: 1000}
@@ -125,8 +116,7 @@ func TestUnknownLimitOnlyReports(t *testing.T) {
 	}
 }
 
-// New applies the budget: a config that could only OOM fails to start, where an
-// operator sees it, rather than at 3am.
+// A config that could only be OOM-killed must fail at startup.
 func TestNewRefusesAConfigThatImpliesAnOOM(t *testing.T) {
 	old := memLimit
 	memLimit = func() (int64, string) { return 512 << 20, "test limit" }
@@ -141,8 +131,8 @@ func TestNewRefusesAConfigThatImpliesAnOOM(t *testing.T) {
 	}
 }
 
-// New lowers an unaffordable DEFAULT instead of refusing: the operator did not
-// ask for that number, so the tier starts with a ceiling that fits.
+// The operator did not ask for the default, so it is lowered rather than
+// refused.
 func TestNewLowersTheDefaultCeiling(t *testing.T) {
 	old := memLimit
 	memLimit = func() (int64, string) { return 256 << 20, "test limit" }
@@ -157,10 +147,7 @@ func TestNewLowersTheDefaultCeiling(t *testing.T) {
 	}
 }
 
-// The host-RAM fallback's reader, against a file rather than the machine's own.
-// The cgroup reader is internal/cli's (see detectMemoryLimit) and is pinned by
-// its own fixture tests there, including the cgroupns=host layout this file
-// used to be blind to.
+// The host-RAM fallback's reader. internal/cli tests the cgroup one.
 func TestReadMemTotal(t *testing.T) {
 	dir := t.TempDir()
 	meminfo := filepath.Join(dir, "meminfo")
@@ -175,19 +162,9 @@ func TestReadMemTotal(t *testing.T) {
 	}
 }
 
-// The CONTAINER'S OWN cgroup limit wins, and the host's RAM is only ever the
-// fallback for a workload that has no limit.
-//
-// This is the shape of the bug it pins: the reader here looked at the cgroup
-// MOUNT ROOT only, which is the container's own file just inside a cgroup
-// namespace. Under cgroupns=host on a cgroup-v2 node the root carries no
-// controller files at all, so a capped pod read nothing, sized maxSpans
-// against the NODE's RAM — disabling the guard entirely, since a quarter of
-// 64 GiB affords millions of spans — and said "this workload has no memory
-// limit" about a pod that had one. The resolution now belongs to
-// internal/cli.CgroupMemoryLimit, which walks /proc/self/cgroup, so the number
-// this file sizes against and the number SetMemoryLimit hands the Go runtime
-// are one number.
+// The container's own cgroup limit wins; the host's RAM is only the fallback
+// for a workload with no limit. Sized against the node's RAM, a capped pod
+// would get a ceiling it cannot afford.
 func TestMemoryLimitPrefersTheContainersOwnCgroup(t *testing.T) {
 	dir := t.TempDir()
 	meminfo := filepath.Join(dir, "meminfo")
@@ -198,8 +175,8 @@ func TestMemoryLimitPrefersTheContainersOwnCgroup(t *testing.T) {
 	t.Cleanup(func() { cgroupLimit, memInfo = oldCg, oldMI })
 	memInfo = meminfo
 
-	// A capped container: its own cgroup answers, and the host's 64 GiB is
-	// never consulted.
+	// A capped container: its own cgroup answers and the host's RAM is not
+	// consulted.
 	cgroupLimit = func() (int64, string, bool) {
 		return gib, "/sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/pod-uid/container/memory.max", true
 	}
@@ -214,7 +191,7 @@ func TestMemoryLimitPrefersTheContainersOwnCgroup(t *testing.T) {
 		t.Errorf("limitSource = %q: it must name the file the number came from", source)
 	}
 
-	// An uncapped one: the host's RAM, and it says so.
+	// An uncapped one: the host's RAM, and the source says so.
 	cgroupLimit = func() (int64, string, bool) { return 0, "", false }
 	v, source = detectMemoryLimit()
 	if v != 64*gib {
@@ -224,7 +201,6 @@ func TestMemoryLimitPrefersTheContainersOwnCgroup(t *testing.T) {
 		t.Errorf("limitSource = %q, want the uncapped wording", source)
 	}
 
-	// Neither readable: nothing is derived and nothing is refused.
 	memInfo = filepath.Join(dir, "absent")
 	if v, source := detectMemoryLimit(); v != 0 || source != "" {
 		t.Errorf("detectMemoryLimit() = %d, %q; want 0, \"\" when nothing can be read", v, source)

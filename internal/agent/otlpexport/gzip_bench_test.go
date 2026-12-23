@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// A representative OTLP-ish body: repetitive structure with per-record unique
-// values (ids, timestamps, latencies), like real telemetry.
+// benchBody is repetitive structure with unique values per record, like real
+// telemetry.
 func benchBody() []byte {
 	var sb strings.Builder
 	for i := range 2000 {
@@ -22,29 +22,8 @@ func benchBody() []byte {
 	return []byte(sb.String())
 }
 
-// The two shapes the gRPC codec DECOMPRESSES, both of which used to mint a
-// gzip reader (a fixed 32 KiB window plus huffman tables) and drop it. A/B
-// measured here, the baseline being the code this replaced — a Decompress whose
-// whole body is `return gzip.NewReader(r)`, with no wrapper and no pool:
-//
-//	push (460 KB body):  17 allocs  ->  1
-//	response (2 bytes):   5 allocs  ->  1
-//
-// ALLOCATION counts, which are machine-independent, and deliberately not the
-// wall-clock figures this comment used to carry: they could not be reproduced
-// on the same CPU family, and a number nobody can reproduce reads as a
-// regression that has not happened. For scale, in the same machine-independent
-// terms: the reader is a per-MESSAGE cost and not a per-byte one, so the
-// two-byte response allocated 36.7 kB to be read and now allocates 48 B.
-//
-// The baseline is the unpooled FUNCTION and not this one with the pool
-// bypassed, which is what an earlier version of these figures measured — that
-// arm still paid putGzipReader's scrub and the per-message wrapper, and so
-// credited the pool with 3 allocations per message it never saved.
-//
-// The one remaining allocation is the per-message wrapper.
-// TestGzipDecompressAllocationBudget is what fails the build if this moves;
-// these only report it.
+// The gRPC codec's receive path for a large pushed body. The one allocation is
+// the per-message wrapper; TestGzipDecompressAllocationBudget enforces it.
 func BenchmarkGzipDecompressPush(b *testing.B) {
 	c := &gzipCodec{}
 	gz := gzipTestBytes(b, benchBody(), nil)
@@ -67,9 +46,8 @@ func BenchmarkGzipDecompressPush(b *testing.B) {
 	}
 }
 
-// An OTLP ExportResponse is two bytes on the wire, and grpc-go compresses the
-// response like any other message — so this is paid once per EXPORT, on the
-// send path, by every gRPC destination in the fleet.
+// A two-byte OTLP ExportResponse. grpc-go compresses responses too, so every
+// export pays this.
 func BenchmarkGzipDecompressResponse(b *testing.B) {
 	c := &gzipCodec{}
 	gz := gzipTestBytes(b, []byte{0x0a, 0x00}, nil)

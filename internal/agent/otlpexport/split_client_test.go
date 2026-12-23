@@ -2,10 +2,6 @@
 
 package otlpexport
 
-// Client-side integration of the payload splitter (pkg/otlpsplit): one
-// logical export counts once in obs regardless of part count, and a
-// mid-sequence part failure fails fast.
-
 import (
 	"context"
 	"fmt"
@@ -43,10 +39,8 @@ func buildLogs(resources, recordsPer, bodyLen int) plog.Logs {
 	return ld
 }
 
-// ---------------------------------------------------------------------------
-// Angle 5: obs.Exports counts once per LOGICAL export regardless of part count;
-// a mid-sequence part failure fails fast and is counted exactly once.
-// ---------------------------------------------------------------------------
+// obs.Exports counts once per logical export whatever the number of parts, and
+// a failing part stops the export and is counted once.
 
 func TestAuditObsCountsOncePerLogicalExport(t *testing.T) {
 	var posts atomic.Int64
@@ -93,14 +87,12 @@ func TestAuditPartialSendFailsFastCountedOnce(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 
-	// "transient" is the outcome a 503 classifies to (see Class): the label is
-	// the payload's fate, not a bare ok/error.
+	// The label is the payload's fate; a 503 is "transient" (see Class).
 	beforeErr := obs.Exports.WithLabelValues("logs", "transient").Value()
 	err = c.ExportLogs(context.Background(), buildLogs(1, 2000, 60))
 	if err == nil {
 		t.Fatal("expected error when part 2 fails")
 	}
-	// Fail-fast: no POST after the failing one.
 	if posts.Load() != 2 {
 		t.Fatalf("posts = %d, want 2 (fail-fast, no send after the failure)", posts.Load())
 	}
@@ -109,33 +101,26 @@ func TestAuditPartialSendFailsFastCountedOnce(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// BUG angle 4: a byte-oversized Logs whose only content is record-less scopes
-// splits to ZERO parts, so exportLogsOnce reports success without sending
-// anything (the value is silently "accepted"). Contrast with the under-cap
-// path, which copies the whole ResourceLogs (empty scopes included).
-// ---------------------------------------------------------------------------
+// An over-cap payload holding only record-less scopes must not split into zero
+// parts, which would report success with nothing sent.
 
 func TestOverCapRecordlessResourceSingleWireSend(t *testing.T) {
 	const maxBytes = 4 << 10
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
-	// One giant resource attribute pushes the resource over the cap.
+	// One large resource attribute pushes the resource over the cap.
 	rl.Resource().Attributes().PutStr("huge", strings.Repeat("H", 8<<10))
 	rl.ScopeLogs().AppendEmpty().Scope().SetName("record-less-scope")
 
 	if (&plog.ProtoMarshaler{}).LogsSize(ld) <= maxBytes {
 		t.Fatalf("test precondition: payload must exceed cap")
 	}
-	// A non-empty input must never yield zero parts (that would report the
-	// export delivered while sending nothing): the over-cap record-less resource
-	// is sent whole — rejected and counted at the collector, never dropped.
+	// It is sent whole instead.
 	parts := otlpsplit.Logs(ld, maxBytes)
 	if len(parts) != 1 {
 		t.Fatalf("over-cap record-less resource produced %d parts, want 1 (sent whole, never silently dropped)", len(parts))
 	}
 
-	// exportLogsOnce therefore makes exactly one wire send, not zero.
 	var posts atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		posts.Add(1)

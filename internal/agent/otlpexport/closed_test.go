@@ -20,12 +20,10 @@ func quietLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// A deliberate Close must not be recovered from. An enqueue that lands after
-// shutdown — the agent joins its producers on a budget, so one wedged against a
-// dead collector outlives the join — sees the same ErrClosed a dead handle gives,
-// and without the latch it reopens the queue behind the caller that closed it:
-// a new flock and a new preallocated segment nothing will ever close, while the
-// enqueue that triggered the reopen still fails.
+// A deliberate Close must not be recovered from. A producer that outlives the
+// bounded shutdown join gets the same ErrClosed as from a dead handle;
+// reopening then would leak a flock and a preallocated segment that nothing
+// closes.
 func TestCloseIsNotRecoveredFrom(t *testing.T) {
 	buf, err := OpenBuffer(t.TempDir(), 0)
 	if err != nil {
@@ -45,9 +43,8 @@ func TestCloseIsNotRecoveredFrom(t *testing.T) {
 	}
 }
 
-// A read on a handle THIS process retired — a recover swap, or the Close above —
-// is an expected transition, not a disk failure, and counting it makes the two
-// indistinguishable in the one metric an operator watches for a failing disk.
+// A read on a handle this process retired (a recover swap or Close) is
+// expected. Counting it would hide real disk failures in the same metric.
 func TestReadOnARetiredHandleIsNotCountedAsAReadFailure(t *testing.T) {
 	buf, err := OpenBuffer(t.TempDir(), 0)
 	if err != nil {
@@ -65,10 +62,8 @@ func TestReadOnARetiredHandleIsNotCountedAsAReadFailure(t *testing.T) {
 	}
 }
 
-// The inter-attempt wait is CANCELLABLE and does not sit out its backoff: at
-// SIGTERM every draining sink is waiting on one, and the shutdown budget is
-// spent on whatever they do next. (The timer is stopped as well —
-// otlpexport.Retry's rule — which nothing in Go can observe from here.)
+// The wait between attempts is cancellable: at SIGTERM every draining sink is
+// in one, and sitting it out would spend the shutdown budget.
 func TestTrySendAbandonsItsBackoffWhenCancelled(t *testing.T) {
 	s := &sink[plog.Logs]{
 		kind:    "logs",
@@ -79,9 +74,8 @@ func TestTrySendAbandonsItsBackoffWhenCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan sendResult, 1)
 	ld := plog.NewLogs()
-	// alive=false: the cheap-lap early return must not short-circuit the wait
-	// this test is about (and DeadlineExceeded is not a collector response
-	// either way).
+	// alive=false, so the cheap-lap early return does not skip the wait under
+	// test.
 	go func() { done <- s.trySend(ctx, func(c context.Context) error { return s.send(c, ld) }, false) }()
 	cancel()
 

@@ -24,7 +24,6 @@ func TestPatternSlowToParseIsRefusedBeforeParsing(t *testing.T) {
 	start := time.Now()
 	err := runBody(t, "_x = re.match(\""+strings.ReplaceAll(pat, `\`, `\\`)+"\", \"a\")\n")
 	mustContain(t, err, "too slow to parse")
-	// Parsing it takes seconds; costing it takes well under a millisecond.
 	if d := time.Since(start); d > 500*time.Millisecond {
 		t.Errorf("the refusal took %s: the pattern was parsed", d)
 	}

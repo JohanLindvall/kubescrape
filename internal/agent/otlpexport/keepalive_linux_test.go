@@ -16,23 +16,17 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// tcpUserTimeout is Linux's TCP_USER_TIMEOUT socket option. syscall defines
-// it only on some architectures (not amd64), and x/sys is not a direct
-// dependency, so it is spelled here.
+// syscall defines TCP_USER_TIMEOUT only on some architectures (not amd64), and
+// x/sys is not a direct dependency.
 const tcpUserTimeout = 0x12
 
-// The gRPC exporter's connection must abort a socket whose peer stopped
-// acknowledging. grpc-go sets TCP_USER_TIMEOUT only when client keepalive is
-// ENABLED, and without it a collector connection that died with no FIN or RST
-// — its node lost or partitioned, its netns torn down — kept taking every
-// export until the kernel gave up retransmitting (~15 minutes at the default
-// tcp_retries2): every RPC failed DeadlineExceeded, nothing re-dialled, and the
-// tailer's single sweep goroutine stalled node-wide. Read off a real socket
-// dialled with exactly New's options.
+// grpc-go sets TCP_USER_TIMEOUT only when client keepalive is enabled. Without
+// it a connection whose peer vanished with no FIN or RST keeps taking exports
+// until the kernel gives up (about 15 minutes), which stalls the tailer's
+// single sweep goroutine.
 func TestGRPCClientSocketAbortsAnUnacknowledgedPeer(t *testing.T) {
-	// The ping interval must stay at or above grpc-go's server default
-	// EnforcementPolicy.MinTime (5m), or a receiver would answer the pings with
-	// a too_many_pings GOAWAY.
+	// Below grpc-go's default EnforcementPolicy.MinTime (5m) a receiver answers
+	// the pings with a too_many_pings GOAWAY.
 	if grpcKeepalive.Time < 5*time.Minute {
 		t.Fatalf("keepalive Time = %v, below the 5m server enforcement default", grpcKeepalive.Time)
 	}

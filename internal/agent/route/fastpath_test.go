@@ -2,13 +2,8 @@
 
 package route
 
-// The all-default fast path is documented as "forwards untouched (no copy)".
-// It must also cost no ALLOCATION to reach: it is what every export of the
-// self-metrics, node and cadvisor-rollup shapes takes (those resources carry
-// no k8s.namespace.name at all), and the split path it guards is the one that
-// copies. Building the group slice before discovering that nothing matched
-// scaled the garbage with the resource count — 128 KB per export at the
-// 4,000-resource KSM-splitter / 12k-pod cadvisor shape.
+// The all-default fast path must neither copy nor allocate: every self-metrics,
+// node and cadvisor-rollup export takes it, with thousands of resources.
 
 import (
 	"context"
@@ -20,16 +15,14 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// noopDest counts exports without retaining anything, so the allocation budget
-// measures the router and not the destination.
+// noopDest retains nothing, so the allocation budget measures only the router.
 type noopDest struct{ n int }
 
 func (d *noopDest) ExportLogs(context.Context, plog.Logs) error          { d.n++; return nil }
 func (d *noopDest) ExportMetrics(context.Context, pmetric.Metrics) error { d.n++; return nil }
 
-// defaultLogs builds n resources that match no route: half carry a namespace
-// no glob covers, half carry no namespace attribute at all (the self-metrics /
-// node / cadvisor-rollup shape).
+// defaultLogs builds n resources that match no route: half with a namespace no
+// glob covers, half with no namespace attribute.
 func defaultLogs(n int) plog.Logs {
 	ld := plog.NewLogs()
 	for i := range n {
@@ -51,7 +44,6 @@ func TestAllDefaultExportIsAllocationFree(t *testing.T) {
 	for _, n := range []int{10, 200, 4000} {
 		ld := defaultLogs(n)
 		ctx := context.Background()
-		// Warm the destination's own state before measuring.
 		if err := r.ExportLogs(ctx, ld); err != nil {
 			t.Fatal(err)
 		}
@@ -66,8 +58,8 @@ func TestAllDefaultExportIsAllocationFree(t *testing.T) {
 	}
 }
 
-// The second pass must still classify every resource correctly, including the
-// ones BEFORE the first match (which it deliberately does not re-match).
+// Resources before the first match must be classified too; the second pass does
+// not match them again.
 func TestSplitClassifiesResourcesBeforeTheFirstMatch(t *testing.T) {
 	dest := &capDest{}
 	def := &capDest{}

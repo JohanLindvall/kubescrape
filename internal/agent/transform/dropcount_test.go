@@ -2,14 +2,9 @@
 
 package transform
 
-// What a transform DISCARDS has to be counted.
-//
-// A transform drop is intended loss, which is exactly why silence is wrong
-// here: the intent lives in an operator-edited Starlark file that hot-reloads
-// with no deploy to mark it, so a predicate that quietly widened to match
-// everything looks — from every metric the agent publishes — identical to a
-// node with nothing to ship. The comment in hostobj.go records that happening:
-// "a node's logs gone with no error logged and no counter moved".
+// What a script drops must be counted. The file is edited by operators and
+// hot-reloads, so without a counter a predicate that widened to match
+// everything looks like a node with nothing to ship.
 
 import (
 	"context"
@@ -50,9 +45,9 @@ func TestTransformDropsAreCounted(t *testing.T) {
 	})
 
 	t.Run("metric data points", func(t *testing.T) {
-		// A metric's cost lives on its points, so the unit is POINTS — and a
-		// metric dropped whole costs every point it carried, or the same loss
-		// would count differently depending on which drop() the script used.
+		// Metrics are counted in points, and a metric dropped whole counts all
+		// of its points, so the count does not depend on which drop() the
+		// script used.
 		prog, err := compileStarlark("metrics", `
 def transform(batch):
     for m in batch:
@@ -87,7 +82,7 @@ def transform(batch):
 			t.Fatal(err)
 		}
 		prog.countDropped(dropped)
-		// whole: 2 points (SetEmptySum in a loop leaves one point), partial: 2.
+		// whole: 1 point, since each SetEmptySum replaces the sum; partial: 2.
 		wholePoints := 1
 		if got := obs.TransformDropped.WithLabelValues("metrics").Value() - before; got != float64(wholePoints+2) {
 			t.Fatalf("counted %v dropped data points, want %d", got, wholePoints+2)
@@ -133,11 +128,9 @@ func (f *failNTimesExp) ExportLogs(ctx context.Context, ld plog.Logs) error {
 
 var errTransient = errors.New("collector unavailable")
 
-// Drops are counted once per DELIVERED batch, not once per attempt: a
-// copy-path producer (journald, events) re-offers the same object on a
-// transient failure and every attempt re-copies and re-runs the script, so
-// counting at prune time inflated the counter by one batch's drops per retry
-// — drop volume proportional to outage length, not operator intent.
+// Drops are counted once per delivered batch. A copy-path producer offers the
+// same object again and every attempt runs the script again, so counting per
+// attempt would follow the length of an outage.
 func TestTransformDropsNotDoubleCountedAcrossRetries(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          if r.body != \"keep\":\n              r.drop()\n"))
 	if err != nil {
@@ -169,8 +162,6 @@ func TestTransformDropsNotDoubleCountedAcrossRetries(t *testing.T) {
 	}
 }
 
-// A script that drops NOTHING must not move the counter: an alert on this rate
-// is only readable if the quiet case is genuinely quiet.
 func TestTransformNoDropsNoCount(t *testing.T) {
 	prog, err := compileStarlark("logs", "def transform(batch):\n    for r in batch:\n        r.attributes[\"seen\"] = \"1\"\n")
 	if err != nil {
@@ -191,20 +182,10 @@ func TestTransformNoDropsNoCount(t *testing.T) {
 	}
 }
 
-// A FAILED export is where the producer classes part company, and the failure
-// branch has got it wrong in both directions.
-//
-// A copy-path producer re-offers the same object and the retry re-runs the
-// script over a fresh copy, so counting on failure would multiply one batch's
-// drops by the length of an outage. So does a HANDED-OFF producer whose retry
-// brings the same RECORDS back — the ingest sender retransmits the bytes it
-// pushed — which is why handing off the OBJECT is not enough to count. Only a
-// CONSUMED payload's failure is final for its records: promscrape (a take()n
-// chunk behind its exportFailed latch) and cgroupstats (windows that
-// snapshot() reset as it read them) destroy the source in the attempt, and
-// their drops were counted nowhere at all — precisely during the collector
-// outage in which an operator reads this counter to tell an intentional script
-// drop from a delivery failure.
+// A failed export counts drops only when the records will not come back. A
+// copy-path retry runs the script again, and so does an ingest sender
+// retransmitting a handed-off payload. A consumed payload (promscrape,
+// cgroupstats) has no source left, so its drops must be counted now.
 func TestFailedExportCountsDropsOnlyForProducersThatWillNotRetryTheScript(t *testing.T) {
 	prog, err := compileStarlark("logs", "def transform(batch):\n    for r in batch:\n        if r.body != \"keep\":\n            r.drop()\n")
 	if err != nil {
@@ -232,10 +213,8 @@ func TestFailedExportCountsDropsOnlyForProducersThatWillNotRetryTheScript(t *tes
 		}
 	})
 
-	// The ingest shape: the object is handed off (a fresh decode per attempt,
-	// so the script may run in place), but the sender RETRANSMITS the same
-	// records, and the script drops them again on every attempt. Counting the
-	// failed attempt made one intended drop read as one per NACK.
+	// The ingest shape: the object is handed off, but the sender retransmits
+	// the same records and the script drops them again on every attempt.
 	t.Run("handed off but re-offered: counted once, on delivery", func(t *testing.T) {
 		next := &failN{fail: 1}
 		w := Wrap(next, next, program)
@@ -262,7 +241,7 @@ func TestFailedExportCountsDropsOnlyForProducersThatWillNotRetryTheScript(t *tes
 		if got := obs.TransformDropped.WithLabelValues("logs").Value() - before; got != 0 {
 			t.Fatalf("counted %v drops on the failed attempt, want 0: the retry re-runs the script", got)
 		}
-		// The retry delivers, and THAT is where the batch's drops land — once.
+		// The retry delivers, and only then do the drops count.
 		if err := w.ExportLogs(context.Background(), ld); err != nil {
 			t.Fatal(err)
 		}

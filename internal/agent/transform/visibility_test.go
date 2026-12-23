@@ -13,7 +13,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// captureLog installs a capturing default logger at Debug for one test.
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logged bytes.Buffer
@@ -23,12 +22,9 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &logged
 }
 
-// A batch script that fails at runtime stops a whole signal from shipping, and
-// the counter alone cannot say so: the error surfaces as the PRODUCER's
-// "exporting logs failed", which reads as a collector problem — and on the
-// ingest path it does not surface locally at all, going back to the pushing
-// SDK as a gRPC status while the agent's own log stays silent. This is the one
-// place that knows the failure was the operator's script.
+// A failing batch script stops a whole signal, and elsewhere it reads as a
+// collector problem or, for ingest, reaches only the pushing SDK. This is the
+// one place that knows the operator's script failed.
 func TestBatchScriptRuntimeErrorIsReported(t *testing.T) {
 	logged := captureLog(t)
 	runWarnGates.logs = logdedupe.Throttle{}
@@ -44,15 +40,14 @@ func TestBatchScriptRuntimeErrorIsReported(t *testing.T) {
 	if !strings.Contains(out, "transform script failed at runtime") || !strings.Contains(out, "signal=logs") {
 		t.Fatalf("the runtime failure was not reported:\n%s", out)
 	}
-	// The Starlark error carries the position that identifies the line — the
-	// whole reason a log line beats the counter here.
+	// The Starlark error carries the position in the script.
 	if !strings.Contains(out, "logs.star") {
 		t.Errorf("the report does not carry the script position:\n%s", out)
 	}
 }
 
-// A script erroring on every export must cost one line a minute, not one per
-// batch: exports run at the scrape/flush cadence on every node in the fleet.
+// Exports run at the scrape and flush cadence, so a script failing on each one
+// must not log each time.
 func TestBatchScriptRuntimeErrorIsThrottled(t *testing.T) {
 	logged := captureLog(t)
 	runWarnGates.logs = logdedupe.Throttle{}
@@ -71,8 +66,8 @@ func TestBatchScriptRuntimeErrorIsThrottled(t *testing.T) {
 	}
 }
 
-// Each signal gets its own window: a metrics script erroring every minute must
-// not suppress the one line that explains why LOGS stopped shipping.
+// A failing metrics script must not suppress the line that explains why logs
+// stopped shipping.
 func TestRuntimeErrorGatesArePerSignal(t *testing.T) {
 	seen := map[*logdedupe.Throttle]bool{}
 	for _, sig := range []string{"logs", "metrics", "traces"} {
@@ -84,10 +79,8 @@ func TestRuntimeErrorGatesArePerSignal(t *testing.T) {
 	}
 }
 
-// A target the hook drops is intended loss with NO other symptom: the target is
-// never fetched, so there is no `up` series to fall to 0 and nothing in the
-// scrape pipeline reports the absence. Same argument as script drop(), same
-// counter — and the URL, which is what identifies it, at Debug.
+// A dropped target is never fetched, so it has no `up` series to fall to 0. It
+// must be counted, and its URL logged at Debug.
 func TestDroppedTargetsAreCountedAndExplained(t *testing.T) {
 	logged := captureLog(t)
 	w := hookWrapper(t, "targets: |\n  def target(t):\n      if t.pod == \"drop-me\":\n          t.drop()\n")
@@ -117,8 +110,6 @@ func TestDroppedTargetsAreCountedAndExplained(t *testing.T) {
 	}
 }
 
-// A cycle that drops nothing must not move the counter — a counter that ticks
-// for every scrape cycle says nothing about the hook.
 func TestUndroppedTargetsDoNotMoveTheCounter(t *testing.T) {
 	w := hookWrapper(t, "targets: |\n  def target(t):\n      pass\n")
 	ts := []kubemeta.ScrapeTarget{{
@@ -132,10 +123,9 @@ func TestUndroppedTargetsDoNotMoveTheCounter(t *testing.T) {
 	}
 }
 
-// parse(line) returning None is the documented "leave this line alone".
-// Returning anything else is a script that believes it is parsing and is not:
-// every line falls through with its raw body and nothing else differs, so
-// without this the only symptom is fields that never appear.
+// None means "leave this line alone". Any other wrong type is a script that
+// believes it is parsing, and without a report the only symptom is fields that
+// never appear.
 func TestParseHookWrongReturnTypeIsReported(t *testing.T) {
 	logged := captureLog(t)
 	hookWarnGates.parseShape = logdedupe.Throttle{}

@@ -2,8 +2,6 @@
 
 package otlpexport
 
-// Client.Close on the OTLP/HTTP protocol.
-
 import (
 	"context"
 	"net"
@@ -14,11 +12,8 @@ import (
 	"time"
 )
 
-// Close must release the HTTP arm's pooled sockets, not only the gRPC
-// ClientConn. The Client owns its own http.Transport (16 idle connections per
-// host, a 90s IdleConnTimeout) and every caller — BuildExporter's midway
-// failure, PerSignal.Close — drops the Client entirely, so a connection this
-// does not close can never be closed by anything.
+// Close must release the HTTP transport's pooled sockets too. The Client owns
+// its transport and callers drop the Client, so nothing else can close them.
 func TestCloseReleasesPooledHTTPConnections(t *testing.T) {
 	var mu sync.Mutex
 	closed := 0

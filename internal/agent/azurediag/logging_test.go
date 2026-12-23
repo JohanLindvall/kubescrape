@@ -129,7 +129,7 @@ func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 	tab := logdedupe.New(fetchWarnKeys, fetchWarnEvery)
 	f := errFetch("insights-logs-audit", 0, kerr.TopicAuthorizationFailed)
 	for range 4 {
-		if _, _, err := pollResult(f, log, tab); err != nil {
+		if _, err := pollResult(f, log, tab); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -142,7 +142,7 @@ func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 	}
 
 	// A DIFFERENT topic is a different condition and gets its own line.
-	if _, _, err := pollResult(errFetch("insights-logs-other", 0, kerr.TopicAuthorizationFailed), log, tab); err != nil {
+	if _, err := pollResult(errFetch("insights-logs-other", 0, kerr.TopicAuthorizationFailed), log, tab); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(dump(), "topic=insights-logs-other") {
@@ -156,7 +156,7 @@ func TestFatalFetchErrorIsLoggedAsSuch(t *testing.T) {
 	log, dump := capturedLog()
 	// The shape kgo produces for a namespace-wide credential refusal.
 	f := errFetch("", 0, &kgo.ErrGroupSession{Err: kerr.GroupAuthorizationFailed})
-	if _, _, err := pollResult(f, log, logdedupe.New(fetchWarnKeys, fetchWarnEvery)); err == nil {
+	if _, err := pollResult(f, log, logdedupe.New(fetchWarnKeys, fetchWarnEvery)); err == nil {
 		t.Fatal("want the poll to fail")
 	}
 	if !strings.Contains(dump(), "closed and rebuilt") {

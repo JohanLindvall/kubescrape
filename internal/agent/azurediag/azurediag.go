@@ -74,8 +74,10 @@ type Config struct {
 
 	Exporter otlpexport.Exporter
 	Logger   *slog.Logger
-	// Ready is called once, after the first successful poll (empty or not):
-	// the group is joined and the hub reachable.
+	// Ready is called once, when the reader has proved that it can work: a
+	// record was received, the broker accepted a commit for every assigned
+	// partition, or the group gave this member none. A later rebalance or
+	// rebuilt consumer does not take it back.
 	Ready func()
 	// RetryBackoff is the initial delay before retrying a failed export or
 	// poll, doubled to a 30s cap.
@@ -84,17 +86,18 @@ type Config struct {
 	// started is when the reader was created. It outlives a rebuilt consumer,
 	// so that a rebuild does not move where a new hub begins.
 	started time.Time
+	// emptySettle overrides defaultEmptySettle in tests.
+	emptySettle time.Duration
 }
 
 // source is the Kafka consumer, decoupled so the reader logic is fully
 // unit-tested without a broker (the journald source pattern). poll blocks
 // until records, an error, or ctx; commit commits everything polled so far.
 type source interface {
-	// poll blocks for the next fetch. healthy reports that it was a REAL
-	// fetch — records, or a genuinely clean empty one — as opposed to one
-	// carrying only errors, which by its records alone is indistinguishable
-	// from a clean empty poll.
-	poll(ctx context.Context) (msgs [][]byte, healthy bool, err error)
+	// poll blocks for the next fetch. proven reports that the consumer has
+	// proved that it can work (Config.Ready); becoming so ends the wait
+	// without a message.
+	poll(ctx context.Context) (msgs [][]byte, proven bool, err error)
 	commit(ctx context.Context) error
 	close()
 }
@@ -171,22 +174,14 @@ func (r *Reader) Run(ctx context.Context) {
 
 // consume is the poll → convert → export → commit loop over one source.
 func (r *Reader) consume(ctx context.Context, src source) error {
-	ready := r.cfg.Ready
 	for ctx.Err() == nil {
-		msgs, healthy, err := src.poll(ctx)
+		msgs, proven, err := src.poll(ctx)
 		if err != nil {
 			return err
 		}
-		if ready != nil && healthy {
-			// The first HEALTHY poll (even empty) means the group is joined
-			// and the hub reachable. A fetch carrying only errors is not one:
-			// it leaves the gate closed, so an unconsumable hub — an identity
-			// without read permission on it — never reports ready, while
-			// staying non-fatal, because rebuilding the client cannot fix a
-			// permission problem and the LeaveGroup/JoinGroup churn would take
-			// every OTHER hub in the namespace down with it.
-			ready()
-			ready = nil
+		if proven && r.cfg.Ready != nil {
+			r.cfg.Ready()
+			r.cfg.Ready = nil
 		}
 		if len(msgs) == 0 {
 			continue

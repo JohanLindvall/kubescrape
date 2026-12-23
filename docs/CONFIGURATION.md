@@ -1512,8 +1512,7 @@ one group, one set of offsets. Entity-scoped credentials force one client per
 hub — that is a property of SAS, not of this agent. Each client owns its
 offsets and its `/readyz` gate; with more than one, the gate names what it
 consumes (`azure-eventhub[myns.servicebus.windows.net/azure]`), so an
-unreadable hub is identified rather than masked by a sibling that polled
-first. Two entries resolving to the same namespace *and* topics are refused as
+unreadable hub is identified rather than masked by a readable sibling. Two entries resolving to the same namespace *and* topics are refused as
 a duplicate — and so is an entity-scoped string for an `insights-*` hub beside
 a namespace-scoped one for the same namespace, whose `^insights-.*` default
 already reads that hub: accepted, every record of it would be exported twice.
@@ -1554,6 +1553,23 @@ last record. Each reset logs a warning naming the hub and partition, and
 `kubescrape_azure_offset_resets_total` counts it; a running reader overtaken by
 retention is only logged. If the starting position cannot be committed, a
 warning says so and `kubescrape_azure_commit_errors_total` counts it.
+
+**Readiness.** The `azure-eventhub` gate opens once a client has proved that it
+can work:
+
+- it received a record; or
+- the broker accepted an offset commit for every partition assigned to it. An
+  existing commit is committed again unchanged for this, so a quiet hub becomes
+  ready too. A refused commit is retried, at most 30 seconds apart; or
+- it owned no partition for 15 seconds after joining the group, as a surplus
+  replica does. `kubescrape_azure_partitions_assigned` covers that state.
+
+An identity without read permission therefore stays not ready, and the log names
+each refused hub and partition. So does a client that finds no hub to consume,
+which never joins the group. The gate does not close again: after a rebalance, or
+when the consumer is rebuilt because its credential was rejected, watch the
+warnings and counters. A client that was not ready yet has to prove itself with
+its new partitions or connection.
 
 **Records.** Each Event Hubs message is the `{"records":[...]}` envelope;
 every record is classified individually, so logs and metrics may share a

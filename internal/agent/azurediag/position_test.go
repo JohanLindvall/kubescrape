@@ -109,9 +109,9 @@ func delivered(exp *captureExporter) []string {
 }
 
 // commitAs stores a commit the way an earlier process would have left it.
-func commitAs(t *testing.T, cluster *kfake.Cluster, hub string, offset int64, epoch int32) {
+func commitAs(t *testing.T, cluster *kfake.Cluster, hub string, offset int64, epoch int32, opts ...kgo.Opt) {
 	t.Helper()
-	cl, err := kgo.NewClient(kgo.SeedBrokers(cluster.ListenAddrs()...))
+	cl, err := kgo.NewClient(append(opts, kgo.SeedBrokers(cluster.ListenAddrs()...))...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,17 +179,23 @@ type runningReader struct {
 	exp     *captureExporter
 	log     *syncLog
 	clients chan *kgo.Client
+	ready   chan struct{} // closed by the first Ready call; a second one panics
 	stop    func()
 }
 
-func startReader(t *testing.T, cluster *kfake.Cluster, start string) *runningReader {
+func startReader(t *testing.T, cluster *kfake.Cluster, start string, opts ...func(*Config)) *runningReader {
 	t.Helper()
-	rr := &runningReader{exp: &captureExporter{}, log: &syncLog{}, clients: make(chan *kgo.Client, 1)}
-	r := New(Config{
+	rr := &runningReader{exp: &captureExporter{}, log: &syncLog{}, clients: make(chan *kgo.Client, 1), ready: make(chan struct{})}
+	cfg := Config{
 		Kafka:    KafkaConfig{Brokers: cluster.ListenAddrs(), Group: testGroup, Start: start},
 		Exporter: rr.exp,
 		Logger:   slog.New(slog.NewTextHandler(rr.log, nil)),
-	})
+		Ready:    func() { close(rr.ready) },
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	r := New(cfg)
 	open := r.open
 	r.open = func() (source, error) {
 		src, err := open()

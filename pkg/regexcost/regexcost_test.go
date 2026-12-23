@@ -4,6 +4,7 @@ package regexcost
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"regexp/syntax"
 	"runtime"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 )
 
 func parse(t *testing.T, pat string) *syntax.Regexp {
@@ -120,6 +122,9 @@ func TestParseCostReadsRangeBounds(t *testing.T) {
 		{`(?i)[\x00-\x1f]`, 0},
 		{`(?i)[\001-\037]`, 0},
 		{`(?i)[\x41-\x5A]`, 26},
+		{`(?i)[\t-\x{10FFFF}]`, 0}, // taken whole
+		{`(?i)[\a-\r]`, 0},
+		{`(?i)[\f-\x{17F}]`, 0x17f - 'A' + 1},
 		{`(?i)[A-\777]`, 0o777 - 'A' + 1},
 		{`(?i)[\x00-\x{10FFFF}]`, 0},     // taken whole
 		{`(?i)[\x{1F600}-\x{1F64F}]`, 0}, // beyond every foldable rune
@@ -200,36 +205,130 @@ func TestParseRefusesSlowPatterns(t *testing.T) {
 	}
 }
 
+// retained is what compiling pat holds beyond its parsed tree.
+func retained(t *testing.T, pat string) int64 {
+	t.Helper()
+	tree := parse(t, pat)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	re, _, err := Compile(pat, tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(re)
+	runtime.KeepAlive(tree)
+	return int64(after.HeapAlloc) - int64(before.HeapAlloc)
+}
+
 // Compile relies on a regexp internal: a one-pass program is built only for a
 // pattern whose first instruction is ^.
-func TestCompileRetainsNoOnePassProgram(t *testing.T) {
+func TestCompileRetainsNoLargeOnePassProgram(t *testing.T) {
 	for _, pat := range []string{
 		`^\pL{980}$`, `\A\pL{980}$`, `^(?:[\p{L}\p{N}_]{980})$`, `(?:^\pL{490}$){1}`, `(?:^)+\pL{980}$`, `^a$|^\pL{980}$`,
+		`^(?:[\p{L}\p{N}_]{1,63})$`,
+		`^` + strings.Repeat(`(`, 400) + `\pL` + strings.Repeat(`)`, 400) + `$`, // each group copies the class
 	} {
-		tree := parse(t, pat)
-		var before, after runtime.MemStats
-		runtime.GC()
-		runtime.ReadMemStats(&before)
-		re, err := Compile(pat, tree)
+		if got := retained(t, pat); got > 256<<10 {
+			t.Errorf("%.60q retains %d bytes, want under 256 KiB", pat, got)
+		}
+	}
+}
+
+// Every shape that makes the one-pass program copy ranges, as large as
+// maxOnePassRanges lets it grow.
+func TestLargestKeptOnePassProgramRetainsLittle(t *testing.T) {
+	for _, shape := range []struct {
+		name string
+		pat  func(n int) string
+	}{
+		{"repeated class", func(n int) string { return fmt.Sprintf(`^\pL{%d}$`, n) }},
+		{"repeated small class", func(n int) string { return fmt.Sprintf(`^[acegikmo]{%d}$`, n) }},
+		{"optional copies", func(n int) string { return fmt.Sprintf(`^(?:\pL-){0,%d}$`, n) }},
+		{"nested groups", func(n int) string {
+			return `^` + strings.Repeat(`(`, n) + `\pL` + strings.Repeat(`)`, n) + `$`
+		}},
+		{"many groups after a class", func(n int) string { return `^a` + strings.Repeat(`()`, n) + `\pL$` }},
+		{"wide alternation", func(n int) string {
+			var alts []string
+			for i := range n {
+				alts = append(alts, string(rune(0x4e00+2*i))+"x")
+			}
+			return `^(?:` + strings.Join(alts, "|") + `)$`
+		}},
+		{"optional chain", func(n int) string {
+			var sb strings.Builder
+			for i := range n {
+				sb.WriteString(string(rune(0x4e00+2*i)) + "?")
+			}
+			return `^` + sb.String() + `$`
+		}},
+	} {
+		kept := 0
+		for n := 1; n <= 990; n++ {
+			if pat := shape.pat(n); onePassRanges(parse(t, pat)) <= maxOnePassRanges {
+				kept = n
+			}
+		}
+		if kept == 0 {
+			t.Errorf("%s: no size keeps the one-pass program", shape.name)
+			continue
+		}
+		pat := shape.pat(kept)
+		got := retained(t, pat)
+		t.Logf("%s: n=%d, %d ranges estimated, %d KiB retained", shape.name, kept, onePassRanges(parse(t, pat)), got>>10)
+		if got > 512<<10 {
+			t.Errorf("%s: retains %d bytes, want under 512 KiB", shape.name, got)
+		}
+	}
+}
+
+func TestCompileKeepsOnePassForPlainPatterns(t *testing.T) {
+	for _, pat := range []string{
+		`^(?:apiserver_request_(total|duration_seconds_(bucket|sum|count)))$`,
+		`^(?:` + strings.Join(allowlist, "|") + `)$`,
+		`^(\S+) (\S+) (\S+) \[([^\]]+)\] "(\S+) (\S+) (\S+)" (\d{3}) (\d+)$`,
+		`^\pL\d+$`,
+	} {
+		re, source, err := Compile(pat, parse(t, pat))
 		if err != nil {
 			t.Fatal(err)
 		}
-		runtime.GC()
-		runtime.ReadMemStats(&after)
-		if got := int64(after.HeapAlloc) - int64(before.HeapAlloc); got > 256<<10 {
-			t.Errorf("%q retains %d bytes, want under 256 KiB", pat, got)
+		if re.String() != pat || source != pat {
+			t.Errorf("%q compiled as %q", pat, re)
 		}
-		runtime.KeepAlive(re)
-		runtime.KeepAlive(tree)
 	}
 }
+
+// The source must share the regexp's own copy of the text.
+func TestCompileReturnsThePatternItRetains(t *testing.T) {
+	for _, pat := range []string{`foo`, `^\pL{980}$`, `(?:)^\pL{980}$`} {
+		re, source, err := Compile(pat, parse(t, pat))
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := re.String()
+		if source != pat || unsafe.StringData(source) != unsafe.StringData(held[len(held)-len(pat):]) {
+			t.Errorf("%q: source %q is not the retained text", pat, source)
+		}
+	}
+}
+
+var allowlist = strings.Fields(`http_requests_total http_request_duration_seconds go_goroutines
+	go_gc_duration_seconds process_cpu_seconds_total process_resident_memory_bytes node_cpu_seconds_total
+	node_memory_MemAvailable_bytes node_filesystem_avail_bytes node_load1 kube_pod_info kube_pod_status_phase
+	kube_deployment_status_replicas container_cpu_usage_seconds_total container_memory_working_set_bytes
+	container_network_receive_bytes_total apiserver_request_total apiserver_request_duration_seconds_bucket
+	etcd_server_has_leader workqueue_depth`)
 
 func TestCompileMatchesLikeRegexp(t *testing.T) {
 	for _, pat := range []string{
 		`^(a+)(b*)$`, `^a|b`, `a|^b`, `(^a)b`, `^(?i)AB$`, `(?i)^ab$`, `(?m)^b$`, `^\Qa(b`, `(?U)^a+`, `^`, ``, `foo`,
 	} {
 		want := regexp.MustCompile(pat)
-		got, err := Compile(pat, parse(t, pat))
+		got, _, err := Compile(pat, parse(t, pat))
 		if err != nil {
 			t.Fatalf("%q: %v", pat, err)
 		}
@@ -241,27 +340,28 @@ func TestCompileMatchesLikeRegexp(t *testing.T) {
 	}
 }
 
-func BenchmarkAnchoredSubmatch(b *testing.B) {
-	const (
-		pat  = `^(\S+) (\S+) (\S+) \[([^\]]+)\] "(\S+) (\S+) (\S+)" (\d{3}) (\d+)$`
-		line = `10.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /apache_pb.gif HTTP/1.0" 200 2326`
-	)
-	tree, err := Parse(pat)
-	if err != nil {
-		b.Fatal(err)
-	}
-	re, err := Compile(pat, tree)
-	if err != nil {
-		b.Fatal(err)
-	}
-	for _, bc := range []struct {
-		name string
-		re   *regexp.Regexp
-	}{{"stdlib", regexp.MustCompile(pat)}, {"Compile", re}} {
-		b.Run(bc.name, func(b *testing.B) {
-			for b.Loop() {
-				bc.re.FindStringSubmatch(line)
-			}
-		})
+func BenchmarkAnchoredMatch(b *testing.B) {
+	for _, tc := range []struct{ name, pat, text string }{
+		{"accessLog", `^(\S+) (\S+) (\S+) \[([^\]]+)\] "(\S+) (\S+) (\S+)" (\d{3}) (\d+)$`,
+			`10.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /apache_pb.gif HTTP/1.0" 200 2326`},
+		{"allowlist", `^(?:` + strings.Join(allowlist, "|") + `)$`, allowlist[15]},
+		{"apiserver", `^(?:apiserver_request_(total|duration_seconds_(bucket|sum|count)))$`, `apiserver_request_duration_seconds_count`},
+		{"wideClass", `^(?:[\p{L}\p{N}_]{1,63})$`, allowlist[15]},
+	} {
+		tree, err := Parse(tc.pat)
+		if err != nil {
+			b.Fatal(err)
+		}
+		re, _, err := Compile(tc.pat, tree)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for name, re := range map[string]*regexp.Regexp{"stdlib": regexp.MustCompile(tc.pat), "Compile": re} {
+			b.Run(tc.name+"/"+name, func(b *testing.B) {
+				for b.Loop() {
+					re.FindStringSubmatchIndex(tc.text)
+				}
+			})
+		}
 	}
 }

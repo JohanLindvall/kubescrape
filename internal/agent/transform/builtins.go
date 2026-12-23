@@ -137,21 +137,17 @@ func compiledPattern(pat string) (*regexp.Regexp, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A COPY, exactly len(pat) long, before anything retains it: the cache
-	// keeps the string twice — as the map key, and as the compiled Regexp's
-	// source text — and a data-derived pattern is usually a VIEW of something
-	// much larger (r.body[0:16] slices the body; an escape-free lifted JSON
-	// attribute aliases the whole line), so without the copy each entry pinned
-	// its subject for the life of the process while reCacheLen counted only
-	// the pattern: 32 sixteen-byte patterns sliced from 1 MiB bodies kept 32
-	// MiB live under a tally reading 512 bytes.
-	pat = strings.Clone(pat)
-	re, err := regexcost.Compile(pat, tree)
+	// A COPY, before anything retains it: the cache keeps the string as the map
+	// key and as the compiled Regexp's source text, and a data-derived pattern is
+	// usually a VIEW of something much larger (r.body[0:16] slices the body; an
+	// escape-free lifted JSON attribute aliases the whole line), so without the
+	// copy each entry pinned its subject for the life of the process while
+	// reCacheLen counted only the pattern: 32 sixteen-byte patterns sliced from
+	// 1 MiB bodies kept 32 MiB live under a tally reading 512 bytes.
+	re, pat, err := regexcost.Compile(strings.Clone(pat), tree)
 	if err != nil {
 		return nil, err
 	}
-	src := re.String()
-	pat = src[len(src)-len(pat):] // Compile may have copied it behind a prefix
 	reMu.Lock()
 	defer reMu.Unlock()
 	if c, ok := reCache.Load(pat); ok {
@@ -197,10 +193,10 @@ func evictOnePattern() bool {
 // returns the tree and the estimate the cache accounts it under. It must not
 // compile to count: that costs as much as the compile it would guard.
 func parsePattern(pat string) (*syntax.Regexp, int, error) {
-	if regexcost.ParseCost(pat) > regexcost.MaxParseCost {
-		return nil, 0, errors.New("pattern is too slow to parse: each \\p class appends a whole Unicode table, and under (?i) every character of a class range is folded on its own — use fewer \\p classes, or narrower ranges")
-	}
 	tree, err := regexcost.Parse(pat)
+	if syn, ok := errors.AsType[*syntax.Error](err); ok && syn.Code == syntax.ErrLarge {
+		return nil, 0, errors.New("pattern is too slow to parse: a counted repeat multiplies what it repeats, each \\p class appends a whole Unicode table, and under (?i) every character of a class range is folded on its own — use fewer repeats and \\p classes, or narrower ranges")
+	}
 	if err != nil {
 		return nil, 0, err
 	}

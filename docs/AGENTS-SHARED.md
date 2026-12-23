@@ -61,8 +61,7 @@ uncapped container remains uncapped; a node hierarchy mounted over
 
 `logdedupe.Table` suppresses new keys at saturation; it must not clear the
 table. Existing keys can re-warn. `Outage` handles first failure, throttled
-repeats and recovery, carrying `failures` and `outage`. The exporter retains
-its own narrative because it also distinguishes error-class changes.
+repeats and recovery, carrying `failures` and `outage`.
 
 `clip` must not replace `metrics.truncLabelCut`, which preserves invalid bytes
 for identity, or `cumagg.Retain`, which must copy retained data.

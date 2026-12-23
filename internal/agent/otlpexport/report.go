@@ -14,6 +14,8 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 )
 
 // The destination-health report. Two narratives, and only the first is a state machine:
@@ -41,25 +43,19 @@ type FailureReporter struct {
 	mu sync.Mutex
 	// state is the reachability narrative and rejected the rejection throttle, each per
 	// signal.
-	state    map[string]*failState
+	state    map[string]*logdedupe.Outage
 	rejected map[string]*rejectState
 	now      func() time.Time // injectable for tests
-}
-
-type failState struct {
-	failures int64
-	since    time.Time
-	lastLog  time.Time
 }
 
 // rejectState throttles the per-payload rejection line. It has no recovered edge: an
 // accepted batch says nothing about the refused one.
 type rejectState struct {
+	warn logdedupe.Throttle
 	// rejections and windowStart accumulate between lines, so a line can say how many
 	// payloads were dropped and over how long.
 	rejections  int64
 	windowStart time.Time
-	lastLog     time.Time
 }
 
 const failWarnEvery = 5 * time.Minute
@@ -72,7 +68,7 @@ func NewFailureReporter(log *slog.Logger, what string, attrs ...any) *FailureRep
 	}
 	return &FailureReporter{
 		log: log, what: what, attrs: attrs, every: failWarnEvery,
-		state: map[string]*failState{}, rejected: map[string]*rejectState{}, now: time.Now,
+		state: map[string]*logdedupe.Outage{}, rejected: map[string]*rejectState{}, now: time.Now,
 	}
 }
 
@@ -97,53 +93,40 @@ func (r *FailureReporter) Note(signal string, err error) {
 	r.mu.Lock()
 	st, ok := r.state[signal]
 	if !ok {
-		st = &failState{}
+		st = &logdedupe.Outage{}
 		r.state[signal] = st
 	}
-	var (
-		recovered bool
-		warn      bool
-		failures  int64
-		since     time.Time
-	)
 	if err == nil {
-		if st.failures > 0 {
-			recovered, failures, since = true, st.failures, st.since
-			*st = failState{}
+		failures, lasted, recovered := st.Recover(now)
+		if recovered {
 			r.failing.Add(-1)
 		}
-	} else {
-		if st.failures == 0 {
-			st.since = now
-			warn = true
-			r.failing.Add(1)
-		} else if now.Sub(st.lastLog) >= r.every {
-			warn = true
+		r.mu.Unlock()
+		if recovered {
+			args := append([]any{"signal", signal, "failures", failures, "outage", lasted}, r.attrs...)
+			r.log.Info("exports to "+r.what+" are being accepted again", args...)
 		}
-		st.failures++
-		if warn {
-			st.lastLog = now
-		}
-		failures, since = st.failures, st.since
+		return
 	}
+	first, warn := st.Fail(now, r.every)
+	if first {
+		r.failing.Add(1)
+	}
+	failures, lasted := st.Failures(), st.Lasted(now)
 	r.mu.Unlock()
-
-	switch {
-	case recovered:
-		args := append([]any{"signal", signal, "failures", failures, "outage", now.Sub(since).Round(time.Second)}, r.attrs...)
-		r.log.Info("exports to "+r.what+" are being accepted again", args...)
-	case warn:
-		// class is always "transient" here; it stays so that the line reads like the
-		// rejection line and the kubescrape_export_requests_total outcome label.
-		args := []any{"signal", signal, "class", Class(err), "failures", failures}
-		if failures > 1 {
-			// On the first line it is 0 by definition.
-			args = append(args, "failing", now.Sub(since).Round(time.Second))
-		}
-		args = append(args, "note", Diagnose(err), "error", err)
-		args = append(args, r.attrs...)
-		r.log.Warn("exports to "+r.what+" are failing; this telemetry is not reaching its destination", args...)
+	if !warn {
+		return
 	}
+	// class is always "transient" here; it stays so that the line reads like the
+	// rejection line and the kubescrape_export_requests_total outcome label.
+	args := []any{"signal", signal, "class", Class(err), "failures", failures}
+	if !first {
+		// On the first line it is 0 by definition.
+		args = append(args, "failing", lasted)
+	}
+	args = append(args, "note", Diagnose(err), "error", err)
+	args = append(args, r.attrs...)
+	r.log.Warn("exports to "+r.what+" are failing; this telemetry is not reaching its destination", args...)
 }
 
 // cancelled reports whether err is a cancelled export, in either spelling: grpc-go's
@@ -163,14 +146,14 @@ func (r *FailureReporter) noteRejected(signal string, err error) {
 		r.rejected[signal] = st
 	}
 	st.rejections++
-	warn := st.lastLog.IsZero() || now.Sub(st.lastLog) >= r.every
+	warn := st.warn.AllowAt(now, r.every)
 	var (
 		count int64
 		span  time.Duration
 	)
 	if warn {
 		count, span = st.rejections, now.Sub(st.windowStart)
-		st.lastLog, st.windowStart, st.rejections = now, now, 0
+		st.windowStart, st.rejections = now, 0
 	}
 	r.mu.Unlock()
 	if !warn {

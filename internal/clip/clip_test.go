@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
 func TestRunesCutsOnRuneBoundaries(t *testing.T) {
@@ -66,6 +68,9 @@ func TestRunesNeverInventsInvalidUTF8(t *testing.T) {
 }
 
 func TestRunesDoesNotAllocateWithinTheBound(t *testing.T) {
+	if testrace.Enabled {
+		t.Skip("allocation budgets are meaningless under -race")
+	}
 	s := "a value that fits"
 	if n := testing.AllocsPerRun(100, func() { _ = Runes(s, len(s)) }); n != 0 {
 		t.Fatalf("Runes on an in-bound value allocates %v times", n)

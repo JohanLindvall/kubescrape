@@ -3676,8 +3676,10 @@ predeclared environment:
   is a script error like any other, and so is one too costly to cache for the
   life of the process — which matters only when a script builds patterns from
   data: over 8 KiB of text, over 64 capture groups (use `(?:…)` for groups
-  nothing reads), or compiling to more than 16Ki instructions (a counted
-  repeat multiplies what it repeats: `\w{1000}` is a thousand of them).
+  nothing reads), slow to parse (many `\p` classes, or several class ranges
+  tens of thousands of characters wide under `(?i)`), or compiling to more than
+  16Ki instructions (a counted repeat multiplies what it repeats: `\w{1000}` is
+  a thousand of them, and a class such as `\pL` counts for its Unicode table).
 * **`log(msg)`** — a throttled (1/s per script) line into the agent log, for
   debugging a predicate without flooding the agent's own stream. The text
   arrives as `output=` on a `msg="transform script log"` line — it used to be
@@ -4045,9 +4047,11 @@ Template context and functions:
 
 A `regexMatch`/`regexReplace` pattern whose compiled program would exceed
 8192 instructions is refused rather than compiled. A repeat multiplies —
-`x{999}` alone is ~1000 — so a few kilobytes of pattern can be a program of
-tens of megabytes. A LITERAL pattern that large fails startup (and
-`-check-config`); a pattern built from pod data (an annotation, a label)
+`x{999}` alone is ~1000 — and a class such as `\pL` counts for its Unicode
+table, so a few kilobytes of pattern can be a program of tens of megabytes. A
+pattern that is slow to parse is refused too: many `\p` classes, or several
+class ranges tens of thousands of characters wide under `(?i)`. A LITERAL
+pattern refused this way fails startup (and `-check-config`); a pattern built from pod data (an annotation, a label)
 omits the attribute from that resource, like any other failed render.
 
 Order of application: defaults → static → templates → enable/disable filter.

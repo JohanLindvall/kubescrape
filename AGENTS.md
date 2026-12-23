@@ -61,3 +61,13 @@ make cluster-down      # remove that cluster
 Use `make` or pass build tags explicitly: bare `go build` and `go test` do not
 select the optional agent pipelines. Operator documentation starts at
 [README.md](README.md) and [docs/FIRST-RUN.md](docs/FIRST-RUN.md).
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as GitHub issues in `JohanLindvall/kubescrape`, driven with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, both created lazily. See `docs/agents/domain.md`.

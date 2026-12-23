@@ -61,7 +61,7 @@ func IsPermanent(err error) bool {
 		switch st.Code() {
 		case codes.Unimplemented:
 			// Unless the collector never said it: see grpcHTTP404.
-			return !grpcHTTP404(st)
+			return !grpcHTTP404(err)
 		case codes.InvalidArgument, codes.FailedPrecondition:
 			return true
 		}
@@ -77,8 +77,8 @@ func IsPermanent(err error) bool {
 // host or path that does not match yet during a Helm upgrade.
 const grpcHTTP404Prefix = "unexpected HTTP status code received from server: 404"
 
-// grpcHTTP404 reports whether st is grpc-go's translation of an HTTP 404 from
-// something that is not a gRPC server. HTTPStatusConvTab maps 404 to
+// grpcHTTP404 reports whether err is, or wraps, grpc-go's translation of an
+// HTTP 404 from something that is not a gRPC server. HTTPStatusConvTab maps 404 to
 // codes.Unimplemented, so without this the default protocol read an ingress's
 // route miss as a collector with no pipeline for the signal — PERMANENT — and
 // broke the rule IsPermanent documents: 404 stays transient because routes
@@ -96,8 +96,12 @@ const grpcHTTP404Prefix = "unexpected HTTP status code received from server: 404
 // grpc-status 12, which carries no such prefix, cannot be told apart from a
 // collector's own verdict, and therefore stays permanent. If a grpc-go
 // upgrade rewords the message, TestGRPC404FromANonGRPCProxyIsTransient fails.
-func grpcHTTP404(st *status.Status) bool {
-	return strings.HasPrefix(st.Message(), grpcHTTP404Prefix)
+//
+// The status is read off the wrapped error itself: status.FromError prepends
+// the wrapping text to the message, where the prefix would never match.
+func grpcHTTP404(err error) bool {
+	var st interface{ GRPCStatus() *status.Status }
+	return errors.As(err, &st) && strings.HasPrefix(st.GRPCStatus().Message(), grpcHTTP404Prefix)
 }
 
 // Class is how an export failure is classified for the payload's sake:

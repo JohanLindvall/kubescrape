@@ -52,8 +52,8 @@ Count record-too-large separately from I/O, closed, ENOSPC and other enqueue
 failures. Publish occupancy before data loss occurs.
 
 Authentication failures and HTTP 404 remain transient, including grpc-go's
-synthetic Unimplemented from a proxy's HTTP 404. Permanent rejection is an
-explicit drop. Poison tracking is bounded by payload hash and resets on
+synthetic Unimplemented from a proxy's HTTP 404, wrapped or not. Permanent
+rejection is an explicit drop. Poison tracking is bounded by payload hash and resets on
 restart. A failed cycle is accountable only when another batch succeeded
 since that payload's preceding failed cycle **and** the final error is a
 nonretryable collector response. Re-establish both facts every lap; a total

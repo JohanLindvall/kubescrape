@@ -5,6 +5,7 @@ package otlpexport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,12 @@ func TestIsPermanentClassification(t *testing.T) {
 		// against a real h2c peer by TestGRPC404FromANonGRPCProxyIsTransient.
 		{"grpc 404 from a non-gRPC proxy", status.Error(codes.Unimplemented,
 			`unexpected HTTP status code received from server: 404 (Not Found); transport: received unexpected content-type "text/html"`), false},
+		// The trace tier wraps the hop's error with the shard's name.
+		{"wrapped grpc 404 from a non-gRPC proxy", fmt.Errorf("service-graph shard sg-1: %w", status.Error(codes.Unimplemented,
+			`unexpected HTTP status code received from server: 404 (Not Found); transport: received unexpected content-type "text/html"`)), false},
+		{"wrapped grpc Unimplemented", fmt.Errorf("service-graph shard sg-1: %w", status.Error(codes.Unimplemented, "no traces pipeline")), true},
+		{"grpc Unimplemented quoting a 404", status.Error(codes.Unimplemented,
+			"no pipeline: unexpected HTTP status code received from server: 404 (Not Found)"), true},
 		{"grpc Unavailable", status.Error(codes.Unavailable, "down"), false},
 		{"grpc ResourceExhausted", status.Error(codes.ResourceExhausted, "message larger than max"), false},
 		{"grpc Unauthenticated", status.Error(codes.Unauthenticated, "token"), false},

@@ -297,6 +297,8 @@ func TestReadingAVerbTwiceDoesNotInvokeIt(t *testing.T) {
 func TestGuardNamesAreReservedForEveryBindingForm(t *testing.T) {
 	for _, tc := range []struct{ name, src string }{
 		{"global", "__kubescrape_mul__ = 1\ndef transform(batch): pass\n"},
+		{"slice-global", "__kubescrape_slice__ = 1\ndef transform(batch): pass\n"},
+		{"step-global", "__kubescrape_step__ = 1\ndef transform(batch): pass\n"},
 		{"direct-use", "def transform(batch):\n    return __kubescrape_add__(1, 2)\n"},
 		{"def-name", "def __kubescrape_iadd__(a, b): return a\ndef transform(batch): pass\n"},
 		// A parameter default wears the same BinaryExpr{EQ} shape as a keyword

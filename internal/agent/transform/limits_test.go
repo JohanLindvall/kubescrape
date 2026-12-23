@@ -387,6 +387,33 @@ func TestRewriteReachesEveryOperandPosition(t *testing.T) {
 		{"call-arg", "x = len([1] * 2)\n"},
 		{"lambda-body", "f = lambda v: v * 2\n"},
 		{"param-default", "def f(v = 1 * 2):\n  return v\n"},
+		{"slice/expr-stmt", "def f(a):\n  a[:]\n"},
+		{"slice/if-cond", "def f(a):\n  if a[:]:\n    pass\n"},
+		{"slice/assign-rhs", "def f(a):\n  x = a[::2]\n"},
+		{"slice/assign-target-key", "def f(a, d):\n  d[a[1:]] = 1\n"},
+		{"slice/augmented-rhs", "def f(a, x):\n  x -= a[1:]\n"},
+		{"slice/augmented-index-key", "def f(a, d):\n  d[a[1:]] += 1\n"},
+		{"slice/for-x", "def f(a):\n  for v in a[:]:\n    pass\n"},
+		{"slice/while-cond", "def f(a):\n  while a[:]:\n    break\n"},
+		{"slice/return", "def f(a):\n  return a[:]\n"},
+		{"slice/list-elem", "def f(a):\n  return [a[:]]\n"},
+		{"slice/tuple-elem", "def f(a):\n  return (a[:], 3)\n"},
+		{"slice/paren", "def f(a):\n  return (a[:])\n"},
+		{"slice/cond-expr", "def f(a):\n  return a[:] if a[1:] else a[::2]\n"},
+		{"slice/index", "def f(a):\n  return a[:][a[1:]]\n"},
+		{"slice/dict-entry", "def f(a):\n  return {a[1:]: a[:]}\n"},
+		{"slice/of-slice", "def f(a):\n  return a[:][1:][::2]\n"},
+		{"slice/in-bounds", "def f(a):\n  return a[a[1:][0]:a[2:][0]:a[3:][0]]\n"},
+		{"slice/comprehension", "def f(a):\n  return [v[:] for v in a[:] if v[1:]]\n"},
+		{"slice/comprehension-dict", "def f(a):\n  return {v[1:]: v[:] for v in a}\n"},
+		{"slice/unary", "def f(a):\n  return not a[:]\n"},
+		{"slice/binary-operand", "def f(a):\n  return a[:] == a[1:]\n"},
+		{"slice/operator-operand", "def f(a):\n  return a[:] + a[1:] * 2\n"},
+		{"slice/dot-x", "def f(a):\n  return a[1:].upper()\n"},
+		{"slice/call-fn", "def f(a):\n  return a[:]()\n"},
+		{"slice/call-arg", "def f(a):\n  return len(a[:], k = a[1:], *a[2:], **a[3:])\n"},
+		{"slice/lambda-body", "f = lambda a: a[:]\n"},
+		{"slice/param-default", "def f(v = \"ab\"[1:]):\n  return v\n"},
 	}
 	opts := &syntax.FileOptions{Set: true, While: true, GlobalReassign: true}
 	for _, tc := range positions {
@@ -396,7 +423,7 @@ func TestRewriteReachesEveryOperandPosition(t *testing.T) {
 				t.Fatalf("parse: %v", err)
 			}
 			if verifyRewritten(f) == nil {
-				t.Fatal("the snippet holds no + or * before the rewrite: this case proves nothing")
+				t.Fatal("the snippet holds no +, * or slice before the rewrite: this case proves nothing")
 			}
 			if err := rewriteAmplifiers(f); err != nil {
 				t.Fatalf("rewrite: %v", err)

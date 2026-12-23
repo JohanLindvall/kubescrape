@@ -533,9 +533,10 @@ func TestScrubRedactsExportedBodies(t *testing.T) {
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir,
 		"2026-07-05T10:00:00Z stdout F calling with Authorization: Bearer secret.token.here done",
-		"2026-07-05T10:00:01Z stdout F nothing sensitive")
+		"2026-07-05T10:00:01Z stdout F nothing sensitive",
+		`2026-07-05T10:00:02Z stdout F {"X-Auth-Token":["hunter2","b"],"user":"bob"}`)
 	tl.scanDir(nil, false)
-	driveUntil(t, ctx, tl, func() bool { return len(exp.get()) == 2 }, "records exported")
+	driveUntil(t, ctx, tl, func() bool { return len(exp.get()) == 3 }, "records exported")
 
 	got := exp.get()
 	if !strings.Contains(got[0], "Bearer [REDACTED]") || strings.Contains(got[0], "secret.token.here") {
@@ -543,6 +544,9 @@ func TestScrubRedactsExportedBodies(t *testing.T) {
 	}
 	if got[1] != "nothing sensitive" {
 		t.Fatalf("innocuous body changed: %q", got[1])
+	}
+	if want := `{"X-Auth-Token":["[REDACTED]"],"user":"bob"}`; got[2] != want {
+		t.Fatalf("list body = %q, want %q", got[2], want)
 	}
 }
 

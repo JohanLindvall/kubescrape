@@ -97,7 +97,7 @@ final. A runtime error fails export; an empty result ACKs without a send.
 Keep execution hermetic, step-limited, wall-clock-bounded and predictively
 size-bounded. Bound rendering and regex result size before allocating them;
 check builtin entry deadlines. Regex compilation is bounded by length,
-captures and `regexcost.Insts`, and caches by entries, bytes and instructions.
+`regexcost.ParseCost`, captures and `regexcost.Insts`, and caches by entries, bytes and instructions.
 Compile misses outside the lock; cache hits stay lock-free.
 
 Unmarked payloads are copied before script mutation because their producer may

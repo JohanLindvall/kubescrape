@@ -2,13 +2,13 @@
 kubescrape.image renders the image reference for all four workloads.
 
 A DIGEST pin is `repository@sha256:...`, never `repository:@sha256:...`: joining
-repository and tag with ':' unconditionally turned the documented digest pin
+repository and tag with ':' unconditionally would turn a digest given as the tag
 (`image.tag: "@sha256:..."`) into an empty tag followed by a digest, an invalid
-reference that failed every workload with InvalidImageName. So a digest may be
+reference that fails every workload with InvalidImageName. So a digest may be
 given as `image.digest` (with or without a `tag` beside it — `repo:tag@digest`
-is a valid reference and the digest is what the runtime pulls), or, for
-compatibility with the spelling the docs used, as a `tag` that starts with `@`
-or `sha256:`. Both at once is refused rather than guessed between.
+is a valid reference and the digest is what the runtime pulls), or as a `tag`
+that starts with `@` or `sha256:`. Both at once is refused rather than guessed
+between.
 */}}
 {{- define "kubescrape.image" -}}
 {{- $repo := .Values.image.repository -}}
@@ -31,11 +31,10 @@ or `sha256:`. Both at once is refused rather than guessed between.
 kubescrape.imagePullPolicy renders imagePullPolicy for all four workloads.
 
 An explicit `image.pullPolicy` wins. With none set it follows KUBERNETES' OWN
-rule, which the chart used to override: a FLOATING tag (`latest`, or an unset
-tag with the chart's `appVersion: latest`) gets `Always`, a pinned one gets
-`IfNotPresent`.
+rule: a FLOATING tag (`latest`, or an unset tag with the chart's
+`appVersion: latest`) gets `Always`, a pinned one gets `IfNotPresent`.
 
-That override is what made a republished image invisible. `helm upgrade` against
+Overriding that rule makes a republished image invisible. `helm upgrade` against
 a re-pushed `:latest` renders byte-identical Deployment/DaemonSet specs — the
 image string is unchanged and the only rollout-forcing annotation hashes the
 CONFIG — so nothing rolls at all; and a manual `kubectl rollout restart` then
@@ -68,12 +67,11 @@ NetworkPolicy port and the prometheus.io/port annotation. It takes the address
 string as its context.
 
 It is the digits after the LAST colon, and a render failure when there are
-none. The 32 inline copies it replaced read `(split ":" X)._1`, the SECOND
-colon-separated field, so a bracketed IPv6 address (`[::]:9090`) rendered
-containerPort 0, a NetworkPolicy `port: 0` and `prometheus.io/port: ""` — the
-first two fail the install loudly, the empty scrape annotation fails silently.
-A value with no port at all rendered 0 the same way; the binary cannot listen
-on it either, so refusing the render is the earlier form of the same answer.
+none. Not the SECOND colon-separated field (`(split ":" X)._1`): a bracketed
+IPv6 address (`[::]:9090`) would then render containerPort 0, a NetworkPolicy
+`port: 0` and `prometheus.io/port: ""` — the first two fail the install loudly,
+the empty scrape annotation fails silently. A value with no port at all is
+refused at render because the binary cannot listen on it either.
 */}}
 {{- define "kubescrape.port" -}}
 {{- $p := regexFind ":[0-9]+$" (toString .) | trimPrefix ":" -}}
@@ -98,16 +96,15 @@ leaves no line behind.
 Kubernetes' own default is Unconfined, which is LOOSER than what a plain
 `docker run` gets, and PodSecurity's `restricted` profile rejects a pod without
 RuntimeDefault outright — so on a namespace labelled restricted the metadata
-service, the events singleton and the trace tier used to fail ADMISSION, which
-on a first install looks like the chart being broken. (It does not make the
+service, the events singleton and the trace tier would otherwise fail ADMISSION,
+which on a first install looks like the chart being broken. (It does not make the
 agent DaemonSet admissible there: that pod runs as UID 0 and mounts hostPath
 /var/log, which `restricted` forbids whatever this says.)
 
 To omit the field, set seccompProfile to `null` — NOT `{}`, which cannot work:
 helm COALESCES a user map onto the chart's default map, so an empty one
 arrives here as the default `{type: RuntimeDefault}` and renders. Only an
-explicit null removes the key. This instruction used to be copied into every
-workload template, and was wrong in all of them at once (internal/chartcheck
+explicit null removes the key (pinned by internal/chartcheck
 seccompomit_test.go).
 */}}
 {{- define "kubescrape.podSecurityContext" -}}
@@ -137,11 +134,10 @@ securityContext:
 kubescrape.logsMetricsMaxBytes validates and renders agent.logsMetrics.maxBytes
 for the -logs-metrics-max-bytes flag. The flag takes integer BYTES, and helm's
 int64 parses any non-number to 0 — which the agent defines as "no byte bound,
-one payload per export": a human-format "3MiB" passed the string-typed schema,
-was truthy for `with`, and silently rendered the OPPOSITE of the requested
-bound. The schema's digits-only pattern refuses it first in the normal path;
-this guard is what still refuses it under --skip-schema-validation and in
-subchart use, where the parent's schema does not apply. Its one caller is
+one payload per export": a human-format "3MiB" would silently render the
+OPPOSITE of the requested bound. The schema's digits-only pattern refuses it
+first in the normal path; this guard is what still refuses it under
+--skip-schema-validation and in subchart use, where the parent's schema does not apply. Its one caller is
 kubescrape.logsMetricsArgs, which both workloads rendering the flag (the
 DaemonSet and the events/Azure singleton) include; it passes the VALUE, never
 empty, from inside a `with`.
@@ -190,13 +186,12 @@ ARGUMENT BLOCKS shared by the workloads that run the agent binary. Three
 workloads — the DaemonSet, the events/Azure singleton and the trace tier —
 take their exporter from the ONE agent.otlp block, and two of them run the same
 logMetrics set or the same ingest lookup keys, so each must render ALL of its
-block. As hand-kept copies these drifted (retry/backoff and max-send-bytes on
-the DaemonSet only; the log-metrics knobs on the DaemonSet only), each time
-silently: a line a workload does not render is that workload running on the
-flag's default while the operator's value applies elsewhere.
+block. A hand-kept copy that drifts does so silently: a line a workload does not
+render is that workload running on the flag's default while the operator's value
+applies elsewhere.
 internal/chartcheck TestAgentBinaryWorkloadsRenderTheSameSharedFlags pins the
 rendered result, including the per-template lines no helper holds (the log
-level and the listeners — pprofListen was the third drift).
+level and the listeners).
 
 Three conventions, each load-bearing:
 
@@ -240,7 +235,7 @@ service.yaml: a different binary, and only the flags the two share.
 kubescrape.logsMetricsArgs: the -logs-metrics-* knobs, for the DaemonSet and the
 events/Azure singleton, which runs the SAME logMetrics set (the chain is
 compiled in run(), so it survives -logs=false) — missing there, one declared
-rule became two metric NAMES on two cadences. See the argument-block
+rule becomes two metric NAMES on two cadences. See the argument-block
 conventions above.
 */}}
 {{- define "kubescrape.logsMetricsArgs" }}
@@ -281,12 +276,11 @@ convenience value merged into resourceAttributes.static (an explicit config
 value wins). It returns YAML, which callers parse with fromYaml.
 
 It is shared because BOTH workloads run the agent binary with the same config:
-the DaemonSet and the events/Azure singleton. The singleton used to recompute
-the config from the raw `agent.config` without the merge, so with
-`agent.staticAttrs` set it got no -config, no mount and no checksum at all —
-every Kubernetes Event and Azure record shipped without the cluster label the
-rest of the telemetry carried, and changing staticAttrs rolled the DaemonSet
-while the singleton kept emitting the old value indefinitely.
+the DaemonSet and the events/Azure singleton. Recomputing the config from the raw
+`agent.config` without the merge would, with `agent.staticAttrs` set, give the
+singleton no -config, no mount and no checksum at all: every Kubernetes Event
+and Azure record would ship without the cluster label the rest of the telemetry
+carries, and changing staticAttrs would roll only the DaemonSet.
 */}}
 {{- define "kubescrape.agentConfig" -}}
 {{- $cfg := .Values.agent.config | default dict }}
@@ -308,9 +302,10 @@ port or path).
 ANY URL scheme is stripped, not just http(s): a gRPC endpoint is handed to
 grpc.NewClient verbatim, so `dns:///otel-collector.observability.svc:4317` and
 `passthrough:///...` are accepted spellings of the same destination, and
-stripping only http:// and https:// left `dns:` as the "host" — no namespace
-derived, and the agent tailed its own collector's namespace: the very loop this
-exists to close. Requiring `://` leaves a bare `svc.ns:4317` untouched. gRPC's
+stripping only http:// and https:// would leave `dns:` as the "host" — no
+namespace derived, and the agent tailing its own collector's namespace: the very
+loop this exists to close. Requiring `://` leaves a bare `svc.ns:4317`
+untouched. gRPC's
 `dns://<resolver>/<host>` form names a DNS SERVER as its authority, and its
 `dns:<host>:<port>` form has no slashes at all, so for `dns:` the scheme and any
 authority go — the one scheme stripped without `://`, because grpc-go resolves
@@ -322,10 +317,9 @@ when it names one, otherwise the -otlp-endpoint flag, mirroring
 `otlpexport.ExportConfig.signalConfig`, where a non-empty per-signal endpoint REPLACES
 the base rather than adding to it — because every log line the agent tails goes
 there, including the destination's own, and that amplifies precisely when the
-destination is already struggling. It lived inline beside the flag and so covered
-only the flag: a collectorless
-`export.logs.endpoint: http://loki-gateway.logging.svc:4318` reopened exactly the
-loop the default exists to close, silently, since files are skipped at DISCOVERY
+destination is already struggling. Reading only the flag would miss a
+collectorless `export.logs.endpoint: http://loki-gateway.logging.svc:4318` and
+leave exactly that loop open, silently, since files are skipped at DISCOVERY
 and nothing counts or warns. Reading BOTH is the mirror-image error and just as
 silent: with `export.logs` set the flag base is a metrics/traces-only address
 (with all three signals overridden, one nothing dials), so excluding its
@@ -342,13 +336,14 @@ the safe default is to leave routes out and let an operator name a genuinely
 looping route in `agent.logsExcludeNamespaces` explicitly.
 
 In-cluster is `<svc>.<ns>` or anything under `.svc`. Deriving a namespace from
-ANY host read the second label of an EXTERNAL endpoint as one — `otel.grafana.net`
-excluded a namespace called `grafana`, whose pods were then dropped with no
-counter and no warning to tell that apart from "no logs".
+ANY host would read the second label of an EXTERNAL endpoint as one —
+`otel.grafana.net` would exclude a namespace called `grafana`, whose pods are
+then dropped with no counter and no warning to tell that apart from
+"no logs".
 
 The namespace is the label BEFORE `svc`, not the second one: those coincide for
 `<svc>.<ns>.svc...` and not for a StatefulSet's per-pod `<pod>.<svc>.<ns>.svc...`,
-where taking the second excluded a namespace named after the SERVICE and left the
+where taking the second excludes a namespace named after the SERVICE and leaves the
 destination's own namespace tailed — the loop reopened, plus an unrelated
 namespace silently dropped. Bare `<svc>.<ns>` has no `svc` label and keeps the
 second.
@@ -373,7 +368,7 @@ second.
 kubescrape.azureNamespaces renders -azure-eventhub-namespace's value.
 
 `namespaces` (a list) wins over the singular `namespace` when set, so the
-common one-namespace deployment keeps the scalar it always had while a
+common one-namespace deployment keeps the scalar while a
 multi-namespace one is a plain list rather than a hand-joined string.
 */}}
 {{- define "kubescrape.azureNamespaces" -}}

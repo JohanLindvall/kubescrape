@@ -26,46 +26,34 @@ jobs:
 
       # Through `make`, so these carry TAGS (journald,azure,events) — i.e. the code
       # that actually ships. A bare `go build ./...` compiles the *_disabled.go
-      # stubs instead of the real journald and Azure pipelines, so CI was
-      # building and testing a variant nobody deploys and both optional
-      # pipelines' wiring went unbuilt on every PR.
+      # stubs instead of the real journald and Azure pipelines.
       - run: make build
       - run: make vet
 
       # `make fmt-check`, not a bespoke gofmt step, so CI and `make check` gate on
-      # exactly the same set. This used to run its own `gofmt -l . | grep -v
-      # '^hack/'`, and that exclusion — presumably aimed at the tools
-      # hack/bin/ downloads, which hold no .go files — silently dropped
-      # hack/nhexporter/main.go, a real package in the MAIN module that
-      # `make vet`, `make lint` and `make fmt-check` all cover. So an
-      # unformatted commit there merged green and then failed the next
-      # developer's `make check` on a commit CI had certified.
+      # exactly the same set, hack/nhexporter (a package in the MAIN module)
+      # included.
       - run: make fmt-check
 
-      # internal/chartcheck renders the chart and diffs it against goldens, and
-      # it SKIPS without a helm binary — so `make test` ran it as a no-op here
-      # for as long as this job existed, and template-logic regressions reached
-      # main behind a green check. helmBin() now fails instead of skipping when
-      # CI is set, which turns a missing step like this into a loud failure
-      # rather than silent lost coverage.
+      # internal/chartcheck renders the chart and diffs it against goldens. Its
+      # helmBin() fails rather than skips without a helm binary when CI is set, so
+      # losing this step is a loud failure and not silent lost coverage.
       #
       # hack/ensure-helm.sh rather than azure/setup-helm, for the reason `make
       # lint` gives below: the pin (hack/helm-version) is already in the repo,
       # and a second one in the workflow drifts. The action installs LATEST by
-      # default, so the runner image's move to helm v4 — which renders one more
-      # blank line after a list — failed every golden on a commit that touched
-      # no template. This step puts the pinned helm in hack/bin, where the test
-      # looks first.
+      # default, and helm majors differ in rendered whitespace, which fails every
+      # golden. This step puts the pinned helm in hack/bin, where the test looks
+      # first.
       - name: install pinned helm
         run: hack/ensure-helm.sh
 
       - run: make test
 
       # The build-tag guard: no cgo without journald, no franz-go without
-      # azure. The Makefile calls it "cheap enough for CI" and CI did not run
-      # it, so a stray untagged import in cmd/kubescrape-agent could re-link
-      # libsystemd or franz-go into every variant — including the static image
-      # whose entire purpose is not having them — with nothing to catch it.
+      # azure. A stray untagged import in cmd/kubescrape-agent would otherwise
+      # re-link libsystemd or franz-go into every variant — including the static
+      # image whose entire purpose is not having them.
       - run: make verify-tags
 
       # The tag-less variant still has to compile and pass: it is what a bare
@@ -78,7 +66,7 @@ jobs:
       # TestDocumentedMetricsExist, TestFlagsDocIsCurrent and the chart goldens
       # all run in both `make test` steps above.
 
-  # Apart from `build`, whose slowest step it was: the two run side by side.
+  # Apart from `build`, so that the two run side by side.
   race:
     runs-on: ubuntu-latest
     steps:
@@ -105,18 +93,16 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
       # `make lint` rather than golangci-lint-action: the Makefile already
       # pins GOLANGCI_LINT_VERSION and installs it, so this keeps ONE source
-      # of truth for the linter version. Carrying it in the workflow too is
-      # what broke the first run — CI asked for a version the action could not
-      # run, and it would have drifted from the Makefile regardless.
+      # of truth for the linter version. A second pin in the workflow would
+      # drift from the Makefile's.
       - run: make lint
 
   # Both images, built exactly as `make image` and `make image-static` build
   # them, and then each binary STARTED inside its own runtime base and asked
   # which version it is (hack/check-image.sh, which the release workflow runs
   # on what it publishes). Nothing else in CI builds either Dockerfile — `make
-  # e2e` (never run here) builds only the one its TAGS select, and before this
-  # job nothing at all built Dockerfile.static — so a Dockerfile or
-  # .dockerignore break reached main unseen. The VERSION is a fixed probe
+  # e2e` (never run here) builds only the one its TAGS select — so this is what
+  # catches a Dockerfile or .dockerignore break. The VERSION is a fixed probe
   # rather than `git describe`, so the check is exact: the image build cannot
   # see .git, and a VERSION that stops reaching the link step would ship
   # binaries reporting "unknown".
@@ -136,9 +122,8 @@ jobs:
   # passes under a different major than the one main is pinned to proves
   # nothing about what `helm install` will do. What renders is asserted by
   # internal/chartcheck in `make test` — including the -config flag/mount
-  # parity this job used to check with a bash loop over whole-render COUNTS
-  # (TestEveryConfigFlagHasItsMount, now per workload, with the events
-  # singleton and the trace tier enabled, which the loop never rendered).
+  # parity, per workload and with the events singleton and the trace tier
+  # enabled (TestEveryConfigFlagHasItsMount).
   helm:
     runs-on: ubuntu-latest
     steps:

@@ -18,9 +18,9 @@ CLUSTER_NAME="${CLUSTER_NAME:-kubescrape}"
 KIND_VERSION="${KIND_VERSION:-v0.29.0}"
 # The Kubernetes version kind $KIND_VERSION's default node image runs. kubectl
 # is supported within one minor of the API server, so a kubectl anywhere in
-# that window is accepted; outside it one is downloaded. (It used to follow
-# dl.k8s.io/release/stable.txt, a moving target that drifted several minors
-# past the cluster it drives.)
+# that window is accepted; outside it one is downloaded. Pinned rather than
+# read from dl.k8s.io/release/stable.txt, a moving target that drifts out of
+# that window.
 KUBECTL_VERSION="${KUBECTL_VERSION:-v1.33.1}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -62,11 +62,10 @@ kubectl_ok() {
 
 # ensure_tool <name> <want> <version-of> <acceptable> <url>
 #
-# The version is checked on EVERY run, not only when the binary is absent —
-# the bug hack/ensure-helm.sh and the Makefile's lint target already fixed for
-# their tools: an existence check makes a pin bind only on the first download,
-# so a kind fetched once (or a developer's own on PATH) kept deciding the
-# cluster's Kubernetes version long after KIND_VERSION moved. Order: a matching
+# The version is checked on EVERY run, not only when the binary is absent: an
+# existence check makes a pin bind only on the first download, so a kind
+# fetched once (or a developer's own on PATH) would keep deciding the
+# cluster's Kubernetes version after KIND_VERSION moves. Order: a matching
 # hack/bin copy, then a matching one on the caller's PATH, then a download into
 # hack/bin. Only a FAILED download falls back to a mismatched binary, with a
 # warning: availability is the point of this script, but a silent substitute

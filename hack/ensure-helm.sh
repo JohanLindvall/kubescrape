@@ -25,11 +25,10 @@ helm_version_of() {
   "$1" version --short 2>/dev/null | cut -d+ -f1 || true
 }
 
-# An ALREADY-DOWNLOADED hack/bin/helm is checked like any other candidate. It
-# used to be returned unconditionally, which made the pin bind only on the first
-# bootstrap: a checkout that fetched v3.17.0 months ago kept rendering goldens
-# with it forever, and a bump of HELM_VERSION changed nothing on any machine
-# that had ever run this script.
+# An ALREADY-DOWNLOADED hack/bin/helm is checked like any other candidate.
+# Returned unconditionally, it would make the pin bind only on the first
+# bootstrap: a bump of HELM_VERSION would change nothing on any machine that has
+# run this script before, which would keep rendering goldens with the old helm.
 if [ -x "$BIN_DIR/helm" ]; then
   if [ "$(helm_version_of "$BIN_DIR/helm")" = "$HELM_VERSION" ]; then
     echo "$BIN_DIR/helm"
@@ -40,8 +39,8 @@ if [ -x "$BIN_DIR/helm" ]; then
 fi
 # A helm already on PATH is used only when it IS the pinned version. The chart
 # goldens (internal/chartcheck) differ across helm majors in whitespace details,
-# so an unconditional PATH preference meant the "pin" bound only on a machine
-# with no helm at all: one developer's helm records goldens the next one's helm
+# so an unconditional PATH preference would make the pin bind only on a machine
+# with no helm at all: one developer's helm would record goldens the next one's
 # reports as a diff. A mismatch falls through to the download, and only a failed
 # download falls back to the PATH binary — availability is what this script is
 # for, but a version-mismatch warning is worth printing when it happens.

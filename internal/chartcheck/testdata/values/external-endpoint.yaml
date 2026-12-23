@@ -1,7 +1,7 @@
 # An OUT-OF-CLUSTER collector endpoint: the logsExcludeNamespaces derivation
 # must exclude only the release namespace — "grafana" is the second label of
-# the host but not a Kubernetes namespace, and excluding it was the bug the
-# in-cluster test exists to prevent.
+# the host but not a Kubernetes namespace, which is what the in-cluster test
+# exists to tell apart.
 agent:
   otlp:
     endpoint: otel.grafana.net:443

@@ -1,11 +1,11 @@
 ---
 # Source: kubescrape/templates/agent.yaml
-# Agent ingress. The selector must be the AGENT's label: this policy used to
-# select `app: <release>` — the metadata SERVICE's pods — so enabling it left
-# the DaemonSet with no policy at all while silently narrowing the service to a
-# single port. Every port declared on the container belongs here, or the chart
-# would firewall off an endpoint it opened in the same file; the metrics port in
-# particular is the one metrics.scrapeAnnotations tells Prometheus to scrape.
+# Agent ingress. The selector must be the AGENT's label: `app: <release>` is the
+# metadata SERVICE's pods, so selecting it would leave the DaemonSet with no
+# policy at all while silently narrowing the service to a single port. Every
+# port declared on the container belongs here, or the chart would firewall off
+# an endpoint it opened in the same file; the metrics port in particular is the
+# one metrics.scrapeAnnotations tells Prometheus to scrape.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -111,9 +111,8 @@ spec:
     # exports — so there is no third.
     #
     # 1. The -listen port: /healthz and /readyz, which the kubelet probes, the
-    #    /debug index, and — this is what the comment here used to deny by
-    #    saying "nothing else is served" — /debug/otlp and /debug/otlp/ui,
-    #    which stream what THIS replica exports: every Kubernetes Event in the
+    #    /debug index, and /debug/otlp and /debug/otlp/ui, which stream what
+    #    THIS replica exports: every Kubernetes Event in the
     #    cluster, and with azure.enabled every Azure diagnostic record it
     #    consumes. /debug/tailer is genuinely absent (no tailer runs here).
     #
@@ -204,13 +203,12 @@ spec:
   policyTypes: [Ingress]
   ingress:
     # FOUR rules, because these ports have four different audiences and a
-    # NetworkPolicy rule's `from` and `ports` apply TOGETHER. They used to be one
-    # rule, so `serviceGraph.ingest.allowFrom` — whose documented job is to scope
-    # who may push TRACES — silently scoped the internal shard port along with
-    # them and BROKE THE RING at this chart's own default replicas: 2. Shard 0
-    # could no longer reach shard 1, every re-shard hop failed the application's
-    # push, and half of every cross-node edge simply never formed, for a reason
-    # nothing in values.yaml mentions.
+    # NetworkPolicy rule's `from` and `ports` apply TOGETHER. In a single rule,
+    # `serviceGraph.ingest.allowFrom` — whose documented job is to scope who
+    # may push TRACES — would silently scope the internal shard port along with
+    # them and BREAK THE RING at this chart's own default replicas: 2: shard 0
+    # could not reach shard 1, every re-shard hop would fail the application's
+    # push, and half of every cross-node edge would simply never form.
     #
     # 1. The -listen port: /healthz and /readyz, which the kubelet probes, the
     #    /debug index — and /debug/otlp + /debug/otlp/ui, which on a shard
@@ -452,11 +450,10 @@ rules:
   # (`CoreV1().Events(...)`), and it only ever List+Watches: the initial LIST
   # (which the relist path re-runs, paginated) plus one WATCH. There is no
   # single-object Get anywhere in internal/agent/events, and no EventsV1()
-  # call, so `get` and the `events.k8s.io` mirror were grants nothing
-  # exercises. They read the same underlying objects, so removing them changes
-  # no behaviour — but an operator hand-managing RBAC should be told the truth
-  # about which representation the code reads, and a least-privilege review
-  # should be able to see it from here.
+  # call, so `get` and an `events.k8s.io` mirror rule would be grants nothing
+  # exercises. The mirror reads the same underlying objects, but an operator
+  # hand-managing RBAC should be told the truth about which representation the
+  # code reads, and a least-privilege review should be able to see it from here.
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["list", "watch"]
@@ -565,7 +562,7 @@ rules:
   # costs nothing: create alone cannot touch an object that already exists.
   # get/update are the verbs that CAN reach a foreign object, and the code only
   # ever names ONE Lease and ONE ConfigMap, both rendered from the same values
-  # into the flags below, so scoping them is free. Unscoped, this Role let
+  # into the flags below, so scoping them is free. Unscoped, this Role would let
   # anything running in the events pod rewrite the kubescrape-agent-config
   # ConfigMap this chart puts in the same namespace — pointing every agent's
   # `export:` at another collector on its next restart. Keep the two halves in
@@ -842,9 +839,9 @@ spec:
                   fieldPath: status.hostIP
           securityContext:
             # UID 0 because container log files under /var/log/pods are
-            # root-readable only. Reading them needs no CAPABILITIES, though,
-            # and the default set was being carried on the one workload that
-            # runs on every node — the siblings all drop ALL already.
+            # root-readable only. Reading them needs no CAPABILITIES, though, so
+            # ALL are dropped here as on the sibling workloads, rather than carrying
+            # the default set on the one workload that runs on every node.
             runAsUser: 0
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

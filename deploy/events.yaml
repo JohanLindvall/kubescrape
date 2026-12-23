@@ -58,8 +58,8 @@ rules:
   # name until the request is admitted — so create must stay unscoped, which
   # costs nothing: create alone cannot touch an object that already exists.
   # get/update are the verbs that CAN reach a foreign object, and the code only
-  # ever names ONE Lease and ONE ConfigMap. Unscoped, this Role let anything
-  # running in the events pod rewrite the kubescrape-agent-config ConfigMap
+  # ever names ONE Lease and ONE ConfigMap. Unscoped, this Role would let
+  # anything running in the events pod rewrite the kubescrape-agent-config ConfigMap
   # that sits in the same namespace — pointing every agent's `export:` at
   # another collector on its next restart.
   #
@@ -118,10 +118,10 @@ spec:
     metadata:
       labels:
         app: kubescrape-events
-      # The chart stamps these (metrics.scrapeAnnotations); these manifests did
-      # not, so a raw `kubectl apply -f deploy/` install opened :9090 and
-      # nothing ever scraped it. kubescrape's own annotation discovery picks
-      # them up, so the agents scrape this workload's runtime metrics.
+      # The same annotations the chart stamps (metrics.scrapeAnnotations).
+      # Without them nothing scrapes :9090. kubescrape's own annotation
+      # discovery picks them up, so the agents scrape this workload's runtime
+      # metrics.
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"

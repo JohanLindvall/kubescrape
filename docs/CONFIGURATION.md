@@ -2084,7 +2084,7 @@ containing one (`svc:p@ss@db-1`) goes whole.
 
 The opposite direction is accepted, deliberately — over-redaction is far safer
 than under-redaction in a compliance control, though it is not free, since
-scrubbing runs before every downstream extraction. Three shapes lose more than
+scrubbing runs before every downstream extraction. Four shapes lose more than
 the secret:
 
 * **A quoted keyword followed by `:` or `=`** is, to RE2, indistinguishable
@@ -2101,6 +2101,11 @@ the secret:
   (`secretValue=`, `TOKEN_VALUE=`), so an AWS SDK line naming the call
   `GetSecretValue: arn=…` loses the ARN — which names a secret rather than
   containing one.
+* **A PEM private-key header with no END marker** is redacted to the end of the
+  record, so with `private-key` running first the fields after a truncated key
+  in a quoted value are lost:
+  `{"password":"-----BEGIN PRIVATE KEY----- bad header","msg":"kept"}` becomes
+  `{"password":"[REDACTED]`.
 
 Each is pinned by a test (`TestKnownOverRedactionsAreAccepted`,
 `TestSecretValueSuffixOverReachesOnSDKCallNames`), so a future change to the

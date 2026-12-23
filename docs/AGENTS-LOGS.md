@@ -123,7 +123,8 @@ offset machinery; blank lines are discarded.
 
 `logscrub.defaultSet` is authoritative; its documented enumeration is in
 [AGENTS.md](../AGENTS.md). Scrub bodies before any lifting/enrichment/metrics
-can copy sensitive values. Unknown pattern names and invalid regexes fail
+can copy sensitive values. `private-key` always runs before the other
+built-ins, whatever order is configured. Unknown pattern names and invalid regexes fail
 startup. A builtin prefilter must admit **every** regex match and stay linear
 on hostile large inputs; preserve the prefilter equivalence/fuzz tests and
 zero-allocation no-match budget.

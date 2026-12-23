@@ -66,7 +66,8 @@ store causes replay. Persist discoveries and segment records promptly.
 - File identity is inode plus head fingerprint. Verify before reads after
   modification, extend fingerprints only while their existing prefix matches,
   and treat truncation/rewrite as a new incarnation.
-- Rename rotation drains the old file and immediately opens its replacement.
+- Rename rotation drains the old file and immediately opens its replacement,
+  also when the old file can no longer be read.
   Keep the multiline pipeline across observed renames. Truncation resets it.
   Apply the gone-file grace before finalizing a deletion; final shutdown skips
   that wait. Only observed rotations can be joined.

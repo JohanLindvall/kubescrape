@@ -11,6 +11,14 @@ headers are enforced by `make check`.
 - Describe the current contract. Change history belongs in the commit message.
 - Delete comments that restate the code, or its history, in code you touch.
 
+## Simplicity
+
+- Prefer the simplest code that meets the contract, above all on cold paths:
+  startup, configuration, validation and error handling.
+- Complexity needs a measured cost or a concrete failure it prevents. On a cold
+  path, accept slower code or a coarser check instead, and document any valid
+  input it refuses.
+
 ## Structure
 
 - Reuse the shared primitives in [the shared guide](docs/AGENTS-SHARED.md)

@@ -4194,6 +4194,8 @@ case-folded class ranges and `\p{…}` classes expand while parsing: 8 KiB of
 keep the prefix. An 8 KiB metric-name allowlist measures about half that. The
 parsing half is estimated from the text, so a case-insensitive (`(?i)`) class
 range ending in a `\x` escape is always refused; write the character itself.
+After a `[`, a `(?i)` regex may also be refused for a `-` directly before a
+high non-ASCII character such as a Chinese or Japanese one, even outside a class.
 Neither is
 reachable by an ordinary chain (kube-prometheus-stack's own monitors carry a
 handful of rules; a metric allowlist is normally one keep rule with a long

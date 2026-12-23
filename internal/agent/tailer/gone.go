@@ -191,35 +191,23 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 // grow, its unterminated final line included, and drains the pipeline.
 func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 	if len(f.pending) > 0 {
-		// An archive paused by the rate limit at its EOF still holds whole
-		// lines here: drainArchive had nothing left to read.
+		// A rate-limit pause may have left whole lines here.
 		t.consume(ctx, f, true)
 	}
-	if len(f.pending) > 0 {
-		// An unterminated final line (a process killed mid-write) can never be
-		// completed — the file is gone — and settledGone's pending check would
-		// otherwise hold the fd and the files-map entry forever. Feed it
-		// directly, ending at the REAL EOF: a synthetic terminator advanced
-		// readPos past the file's true size, so every offset downstream named
-		// a byte the file never had — a resurrected (listing-race) file of
-		// unchanged size read as truncated and re-ingested whole, and a
-		// checkpointed offset one past EOF did the same across a restart.
-		// (consume ran above, so pending holds no newline: it IS one
-		// unterminated line.)
-		if f.discarding {
-			// The tail of an oversized discarded line: not a record, so no
-			// entry will ever commit its bytes. Record the boundary the
-			// frontier may cross to (file.skipEnd) like every other never-fed
-			// line, so the flush of this drain's own entries carries the
-			// checkpoint over it.
-			f.discarding = false
-			f.skipEnd = f.readPos
-		} else {
-			t.feedLine(ctx, f, string(f.pending), f.lineStart, f.readPos, time.Now())
-		}
-		f.pending = f.pending[:0]
-		f.lineStart = f.readPos
+	// consume left at most one unterminated line, which is now known to be a
+	// whole record. It ends at the real EOF: with a synthetic terminator, its
+	// offset would lie past the file's end and read as a truncation later.
+	switch {
+	case f.discarding:
+		// The end of an oversized dropped line is not a record. skipEnd lets the
+		// commit frontier cross it.
+		f.discarding = false
+		f.skipEnd = f.readPos
+	case len(f.pending) > 0:
+		t.feedLine(ctx, f, string(f.pending), f.lineStart, f.readPos, time.Now())
 	}
+	f.pending = f.pending[:0]
+	f.lineStart = f.readPos
 	t.stopPipeline(ctx, f)
 }
 

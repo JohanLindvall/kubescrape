@@ -30,10 +30,16 @@ type growingArchive struct {
 
 func newGrowingArchive(t *testing.T, path, prefix string) *growingArchive {
 	t.Helper()
-	a := &growingArchive{path: path}
+	var lines []string
 	for i := range 300 {
-		a.lines = append(a.lines, fmt.Sprintf("%s-%03d %x", prefix, i, sha256.Sum256([]byte{byte(i), byte(i >> 8)})))
+		lines = append(lines, fmt.Sprintf("%s-%03d %x", prefix, i, sha256.Sum256([]byte{byte(i), byte(i >> 8)})))
 	}
+	return archiveOf(t, path, lines...)
+}
+
+func archiveOf(t *testing.T, path string, lines ...string) *growingArchive {
+	t.Helper()
+	a := &growingArchive{path: path, lines: lines}
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
 	if _, err := zw.Write([]byte(strings.Join(a.lines, "\n") + "\n")); err != nil {
@@ -453,6 +459,37 @@ func TestReplacedIncompleteArchiveIsCountedOnce(t *testing.T) {
 				t.Error("a descriptor is still held")
 			}
 		})
+	}
+}
+
+// An archive cut inside a line over the size limit is waiting for that line's
+// end, which a replacement rules out.
+func TestReplacedArchiveCutInsideAnOversizedLineIsRead(t *testing.T) {
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	loss, oversized := archiveLoss(), obs.LogOversizedDropped.Value()
+	dir := t.TempDir()
+	tl := newArchiveTailer(dir, exp)
+	tl.cfg.MaxEntryBytes = 64
+	var long strings.Builder
+	for i := range 600 {
+		fmt.Fprintf(&long, "%x", sha256.Sum256([]byte{byte(i), byte(i >> 8)}))
+	}
+	a := archiveOf(t, filepath.Join(dir, "app.log.gz"), "first", long.String(), "last")
+	a.growTo(t, a.part(1, 2))
+	tl.scanDir(tl.loadCheckpoints(), true)
+	driveArchive(ctx, tl, 3)
+	replaceArchive(t, a.path, "new")
+	driveArchive(ctx, tl, 5)
+	if got, want := exp.get(), []string{"first", "new"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+	wantArchiveLoss(t, loss, 1, "after the replacement")
+	if got := obs.LogOversizedDropped.Value() - oversized; got != 1 {
+		t.Errorf("LogOversizedDropped moved by %v, want 1", got)
+	}
+	if tl.files[a.path].f != nil {
+		t.Error("a descriptor is still held")
 	}
 }
 

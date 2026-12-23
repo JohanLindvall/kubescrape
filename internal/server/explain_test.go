@@ -187,7 +187,7 @@ func TestExplainUnannotatedServiceGetsNothingOptsInHint(t *testing.T) {
 
 // A door that is not opted in yields nothing, and its port entries must say so.
 // PodTargets and ServiceTargets refuse a door without prometheus.io/scrape=
-// "true" before they resolve a single port, while the explain mirrors resolve
+// "true" before they resolve a single port, while explain resolves
 // every entry — so an unannotated pod behind a monitor-selected Service read
 // "declared container port (... every declared port is a target)" and the
 // Service's ports read as resolving, beside `targets: []`, and the hint sent the

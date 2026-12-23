@@ -74,8 +74,9 @@ in `owners.go`; keep metric help text aligned with them.
   wins. All discovery paths use the same resolver.
 - Deduplicate targets by URL. Pod annotations win over Service annotations;
   a monitor upgrades an annotation target wholesale.
-- `/v1/explain` uses the same eligibility, merge and bound decisions as target
-  discovery, returns 503 before readiness, and does not increment derivation
+- `/v1/explain` runs the same walk as target discovery (`server.podSweep`) and
+  only words the refusal codes the derivation returns or records; put a new rule
+  in the derivation with a code, never in explain. It returns 503 before readiness, and does not increment derivation
   counters. Its shared owner/namespace resolution may still count.
 
 ## Monitors and credentials

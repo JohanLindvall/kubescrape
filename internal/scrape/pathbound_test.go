@@ -112,9 +112,8 @@ func TestOversizePathAnnotationYieldsNoTarget(t *testing.T) {
 		b, _ := json.Marshal(ts)
 		t.Fatalf("pod door produced %d target(s), %d bytes", len(ts), len(b))
 	}
-	// The explain mirror must refuse the same door, or /v1/explain answers
-	// "why is my port not scraped?" with "it is" — the inversion the mirror
-	// exists to prevent.
+	// Explain must refuse the same door, or /v1/explain answers "why is my port
+	// not scraped?" with "it is".
 	verdicts, annotated := ExplainPodPorts(pod)
 	if !annotated || len(verdicts) != 1 || len(verdicts[0].Ports) != 0 ||
 		!strings.Contains(verdicts[0].Note, "over the ceiling") {

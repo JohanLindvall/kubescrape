@@ -152,8 +152,8 @@ func nestedLoopServiceTargets(pod kubemeta.Pod, svc *services.Service) []kubemet
 	if svc.Annotations[AnnotationScrape] != "true" || !Scrapeable(pod) {
 		return nil
 	}
-	scheme, path, ok := schemeAndPath(svc.Annotations)
-	if !ok {
+	scheme, path, refused := annotationDoor(svc.Annotations)
+	if refused != 0 {
 		return nil
 	}
 	selection := svc.Ports
@@ -248,7 +248,7 @@ func TestServicePortSelectionMatchesTheNestedLoop(t *testing.T) {
 					want = append(want, svc.Ports[j])
 				}
 			}
-			if got := selectServicePorts(svc); !reflect.DeepEqual(got, want) {
+			if got := selectServicePorts(svc, nil); !reflect.DeepEqual(got, want) {
 				t.Fatalf("case %d: annotation %q over ports %+v:\n selection %+v\n nested loop (deduped) %+v",
 					i, ann, svc.Ports, got, want)
 			}
@@ -415,6 +415,6 @@ func BenchmarkSelectServicePortsWide(b *testing.B) {
 	svc.Annotations[AnnotationPort] = hostilePortList("x", kubemeta.MaxAnnotationValueBytes)
 	b.ReportAllocs()
 	for b.Loop() {
-		selectServicePorts(svc)
+		selectServicePorts(svc, nil)
 	}
 }

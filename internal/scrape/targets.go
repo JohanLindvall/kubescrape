@@ -16,9 +16,9 @@
 //     ceilings;
 //   - per-pod byte accounting against MaxTargetBytesPerPod (docsize.go);
 //   - the exported-identity collision scan (InstanceScan, instance.go);
-//   - the /v1/explain mirrors and the notes shared with the derivation
-//     (explain.go), kept beside the parsers they mirror so explanation and
-//     derivation cannot drift.
+//   - the wording of the derivation's own decisions for /v1/explain
+//     (explain.go), which decides nothing itself: every refusal is a code the
+//     derivation returned or recorded (porttrace.go).
 //
 // The per-pod ceilings are defined and measured here but ENFORCED where
 // targets are accumulated, in internal/server's targetDedup.
@@ -26,6 +26,7 @@ package scrape
 
 import (
 	"iter"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -58,9 +59,8 @@ func OptedIn(annotations map[string]string) bool {
 // back (every declared container port on the pod door, every service port on
 // the Service door); an explicit one never does, even one whose entries all
 // split away (","), which selects nothing. The ONE fallback predicate: the
-// derivation (podPorts, selectServicePorts) and its explain mirrors
-// (ExplainPodPorts, ExplainServicePorts) all ask it, so the two cannot disagree
-// about which shape a door is in.
+// derivation (podPorts, selectServicePorts) and /v1/explain's description of
+// the door's shape both ask it.
 func portAnnotation(annotations map[string]string) (raw string, explicit bool) {
 	raw, ok := annotations[AnnotationPort]
 	return raw, ok && strings.TrimSpace(raw) != ""
@@ -106,15 +106,17 @@ const MaxPortsPerPod = 16
 // annotation, every declared container port becomes a target. The pod
 // (including any owners the caller resolved) is embedded in each target.
 func PodTargets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
-	if !OptedIn(pod.Annotations) || !Scrapeable(pod) {
+	scheme, path, refused := annotationDoor(pod.Annotations)
+	if refused != 0 || !Scrapeable(pod) {
 		return nil
 	}
-	scheme, path, ok := schemeAndPath(pod.Annotations)
-	if !ok {
+	var buf [MaxPortsPerPod]int32
+	ports := podPorts(buf[:0], pod, nil)
+	if len(ports) == 0 {
 		return nil
 	}
-	var targets []kubemeta.ScrapeTarget
-	for _, port := range podPorts(pod) {
+	targets := make([]kubemeta.ScrapeTarget, 0, len(ports))
+	for _, port := range ports {
 		t := makeTarget(pod, scheme, path, port)
 		t.Source = "pod"
 		targets = append(targets, t)
@@ -169,18 +171,18 @@ type ServiceDoor struct {
 // MaxTargetPathBytes, yields a door that produces nothing — and costs nothing
 // to build.
 func NewServiceDoor(svc *services.Service) ServiceDoor {
-	if svc == nil || !OptedIn(svc.Annotations) {
+	if svc == nil {
 		return ServiceDoor{}
 	}
-	scheme, path, ok := schemeAndPath(svc.Annotations)
-	if !ok {
+	scheme, path, refused := annotationDoor(svc.Annotations)
+	if refused != 0 {
 		return ServiceDoor{}
 	}
 	return ServiceDoor{
 		open:   true,
 		scheme: scheme,
 		path:   path,
-		ports:  selectServicePorts(svc),
+		ports:  selectServicePorts(svc, nil),
 		info:   serviceInfo(svc),
 	}
 }
@@ -191,23 +193,13 @@ func (d *ServiceDoor) Targets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 	if !d.open || !Scrapeable(pod) {
 		return nil
 	}
-	var targets []kubemeta.ScrapeTarget
-	var seen map[int32]struct{}
-	for _, sp := range d.ports {
-		if len(targets) >= MaxPortsPerPod {
-			break // anti-abuse: every target embeds the whole pod (MaxPortsPerPod)
-		}
-		port, ok := targetPodPort(pod, sp)
-		if !ok {
-			continue
-		}
-		if _, dup := seen[port]; dup {
-			continue
-		}
-		if seen == nil {
-			seen = make(map[int32]struct{}, len(d.ports))
-		}
-		seen[port] = struct{}{}
+	var buf [MaxPortsPerPod]int32
+	ports := d.podPorts(buf[:0], pod, nil)
+	if len(ports) == 0 {
+		return nil
+	}
+	targets := make([]kubemeta.ScrapeTarget, 0, len(ports))
+	for _, port := range ports {
 		t := makeTarget(pod, d.scheme, d.path, port)
 		t.Source = "service"
 		t.Service = d.info
@@ -216,16 +208,44 @@ func (d *ServiceDoor) Targets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 	return targets
 }
 
+// podPorts appends to dst the pod ports the door's selected Service ports
+// translate to on one pod, each once, up to MaxPortsPerPod (anti-abuse: every
+// target embeds the whole pod). tr, when not nil, is told what became of each
+// selected port — the ones past the ceiling included, which the served path
+// stops at instead of visiting.
+func (d *ServiceDoor) podPorts(dst []int32, pod kubemeta.Pod, tr *portTrace) []int32 {
+	for _, sp := range d.ports {
+		if len(dst) >= MaxPortsPerPod {
+			if tr == nil {
+				break
+			}
+			tr.settle(portCapped, 0)
+			continue
+		}
+		port, ok := targetPodPort(pod, sp)
+		switch {
+		case !ok:
+			tr.settle(portUnresolved, 0)
+		case slices.Contains(dst, port): // at most MaxPortsPerPod long
+			tr.settle(portDuplicate, port)
+		default:
+			dst = append(dst, port)
+			tr.settle(portServed, port)
+		}
+	}
+	return dst
+}
+
 // MonitorTargets returns the scrape targets for a pod derived from one
 // ServiceMonitor endpoint of a Service selecting it. The endpoint's port
 // names a Service port; targetPort (number or container-port name)
 // overrides the pod port directly.
 func MonitorTargets(pod kubemeta.Pod, svc *services.Service, monitor string, ep servicemonitors.Endpoint) []kubemeta.ScrapeTarget {
-	scheme, path, port, ok := monitorEndpoint(pod, svc, ep)
-	if !ok {
+	r := monitorEndpoint(pod, svc, ep)
+	if r.refused != 0 {
 		return nil
 	}
-	t := makeTarget(pod, scheme, path, port)
+	t := makeTarget(pod, r.scheme, r.path, r.port)
 	t.Source = "servicemonitor"
 	t.Service = serviceInfo(svc)
 	t.Monitor = monitor
@@ -248,33 +268,71 @@ func MonitorTargets(pod kubemeta.Pod, svc *services.Service, monitor string, ep 
 // resolution and the same renderer as MonitorTargets, so the two cannot
 // disagree about what a target is called.
 func MonitorTargetURL(pod kubemeta.Pod, svc *services.Service, ep servicemonitors.Endpoint) (string, bool) {
-	scheme, path, port, ok := monitorEndpoint(pod, svc, ep)
-	if !ok {
+	r := monitorEndpoint(pod, svc, ep)
+	if r.refused != 0 {
 		return "", false
 	}
-	return targetURL(pod, scheme, path, port), true
+	return targetURL(pod, r.scheme, r.path, r.port), true
+}
+
+// endpointRefusal is the set of reasons a monitor endpoint yields no target on a
+// pod. The resolvers below decide it and nothing else does: the derivation asks
+// only whether it is empty, and /v1/explain's endpoint notes render it
+// (endpointNote), so explain cannot give a reason the derivation did not have.
+type endpointRefusal uint8
+
+const (
+	// endpointFieldsRefused: servicemonitors refused one of the endpoint's
+	// fields (Endpoint.Refused). Always alone — the refusal BLANKS the field,
+	// so any other reason would describe the blank rather than the monitor.
+	endpointFieldsRefused endpointRefusal = 1 << iota
+	endpointNoPort                        // port/targetPort resolve to no pod port
+	endpointPathTooLong                   // path over MaxTargetPathBytes
+	endpointPodExcluded                   // the pod is not Scrapeable
+)
+
+// endpointResolution is a monitor endpoint resolved against one pod: what its
+// target is made of, or (refused != 0) why it has none.
+type endpointResolution struct {
+	scheme, path string
+	port         int32
+	refused      endpointRefusal
 }
 
 // monitorEndpoint resolves a ServiceMonitor endpoint against a pod behind a
 // Service: the scheme/path defaults and the pod port the endpoint names.
-func monitorEndpoint(pod kubemeta.Pod, svc *services.Service, ep servicemonitors.Endpoint) (scheme, path string, port int32, ok bool) {
-	// A REFUSED endpoint yields no target on any pod: one of its strings was
-	// over servicemonitors' ceilings, and none of them has a safe shorter form
-	// (see servicemonitors.Endpoint.Refused). Checked before the port so the
-	// refusal is what an operator is told about, not a downstream symptom of
-	// the blanked port.
-	if svc == nil || ep.Refused != "" || !Scrapeable(pod) {
-		return "", "", 0, false
+func monitorEndpoint(pod kubemeta.Pod, svc *services.Service, ep servicemonitors.Endpoint) endpointResolution {
+	if ep.Refused != "" {
+		return endpointResolution{refused: endpointFieldsRefused}
 	}
-	port, ok = monitorPodPort(pod, svc, ep)
+	var port int32
+	var ok bool
+	if svc != nil {
+		port, ok = monitorPodPort(pod, svc, ep)
+	}
+	return resolveEndpoint(&pod, ep.Scheme, ep.Path, port, ok)
+}
+
+// resolveEndpoint is the half both monitor kinds share once the endpoint's port
+// has been looked up. The pod being excluded does not hide a port or path that
+// would not resolve on ANY pod: both are recorded, because "this endpoint
+// resolves, but the pod is excluded" is only true of an endpoint that does.
+func resolveEndpoint(pod *kubemeta.Pod, scheme, path string, port int32, portOK bool) endpointResolution {
+	var r endpointResolution
+	if unscrapeableReasons(pod) != 0 {
+		r.refused |= endpointPodExcluded
+	}
+	if !portOK {
+		r.refused |= endpointNoPort
+		return r
+	}
+	scheme, path, ok := defaultSchemePath(monitorScheme(scheme), path)
 	if !ok {
-		return "", "", 0, false
+		r.refused |= endpointPathTooLong
+		return r
 	}
-	scheme, path, ok = defaultSchemePath(monitorScheme(ep.Scheme), ep.Path)
-	if !ok {
-		return "", "", 0, false
-	}
-	return scheme, path, port, true
+	r.scheme, r.path, r.port = scheme, path, port
+	return r
 }
 
 // monitorScheme folds a monitor endpoint's `scheme` to the spelling
@@ -321,11 +379,11 @@ func stampEndpoint(t *kubemeta.ScrapeTarget, ep servicemonitors.Endpoint) {
 // Port names a CONTAINER port; targetPort (deprecated) is a number or
 // container port name.
 func PodMonitorTargets(pod kubemeta.Pod, monitor string, ep servicemonitors.Endpoint) []kubemeta.ScrapeTarget {
-	scheme, path, port, ok := podMonitorEndpoint(pod, ep)
-	if !ok {
+	r := podMonitorEndpoint(pod, ep)
+	if r.refused != 0 {
 		return nil
 	}
-	t := makeTarget(pod, scheme, path, port)
+	t := makeTarget(pod, r.scheme, r.path, r.port)
 	t.Source = "podmonitor"
 	t.Monitor = monitor
 	stampEndpoint(&t, ep)
@@ -335,35 +393,26 @@ func PodMonitorTargets(pod kubemeta.Pod, monitor string, ep servicemonitors.Endp
 // PodMonitorTargetURL is PodMonitorTargets' identity half; see MonitorTargetURL
 // for why the two halves exist.
 func PodMonitorTargetURL(pod kubemeta.Pod, ep servicemonitors.Endpoint) (string, bool) {
-	scheme, path, port, ok := podMonitorEndpoint(pod, ep)
-	if !ok {
+	r := podMonitorEndpoint(pod, ep)
+	if r.refused != 0 {
 		return "", false
 	}
-	return targetURL(pod, scheme, path, port), true
+	return targetURL(pod, r.scheme, r.path, r.port), true
 }
 
 // podMonitorEndpoint resolves a PodMonitor endpoint against a pod: Port names a
 // CONTAINER port, targetPort (deprecated) is a number or a container port name.
-func podMonitorEndpoint(pod kubemeta.Pod, ep servicemonitors.Endpoint) (scheme, path string, port int32, ok bool) {
-	// See monitorEndpoint: a refused endpoint resolves to nothing.
-	if ep.Refused != "" || !Scrapeable(pod) {
-		return "", "", 0, false
+func podMonitorEndpoint(pod kubemeta.Pod, ep servicemonitors.Endpoint) endpointResolution {
+	if ep.Refused != "" {
+		return endpointResolution{refused: endpointFieldsRefused}
 	}
-	port, ok = podMonitorPodPort(pod, ep)
-	if !ok {
-		return "", "", 0, false
-	}
-	scheme, path, ok = defaultSchemePath(monitorScheme(ep.Scheme), ep.Path)
-	if !ok {
-		return "", "", 0, false
-	}
-	return scheme, path, port, true
+	port, ok := podMonitorPodPort(pod, ep)
+	return resolveEndpoint(&pod, ep.Scheme, ep.Path, port, ok)
 }
 
 // podMonitorPodPort resolves the pod port a PodMonitor endpoint targets — the
 // port half of podMonitorEndpoint, split out (like monitorPodPort, its
-// ServiceMonitor sibling) so the explain note can ask the port question on a
-// pod the derivation short-circuits on before it ever reaches the port.
+// ServiceMonitor sibling) so the two kinds differ in this lookup alone.
 func podMonitorPodPort(pod kubemeta.Pod, ep servicemonitors.Endpoint) (int32, bool) {
 	if ep.Port == "" && ep.TargetPort == nil {
 		return 0, false // same phantom-target guard as ServiceMonitors
@@ -683,10 +732,32 @@ func unscrapeableReasons(pod *kubemeta.Pod) unscrapeable {
 // every other refusal (pathRefusedNote).
 const MaxTargetPathBytes = 2 << 10
 
-// schemeAndPath resolves a door's scheme/path annotations, reporting false when
-// the path is over MaxTargetPathBytes and the door therefore yields nothing.
-func schemeAndPath(annotations map[string]string) (scheme, path string, ok bool) {
-	return defaultSchemePath(annotations[AnnotationScheme], annotations[AnnotationPath])
+// doorRefusal is the set of whole-door reasons an annotation door — a pod's own
+// annotations, or a Service's — yields no target before a single port is
+// resolved. annotationDoor decides it for the derivation and for /v1/explain
+// alike. (The third whole-door reason, the POD being excluded, is not the
+// door's: Scrapeable.)
+type doorRefusal uint8
+
+const (
+	doorNotOptedIn  doorRefusal = 1 << iota // no prometheus.io/scrape="true"
+	doorPathTooLong                         // prometheus.io/path over MaxTargetPathBytes
+)
+
+// annotationDoor resolves a door's opt-in and its scheme/path annotations. A
+// refused door has no scheme or path.
+func annotationDoor(annotations map[string]string) (scheme, path string, refused doorRefusal) {
+	if !OptedIn(annotations) {
+		refused |= doorNotOptedIn
+	}
+	scheme, path, ok := defaultSchemePath(annotations[AnnotationScheme], annotations[AnnotationPath])
+	if !ok {
+		refused |= doorPathTooLong
+	}
+	if refused != 0 {
+		return "", "", refused
+	}
+	return scheme, path, 0
 }
 
 // defaultSchemePath applies the scrape scheme/path defaults: anything but
@@ -792,37 +863,51 @@ func appendTargetURL(dst []byte, scheme, ip string, port int32, path string) (ou
 	return append(dst, path...), from, to
 }
 
-// podPorts resolves the pod's port annotation (each entry a number or a
-// named container port); without an annotation, all declared container
-// ports. Entries that resolve to nothing are skipped.
-func podPorts(pod kubemeta.Pod) []int32 {
-	var ports []int32
-	seen := make(map[int32]struct{})
-	// capped bounds the target count per pod (MaxPortsPerPod): every target
+// podPorts appends to dst the ports the pod's port annotation resolves to (each
+// entry a number or a named container port), each once, up to MaxPortsPerPod;
+// without an annotation, all declared container ports. Entries that resolve to
+// nothing are skipped.
+//
+// tr, when not nil, is told what became of every entry or declaration, which is
+// how /v1/explain describes this walk without a second one: the served path
+// passes nil, records nothing and stops at the ceiling.
+func podPorts(dst []int32, pod kubemeta.Pod, tr *portTrace) []int32 {
+	// The ceiling bounds the target count per pod (MaxPortsPerPod): every target
 	// embeds the whole pod, so an unbounded port list is a quadratic response.
-	add := func(p int32) {
-		if _, ok := seen[p]; ok || p < 1 || p > 65535 || len(ports) >= MaxPortsPerPod {
-			return
+	// It also keeps the duplicate check a scan of a handful of numbers.
+	offer := func(st portStep) {
+		switch {
+		case st.port < 1 || st.port > 65535:
+			st.outcome = portOutOfRange
+		case slices.Contains(dst, st.port):
+			st.outcome = portDuplicate
+		case len(dst) >= MaxPortsPerPod:
+			st.outcome = portCapped
+		default:
+			st.outcome = portServed
+			dst = append(dst, st.port)
 		}
-		seen[p] = struct{}{}
-		ports = append(ports, p)
+		tr.record(st)
 	}
 
 	ann, explicit := portAnnotation(pod.Annotations)
 	if !explicit {
 		for _, c := range pod.Containers {
 			for _, p := range c.Ports {
-				add(p.Port)
+				offer(portStep{portName: p.Name, port: p.Port})
 			}
 		}
-		return ports
+		return dst
 	}
 	for entry := range listEntries(ann) {
-		if len(ports) >= MaxPortsPerPod {
+		if tr == nil && len(dst) >= MaxPortsPerPod {
 			break // the cap is reached; stop parsing a hostile-length list
 		}
+		if tr.repeated(entry) {
+			continue
+		}
 		if n, ok := parsePort(entry); ok {
-			add(n)
+			offer(portStep{entry: entry, port: n})
 			continue
 		}
 		// Through the ONE name resolver, not a fourth open-coded walk: this
@@ -830,10 +915,12 @@ func podPorts(pod kubemeta.Pod) []int32 {
 		// monitor paths took the first, so one pod got two answers for one
 		// name in one response (containerPortByName's doc has the whole rule).
 		if p, ok := containerPortByName(pod, entry); ok {
-			add(p)
+			offer(portStep{entry: entry, portName: entry, port: p})
+			continue
 		}
+		tr.record(portStep{entry: entry, outcome: portUnresolved})
 	}
-	return ports
+	return dst
 }
 
 // selectServicePorts resolves the service's port annotation (each entry a
@@ -854,9 +941,17 @@ func podPorts(pod kubemeta.Pod) []int32 {
 // many-ported Service is O(entries + ports) rather than their product.
 // TestServicePortSelectionMatchesTheNestedLoop pins the order against the
 // original nested loop over randomised inputs.
-func selectServicePorts(svc *services.Service) []services.Port {
+//
+// tr, when not nil, is told what every entry selected; what each selected port
+// then becomes on a pod is ServiceDoor.podPorts' to say (portTrace.settle).
+func selectServicePorts(svc *services.Service, tr *portTrace) []services.Port {
 	ann, explicit := portAnnotation(svc.Annotations)
 	if !explicit {
+		if tr != nil {
+			for _, sp := range svc.Ports {
+				tr.record(portStep{svcPort: sp, outcome: portSelected})
+			}
+		}
 		return svc.Ports
 	}
 	ix := newServicePortIndex(svc.Ports)
@@ -864,16 +959,26 @@ func selectServicePorts(svc *services.Service) []services.Port {
 	var out []services.Port
 	var buf [8]int32
 	for entry := range listEntries(ann) {
-		for _, i := range ix.appendMatches(buf[:0], entry) {
+		if tr.repeated(entry) {
+			continue
+		}
+		matches := ix.appendMatches(buf[:0], entry)
+		if len(matches) == 0 {
+			tr.record(portStep{entry: entry, outcome: portUnselected})
+		}
+		for _, i := range matches {
 			if picked == nil {
 				picked = make([]bool, len(svc.Ports))
 			}
-			if !picked[i] {
-				picked[i] = true
-				out = append(out, svc.Ports[i])
+			if picked[i] {
+				tr.record(portStep{entry: entry, svcPort: svc.Ports[i], outcome: portReselected})
+				continue
 			}
+			picked[i] = true
+			out = append(out, svc.Ports[i])
+			tr.record(portStep{entry: entry, svcPort: svc.Ports[i], outcome: portSelected})
 		}
-		if len(out) == len(svc.Ports) {
+		if tr == nil && len(out) == len(svc.Ports) {
 			break // every port is selected; the rest of the list can add nothing
 		}
 	}
@@ -883,9 +988,7 @@ func selectServicePorts(svc *services.Service) []services.Port {
 // servicePortIndex answers "which of this Service's ports does annotation
 // entry E name?" — a port whose Name is E, or, when E is a port number, a port
 // whose Port equals it — in the Service's own port order. It is the ONE
-// predicate for that question: the derivation (selectServicePorts) and its
-// explain mirror (ExplainServicePorts) both ask it here, so the two cannot
-// disagree about what an entry selects.
+// predicate for that question, asked by selectServicePorts alone.
 //
 // A small port list is scanned linearly, which allocates nothing. Past
 // indexServicePortsOver ports it is indexed — first index per name and per

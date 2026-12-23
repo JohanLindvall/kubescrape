@@ -13,12 +13,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The explain port mirrors (ExplainPodPorts, ExplainServicePorts) MUST agree
-// with the derivation (PodTargets, ServiceTargets) about which pod ports a door
-// resolves — the header contract of explain.go. Hand-picked examples are how
-// that contract drifted, repeatedly: every earlier parity fixture was built on
-// basePod()/baseService(), both scrape-annotated, which is exactly the shape
-// that hid explain listing an UNANNOTATED door's ports as resolving.
+// The ports /v1/explain claims for a door (ExplainPodPorts, ExplainServicePorts)
+// must be exactly the ones the derivation serves through it (PodTargets,
+// ServiceTargets), opt-in gate included. The two share one walk — explain reads
+// its portTrace — so what is left to get wrong is a trace that changes the walk
+// (it runs on past the ceiling and folds repeats) or a wording that claims a
+// port the step did not serve.
 //
 // So this checks the contract over GENERATED configurations — the port
 // annotation's entries (names, numbers, the signed/zero-padded/overflowing
@@ -28,18 +28,8 @@ import (
 // pod and the Service — through ONE checker, driven by a seeded loop that runs
 // in every `go test` and by FuzzExplainPortsMatchDerivation for deeper runs.
 //
-// What the checker asserts is the division of labour the two layers actually
-// have, stated so neither half can drift silently:
-//
-//   - the mirror is blind to the OPT-IN gate by contract: it resolves ports
-//     as the door would if it were opted in, so its claimed ports equal the
-//     derivation's for the same door WITH prometheus.io/scrape=true (the
-//     generated pods are all Scrapeable — that gate the mirror applies
-//     itself, see TestExplainPortsOfAnExcludedPodClaimNoPort);
-//   - the derivation applies the gate: a door that is not opted in yields no
-//     target at all — and the caller retracts the mirror's ports for it
-//     (NoteNotOptedIn, pinned end to end by internal/server's
-//     TestExplainPortsMatchTheServedTargetsOverGeneratedPods).
+// The door as it would be if it were opted in is checked too, on every
+// configuration, so the refused two thirds of them still exercise the walk.
 
 // parityChoices decodes a configuration from a byte stream, so the seeded loop
 // and the fuzz target share ONE generator. An exhausted stream reads as zeros.
@@ -161,39 +151,30 @@ func optedIn(annotations map[string]string) map[string]string {
 	return out
 }
 
-// checkPortParity asserts the mirror/derivation contract (see the file
-// comment) for both doors of one configuration. It reports whether it failed,
-// so a loop can stop at the first counterexample instead of burying it.
+// checkPortParity asserts, for both doors of one configuration as given and
+// opted in, that explain claims the ports the derivation serves. It reports
+// whether they agree, so a loop can stop at the first counterexample instead of
+// burying it.
 func checkPortParity(t *testing.T, pod kubemeta.Pod, svc *services.Service) bool {
 	t.Helper()
-	ok := true
+	optedPod, optedSvc := pod, *svc
+	optedPod.Annotations = optedIn(pod.Annotations)
+	optedSvc.Annotations = optedIn(svc.Annotations)
 
-	verdicts, _ := ExplainPodPorts(pod)
-	opted := pod
-	opted.Annotations = optedIn(pod.Annotations)
-	if got, want := claimedPorts(verdicts), derivedPorts(PodTargets(opted)); !slices.Equal(got, want) {
-		t.Errorf("pod door: explain claims ports %v, the derivation resolves %v\npod annotations %q\ncontainers %+v\nverdicts %+v",
-			got, want, pod.Annotations, pod.Containers, verdicts)
-		ok = false
-	}
-	if pod.Annotations[AnnotationScrape] != "true" {
-		if n := len(PodTargets(pod)); n != 0 {
-			t.Errorf("pod door: not opted in (%q) and still derived %d targets", pod.Annotations[AnnotationScrape], n)
+	ok := true
+	for _, pod := range []kubemeta.Pod{pod, optedPod} {
+		verdicts, _ := ExplainPodPorts(pod)
+		if got, want := claimedPorts(verdicts), derivedPorts(PodTargets(pod)); !slices.Equal(got, want) {
+			t.Errorf("pod door: explain claims ports %v, the derivation serves %v\npod annotations %q\ncontainers %+v\nverdicts %+v",
+				got, want, pod.Annotations, pod.Containers, verdicts)
 			ok = false
 		}
 	}
-
-	verdicts, _ = ExplainServicePorts(pod, svc)
-	optedSvc := *svc
-	optedSvc.Annotations = optedIn(svc.Annotations)
-	if got, want := claimedPorts(verdicts), derivedPorts(ServiceTargets(pod, &optedSvc)); !slices.Equal(got, want) {
-		t.Errorf("service door: explain claims ports %v, the derivation resolves %v\nservice annotations %q\nservice ports %+v\ncontainers %+v\nverdicts %+v",
-			got, want, svc.Annotations, svc.Ports, pod.Containers, verdicts)
-		ok = false
-	}
-	if svc.Annotations[AnnotationScrape] != "true" {
-		if n := len(ServiceTargets(pod, svc)); n != 0 {
-			t.Errorf("service door: not opted in (%q) and still derived %d targets", svc.Annotations[AnnotationScrape], n)
+	for _, svc := range []*services.Service{svc, &optedSvc} {
+		verdicts, _ := ExplainServicePorts(pod, svc)
+		if got, want := claimedPorts(verdicts), derivedPorts(ServiceTargets(pod, svc)); !slices.Equal(got, want) {
+			t.Errorf("service door: explain claims ports %v, the derivation serves %v\nservice annotations %q\nservice ports %+v\ncontainers %+v\nverdicts %+v",
+				got, want, svc.Annotations, svc.Ports, pod.Containers, verdicts)
 			ok = false
 		}
 	}

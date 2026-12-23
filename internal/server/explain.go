@@ -44,7 +44,6 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/clip"
 	"github.com/JohanLindvall/kubescrape/internal/scrape"
-	"github.com/JohanLindvall/kubescrape/internal/services"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -276,7 +275,7 @@ func (b *explainBudget) hide(n int) { b.hidden += n }
 
 // clipList keeps the prefix of v the budget allows, returning what it refused.
 // It is the same decision as room for a list that is already built (the port
-// verdicts, which the internal/scrape mirrors produce whole).
+// verdicts, which internal/scrape produces whole).
 func clipList[T any](b *explainBudget, v []T) ([]T, int) {
 	room := max(min(b.perList, b.perDoc-b.used), 0)
 	if len(v) <= room {
@@ -429,60 +428,14 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	matched := matchingServices(svcs[pod.Namespace], pod.Labels, nil)
 	podMonitors := podMonitorsFor(pod, s.allPodMonitors(), nil)
 
-	// Targets, through the same dedup/merge machinery as the node response —
-	// minus its decision counters and warnings (see the package comment above).
+	// Targets, through the same sweep as the node response (podSweep) — minus its
+	// decision counters and warnings (see the package comment above). Read-only:
+	// the ceiling's refusals still fill d.capped, which the document reports
+	// below, but obs.ScrapeTargetsCapped belongs to the served derivation (see
+	// targetDedup.diagnostic and the package comment).
 	var targets []kubemeta.ScrapeTarget
-	var d targetDedup
-	// Read-only: the ceiling's refusals still fill d.capped, which the document
-	// reports below, but obs.ScrapeTargetsCapped belongs to the served
-	// derivation (see targetDedup.diagnostic and the package comment).
-	d.diagnostic = true
-	d.reset(&targets)
-	// The SAME offer dedup nodeTargets uses, not a second one shaped like it:
-	// the monitor endpoints are swept once per matched SERVICE here too, and
-	// scrape.MergeMonitorEndpoint is a fold, so without it a pod behind two
-	// Services was explained with a contributor list and a relabel chain the
-	// served target does not have — the drift this endpoint exists to make
-	// impossible. explain_parity_test.go drives both paths over 1, 2 and 3
-	// Services.
-	var offers monitorOffers
-	offers.reset()
-	// refused is reused per door: the ports THIS door produced and the
-	// accumulator turned away. Only the accumulator knows — the mirrors in
-	// internal/scrape resolve one door at a time and the ceiling spans them
-	// all, so a pod annotation and a Service each individually under it can
-	// still overflow together (see targetDedup.add).
-	// The VERDICT and not just the fact of refusal: the two per-pod ceilings
-	// have two wordings and two remedies (targetVerdict.note).
-	refused := map[int32]targetVerdict{}
-	for _, t := range scrape.PodTargets(pod) {
-		if v := d.add(t); !v.ok() {
-			refused[t.Port] = v
-		}
-	}
-	// The COUNT ceiling cannot bind here — podPorts pre-caps at MaxPortsPerPod
-	// and this door adds first, at d.base — but the BYTE one can, from this
-	// pod's SECOND target onwards: only the FIRST is unconditional (see
-	// targetDedup.add), so a pod carrying a large document and a multi-entry
-	// port annotation has entries 2..N refused at this very door.
-	// podbytesbomb_test.go's TestFatPodAnnotationCannotMultiplyIntoTheNode
-	// TargetsDocument is the case that reaches it, and without these notes it
-	// would answer "why is my 16th port not scraped?" with `ports: [n]` and no
-	// note at all — the "it is" inversion the ceiling notes exist to prevent.
-	noteCapped(doc.PortEntries, refused, d.podBytes)
-	// And the door-level opt-in, the one whole-door gate the port mirrors
-	// leave to their caller (see scrape.NoteNotOptedIn): PodTargets refuses an
-	// unannotated pod before it resolves a port, so its declared ports would
-	// read "every declared port is a target" beside an empty target list. The
-	// pod-level exclusion is the mirror's own and wins when both apply — on a
-	// pod that is not scrapeable its entries carry no ports left to retract.
-	if doc.Scrapeable && !doc.PodAnnotated {
-		scrape.NoteNotOptedIn(doc.PortEntries, "the pod")
-	}
-	// Clipped AFTER the verdicts are written, never before: the ceiling's
-	// refusals land on the TAIL of the list, so clipping first would hide
-	// exactly the entries the notes exist for.
-	doc.PortEntries, doc.PortEntriesNotShown = clipList(&portBudget, doc.PortEntries)
+	sweep := podSweep{d: targetDedup{diagnostic: true}}
+	d := &sweep.d
 	// Whether ANY matched Service opts this pod in, accumulated as the
 	// derivation runs. The hint below must not read this back off doc.Services:
 	// that list is clipped to svcBudget, so a pod whose only annotated Service
@@ -490,73 +443,74 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 	// the false negative the ...NotShown counters exist to prevent, in the one
 	// field an operator reads first.
 	svcOptIn := false
-	for _, svc := range matched {
-		// Whether this Service is LISTED. The derivation below runs either
-		// way — a Service that opts the pod in still contributes its targets,
-		// and skipping that would make the explanation disagree with the node
-		// response, which is the one thing this endpoint must never do.
-		show := svcBudget.room(len(doc.Services))
-		es := explainService{
-			Name:      svc.Name,
-			Annotated: scrape.OptedIn(svc.Annotations),
+	// The Service being walked: listed (or counted as not shown) once its last
+	// step is in. Whether it is LISTED changes nothing about the derivation — a
+	// Service that opts the pod in contributes its targets either way.
+	var es explainService
+	var show, open bool
+	endService := func() {
+		if !open {
+			return
 		}
-		if serviceOptsIn(svc, monitored) {
-			svcOptIn = true
-		}
+		open = false
+		monBudget.hide(es.MonitorsNotShown)
 		if show {
-			es.PortEntries, es.PortAnnotated = scrape.ExplainServicePorts(pod, svc)
+			doc.Services = append(doc.Services, es)
+		} else {
+			doc.ServicesNotShown++
 		}
-		clear(refused)
-		for _, t := range scrape.ServiceTargets(pod, svc) {
-			if v := d.add(t); !v.ok() {
-				refused[t.Port] = v
+	}
+	sweep.run(&targets, &pod, matched, monitored, podMonitors, func(st sweepStep) {
+		switch st.kind {
+		case sweepPodDoor:
+			// The COUNT ceiling cannot bind here — podPorts pre-caps at
+			// MaxPortsPerPod and this door adds first, at d.base — but the BYTE
+			// one can, from this pod's SECOND target onwards: only the FIRST is
+			// unconditional (see targetDedup.add), so a pod carrying a large
+			// document and a multi-entry port annotation has entries 2..N refused
+			// at this very door. podbytesbomb_test.go's
+			// TestFatPodAnnotationCannotMultiplyIntoTheNodeTargetsDocument is the
+			// case that reaches it, and without these notes it would answer "why
+			// is my 16th port not scraped?" with `ports: [n]` and no note at all —
+			// the "it is" inversion the ceiling notes exist to prevent.
+			noteCapped(doc.PortEntries, st.refused, d.podBytes)
+			// Clipped AFTER the verdicts are written, never before: the ceiling's
+			// refusals land on the TAIL of the list, so clipping first would hide
+			// exactly the entries the notes exist for.
+			doc.PortEntries, doc.PortEntriesNotShown = clipList(&portBudget, doc.PortEntries)
+		case sweepServiceDoor:
+			endService()
+			open, show = true, svcBudget.room(len(doc.Services))
+			es = explainService{Name: st.svc.Name, Annotated: scrape.OptedIn(st.svc.Annotations)}
+			if serviceOptsIn(st.svc, monitored) {
+				svcOptIn = true
 			}
-		}
-		noteCapped(es.PortEntries, refused, d.podBytes)
-		if doc.Scrapeable && !es.Annotated {
-			scrape.NoteNotOptedIn(es.PortEntries, "this Service")
-		}
-		es.PortEntries, es.PortEntriesNotShown = clipList(&portBudget, es.PortEntries)
-		for _, sme := range monitored[svc.UID] {
-			// Same rule: the endpoint is offered, merged and counted whatever
-			// the budget says — only the VERDICT may be left out.
-			em := s.explainMonitorEndpoint(&d, &offers, &ceilings, &pod, svc, sme)
+			if show {
+				es.PortEntries, es.PortAnnotated = scrape.ExplainServicePorts(pod, st.svc)
+				noteCapped(es.PortEntries, st.refused, d.podBytes)
+				es.PortEntries, es.PortEntriesNotShown = clipList(&portBudget, es.PortEntries)
+			}
+		case sweepServiceMonitor:
+			// The endpoint is offered, merged and counted whatever the budget
+			// says — only the VERDICT may be left out.
+			em := explainMonitorEndpoint(d, &ceilings, &pod, st)
 			if show && monBudget.room(len(es.Monitors)) {
 				es.Monitors = append(es.Monitors, em)
 			} else {
 				es.MonitorsNotShown++
 			}
-		}
-		monBudget.hide(es.MonitorsNotShown)
-		if !show {
-			doc.ServicesNotShown++
-			continue
-		}
-		doc.Services = append(doc.Services, es)
-	}
-	svcBudget.hide(doc.ServicesNotShown)
-	// No offer dedup on this sweep, exactly as in nodeTargets: a PodMonitor
-	// selects PODS, so each of its endpoints is offered once per pod with no
-	// enclosing per-Service loop and there is no repeat to suppress.
-	for _, pm := range podMonitors {
-		for i := range pm.monitor.Endpoints {
-			ep := &pm.monitor.Endpoints[i]
-			em := explainMonitor{Monitor: pm.name}
-			if o := d.offerPodMonitor(&pod, pm.name, ep); o.resolved {
-				em.Resolved, em.URL = true, o.url
-				em.Note = explainOfferNote(&d, &ceilings, o)
-			} else {
-				// The wording (and the SIZE-refusal case it also covers) is
-				// scrape's: see scrape.MonitorEndpointNote.
-				em.Note = scrape.PodMonitorEndpointNote(pod, *ep)
-			}
+		case sweepPodMonitor:
+			endService()
+			em := explainMonitorEndpoint(d, &ceilings, &pod, st)
 			if monBudget.room(len(doc.PodMonitors)) {
 				doc.PodMonitors = append(doc.PodMonitors, em)
 			} else {
 				doc.PodMonitorsNotShown++
 			}
 		}
-	}
+	})
+	endService()
+	svcBudget.hide(doc.ServicesNotShown)
 	monBudget.hide(doc.PodMonitorsNotShown)
 	// The same collision set the targets path warns about, read off the same
 	// dedup rather than recomputed here: explain must not be able to describe a
@@ -616,21 +570,21 @@ func (s *Server) explainPod(namespace, name string) (explainDoc, []kubemeta.Scra
 }
 
 // noteCapped rewrites the verdicts of the ports one door produced and the
-// accumulator REFUSED. The mirrors in internal/scrape resolve each entry
+// accumulator REFUSED. internal/scrape resolves each entry
 // against its own door and cannot see the ceiling — it binds across every door
 // at once — so a verdict that survived its own door may still describe a
 // target the server does not serve, which is not a caveat but the inversion
 // /v1/explain exists to prevent ("why is my 17th port not scraped?" answered
 // with "it is"). The refused port loses its `ports`, exactly as the
 // pod-annotation door's own capped verdicts do, and the note REPLACES whatever
-// caveat the mirror wrote: on the Service door that caveat was "the target is
+// caveat the door wrote: on the Service door that caveat was "the target is
 // still served, but if nothing listens there the scrape will fail", i.e. an
 // affirmative false statement plus a wild-goose chase.
 //
 // Keyed by pod port because that is what both sides agree on: every door
 // dedupes by resolved pod port, so at most one verdict of a door can claim any
 // given port, and a refused target carries it (kubemeta.ScrapeTarget.Port).
-func noteCapped(verdicts []scrape.PortVerdict, refused map[int32]targetVerdict, podBytes int) {
+func noteCapped(verdicts []scrape.PortVerdict, refused []portRefusal, podBytes int) {
 	if len(refused) == 0 {
 		return
 	}
@@ -644,7 +598,13 @@ func noteCapped(verdicts []scrape.PortVerdict, refused map[int32]targetVerdict, 
 		var overCount, overBytes []string
 		kept := v.Ports[:0]
 		for _, p := range v.Ports {
-			switch refused[p] {
+			verdict := targetAccepted
+			for _, r := range refused { // at most scrape.MaxPortsPerPod long
+				if r.port == p {
+					verdict = r.verdict
+				}
+			}
+			switch verdict {
 			case targetRefusedCount:
 				overCount = append(overCount, strconv.Itoa(int(p)))
 			case targetRefusedBytes:
@@ -673,17 +633,19 @@ func noteCapped(verdicts []scrape.PortVerdict, refused map[int32]targetVerdict, 
 	}
 }
 
-// explainMonitorEndpoint runs one ServiceMonitor endpoint through the SAME
-// offer step the targets path takes (targetDedup.offerServiceMonitor), recording
-// the verdict. The step is shared rather than mirrored, so it is nodeTargets'
-// step in nodeTargets' order by construction — the counters and the conflict
-// warning are the only things left out (see the package comment), and they are
-// left out by not calling reportMerge / unresolvedReports.
-func (s *Server) explainMonitorEndpoint(d *targetDedup, offers *monitorOffers, ceilings *explainCeilings, pod *kubemeta.Pod, svc *services.Service, sme monitorEndpoint) explainMonitor {
-	em := explainMonitor{Monitor: sme.monitor}
-	o := d.offerServiceMonitor(offers, pod, svc, sme)
-	if !o.resolved {
-		em.Note = scrape.MonitorEndpointNote(*pod, svc, *sme.endpoint)
+// explainMonitorEndpoint words one monitor step of the sweep, for both monitor
+// kinds. The counters and the conflict warning are the served path's (see the
+// package comment), and are left out by not calling reportMerge /
+// unresolvedReports.
+func explainMonitorEndpoint(d *targetDedup, ceilings *explainCeilings, pod *kubemeta.Pod, st sweepStep) explainMonitor {
+	em := explainMonitor{Monitor: st.monitor}
+	o := st.offer
+	switch {
+	case !o.resolved && st.kind == sweepPodMonitor:
+		em.Note = scrape.PodMonitorEndpointNote(*pod, *st.endpoint)
+		return em
+	case !o.resolved:
+		em.Note = scrape.MonitorEndpointNote(*pod, st.svc, *st.endpoint)
 		return em
 	}
 	em.Resolved, em.URL = true, o.url

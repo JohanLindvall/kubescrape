@@ -3477,7 +3477,7 @@ Requirements and refusals:
   these series is to sit beside the cadvisor series for the same
   `container.id`, and a join works only while both resources carry a
   byte-identical attribute set — so they are built through the same
-  `Scraper.FillContainerResource` the cadvisor batcher uses, and they read
+  `Resolver.FillContainerResource` the cadvisor batcher uses, and they read
   `resourceAttributes.pipelines.cadvisor` with it. The consequence to know
   before you edit that section: a template, an `enable`/`disable` entry or an
   `instancePrefix` set there moves BOTH, and setting one for the cgroup gauges

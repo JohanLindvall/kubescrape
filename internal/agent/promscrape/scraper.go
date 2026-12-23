@@ -132,14 +132,10 @@ type Scraper struct {
 	// kubeletToken is the mounted ServiceAccount token presented to the kubelet
 	// (nil when Kubelet.TokenFile is unset).
 	kubeletToken *bearer.File
-	// podCache backs every metadata lookup that goes through resolveContext —
-	// the cadvisor and /stats/summary batchers, the splitters and
-	// FillContainerResource (internal/agent/cgroupstats) — which run on
-	// concurrent scrape goroutines and the sampler's own. cacheSwept is when
-	// the expiry sweep last ran (see evictCacheLocked).
-	cacheMu    sync.Mutex
-	podCache   map[string]podCacheEntry
-	cacheSwept time.Time
+	// objects resolves what the enriched pipelines describe — cadvisor rows,
+	// /stats/summary elements, a splitter's rows — to pods and containers
+	// (metaresolve.go).
+	objects *Resolver
 
 	// status is the last completed cycle's per-target outcomes, served on the
 	// agent's GET /debug/targets (see status.go).
@@ -286,11 +282,15 @@ func New(cfg Config) *Scraper {
 		log:          log,
 		kubeletHTTP:  newKubeletHTTPClient(cfg.Kubelet, cfg.Timeout),
 		kubeletURLs:  newKubeletURLs(cfg.Kubelet.Endpoint),
-		podCache:     make(map[string]podCacheEntry),
-		authCache:    make(map[string]authCacheEntry),
-		authNow:      time.Now,
-		warned:       logdedupe.New(maxWarnKeys, 0),
-		failWarned:   logdedupe.New(maxScrapeFailKeys, scrapeFailWarnEvery),
+		objects: NewResolver(ResolverConfig{
+			// Splitters require Kubelet.Meta to be set even when the kubelet
+			// scrapes are disabled.
+			Meta: cfg.Kubelet.Meta, Node: cfg.Node, NodeInfo: cfg.NodeInfo, Attrs: cfg.Attrs,
+		}),
+		authCache:  make(map[string]authCacheEntry),
+		authNow:    time.Now,
+		warned:     logdedupe.New(maxWarnKeys, 0),
+		failWarned: logdedupe.New(maxScrapeFailKeys, scrapeFailWarnEvery),
 	}
 	if cfg.Kubelet.TokenFile != "" {
 		// Not read here: a projection that is not yet mounted must not stop the
@@ -853,11 +853,8 @@ func (s *Scraper) attrsFor(pipeline string) *attrs.Builder {
 }
 
 // nodeInfo returns the agent node's metadata for templates.
-func (s *Scraper) nodeInfo() *attrs.NodeInfo {
-	if s.cfg.NodeInfo != nil {
-		if n := s.cfg.NodeInfo(); n != nil {
-			return n
-		}
-	}
-	return &attrs.NodeInfo{Name: s.cfg.Node}
-}
+func (s *Scraper) nodeInfo() *attrs.NodeInfo { return s.objects.node.info() }
+
+// Resolver returns the identity resolver this Scraper's pipelines share, for
+// another pipeline whose series must join theirs (internal/agent/cgroupstats).
+func (s *Scraper) Resolver() *Resolver { return s.objects }

@@ -27,7 +27,7 @@ func TestExhaustedAllowanceIsCountedOncePerScrape(t *testing.T) {
 	b := metaBudgetFrom(ctx)
 	b.spent.Add(int64(time.Hour)) // allowance spent
 	for range 5 {
-		if _, done, may := s.metaLookup(ctx, nil); may {
+		if _, done, may := metaLookup(ctx, nil); may {
 			done()
 			t.Fatal("a lookup was issued past a spent allowance")
 		}
@@ -57,14 +57,14 @@ func TestShedObjectsAreCountedOncePerObjectNotPerLookup(t *testing.T) {
 
 	// The cadvisor container row: a container id the cache does not know, plus
 	// namespace+pod labels — the two-lookup shape.
-	if _, resolved, _ := s.resolveContext(ctx, appCID, "ns1", "pod1", uid1, "app"); resolved {
+	if _, resolved, _ := s.objects.resolveContext(ctx, appCID, "ns1", "pod1", uid1, "app"); resolved {
 		t.Fatal("a lookup resolved past a spent allowance")
 	}
 	if got := b.shed.Load(); got != 1 {
 		t.Fatalf("shed = %d for ONE object, want 1: the count is per object, not per lookup", got)
 	}
 	// A second object charges a second time — the dedupe is per resolution.
-	if _, _, _ = s.resolveContext(ctx, "", "ns1", "pod1", "", ""); b.shed.Load() != 2 {
+	if _, _, _ = s.objects.resolveContext(ctx, "", "ns1", "pod1", "", ""); b.shed.Load() != 2 {
 		t.Fatalf("shed = %d after a second object, want 2", b.shed.Load())
 	}
 }
@@ -87,7 +87,7 @@ func TestExhaustedAllowanceNamesTheBudgetItWasCutFrom(t *testing.T) {
 	defer cancel()
 	b := metaBudgetFrom(ctx)
 	b.spent.Add(int64(time.Hour))
-	if _, _, may := s.metaLookup(ctx, nil); may {
+	if _, _, may := metaLookup(ctx, nil); may {
 		t.Fatal("a lookup was issued past a spent allowance")
 	}
 	s.reportMetaBudget(ctx)
@@ -153,7 +153,7 @@ func TestExhaustedAllowanceIsReportedPerPipeline(t *testing.T) {
 		ctx, cancel := s.scrapeContext(context.Background(), time.Minute, pipeline)
 		b := metaBudgetFrom(ctx)
 		b.spent.Add(int64(time.Hour))
-		if _, _, may := s.metaLookup(ctx, nil); may {
+		if _, _, may := metaLookup(ctx, nil); may {
 			t.Fatal("a lookup was issued past a spent allowance")
 		}
 		b.shed.Store(shed)

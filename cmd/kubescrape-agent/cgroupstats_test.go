@@ -286,8 +286,8 @@ func TestCgroupStatsDiscoverIntervalReachesTheSampler(t *testing.T) {
 // wiring that guarantees it is this interface satisfaction — a compile-time
 // assertion, because the alternative (a second resolver) would be a runtime
 // divergence nobody notices until the join silently returns nothing.
-func TestScraperSatisfiesTheCgroupResolver(t *testing.T) {
-	var _ cgroupstats.Resolver = (*promscrape.Scraper)(nil)
+func TestPromscrapeResolverSatisfiesTheCgroupResolver(t *testing.T) {
+	var _ cgroupstats.Resolver = (*promscrape.Resolver)(nil)
 }
 
 // An explicitly configured root that is not a cgroup v2 hierarchy is an

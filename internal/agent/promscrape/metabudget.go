@@ -65,7 +65,7 @@ import (
 //
 // Half rather than something tighter because the allowance has to cover the
 // legitimate worst case, which is the FIRST cycle after a restart: nothing is
-// in the 1-minute podCache yet, so a 110-pod node issues a few hundred live
+// in the Resolver's 1-minute cache yet, so a 110-pod node issues a few hundred live
 // lookups in one conversion. Half of a 15s budget is ~7.5s, which is hundreds
 // of round trips against a service answering in single-digit milliseconds —
 // while a blackholed one now costs the scrape 7.5s instead of all 15s, and
@@ -211,9 +211,9 @@ func (s *Scraper) scrapeContext(ctx context.Context, budget time.Duration, pipel
 // A lookup that resolves quickly — the case the allowance exists to protect —
 // charges only what it took, so a scrape's worth of fast lookups never comes
 // near the bound. Nothing here reaches the metadata client's own cache, because
-// the Scraper's podCache (a minute, against the client's ten seconds) is read
+// the Resolver's cache (a minute, against the client's ten seconds) is read
 // first and is the longer of the two.
-func (s *Scraper) metaLookup(ctx context.Context, obj *objectShed) (context.Context, func(), bool) {
+func metaLookup(ctx context.Context, obj *objectShed) (context.Context, func(), bool) {
 	b := metaBudgetFrom(ctx)
 	if b == nil {
 		return ctx, func() {}, true

@@ -276,9 +276,9 @@ func summaryDataPoint(m pmetric.Metric, startTS pcommon.Timestamp) (pmetric.Summ
 // nothing ONLY because metric() calls shape synchronously and never retains
 // it, so the closure does not escape and lives on the caller's stack. Keep it
 // that way: a metric() that stored shape would move every point's closure to
-// the heap. TestSplitBatcherRoutingIsAllocationFree builds the closure per
-// call, as addNumber does, so a splitBatcher.metric() whose shape escapes
-// fails it; cadvisorBatcher.metric() has no such pin.
+// the heap. TestSplitBatcherRoutingIsAllocationFree and
+// TestCadvisorBatcherRoutingIsAllocationFree build the closure per call, as
+// addNumber does, so a metric() whose shape escapes fails them.
 func shapeNumber(m pmetric.Metric, monotonic bool) {
 	if monotonic {
 		sum := m.SetEmptySum()

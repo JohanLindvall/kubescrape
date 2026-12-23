@@ -1303,25 +1303,22 @@ func (p *pipelines) startScraper(ctx context.Context) *promscrape.Scraper {
 // startCgroupStats starts the high-frequency cgroup sampler (-cgroup-stats).
 //
 // It takes the Scraper because the sampler must build its resources through the
-// SAME code the cadvisor scrape does — see promscrape.FillContainerResource for
-// why a second implementation would be worse than useless. sc is nil when every
-// scrape pipeline is off, and the sampler is still perfectly valid then (it is
-// the only container CPU/memory signal on such an agent), so a Scraper is
-// constructed for its resolver alone: promscrape.New starts no goroutines,
-// binds nothing and dials nothing until Run, so what is built here is the
-// metadata cache and the attribute builder and nothing else.
+// SAME code the cadvisor scrape does — see
+// promscrape.Resolver.FillContainerResource for why a second implementation
+// would be worse than useless — and shares its resolver, and so its metadata
+// cache. sc is nil when every scrape pipeline is off, and the sampler is still
+// perfectly valid then (it is the only container CPU/memory signal on such an
+// agent), so it gets a resolver of its own.
 func (p *pipelines) startCgroupStats(ctx context.Context, sc *promscrape.Scraper) error {
 	if !*cgroupStatsOn {
 		return nil
 	}
-	resolver := sc
-	if resolver == nil {
-		resolver = promscrape.New(promscrape.Config{
-			Node:     *nodeName,
-			Attrs:    p.attrBuilders,
-			NodeInfo: p.nodeInfo,
-			Logger:   p.log,
-			Kubelet:  promscrape.KubeletConfig{Meta: p.meta},
+	var resolver *promscrape.Resolver
+	if sc != nil {
+		resolver = sc.Resolver()
+	} else {
+		resolver = promscrape.NewResolver(promscrape.ResolverConfig{
+			Meta: p.meta, Node: *nodeName, NodeInfo: p.nodeInfo, Attrs: p.attrBuilders,
 		})
 	}
 	s, err := cgroupstats.New(cgroupstats.Config{

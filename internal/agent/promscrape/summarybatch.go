@@ -8,7 +8,7 @@ package promscrape
 // THE ATTRIBUTION RULE, which is what the feature is actually about: every
 // statistic lands on the resource for the object it DESCRIBES, and every such
 // resource is built by the code a cadvisor row goes through
-// (Scraper.fillIdentityResource — the body behind both cadvisorBatcher's
+// (Resolver.fillIdentityResource — the body behind both cadvisorBatcher's
 // fillResource and the exported FillContainerResource that
 // internal/agent/cgroupstats borrows). A summary series is only worth having
 // while it joins the cadvisor series for the same object, and two series join
@@ -427,7 +427,7 @@ func (sb *summaryBatcher) scope(t summaryTarget) summaryScope {
 		// and labels and the summary has no source for — and hence
 		// service.instance.id, which is the join loss report() describes. Both
 		// states go through one function, so nothing ELSE can differ.
-		resolved, _ := sb.s.fillIdentityResourceCreated(sb.ctx, res, t.ident, t.created)
+		resolved, _ := sb.s.objects.fillIdentityResourceCreated(sb.ctx, res, t.ident, t.created)
 		switch t.level {
 		case levelPod:
 			if !resolved {

@@ -13,7 +13,7 @@ Run commands from the repository root.
 | `make quick PKG=./internal/server` | Vet, then test, only the named packages; log noise is hidden and a failure prints the full log's path. The inner loop, before `make check` |
 | `make vet fmt tidy` | Vet, format Go source and tidy modules |
 | `make lint` | Use the golangci-lint version pinned in the Makefile |
-| `make race` | Run the whole tree under the race detector with default tags |
+| `make race` | Run the whole tree, or only the packages in `PKG`, under the race detector with default tags |
 | `make vulncheck` | Scan reachable vulnerabilities with the shipped tags; call traces go to a log whose path is printed |
 | `make image` | Build the image selected by `TAGS` |
 | `make image-static` | Build with `TAGS_STATIC`; this must exclude journald |

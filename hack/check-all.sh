@@ -44,7 +44,7 @@ gate "race, test-no-tags, vulncheck, verify-tags"
 
 # Two suites at once: -p keeps their timing-sensitive tests from starving.
 half=$((($(getconf _NPROCESSORS_ONLN) + 1) / 2))
-check race race TESTFLAGS="-p=$half" &
+check race race PKG= TESTFLAGS="-p=$half" &
 check test-no-tags test TAGS= TESTFLAGS="-p=$(((half + 1) / 2))" &
 check vulncheck vulncheck &
 check verify-tags verify-tags &

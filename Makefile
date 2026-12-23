@@ -93,11 +93,12 @@ quick:
 		grep -vE '^time=|^[0-9]{4}/[0-9]{2}/[0-9]{2} |\[no test files\]' $$log; \
 		if [ $$rc -eq 0 ]; then rm -f $$log; else echo "full log: $$log"; fi; exit $$rc
 
-# The WHOLE tree under the race detector, with the shipped tags: a package list
-# would silently miss newly reworked locking. Allocation and pool-identity tests
-# skip themselves under -race (internal/testrace). The detector needs cgo.
+# The race detector with the shipped tags, over the WHOLE tree unless PKG names
+# packages: a fixed list would silently miss newly reworked locking. Allocation
+# and pool-identity tests skip themselves under -race (internal/testrace). The
+# detector needs cgo.
 race:
-	CGO_ENABLED=1 go test -race $(TAGFLAGS) $(TESTFLAGS) ./...
+	CGO_ENABLED=1 go test -race $(TAGFLAGS) $(TESTFLAGS) $(or $(strip $(PKG)),./...)
 
 vet:
 	go vet $(TAGFLAGS) ./...

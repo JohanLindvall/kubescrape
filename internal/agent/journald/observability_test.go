@@ -243,7 +243,9 @@ func TestPerUnitDebugAnswersWhyAUnitIsNotShipping(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 	waitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
-	waitFor(t, "the batch report", func() bool { return strings.Contains(logs.String(), "journal batch settled") })
+	// The cursor commit, which a restart depends on, is the last line of the
+	// report: waiting for an earlier one reads the log before it is complete.
+	waitFor(t, "the cursor commit report", func() bool { return strings.Contains(logs.String(), "journal cursor committed") })
 
 	out := logs.String()
 	// Which units the journal will hand over at all: the match set is applied
@@ -260,10 +262,6 @@ func TestPerUnitDebugAnswersWhyAUnitIsNotShipping(t *testing.T) {
 	// rules dropped it".
 	if !strings.Contains(out, "entries=3") || !strings.Contains(out, "records=1") {
 		t.Fatalf("the batch report did not separate ingested entries from delivered records; got:\n%s", out)
-	}
-	// And the resume point moved, which is what a restart depends on.
-	if !strings.Contains(out, "journal cursor committed") {
-		t.Fatalf("the cursor commit was not reported; got:\n%s", out)
 	}
 }
 

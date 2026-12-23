@@ -4234,8 +4234,10 @@ case-folded class ranges and `\p{…}` classes expand while parsing: 8 KiB of
 16k units per endpoint's chain, one rule over them refuses the endpoint
 (`metricRelabelings.regex(oversize)`) and rules that overflow them together
 keep the prefix. An 8 KiB metric-name allowlist measures about half that. The
-parsing half is estimated from the text, so a case-insensitive (`(?i)`) class
-range ending in a `\x` escape is always refused; write the character itself.
+parsing half is estimated from the text: a case-insensitive (`(?i)`) class
+range that ends above ASCII is charged for the characters it spans, whether its
+bounds are written directly or as `\x` or octal escapes, so a very wide one, or
+many moderately wide ones, are refused.
 After a `[`, a `(?i)` regex may also be refused for a `-` directly before a
 high non-ASCII character such as a Chinese or Japanese one, even outside a class.
 Neither is

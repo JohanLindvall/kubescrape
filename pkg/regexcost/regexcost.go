@@ -19,7 +19,7 @@ const (
 	MaxParseCost = 1 << 18
 
 	// unicodeClassCharge is at least the ranges the parser appends for any \p
-	// class; TestUnicodeClassChargeCoversEveryTable in pkg/kubemeta checks it.
+	// class; TestUnicodeClassChargeCoversEveryTable checks it.
 	unicodeClassCharge = 2048
 	// The runes the parser folds one at a time (regexp/syntax minFold, maxFold).
 	minFold = 0x0041
@@ -64,6 +64,13 @@ func startsAnchored(re *syntax.Regexp) bool {
 // It does not track groups or the end of a class, so it can charge for text the
 // parser reads as a literal.
 func ParseCost(pattern string) int {
+	return ParseCostFrom(pattern, 0)
+}
+
+// ParseCostFrom is ParseCost without the charge for folded ranges that end
+// below minHi. With utf8.RuneSelf that leaves out at most 63 runes per range,
+// for a caller that bounds the text's length instead.
+func ParseCostFrom(pattern string, minHi rune) int {
 	cost := len(pattern)
 	folds := mayFoldCase(pattern)
 	inClass := false
@@ -79,7 +86,7 @@ func ParseCost(pattern string) int {
 		case "[":
 			inClass = true
 		}
-		if folds && inClass && prevIsDash {
+		if folds && inClass && prevIsDash && r >= minHi {
 			cost += foldedRunes(beforePrev, r)
 		}
 		beforePrev, prev, prevIsDash = prev, r, token == "-"
@@ -167,39 +174,46 @@ func mayFoldCase(s string) bool {
 }
 
 // Insts estimates the size of re's compiled program, in instructions, without
-// expanding anything. It follows the arithmetic of regexp/syntax's own size
-// check, and adds each character class's rune ranges once: the copies a repeat
-// makes share them.
+// expanding anything: its ProgramSize, plus each character class's rune ranges
+// at a quarter of an instruction. The result saturates at limit+1.
+func Insts(re *syntax.Regexp, limit int) int {
+	return min(ProgramSize(re, limit)+classRanges(re, rangesPerInst), limit+1)
+}
+
+// ClassRanges is how many rune ranges re's character classes hold. A repeated
+// class counts once: the copies a repeat makes share its ranges.
+func ClassRanges(re *syntax.Regexp) int {
+	return classRanges(re, 1)
+}
+
+func classRanges(re *syntax.Regexp, perUnit int) int {
+	if re.Op == syntax.OpCharClass {
+		return len(re.Rune) / 2 / perUnit
+	}
+	n := 0
+	for _, sub := range re.Sub {
+		n += classRanges(sub, perUnit)
+	}
+	return n
+}
+
+// ProgramSize estimates how many instructions re compiles to, by the arithmetic
+// of regexp/syntax's own size check.
 //
 // The result saturates at limit+1. limit must be far below math.MaxInt/1000,
 // since a repeat multiplies by up to 1000 before the result is cut.
-func Insts(re *syntax.Regexp, limit int) int {
-	return min(programSize(re, limit)+classWeight(re), limit+1)
-}
-
-func classWeight(re *syntax.Regexp) int {
-	if re.Op == syntax.OpCharClass {
-		return len(re.Rune) / 2 / rangesPerInst
-	}
-	weight := 0
-	for _, sub := range re.Sub {
-		weight += classWeight(sub)
-	}
-	return weight
-}
-
-func programSize(re *syntax.Regexp, limit int) int {
+func ProgramSize(re *syntax.Regexp, limit int) int {
 	var size int
 	switch re.Op {
 	case syntax.OpLiteral:
 		size = len(re.Rune)
 	case syntax.OpCapture, syntax.OpStar:
-		size = 2 + programSize(re.Sub[0], limit)
+		size = 2 + ProgramSize(re.Sub[0], limit)
 	case syntax.OpPlus, syntax.OpQuest:
-		size = 1 + programSize(re.Sub[0], limit)
+		size = 1 + ProgramSize(re.Sub[0], limit)
 	case syntax.OpConcat, syntax.OpAlternate:
 		for _, sub := range re.Sub {
-			if size += programSize(sub, limit); size > limit {
+			if size += ProgramSize(sub, limit); size > limit {
 				return limit + 1
 			}
 		}
@@ -207,7 +221,7 @@ func programSize(re *syntax.Regexp, limit int) int {
 			size += len(re.Sub) - 1
 		}
 	case syntax.OpRepeat:
-		sub := programSize(re.Sub[0], limit)
+		sub := ProgramSize(re.Sub[0], limit)
 		if sub > limit {
 			return limit + 1
 		}

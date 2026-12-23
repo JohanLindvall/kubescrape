@@ -17,11 +17,8 @@ func nsService(ns, name, uid string) *corev1.Service {
 	}
 }
 
-// A ServiceMonitor's namespaceSelector.matchNames is user input the CRD does
-// not constrain to be unique, and it reaches All verbatim: a namespace repeated
-// N times used to return every Service in it N times, multiplying the server's
-// monitor→services memo and the per-request target loop by N. InNamespaces
-// already deduped; All must too.
+// matchNames reaches All verbatim and the CRD does not make it unique, so a
+// repeated namespace must not multiply the Services returned.
 func TestAllDedupesRepeatedNamespaces(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(nsService("prod", "a", "uid-a"))
@@ -39,7 +36,6 @@ func TestAllDedupesRepeatedNamespaces(t *testing.T) {
 		}
 		seen[s.UID] = true
 	}
-	// The single-occurrence result is unchanged.
 	if n := len(ix.All([]string{"prod", "stage"})); n != 3 {
 		t.Errorf("All over distinct namespaces returned %d, want 3", n)
 	}

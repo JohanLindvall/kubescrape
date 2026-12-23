@@ -29,10 +29,8 @@ func makeService(uid, name string, selector map[string]string) *corev1.Service {
 	}
 }
 
-// matching is the production read path for "which Services select this pod":
-// one InNamespaces snapshot filtered by Service.Selects, which is what the
-// server's node-targets derivation does — so these tests exercise the memoised
-// snapshot rather than a locked per-pod scan no production caller uses.
+// matching is the production read path for "which Services select this pod": an
+// InNamespaces snapshot filtered by Service.Selects.
 func matching(ix *Index, namespace string, podLabels map[string]string) []*Service {
 	var out []*Service
 	for _, svc := range ix.InNamespaces([]string{namespace})[namespace] {
@@ -139,8 +137,6 @@ func TestAll(t *testing.T) {
 	}
 }
 
-// Kubernetes selector semantics: a key must be PRESENT on the pod; an
-// empty-string selector value must not match pods lacking the label.
 func TestSelectorRequiresKeyPresence(t *testing.T) {
 	if selects(map[string]string{"app": ""}, map[string]string{}) {
 		t.Error("empty-value selector matched a pod without the label")
@@ -153,10 +149,9 @@ func TestSelectorRequiresKeyPresence(t *testing.T) {
 	}
 }
 
-// A Service's annotations reach the UNAUTHENTICATED targets route on every
-// service- and monitor-derived target, so they go through the same filter as
-// pods, owners and namespaces. last-applied-configuration is a verbatim copy of
-// the whole applied object — including anything a user inlined into it.
+// Service annotations reach the unauthenticated targets route, and
+// last-applied-configuration is a verbatim copy of the applied object, including
+// anything a user inlined into it.
 func TestServiceAnnotationsAreFiltered(t *testing.T) {
 	idx := NewIndex()
 	idx.Upsert(&corev1.Service{

@@ -42,14 +42,9 @@ func chainBytes(rules []CostedRule) int {
 	return n
 }
 
-// A ServiceMonitor is a tenant-authored object: anyone with edit rights in one
-// namespace can create one, and by default (-monitor-namespaces unset) it is
-// honoured cluster-wide. Its metricRelabelings chain is copied into every
-// target it resolves to — which the metadata service marshals into ONE
-// node-targets document per request — and walked per SAMPLE by every agent
-// scraping such a target. So the chain a single endpoint may impose is bounded
-// here, at the parse door, exactly as the tailer bounds a pod annotation's log
-// rules.
+// A monitor is tenant-authored, and its chain is copied into every target it
+// resolves to and walked per sample by every agent, so it is bounded at the parse
+// door.
 func TestOneEndpointsRelabelChainIsBounded(t *testing.T) {
 	rules := make([]any, 0, 20000)
 	for i := range 20000 {
@@ -68,33 +63,28 @@ func TestOneEndpointsRelabelChainIsBounded(t *testing.T) {
 	if n := chainBytes(got); n > maxRelabelChainBytes {
 		t.Errorf("kept %d chain bytes, over the per-endpoint ceiling of %d", n, maxRelabelChainBytes)
 	}
-	// A prefix is kept, not nothing: the rules the operator wrote first are
-	// still applied.
+	// A prefix is kept: the rules written first are still applied.
 	if len(got) == 0 {
 		t.Fatal("the whole chain was refused; the bound keeps the prefix")
 	}
 	if got[0].Regex != "0"+strings.Repeat("x", 40) {
 		t.Errorf("the kept prefix is not the head of the chain: first regex = %q", got[0].Regex)
 	}
-	// Fail CLOSED and DIAGNOSABLE: a refusal nobody can see gets configured
-	// away, and here it is invisible in the data — the series the operator
-	// asked to drop simply arrive.
+	// The refusal must be reported: in the data the undropped series simply
+	// arrive.
 	if ig := m.Endpoints[0].Ignored; !slices.Contains(ig, relabelCappedIgnored) {
 		t.Errorf("the refusal is not reported: Ignored = %v", ig)
 	}
 }
 
-// The byte half is the one a rule count cannot express — the lesson
-// scrape.MaxPortsPerPod records as "a bound on ENTRIES is not a bound on
-// BYTES". Few rules, enormous regexes.
+// The byte ceiling, which a rule count cannot express: few rules, huge regexes.
 func TestFewHugeRelabelRulesAreBoundedToo(t *testing.T) {
 	var rules []any
 	for i := range 8 {
 		rules = append(rules, map[string]any{
 			"action":       "keep",
 			"sourceLabels": []any{"__name__"},
-			// Individually under the per-rule budget, so only the chain budget
-			// can stop them.
+			// Under the per-rule budget, so only the chain budget can stop them.
 			"regex": strconv.Itoa(i) + strings.Repeat("y", maxRelabelRuleBytes-16),
 		})
 	}
@@ -108,16 +98,9 @@ func TestFewHugeRelabelRulesAreBoundedToo(t *testing.T) {
 	}
 }
 
-// A rule bigger than the WHOLE chain budget refuses the ENDPOINT, and this is
-// the direction the ceiling deliberately fails in.
-//
-// Skipping the rule and applying its neighbours is the fail-OPEN: the one shape
-// that is legitimately this large is a `keep` allowlist, and a chain shipped
-// without it exports every series the allowlist excluded — invisible in the
-// data, since the series simply arrive. So the endpoint yields nothing at all,
-// which is the outcome that cannot be mistaken for the CR being honoured, and
-// it is the same trade (and the same Refused field) the endpoint's string
-// ceilings make.
+// A rule bigger than the whole chain budget refuses the endpoint. Skipping only
+// the rule would fail open: a rule this large is typically a `keep` allowlist, and
+// without it every excluded series is exported.
 func TestAnOversizedRelabelRuleRefusesTheEndpoint(t *testing.T) {
 	m := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "drop", "sourceLabels": []any{"__name__"}, "regex": "first"},
@@ -129,10 +112,8 @@ func TestAnOversizedRelabelRuleRefusesTheEndpoint(t *testing.T) {
 	if ep.Refused == "" || !strings.Contains(ep.Refused, "metricRelabelings") {
 		t.Fatalf("Refused = %q: the endpoint was not refused for its oversized rule", ep.Refused)
 	}
-	// Nothing of the endpoint survives: a refused endpoint must resolve to no
-	// target through the port door either, or a caller that never learned to
-	// read Refused scrapes the default path with a chain the CR does not
-	// describe.
+	// The port must go too, or a caller that does not read Refused scrapes the
+	// default path with a chain the CR does not describe.
 	if ep.Port != "" || ep.TargetPort != nil {
 		t.Errorf("a refused endpoint still names a port: %q/%v", ep.Port, ep.TargetPort)
 	}
@@ -140,9 +121,7 @@ func TestAnOversizedRelabelRuleRefusesTheEndpoint(t *testing.T) {
 		t.Errorf("a refused endpoint still carries %d rules; they filter nothing and are retained for the life of the CR",
 			len(ep.MetricRelabelings))
 	}
-	// Reported exactly once — the report is what moves
-	// kubescrape_monitor_fields_ignored_total, and the walk and the refusal
-	// must not both write it.
+	// Reported once: each entry moves kubescrape_monitor_fields_ignored_total.
 	n := 0
 	for _, ig := range ep.Ignored {
 		if ig == relabelOversizeIgnored {
@@ -154,13 +133,9 @@ func TestAnOversizedRelabelRuleRefusesTheEndpoint(t *testing.T) {
 	}
 }
 
-// The other half of the same decision: the per-rule ceiling is the WHOLE chain
-// budget, so the shape that is legitimately large — a metric allowlist as one
-// keep rule with a long alternation — comes through untouched. It used to be
-// half the chain budget, which refused ~170 metric names and then failed open.
+// The per-rule ceiling equals the chain budget so that a large metric allowlist
+// in a single keep rule comes through untouched.
 func TestALargeSingleKeepAllowlistIsApplied(t *testing.T) {
-	// ~170 metric names of ~30 characters, i.e. over the old per-rule ceiling
-	// and inside the chain budget.
 	names := make([]string, 0, 170)
 	for i := range 170 {
 		names = append(names, "kube_pod_status_phase_long_"+strconv.Itoa(i))
@@ -187,8 +162,7 @@ func TestALargeSingleKeepAllowlistIsApplied(t *testing.T) {
 	}
 }
 
-// The bounds are far above anything legitimate: an ordinary chain must come
-// through untouched and report nothing, or an operator learns to ignore the
+// An ordinary chain must report nothing, or an operator learns to ignore the
 // report.
 func TestAnOrdinaryRelabelChainIsUntouched(t *testing.T) {
 	var rules []any
@@ -199,8 +173,6 @@ func TestAnOrdinaryRelabelChainIsUntouched(t *testing.T) {
 			"regex":        "container_(network_tcp_usage_total|tasks_state|cpu_load_average_10s)_" + strconv.Itoa(i),
 		})
 	}
-	// Plus the one legitimately large shape: a metric allowlist as a single
-	// keep rule with a long alternation.
 	rules = append(rules, map[string]any{
 		"action":       "keep",
 		"sourceLabels": []any{"__name__"},
@@ -217,18 +189,9 @@ func TestAnOrdinaryRelabelChainIsUntouched(t *testing.T) {
 	}
 }
 
-// …and it refuses it WHEREVER the rule sits, which is the whole reason the
-// per-rule ceiling is spelled as the whole chain budget: a rule over it fits no
-// chain in any order, so its POSITION must not decide the verdict.
-//
-// It did. Both aggregate ceilings stopped the walk, so an oversized rule placed
-// past one of them was never measured: `oversize` stayed false, the endpoint
-// kept its Port, and every target it resolved to was served with the prefix
-// applied and the allowlist silently absent — the fail-OPEN this ceiling exists
-// to prevent, reported through relabelCappedIgnored, i.e. as the fail-open the
-// AGGREGATE ceilings are documented to be, so neither
-// kubescrape_monitor_fields_ignored_total nor /v1/explain could tell the two
-// apart. Both doors are pinned because they were separately reachable.
+// A rule's position must not decide the verdict: the walk must keep measuring past
+// an aggregate ceiling, or an oversized allowlist behind it is silently absent from
+// targets that are still served. This is the count ceiling.
 func TestAnOversizedRelabelRulePastTheCountCapStillRefusesTheEndpoint(t *testing.T) {
 	var rules []any
 	for i := range maxRelabelRules {
@@ -237,7 +200,6 @@ func TestAnOversizedRelabelRulePastTheCountCapStillRefusesTheEndpoint(t *testing
 			"regex": "small" + strconv.Itoa(i),
 		})
 	}
-	// The rule the count ceiling would have stopped the walk before reaching.
 	rules = append(rules, map[string]any{
 		"action": "keep", "sourceLabels": []any{"__name__"},
 		"regex": strings.Repeat("z", maxRelabelRuleBytes+1),
@@ -247,8 +209,7 @@ func TestAnOversizedRelabelRulePastTheCountCapStillRefusesTheEndpoint(t *testing
 
 func TestAnOversizedRelabelRulePastTheChainByteCapStillRefusesTheEndpoint(t *testing.T) {
 	var rules []any
-	// Nine ~1 KiB rules: the chain budget binds partway through them, well
-	// inside the 64-rule count ceiling, so this is the OTHER door.
+	// Nine ~1 KiB rules: the byte budget binds here, well inside the count ceiling.
 	for i := range 9 {
 		rules = append(rules, map[string]any{
 			"action": "drop", "sourceLabels": []any{"__name__"},
@@ -265,9 +226,7 @@ func TestAnOversizedRelabelRulePastTheChainByteCapStillRefusesTheEndpoint(t *tes
 	assertOversizeRefusal(t, monitorWithRelabelings(t, rules))
 }
 
-// assertOversizeRefusal is TestAnOversizedRelabelRuleRefusesTheEndpoint's
-// verdict, applied to a monitor whose oversized rule sits past an aggregate
-// ceiling: the endpoint yields nothing and says why.
+// assertOversizeRefusal checks that the endpoint yields nothing and says why.
 func assertOversizeRefusal(t *testing.T, m *Monitor) {
 	t.Helper()
 	ep := m.Endpoints[0]
@@ -287,9 +246,7 @@ func assertOversizeRefusal(t *testing.T, m *Monitor) {
 	}
 }
 
-// The walk continuing past an aggregate ceiling must not make the REPORT grow
-// with the unread tail: a capped chain is one entry, not one per rule the
-// ceiling refused.
+// A capped chain is one report entry, not one per rule the ceiling refused.
 func TestACappedChainReportsOnceHoweverLongTheTailIs(t *testing.T) {
 	var rules []any
 	for i := range maxRelabelRules + 500 {
@@ -298,8 +255,8 @@ func TestACappedChainReportsOnceHoweverLongTheTailIs(t *testing.T) {
 			"regex": "small" + strconv.Itoa(i),
 		})
 	}
-	// Unsupported actions in the tail, which the walk now reaches and must stay
-	// silent about: each would otherwise embed a DISTINCT tenant-chosen value.
+	// Unsupported actions in the tail must stay silent: each would embed a distinct
+	// tenant-chosen value.
 	for i := range 20 {
 		rules = append(rules, map[string]any{"action": "hashmod" + strconv.Itoa(i), "regex": "x"})
 	}
@@ -312,10 +269,8 @@ func TestACappedChainReportsOnceHoweverLongTheTailIs(t *testing.T) {
 	}
 }
 
-// fillEchoBudget returns maxRelabelIgnored rules that each report a DISTINCT
-// tenant-echo entry (a custom separator over two sourceLabels — the arm that is
-// free-form under every CRD version), so the report's echo ceiling is exactly
-// full before whatever follows them.
+// fillEchoBudget returns maxRelabelIgnored rules that each report a distinct
+// echo, so the report's echo ceiling is full before whatever follows them.
 func fillEchoBudget() []any {
 	var rules []any
 	for i := range maxRelabelIgnored {
@@ -327,14 +282,8 @@ func fillEchoBudget() []any {
 	return rules
 }
 
-// The walk's VERDICTS must survive a report whose echo ceiling is already full.
-// They went through the same capped closure as the tenant echoes, so eight
-// ordinary unsupported rules ahead of an oversized `keep` allowlist left the
-// endpoint REFUSED — no targets — while its report, and so the one warning line
-// an operator reads, named only the eight ordinary rules.
-//
-// Reverse-patch check: routing the oversize entry back through report() fails
-// the first case.
+// The echo ceiling must not swallow the walk's verdicts, or a refused endpoint's
+// report names only the ordinary unsupported rules.
 func TestRefusalVerdictSurvivesAFullReport(t *testing.T) {
 	rules := append(fillEchoBudget(), map[string]any{
 		"action": "keep", "sourceLabels": []any{"__name__"},
@@ -343,9 +292,8 @@ func TestRefusalVerdictSurvivesAFullReport(t *testing.T) {
 	assertOversizeRefusal(t, monitorWithRelabelings(t, rules))
 }
 
-// The same for the aggregate chain cap, the documented fail-OPEN, whose report
-// entry is the ONLY signal it has: the endpoint still yields targets, so
-// nothing on /v1/explain says the tail of the chain is missing.
+// For the aggregate cap the report entry is the only signal: the endpoint still
+// yields targets.
 func TestCappedVerdictSurvivesAFullReport(t *testing.T) {
 	rules := fillEchoBudget()
 	for i := range maxRelabelRules + 6 {
@@ -362,9 +310,8 @@ func TestCappedVerdictSurvivesAFullReport(t *testing.T) {
 	}
 }
 
-// A repeated echo is one fact, not eight: eight identical `labeldrop` rules —
-// an ordinary honest shape — must not spend the whole budget and push a
-// DIFFERENT unsupported action out of the report.
+// Identical echoes are one entry, so repeated `labeldrop` rules cannot push a
+// different unsupported action out of the report.
 func TestIdenticalUnsupportedRulesAreReportedOnce(t *testing.T) {
 	var rules []any
 	for range 2 * maxRelabelIgnored {
@@ -378,14 +325,9 @@ func TestIdenticalUnsupportedRulesAreReportedOnce(t *testing.T) {
 	}
 }
 
-// A keep/drop regex that does not compile refuses the ENDPOINT at the parse
-// door. The agent fails the whole scrape on it, and MergeMonitorEndpoint
-// concatenates the chains of every monitor resolving to one URL — so admitting
-// it let one tenant's typo fail another monitor's merged target on every agent
-// while the counter, the warning and /v1/explain all read clean.
-//
-// Reverse-patch check: removing the compile in relabelChain admits the rule
-// and this fails on the Refused assertion.
+// The agent fails the whole scrape on such a regex, and chains of monitors
+// resolving to one URL are merged, so one tenant's typo would fail another
+// monitor's target.
 func TestUncompilableRelabelRegexRefusesTheEndpoint(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "drop", "sourceLabels": []any{"__name__"}, "regex": "ok_.*"},
@@ -401,17 +343,14 @@ func TestUncompilableRelabelRegexRefusesTheEndpoint(t *testing.T) {
 	if !slices.Contains(ep.Ignored, relabelInvalidIgnored) {
 		t.Errorf("the refusal is not reported as an invalid regex: %v", ep.Ignored)
 	}
-	// /v1/explain names the reason from RefusalReasons: Refused alone says
-	// "metricRelabelings.regex", which an oversize rule refuses under too.
+	// Refused alone says "metricRelabelings.regex", as for an oversize rule.
 	if got := ep.RefusalReasons(); !slices.Equal(got, []string{relabelInvalidIgnored}) {
 		t.Errorf("RefusalReasons = %v, want the invalid-regex verdict alone", got)
 	}
 }
 
-// The compile is the AGENT's (kubemeta.CompileRelabelRegex): a regex that is
-// only well-formed inside the anchoring wrap is well-formed, because that is
-// the form the agent compiles, and a door that checked the bare regex would
-// refuse a rule the agent applies without complaint.
+// The door must compile the agent's anchored form (kubemeta.CompileRelabelRegex);
+// checking the bare regex would refuse rules the agent applies.
 func TestRelabelRegexIsValidatedInTheAgentsAnchoredForm(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "drop", "sourceLabels": []any{"__name__"}, "regex": "a)|(b"},
@@ -422,9 +361,8 @@ func TestRelabelRegexIsValidatedInTheAgentsAnchoredForm(t *testing.T) {
 	}
 }
 
-// Only ADMITTED rules are compiled. A rule past the aggregate ceilings is never
-// applied, so it cannot poison a scrape, and compiling every rule the walk
-// visits would make the parse cost the CR's size rather than the chain budget.
+// Compiling rules past the ceilings, which are never applied, would make the
+// parse cost the CR's size rather than the chain budget.
 func TestUncompilableRegexPastTheChainCapDoesNotRefuse(t *testing.T) {
 	var rules []any
 	for i := range maxRelabelRules {
@@ -439,15 +377,9 @@ func TestUncompilableRegexPastTheChainCapDoesNotRefuse(t *testing.T) {
 	}
 }
 
-// A keep/drop that READS a label an earlier, unapplied mutating rule writes is
-// not the rule the CR wrote: Prometheus runs the replace first, kubescrape does
-// not run it at all, so the keep tests the user's regex against a label that
-// was never rewritten — and drops every series while the target reports up=1.
-// The only report used to be "action=replace has no effect". The endpoint is
-// REFUSED instead, the oversize ceiling's trade.
-//
-// Reverse-patch check: dropping the writes.touches check admits the keep and
-// this fails on the Refused assertion.
+// Prometheus runs the replace before the keep and kubescrape does not run it at
+// all, so applying the keep would test a label that was never rewritten and could
+// drop every series at up=1.
 func TestKeepAfterUnsupportedReplaceRefusesTheEndpoint(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "replace", "sourceLabels": []any{"__name__"},
@@ -469,9 +401,8 @@ func TestKeepAfterUnsupportedReplaceRefusesTheEndpoint(t *testing.T) {
 	}
 }
 
-// The dependency tracking must be PRECISE on the ordinary chains, or it refuses
-// endpoints that do exactly what their CR says. Each case pairs an unapplied
-// mutating rule with a filter it does or does not touch.
+// Over-broad dependency tracking would refuse endpoints that do exactly what
+// their CR says.
 func TestRelabelDependencyIsTrackedPerLabel(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -528,8 +459,7 @@ func TestRelabelDependencyIsTrackedPerLabel(t *testing.T) {
 	}
 }
 
-// Order is the whole of the dependency: a mutating rule AFTER the filter cannot
-// have changed what the filter read.
+// A mutating rule after the filter cannot have changed what the filter read.
 func TestMutatingRuleAfterTheFilterIsNotADependency(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "keep", "sourceLabels": []any{"service"}, "regex": "api"},
@@ -540,12 +470,8 @@ func TestMutatingRuleAfterTheFilterIsNotADependency(t *testing.T) {
 	}
 }
 
-// A rule with no `action` is Prometheus' default replace, and the report says
-// so rather than echoing an empty value: "action=" reads as a malformed rule,
-// "action=replace(default)" names what the rule does and why it was skipped.
-//
-// Reverse-patch check: noting "" instead of "replace" admits the keep, and
-// this fails on the Refused assertion.
+// The report says "action=replace(default)" rather than echoing an empty value,
+// which reads as a malformed rule.
 func TestActionlessRuleIsTheDefaultReplace(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"sourceLabels": []any{"__name__"}, "targetLabel": "svc"},
@@ -560,10 +486,8 @@ func TestActionlessRuleIsTheDefaultReplace(t *testing.T) {
 	}
 }
 
-// costlyRegex is `a{1000}` repeated to just under the 8 KiB per-rule byte
-// ceiling — with room for a `__name__` source label, so a keep carrying it is
-// ADMITTED by every byte bound — and ~1.17M compiled instructions, measured at
-// ~350 MB allocated and ~52 MB retained per compile.
+// costlyRegex fits the per-rule byte ceiling, `__name__` source label included,
+// but compiles to ~1.17M instructions, about 350 MB of allocation.
 var costlyRegex = strings.Repeat("a{1000}", 1168)
 
 // parseAlloc is how many bytes one Parse of rules allocates.
@@ -576,15 +500,9 @@ func parseAlloc(t *testing.T, rules []any) (*Monitor, uint64) {
 	return m, after.TotalAlloc - before.TotalAlloc
 }
 
-// An UNAPPLIED labeldrop's regex is compiled to evaluate which labels it
-// removes, and the compiled programs are held for the whole walk. Bounded by
-// bytes alone, 64 such rules held ~3.3 GB at once on every parse of the CR —
-// the initial LIST included — in a singleton the chart ships uncapped. Its
-// cost is measured first; over the budget the predicate is not compiled and
-// the walk fails CLOSED, refusing the dependent filter.
-//
-// Reverse-patch check: dropping the cost measure in relabelWrites.note compiles
-// the predicate — the allocation assertion fails by two orders of magnitude.
+// An unapplied labeldrop's regex is compiled to learn which labels it removes, and
+// the byte bound alone would admit gigabytes of programs. Over the cost budget it
+// is not compiled and the dependent filter is refused.
 func TestCostlyLabeldropPredicateIsRefusedWithoutBeingCompiled(t *testing.T) {
 	rules := []any{}
 	for range 3 {
@@ -602,9 +520,7 @@ func TestCostlyLabeldropPredicateIsRefusedWithoutBeingCompiled(t *testing.T) {
 	}
 }
 
-// The predicates' cost is bounded in TOTAL, like an applied chain's: several
-// individually-admissible predicates cannot add up to what one refused one
-// would have held.
+// Individually admissible predicates must not add up past one budget.
 func TestLabeldropPredicatesShareOneCostBudget(t *testing.T) {
 	// Each ~10k: under the per-regex bound, over it in pairs.
 	pred := "(?:abcdefghij){1000}"
@@ -625,15 +541,9 @@ func TestLabeldropPredicatesShareOneCostBudget(t *testing.T) {
 	}
 }
 
-// An ADMITTED keep/drop is validated at the parse door, and validation used to
-// be a full compile on the informer's goroutine: the same regex cost ~0.4 s and
-// ~350 MB per endpoint per Parse — 128 endpoints to a monitor, so ~50 s for one
-// event. It is measured instead, refused as oversize (the remedy is the byte
-// ceiling's: shrink it), and never compiled — and since a refused endpoint is
-// never served, no agent compiles it either.
-//
-// Reverse-patch check: validating with kubemeta.CompileRelabelRegex's compile
-// alone admits both endpoints, and every assertion fails.
+// A regex over the cost budget is refused as oversize from its measured cost;
+// compiling it would stall the informer's goroutine. A refused endpoint is not
+// served, so no agent compiles it either.
 func TestAdmittedRegexOverTheCostBudgetRefusesTheEndpointWithoutCompiling(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -665,9 +575,8 @@ func TestAdmittedRegexOverTheCostBudgetRefusesTheEndpointWithoutCompiling(t *tes
 	}
 }
 
-// Rules that each fit the cost budget but overflow it together keep the
-// chain's PREFIX, exactly as the byte budget does — the aggregate ceiling fails
-// open for the tail, the per-rule one refuses.
+// The aggregate cost ceiling keeps the prefix, as the byte budget does; only the
+// per-rule one refuses the endpoint.
 func TestChainCostOverflowKeepsThePrefix(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "drop", "sourceLabels": []any{"__name__"}, "regex": "(?:abcdefghij){1000}"},

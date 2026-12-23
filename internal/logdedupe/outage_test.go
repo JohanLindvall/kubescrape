@@ -7,10 +7,9 @@ import (
 	"time"
 )
 
-// The rule the hand-rolled copies kept losing: a failure that OPENS a run is
-// loud even when the previous run's loud line is inside the interval. A copy
-// that gated on its Throttle alone opened the second outage below here at
-// Debug, directly under "recovered".
+// A failure that opens a run is loud even when the previous run's loud line is
+// inside the interval; a throttle alone would open the second outage quietly, right
+// after "recovered".
 func TestOutageFirstFailureOfEveryRunIsLoud(t *testing.T) {
 	var o Outage
 	t0 := time.Unix(1_700_000_000, 0)
@@ -24,7 +23,7 @@ func TestOutageFirstFailureOfEveryRunIsLoud(t *testing.T) {
 	if n, lasted, ok := o.Recover(t0.Add(2 * time.Second)); !ok || n != 2 || lasted != 2*time.Second {
 		t.Fatalf("Recover = %d, %v, %v; want 2, 2s, true", n, lasted, ok)
 	}
-	// A second run, well inside the interval of the first run's loud line.
+	// Well inside the interval of the first run's loud line.
 	if first, loud := o.Fail(t0.Add(3*time.Second), time.Minute); !first || !loud {
 		t.Fatalf("a second run opened with first=%v loud=%v, want true/true", first, loud)
 	}
@@ -33,10 +32,8 @@ func TestOutageFirstFailureOfEveryRunIsLoud(t *testing.T) {
 	}
 }
 
-// The opening failure claims the throttle slot UNCONDITIONALLY. A run that
-// opens inside the previous run's slot is loud (first of run) — and its line
-// must still move the slot, or its second failure goes loud again the moment
-// the OLD slot lapses, seconds after the opening line said the same thing.
+// The opening failure claims the throttle slot unconditionally, or the run's second
+// failure goes loud as soon as the previous run's slot lapses.
 func TestOutageOpeningFailureClaimsTheSlotEvenInsideThePreviousOne(t *testing.T) {
 	var o Outage
 	t0 := time.Unix(1_700_000_000, 0)
@@ -55,8 +52,6 @@ func TestOutageOpeningFailureClaimsTheSlotEvenInsideThePreviousOne(t *testing.T)
 	}
 }
 
-// A persisting run restates itself once per interval, measured on the
-// caller's clock, and carries what the run has cost so far.
 func TestOutageRepeatsRestateOncePerInterval(t *testing.T) {
 	var o Outage
 	t0 := time.Unix(1_700_000_000, 0)
@@ -84,8 +79,7 @@ func TestOutageRepeatsRestateOncePerInterval(t *testing.T) {
 	}
 }
 
-// The recovery is reported exactly once per run, and a success outside a run
-// is not a recovery.
+// A success outside a run is not a recovery.
 func TestOutageRecoverReportsOncePerRun(t *testing.T) {
 	var o Outage
 	now := time.Unix(1_700_000_000, 0)
@@ -105,8 +99,7 @@ func TestOutageRecoverReportsOncePerRun(t *testing.T) {
 	}
 }
 
-// every == 0 is the unthrottled shape (a producer whose back-off already
-// spaces its attempts): every failure is loud, and only the first opens the run.
+// every == 0 is for a producer whose back-off already spaces its attempts.
 func TestOutageZeroIntervalIsAlwaysLoud(t *testing.T) {
 	var o Outage
 	now := time.Unix(1_700_000_000, 0)

@@ -12,12 +12,8 @@ import (
 	"time"
 )
 
-// lockProbe records whether c.mu was held while a log record was handled.
-//
-// TryRLock is the probe: a plain slog handler cannot observe the caller's
-// locks, but an RWMutex can be asked. In a single-goroutine test the only
-// thing that can be holding the exclusive lock when a record arrives is the
-// emitting call itself.
+// lockProbe records whether c.mu was held while a log record was handled, by TryRLock. In
+// a single-goroutine test only the emitting call can hold it.
 type lockProbe struct {
 	inner slog.Handler
 	c     *Client
@@ -38,14 +34,8 @@ func (p *lockProbe) Handle(ctx context.Context, r slog.Record) error {
 func (p *lockProbe) WithAttrs(a []slog.Attr) slog.Handler { return p.inner.WithAttrs(a) }
 func (p *lockProbe) WithGroup(n string) slog.Handler      { return p.inner.WithGroup(n) }
 
-// The cache-at-cap warning must be emitted with c.mu RELEASED.
-//
-// c.mu is the exclusive lock every concurrent metadata lookup on the node
-// serialises through, and an slog write is a handler call plus a write to
-// stderr that blocks when nothing drains it. Emitted inside the critical
-// section — which is where it was written — a stalled log collector parks
-// every ingest and cadvisor lookup on the node behind one log line, and it
-// does so exactly when the cache is thrashing.
+// Every metadata lookup on the node goes through c.mu, and a log write blocks when nothing
+// drains stderr, so warning under the lock would stall them all.
 func TestCacheEvictionWarnIsNotEmittedUnderTheLock(t *testing.T) {
 	s := newSrv(t)
 	s.maxAge = "60"
@@ -58,8 +48,8 @@ func TestCacheEvictionWarnIsNotEmittedUnderTheLock(t *testing.T) {
 	now := time.Now()
 	c.now = func() time.Time { return now }
 
-	// Fill past the hard cap with entries too fresh for the idle sweep, so the
-	// insert below takes the ARBITRARY trim — the branch that warns.
+	// Entries too fresh for the idle sweep, so the insert below takes the arbitrary
+	// trim, the branch that warns.
 	c.mu.Lock()
 	for i := 0; i <= maxCacheEntries; i++ {
 		c.cache[fmt.Sprintf("u%d", i)] = cacheEntry{used: now}

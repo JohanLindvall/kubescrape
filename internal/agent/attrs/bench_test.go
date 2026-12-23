@@ -11,8 +11,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// benchPod is a realistic pod as the KSM splitter and the tailer see one: two
-// owners, five pod labels, two namespace labels.
+// benchPod is a realistic pod: two owners, five pod labels, two namespace labels.
 func benchPod() kubemeta.Pod {
 	return kubemeta.Pod{
 		Name:      "checkout-7d9f6c5b8d-x2k9v",
@@ -51,8 +50,7 @@ func benchContext() Context {
 	}
 }
 
-// BenchmarkBuildDefaults is the per-resource cost every producer pays; the KSM
-// splitter pays it once per described object (a 12k-pod cluster per scrape).
+// BenchmarkBuildDefaults is the per-resource cost every producer pays.
 func BenchmarkBuildDefaults(b *testing.B) {
 	ctx := benchContext()
 	var bld *Builder
@@ -78,8 +76,7 @@ func benchKeys() []string {
 	}
 }
 
-// BenchmarkFilterKeep is one configured filter evaluated over one resource's
-// key set — 25 keys per resource, per described object on a split path.
+// BenchmarkFilterKeep is one configured filter over one resource's key set.
 func BenchmarkFilterKeep(b *testing.B) {
 	f, err := NewFilterFromLists(nil, []string{`k8s\.pod\.label\..*`, `k8s\.namespace\.label\..*`})
 	if err != nil {
@@ -94,9 +91,8 @@ func BenchmarkFilterKeep(b *testing.B) {
 	}
 }
 
-// BenchmarkFilterApply is the whole-resource call Build makes. The filter keeps
-// every key here, so the resource is reusable across iterations and what is
-// measured is the per-call closure plus 25 Keep decisions — not a rebuild.
+// BenchmarkFilterApply is the whole-resource call Build makes. The filter keeps every
+// key, so the resource is reusable across iterations.
 func BenchmarkFilterApply(b *testing.B) {
 	f, err := NewFilterFromLists(nil, []string{`k8s\.pod\.label\.internal\..*`, `k8s\.namespace\.label\.internal\..*`})
 	if err != nil {
@@ -112,8 +108,7 @@ func BenchmarkFilterApply(b *testing.B) {
 	}
 }
 
-// BenchmarkCachedRegexpHot is a template regexMatch whose pattern is already
-// cached — the whole point of the cache.
+// BenchmarkCachedRegexpHot is a template regexMatch whose pattern is already cached.
 func BenchmarkCachedRegexpHot(b *testing.B) {
 	const pat = `^(prod|stage)-[a-z0-9]+$`
 	if _, err := cachedRegexp(pat); err != nil {
@@ -127,11 +122,9 @@ func BenchmarkCachedRegexpHot(b *testing.B) {
 	}
 }
 
-// BenchmarkCachedRegexpPastCap is the same call once the cache holds more
-// distinct patterns than its cap — the data-derived-pattern case the cap exists
-// for. An admission stop makes every call a fresh compile. The pattern differs
-// from BenchmarkCachedRegexpHot's on purpose: the cache is process-global, so a
-// shared one would already be cached from before the fill.
+// BenchmarkCachedRegexpPastCap is the same call once more distinct patterns than the cap
+// were cached. Its pattern differs from BenchmarkCachedRegexpHot's because the cache is
+// process-global.
 func BenchmarkCachedRegexpPastCap(b *testing.B) {
 	for i := range maxRegexKeys + maxRegexKeys/2 {
 		if _, err := cachedRegexp(fmt.Sprintf(`^fill-%d-[a-z0-9]+$`, i)); err != nil {

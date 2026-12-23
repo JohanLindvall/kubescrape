@@ -2,11 +2,8 @@
 
 package metaclient
 
-// The cache HIT path is the inner loop of the agent's concurrent ingest
-// enrichment: one Client is shared by every handler, and a push wave issues up
-// to maxLookupsPerRequest lookups per handler. Serving a hit must therefore be
-// a READ, not an exclusive acquisition of the one mutex every other handler
-// needs.
+// One Client is shared by every concurrent ingest handler, so serving a cache hit must
+// not take the exclusive lock.
 
 import (
 	"context"
@@ -19,10 +16,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// A hit must be servable while another goroutine holds the cache for READING.
-// It used to take the exclusive lock — to write an idle stamp whose only
-// consumer is a 5-minute eviction window — so every concurrent lookup queued
-// behind every other one.
+// A hit must be servable while another goroutine holds the cache for reading.
 func TestCacheHitDoesNotTakeTheExclusiveLock(t *testing.T) {
 	srv, hits := cachingServer(t, `"v1"`, `{"name":"web","uid":"u1"}`)
 	c := New(Config{Base: srv.URL, Timeout: 5 * time.Second})
@@ -52,12 +46,11 @@ func TestCacheHitDoesNotTakeTheExclusiveLock(t *testing.T) {
 	}
 }
 
-// The idle stamp is still refreshed — coarsely, but well inside the eviction
-// window, or a URL read on every push would be swept out from under itself.
+// The idle stamp must still be refreshed well inside the eviction window, or a URL read on
+// every push would be swept.
 func TestCacheHitRefreshesTheIdleStampWithinTheWindow(t *testing.T) {
-	// Long-lived, so every read below is a HIT: the 304 path re-stamps under the
-	// write lock it already takes, and would hide whether the hit path stamps at
-	// all.
+	// Long-lived, so every read below is a hit: the 304 path re-stamps under the write
+	// lock and would hide whether the hit path does.
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
@@ -94,9 +87,7 @@ func TestCacheHitRefreshesTheIdleStampWithinTheWindow(t *testing.T) {
 	}
 }
 
-// BenchmarkCacheHitParallel reports what the hit path costs when the handlers
-// that share one Client run concurrently — the shape that matters, since the
-// contention is the point.
+// BenchmarkCacheHitParallel is the hit path under concurrent callers of one Client.
 func BenchmarkCacheHitParallel(b *testing.B) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "max-age=60")
@@ -120,14 +111,9 @@ func BenchmarkCacheHitParallel(b *testing.B) {
 	})
 }
 
-// TestCacheHitAllocationBudget pins what a HIT costs, and so what the cache is
-// for: the key built by concatenation and the caller's result struct — two
-// allocations — and nothing else. Every lookup used to build its URL with
-// fmt.Sprintf (boxing each argument), and Container formatted `?wait=<d>` on
-// every call only for the key derivation to cut it off again: 5 allocations on
-// a warm Container hit at wait=0, 6 at wait=2s. The wait is now rendered only
-// when a request is made. The copy is SHALLOW on purpose — a deep one would be
-// this budget's multiple (see TestCacheHitsShareMapsAndSlicesWithTheCache).
+// A hit costs two allocations: the key and the caller's result struct. The wait is only
+// rendered when a request is made, and the copy is shallow on purpose
+// (TestCacheHitsShareMapsAndSlicesWithTheCache).
 func TestCacheHitAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("allocation budgets are meaningless under -race")

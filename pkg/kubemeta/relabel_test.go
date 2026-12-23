@@ -12,15 +12,9 @@ import (
 	"testing"
 )
 
-// The three shapes whose cost is not proportional to their text, each inside
-// an 8 KiB byte ceiling. Measured on the unbounded compile: ~350 MB allocated
-// and ~52 MB retained (counted repetition), ~2.5 s to PARSE (case-folded
-// ranges), ~80 MB and ~250 ms to parse (merged Unicode tables). The bound must
-// refuse every one of them without paying for it — the allocation assertion is
-// what shows the refusal came from measuring rather than from compiling.
-//
-// Reverse-patch check: with RelabelRegexCost reduced to a plain
-// regexp.Compile, every case fails both assertions.
+// Three shapes whose cost is not proportional to their text, each inside the byte
+// ceiling. The allocation assertion shows that the refusal came from measuring rather
+// than compiling.
 func TestRelabelRegexCostRefusesAmplifyingShapesWithoutCompilingThem(t *testing.T) {
 	cases := map[string]string{
 		"counted repetition": strings.Repeat("a{1000}", 1170),
@@ -50,8 +44,6 @@ func TestRelabelRegexCostRefusesAmplifyingShapesWithoutCompilingThem(t *testing.
 	}
 }
 
-// The legitimately-large shape — one keep allowlist with a long alternation,
-// filling the whole 8 KiB byte budget — and the ordinary ones must all fit.
 func TestRelabelRegexCostAdmitsOrdinaryAndAllowlistRegexes(t *testing.T) {
 	var names []string
 	for i := 0; ; i++ {
@@ -74,7 +66,7 @@ func TestRelabelRegexCostAdmitsOrdinaryAndAllowlistRegexes(t *testing.T) {
 }
 
 // The parse door validates with RelabelRegexCost and the agent compiles with
-// CompileRelabelRegex; they must agree on what is a regex at all.
+// CompileRelabelRegex, so they must agree on what is a regex.
 func TestRelabelRegexCostAgreesWithCompile(t *testing.T) {
 	for _, regex := range []string{
 		"a)|(b", "(", "[", "]", `\`, `\q`, `\_`, `\1`, `\8`, `\01`, `\0`, `\101`, `[\1]`, `[\01-\07]`,
@@ -189,8 +181,6 @@ func TestOnlyWideFoldedClassRangesAreRefused(t *testing.T) {
 	}
 }
 
-// The cost upper-bounds the program the compiler builds, the same way the
-// compiler's own size check does.
 func TestRelabelRegexCostBoundsTheCompiledProgram(t *testing.T) {
 	for _, regex := range []string{
 		"a{2,5}", "a{2,}", "a{0,}", "a{0}", "(a|b)*c+d?", "(?i)abc", "(a*)*", "[a-z]{3}(?:x|yz){1,4}", "^$",
@@ -206,9 +196,8 @@ func TestRelabelRegexCostBoundsTheCompiledProgram(t *testing.T) {
 	}
 }
 
-// compiledInsts is the instruction count of the program regexp.Compile builds
-// for regex: its own tree plus the Fail and Match instructions every program
-// carries.
+// compiledInsts is the instruction count of the program regexp.Compile builds for regex,
+// including the Fail and Match instructions every program carries.
 func compiledInsts(t testing.TB, regex string) int {
 	re, err := syntax.Parse(anchoredRelabelRegex(regex), syntax.Perl)
 	if err != nil {

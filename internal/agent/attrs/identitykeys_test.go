@@ -11,19 +11,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// TestIdentityKeysCoverEveryFixedEmission pins IdentityKeys against the actual
-// emissions: it builds a resource through every fixed-key path the built-in
-// mapping has — Pod (with an owner of every kindTable kind), Container,
-// Service, Identity — and asserts the emitted key set and IdentityKeys are
-// EQUAL. The ingest splitter strips a sender's resource by this list before
-// re-labelling it as a described object's, so a key emitted but not listed is
-// a sender-identity leak onto every split-described object (the drift that
-// already happened once, when Service grew k8s.service.name/uid and the
-// splitter's then-hand-copied list did not).
+// IdentityKeys must equal the key set every fixed-key path emits. The ingest splitter
+// strips a sender's resource by this list, so a key emitted but not listed leaks the
+// sender's identity onto every object it describes.
 //
-// The pod deliberately carries no labels: k8s.pod.label.* /
-// k8s.namespace.label.* keys are data-derived and documented as outside the
-// list.
+// The pod carries no labels: the k8s.pod.label.* and k8s.namespace.label.* keys are
+// data-derived and outside the list.
 func TestIdentityKeysCoverEveryFixedEmission(t *testing.T) {
 	res := pcommon.NewResource()
 	pod := kubemeta.Pod{
@@ -53,7 +46,7 @@ func TestIdentityKeysCoverEveryFixedEmission(t *testing.T) {
 		}
 		return true
 	})
-	// The reverse: no dead entries claiming keys nothing can emit.
+	// The reverse: no entries for keys nothing can emit.
 	for _, k := range keys {
 		if !emitted[k] {
 			t.Errorf("IdentityKeys lists %q, which even a fully-populated build never emits: remove it, or fix the build in this test to emit it", k)
@@ -61,9 +54,8 @@ func TestIdentityKeysCoverEveryFixedEmission(t *testing.T) {
 	}
 }
 
-// IdentityKeys hands out a copy: the backing list is package state, and a
-// caller appending to the returned slice (the ingest splitter does exactly
-// that) must not extend or clobber it for everyone else.
+// The ingest splitter appends to the returned slice, which must not reach the package's
+// own backing list.
 func TestIdentityKeysReturnsACopy(t *testing.T) {
 	a := IdentityKeys()
 	a[0] = "mutated"

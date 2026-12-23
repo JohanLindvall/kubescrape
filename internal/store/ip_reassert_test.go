@@ -19,12 +19,8 @@ func ipPodRV(uid, name, ip, rv string) *corev1.Pod {
 	}
 }
 
-// A stale pod RE-ASSERTING an address it already held must not steal it from
-// the pod that legitimately acquired it later. Plain last-write-wins let any
-// unrelated update to a stale pod (a node-lifecycle condition on a NotReady
-// node, a resurrect after delete while its tombstone is retained) mis-attribute
-// every peer-IP lookup until that pod finally went away. A podIP blip is NOT
-// in that list: see TestAnAddressReportedAgainIsANewAcquisition.
+// An unrelated update to a stale pod that still reports its old address must not
+// steal it from the later acquirer, or every peer-IP lookup is mis-attributed.
 func TestProbeStaleReassertDoesNotStealIP(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 	s.UpsertPod(ipPodRV("a", "a", "10.0.0.5", "1")) // A holds .5
@@ -32,27 +28,21 @@ func TestProbeStaleReassertDoesNotStealIP(t *testing.T) {
 	if np, _ := s.GetPodByIP("10.0.0.5"); np.Pod.Name != "b" {
 		t.Fatalf("setup: owner = %q, want b", np.Pod.Name)
 	}
-	// An unrelated update to the stale pod A (same IP, new resourceVersion).
 	s.UpsertPod(ipPodRV("a", "a", "10.0.0.5", "2"))
 	if np, _ := s.GetPodByIP("10.0.0.5"); np.Pod.Name != "b" {
 		t.Fatalf("owner = %q after a stale re-assert, want b: A stole the live owner's IP", np.Pod.Name)
 	}
 
-	// A genuine LATER acquisition still wins (a late-scheduled pod taking a
-	// freed address).
+	// A genuine later acquisition still wins.
 	s.UpsertPod(ipPodRV("c", "c", "10.0.0.5", "1"))
 	if np, _ := s.GetPodByIP("10.0.0.5"); np.Pod.Name != "c" {
 		t.Fatalf("owner = %q, want c: a genuine later acquisition must win", np.Pod.Name)
 	}
 }
 
-// The ordering is ACQUISITION, and an acquisition is an address appearing in a
-// record that did not report it last. So an address that leaves a stale pod's
-// status and comes back — a blip — or a pod whose record was dropped (no
-// tombstone at -cache-ttl 0) and is then resurrected, cannot be told from a
-// sandbox re-created onto that address, and takes it back from the later
-// acquirer. That is the store's deliberate answer, not an oversight; this pins
-// it so that changing the rule is a decision rather than a side effect.
+// An acquisition is an address appearing in a record that did not report it last,
+// so an address that leaves a stale pod's status and returns counts as a new one:
+// it cannot be told from a sandbox re-created onto that address.
 func TestAnAddressReportedAgainIsANewAcquisition(t *testing.T) {
 	holder := func(t *testing.T, s *Store) string {
 		t.Helper()

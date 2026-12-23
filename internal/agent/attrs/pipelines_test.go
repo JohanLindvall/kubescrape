@@ -10,17 +10,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// The pipeline set is spelled three times — pipelineNames, the Builders
-// fields, and NewBuilders' assignment table — and a drift between them is
-// SILENT in one direction: a *Builder field added and wired into a pipeline
-// but missing from the other two stays nil, and Build on a nil receiver means
-// defaults only — no static attributes, no templates, no instance prefix, no
-// enable/disable filter — for that whole pipeline, with nothing reporting it.
-//
-// So every *Builder field must be assigned, by the pipeline its own name
-// spells: each pipeline section below carries a static attribute naming it, and
-// the field's builder must stamp exactly that name (a swapped assignment
-// passes a nil check and fails this).
+// A *Builder field missing from pipelineNames or NewBuilders' table stays nil, and Build
+// on nil silently means defaults only. Each section carries a static attribute naming it,
+// so a swapped assignment fails too.
 func TestEveryBuildersFieldIsAssignedItsOwnPipeline(t *testing.T) {
 	cfg := &Config{Pipelines: map[string]*Config{}}
 	for _, name := range pipelineNames {

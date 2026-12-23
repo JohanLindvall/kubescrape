@@ -27,9 +27,8 @@ func TestWaitForContainer(t *testing.T) {
 		close(done)
 	}()
 
-	// Parked, not merely started: a lookup that has not reached the waiter
-	// table yet would find the pod on its fast path and pass without ever
-	// exercising the wakeup this test is named for.
+	// Parked, not merely started: a lookup still on its fast path would pass
+	// without exercising the wakeup.
 	waitForCount(t, s, 1)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "late999"}))
 
@@ -56,9 +55,8 @@ func TestWaitIsPerContainer(t *testing.T) {
 		_, ok, _ := s.GetContainer(ctx, "wanted1")
 		got <- ok
 	}()
-	// The other lookup ends when the TEST says so, not on a short deadline of
-	// its own: a 300ms budget could lapse before the first lookup had even
-	// parked on a loaded machine, and then the two were never parked together.
+	// The test ends the other lookup itself: with a short deadline it could lapse
+	// before both were parked together.
 	otherCtx, cancelOther := context.WithCancel(context.Background())
 	defer cancelOther()
 	other := make(chan bool, 1)
@@ -68,7 +66,6 @@ func TestWaitIsPerContainer(t *testing.T) {
 	}()
 
 	waitForCount(t, s, 2) // both parked: wanted1 and other2
-	// Indexing "wanted1" must release only its own waiter.
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "wanted1"}))
 
 	select {
@@ -94,7 +91,6 @@ func TestWaitIsPerContainer(t *testing.T) {
 		t.Fatal("other waiter never returned after its budget ended")
 	}
 
-	// All waiter registrations must be cleaned up.
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if len(s.waiters) != 0 {
@@ -145,9 +141,8 @@ func TestWaitTimesOut(t *testing.T) {
 	}
 }
 
-// An expired-but-unswept tombstone must return not-found immediately: the
-// container is definitively gone, so waiting the full budget for it is
-// pointless (and blocks callers for seconds per dead container).
+// The container is definitively gone, so waiting would only block the caller for
+// its full budget.
 func TestExpiredTombstoneDoesNotWait(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "abc123"}))
@@ -171,8 +166,8 @@ func TestExpiredTombstoneDoesNotWait(t *testing.T) {
 	}
 }
 
-// A replaced container ID whose TTL has lapsed is equally definitive: it can
-// never be reported again, so its lookup must not block either.
+// A replaced ID can never be reported again, so past its TTL it must not block
+// either.
 func TestExpiredReplacedIDDoesNotWait(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "old111"}))
@@ -203,9 +198,8 @@ func waitForCount(t *testing.T, s *Store, want int) {
 	t.Fatalf("waiter count = %d, want %d", s.BlockedLookups(), want)
 }
 
-// The waiter cap sheds additional blocking lookups with ErrTooManyWaiters
-// instead of pinning unbounded memory; capped lookups are retryable, and the
-// already-registered waiters still wake normally.
+// The waiter cap sheds further blocking lookups with ErrTooManyWaiters, which is
+// retryable, and the waiters already registered still wake normally.
 func TestWaiterOverflowSheds(t *testing.T) {
 	s, _ := newTestStore(time.Minute, WithMaxWaiters(2))
 
@@ -256,8 +250,8 @@ func TestWaiterOverflowSheds(t *testing.T) {
 	waitForCount(t, s, 0)
 }
 
-// Every code path that unblocks a waiter (wake, ctx cancel) must release its
-// accounting; otherwise the cap would wedge shut over time.
+// Every path that unblocks a waiter must release its accounting, or the cap
+// wedges shut over time.
 func TestWaiterAccountingDrains(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 
@@ -304,9 +298,8 @@ func TestWaiterAccountingDrains(t *testing.T) {
 	waitForCount(t, s, 0)
 }
 
-// A grotesquely long ID can never be a real runtime ID; it must not become a
-// waiter key (client-chosen bytes pinned in the map) — the lookup degrades to
-// an immediate miss.
+// A grotesquely long ID must not become a waiter key: the client chooses the bytes
+// pinned in the map. It degrades to an immediate miss.
 func TestOversizedIDDoesNotWait(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -326,13 +319,9 @@ func TestOversizedIDDoesNotWait(t *testing.T) {
 	}
 }
 
-// A lookup that CANNOT block (?wait=0, or a client that already hung up) must
-// not walk the waiter protocol: registering the channel takes the exclusive
-// lock and removeWaiter takes it again, so an unauthenticated caller could
-// drive write-lock churn that every reader and the informer goroutine contend
-// with — for a channel nothing could ever wait on. The allocation count is the
-// proxy: the channel plus its map entry are exactly what the registration
-// costs.
+// Registering a waiter takes the exclusive lock twice, so a lookup that cannot
+// block must skip it, or an unauthenticated caller drives write-lock churn. The
+// allocation count is the proxy: the channel and its map entry.
 func TestNonBlockingMissDoesNotRegisterAWaiter(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")

@@ -18,17 +18,8 @@ import (
 )
 
 // fatRefs builds n ReplicaSet ownerReferences and the cached metadata for them,
-// each carrying an annotation of annBytes.
-//
-// THE ATTACK this cap exists for: Kubernetes bounds neither how many
-// ownerReferences an object may carry nor what an owner may annotate, and the
-// owner objects can be SHARED by every pod on the node. A tenant with edit
-// rights in ONE namespace creates N fat ReplicaSets and points every pod's
-// ownerReferences at all of them; the resolver attached one labels+annotations
-// copy per reference (non-controller ones included — only `follow` was ever
-// restricted), and /v1/nodes/{node}/targets carries the resulting document once
-// per scrapeable pod on the node, re-derived and re-marshalled on every agent
-// poll, in the singleton the chart requests 128Mi for with no memory limit.
+// each carrying an annotation of annBytes. Kubernetes bounds neither, and every pod
+// on a node can share the owners.
 func fatRefs(t *testing.T, n, annBytes int) (*Resolver, []metav1.OwnerReference) {
 	t.Helper()
 	objects := map[string]*metav1.PartialObjectMetadata{}
@@ -80,9 +71,7 @@ func TestOwnerChainIsCappedCountedAndReported(t *testing.T) {
 	}
 }
 
-// The cap must bound the DOCUMENT, which is the whole reason it exists. This is
-// the same measurement the finding was written from: with the two annotation
-// ceilings and this one in place, a pod naming 100 fat owners is a constant.
+// The cap must bound the document: a pod naming 100 fat owners costs a constant.
 func TestOwnerCapBoundsThePodDocument(t *testing.T) {
 	r, list := fatRefs(t, 100, 200<<10)
 	owners, omitted := r.Resolve("default", list)
@@ -94,7 +83,7 @@ func TestOwnerCapBoundsThePodDocument(t *testing.T) {
 		}
 	}
 	// MaxOwners x kubemeta's per-object annotation budget, plus the omission
-	// notes. Unbounded, this measured 100 x 200 KiB = ~20 MB in ONE document.
+	// notes.
 	if want := MaxOwners * (kubemeta.MaxAnnotationBytes + 2048); n > want {
 		t.Errorf("the owner chain contributes %d annotation bytes to one pod document, want at most %d", n, want)
 	}
@@ -103,8 +92,6 @@ func TestOwnerCapBoundsThePodDocument(t *testing.T) {
 	}
 }
 
-// The legitimate case is ONE controller reference and the one parent this
-// resolver follows. Nothing about the cap may touch it.
 func TestTheOrdinaryChainIsUntouchedByTheCap(t *testing.T) {
 	ctrl := true
 	r := fakeResolver(map[string]*metav1.PartialObjectMetadata{
@@ -121,9 +108,8 @@ func TestTheOrdinaryChainIsUntouchedByTheCap(t *testing.T) {
 	}
 }
 
-// An owner whose own annotations are over the budget still resolves — the
-// object is served, its blob is not — and the refusal is counted with the
-// OBJECT's kind, never the ownerReference's (which names arbitrary CRDs).
+// The owner still resolves without its blob, and the refusal is counted under the
+// object's kind, never the ownerReference's, which can name arbitrary CRDs.
 func TestAnOwnersOversizedAnnotationsAreOmittedAndCounted(t *testing.T) {
 	before := annotationsOmittedCount("ReplicaSet")
 	r, list := fatRefs(t, 1, 200<<10)
@@ -142,14 +128,9 @@ func TestAnOwnersOversizedAnnotationsAreOmittedAndCounted(t *testing.T) {
 	}
 }
 
-// The cap must bound the WORK, not only the served chain. Past MaxOwners every
-// distinct refused UID used to be inserted into a dedup map pre-sized to
-// len(refs) and cost its own counter-key allocation, so a pod with N distinct
-// ownerReferences cost O(N) map growth plus N allocations on EVERY resolution —
-// on unauthenticated per-request routes and in every node-targets derivation
-// (measured: 15,000 refs, 15,058 allocations). The refused tail now grows no
-// state and bumps the counter once per kind, so resolving 10,000 references
-// allocates no more than resolving 16. The counter still carries every refusal.
+// The cap must bound the work too: this runs on unauthenticated routes, so the
+// refused tail may not allocate per reference. The counter still carries every
+// refusal.
 func TestTheRefusedOwnerTailCostsNoWorkPerReference(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")

@@ -11,10 +11,9 @@ import (
 	"time"
 )
 
-// Cached is the accessor for a caller that must never block — the trace tier's
-// gRPC auth tap, which runs on the connection's frame-read goroutine. It must
-// answer even when a refresh is due AND the mount is wedged (a FIFO with no
-// writer: open(2) hangs), which is exactly when Tokens would claim the read.
+// Cached serves callers that must never block, such as the gRPC auth tap on the
+// connection's frame-read goroutine, so it must answer even when a refresh is due
+// and the mount is wedged (a FIFO with no writer hangs open(2)).
 func TestCachedNeverReadsTheTokenFile(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
@@ -54,8 +53,8 @@ func TestCachedNeverReadsTheTokenFile(t *testing.T) {
 	}
 }
 
-// Cached must not become a way to keep accepting a revoked token: the
-// predecessor leaves the set at the end of its grace window on this path too.
+// The predecessor must leave the set at the end of its grace here too, or Cached
+// keeps accepting a revoked token.
 func TestCachedDropsThePredecessorPastItsGrace(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(path, []byte("first"), 0o600); err != nil {
@@ -84,10 +83,8 @@ func TestCachedDropsThePredecessorPastItsGrace(t *testing.T) {
 	}
 }
 
-// Run is what keeps Cached current, so it must tick at the REFRESH cadence: at
-// the read interval (a minute) a client that rotated first is refused by a
-// Cached caller for up to a minute instead of about a second. The refresh is
-// shortened here WITHOUT touching the interval, which is what tells the two
+// At the read interval a client that rotated first would be refused by a Cached
+// caller for up to a minute. Only the refresh is shortened here, which tells the two
 // cadences apart (WithInterval lowers both).
 func TestRotatingRunTicksAtTheRefreshCadence(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")

@@ -24,12 +24,9 @@ import (
 
 func discardLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-// startPoll is Poll with the resolver goroutine JOINED before the test returns.
-// A resolver that outlives its test goes on reading package state — the pacing
-// var, once the process hostname — that the NEXT test may be writing, which is
-// how a test-only seam in this package became a real data race (`go test -race
-// -shuffle=on ./internal/selfmeta`). Production never joins: it cancels the
-// context and moves on, which is why the signal is unexported.
+// startPoll is Poll with the resolver goroutine joined before the test returns. One
+// that outlives its test would race the next test's writes to package state such as
+// firstRetry.
 func startPoll(t *testing.T, resolve func(context.Context) (*kubemeta.Pod, error), cfg PollConfig[kubemeta.Pod]) func() *kubemeta.Pod {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -57,8 +54,7 @@ func (c *captureExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) e
 	return nil
 }
 
-// selfMetrics builds a payload shaped like a process's own: one resource
-// carrying the identity that process can build unaided.
+// selfMetrics builds a payload with the identity a process can set unaided.
 func selfMetrics() pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -80,9 +76,8 @@ func testPod() *kubemeta.Pod {
 	}
 }
 
-// build is a stand-in for a caller's attribute mapping. Like the real ones it
-// must tolerate a nil pod and still emit what it knows without one — here the
-// stand-in for an operator's static attributes.
+// build stands in for a caller's attribute mapping: it must tolerate a nil pod and
+// still emit the static attributes.
 func build(res pcommon.Resource, pod *kubemeta.Pod) {
 	a := res.Attributes()
 	a.PutStr("k8s.cluster.name", "prod-eu") // static: never depends on the pod
@@ -105,10 +100,8 @@ func attrOf(t *testing.T, md pmetric.Metrics, key string) string {
 	return v.AsString()
 }
 
-// The pod's attributes are added; the identity the process set for itself is
-// left alone — service.instance.id in particular, which must stay stable
-// across restarts rather than follow a recreated pod's UID. A `self` attribute
-// pipeline can therefore only ADD, never override.
+// Wrap only adds attributes. service.instance.id in particular must stay stable across
+// restarts rather than follow a recreated pod's UID.
 func TestWrapFillsOnlyAbsentKeys(t *testing.T) {
 	next := &captureExporter{}
 	pod := testPod()
@@ -131,12 +124,9 @@ func TestWrapFillsOnlyAbsentKeys(t *testing.T) {
 	}
 }
 
-// Until the lookup succeeds the payload still ships — a process's own metrics
-// must keep flowing, since they are how the failure to resolve is diagnosed —
-// and it ships WITH whatever the build knows without a pod. The operator's
-// static attributes are how an alert on kubescrape_self_metadata_resolved == 0
-// selects the broken agents, so they cannot be conditional on nothing being
-// broken.
+// Until the lookup succeeds the payload still ships, with the static attributes: an
+// alert on kubescrape_self_metadata_resolved == 0 needs them to select the broken
+// agents.
 func TestWrapStampsStaticAttrsWhenUnresolved(t *testing.T) {
 	next := &captureExporter{}
 	exp := Wrap(next, func() *kubemeta.Pod { return nil }, build)
@@ -157,7 +147,6 @@ func TestWrapStampsStaticAttrsWhenUnresolved(t *testing.T) {
 	}
 }
 
-// With the lookup disabled the exporter is not wrapped at all.
 func TestWrapDisabled(t *testing.T) {
 	next := &captureExporter{}
 	if got := Wrap(next, nil, build); got != Exporter(next) {
@@ -168,8 +157,7 @@ func TestWrapDisabled(t *testing.T) {
 	}
 }
 
-// The stamped attributes track the provider: a pod resolved (or relabeled)
-// after the process started shows up on the next export, with no restart.
+// A pod resolved or relabelled after start shows up on the next export.
 func TestWrapFollowsTheProvider(t *testing.T) {
 	var pod *kubemeta.Pod
 	next := &captureExporter{}
@@ -190,10 +178,8 @@ func TestWrapFollowsTheProvider(t *testing.T) {
 	}
 }
 
-// StartPod yields nil until the first success, then the pod — and it retries:
-// the metadata a process needs and the process itself come up together. The
-// retry interval backs off, so a lookup that can never succeed settles at the
-// refresh cadence instead of polling forever.
+// Poll yields nil until the first success and keeps retrying, since a process and the
+// metadata it needs come up together.
 func TestPollRetriesUntilResolved(t *testing.T) {
 	var calls atomic.Int32
 	resolve := func(context.Context) (*kubemeta.Pod, error) {
@@ -202,10 +188,8 @@ func TestPollRetriesUntilResolved(t *testing.T) {
 		}
 		return testPod(), nil
 	}
-	// Retries would otherwise start at 5s; keep the test on outcomes, not
-	// clocks (the tailer's retryBackoff pattern). Poll reads this on the
-	// CALLER's goroutine and startPoll joins the resolver before the test
-	// returns, so the override is confined to this test.
+	// Poll reads firstRetry on the caller's goroutine and startPoll joins the
+	// resolver, so the override is confined to this test.
 	defer func(d time.Duration) { firstRetry = d }(firstRetry)
 	firstRetry = time.Millisecond
 
@@ -226,13 +210,9 @@ func TestPollRetriesUntilResolved(t *testing.T) {
 	}
 }
 
-// A resolve that returns (nil, nil) is a failure, not a success: stamping a
-// zero pod would put empty attributes on every metric.
-//
-// The provider staying nil cannot prove it on its own — without the guard a
-// (nil, nil) first resolve stores nil and the provider reads nil either way. What
-// the guard adds is that the attempt is COUNTED as a failure: it warns, and the
-// resolver never treats it as its first value (OnFirst is not reached).
+// A (nil, nil) resolve is a failure: a zero pod would put empty attributes on every
+// metric. The provider reads nil with or without the guard, so assert that the attempt
+// warns and never reaches OnFirst.
 func TestPollTreatsNilValueAsFailure(t *testing.T) {
 	var out syncBuffer
 	log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -253,9 +233,7 @@ func TestPollTreatsNilValueAsFailure(t *testing.T) {
 	}
 }
 
-// A refresh of zero disables the lookup: no goroutine, the provider serves the
-// caller's initial value forever (how -node-metadata-refresh=0 keeps the bare
-// node name).
+// -node-metadata-refresh=0 relies on this to keep the bare node name.
 func TestPollZeroRefreshNeverResolves(t *testing.T) {
 	var calls atomic.Int32
 	initial := &kubemeta.Pod{Name: "seed"}
@@ -273,8 +251,7 @@ func TestPollZeroRefreshNeverResolves(t *testing.T) {
 	}
 }
 
-// A failed REFRESH keeps the last good value: a blip must not strip the
-// attributes off a process's metrics.
+// A blip must not strip the attributes off a process's metrics.
 func TestPollKeepsLastGoodValue(t *testing.T) {
 	var calls atomic.Int32
 	resolve := func(context.Context) (*kubemeta.Pod, error) {
@@ -294,8 +271,7 @@ func TestPollKeepsLastGoodValue(t *testing.T) {
 	}
 }
 
-// onFirst runs exactly once, after the first success (the agent hangs its
-// readiness gate on it).
+// The agent hangs its readiness gate on OnFirst.
 func TestPollOnFirstRunsOnceWithTheValue(t *testing.T) {
 	var fired, resolves atomic.Int32
 	var got atomic.Pointer[kubemeta.Pod]
@@ -310,10 +286,9 @@ func TestPollOnFirstRunsOnceWithTheValue(t *testing.T) {
 	for fired.Load() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	// Several SUCCESSFUL refreshes after the first, counted rather than slept
-	// through: a sleep that saw no refresh would pass a repeating OnFirst too.
-	// Waiting for the resolve AFTER them means each of those has run to the end
-	// (the resolver is one goroutine), OnFirst decision included.
+	// Count refreshes rather than sleep: a sleep that saw none would pass a
+	// repeating OnFirst too. The resolver is one goroutine, so a later resolve
+	// means the earlier ones ran to the end.
 	for want := resolves.Load() + 4; resolves.Load() < want; {
 		if time.Now().After(deadline) {
 			t.Fatalf("only %d resolves ran; the refreshes this test needs never came", resolves.Load())
@@ -335,9 +310,7 @@ func TestNamespace(t *testing.T) {
 	}
 }
 
-// The pod is RE-READ on the refresh cadence, so an edited pod or namespace
-// label reaches the metrics it stamps. (The cost of that poll is a conditional
-// GET; see the metaclient's own tests.)
+// The pod is re-read on the refresh cadence, so an edited label reaches the metrics.
 func TestStartPodPicksUpChangedMetadata(t *testing.T) {
 	var calls atomic.Int32
 	resolve := func(context.Context) (*kubemeta.Pod, error) {
@@ -370,10 +343,8 @@ func (e *errExporter) ExportMetrics(context.Context, pmetric.Metrics) error {
 	return errors.New("collector down")
 }
 
-// Wrap must be TRANSPARENT to export errors, resolved or not. The span-metrics
-// generator marks its series delivered — evicting stale ones and clearing
-// exemplars — only when Export returns nil, so a wrapper that swallowed a
-// failure would destroy observations no backend ever received.
+// The span-metrics generator evicts series and clears exemplars once Export returns
+// nil, so a swallowed error would destroy observations no backend received.
 func TestWrapPropagatesExportErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -394,10 +365,7 @@ func TestWrapPropagatesExportErrors(t *testing.T) {
 	}
 }
 
-// The (nil, nil) guard has to hold on the REFRESH path too: a resolve that
-// starts returning nothing must leave the last good pod in place rather than
-// stamping an empty one. (Deleting the guard in fetch used to leave the whole
-// package green.)
+// The (nil, nil) guard must hold on the refresh path too, keeping the last good pod.
 func TestPollNilRefreshKeepsLastGoodValue(t *testing.T) {
 	var calls atomic.Int32
 	resolve := func(context.Context) (*kubemeta.Pod, error) {
@@ -417,9 +385,7 @@ func TestPollNilRefreshKeepsLastGoodValue(t *testing.T) {
 	}
 }
 
-// The "neither namespace source available" branch runs deterministically —
-// including inside a pod, where the ServiceAccount projection exists and the
-// assertion would otherwise silently pass without executing.
+// Point the projection elsewhere: inside a pod the real one exists.
 func TestNamespaceWithoutAnySource(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
 	defer func(p string) { namespaceProjection = p }(namespaceProjection)
@@ -429,8 +395,8 @@ func TestNamespaceWithoutAnySource(t *testing.T) {
 	}
 }
 
-// The projection is read when the env is unset (the metadata service's only
-// source, since its Deployment wires no downward API).
+// The projection is the metadata service's only source, since its Deployment wires no
+// downward API.
 func TestNamespaceFromProjection(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "")
 	defer func(p string) { namespaceProjection = p }(namespaceProjection)
@@ -462,18 +428,12 @@ func (s *syncBuffer) String() string {
 	return s.buf.String()
 }
 
-// The resolution report must be honest about WHY a pod is not provably this
-// one. Under hostNetwork the kubelet gives the container the NODE's hostname,
-// so the pod-name check cannot match — a supported, documented shape
-// (deploy/agent.yaml passes POD_NAME precisely for it), yet every agent on
-// every node used to warn about "a proxy or NAT hop to the metadata service"
-// that the manifests say is not there. The proxy advice belongs to the case
-// where it is actually plausible; a custom spec.hostname is legitimate too, so
-// neither benign wording may read as a misconfiguration.
+// Under hostNetwork the hostname is the node's, so the pod-name check cannot match;
+// that is supported and must not read as a misconfiguration. The proxy advice belongs
+// only where nothing else explains the mismatch.
 //
-// Driven through podReport's own hostname field, SYNCHRONOUSLY: the hostname
-// source used to be a package-level var, and swapping it here raced every
-// resolver goroutine other tests had left running (see startPoll).
+// Driven through podReport's own hostname field: swapping a package-level source would
+// race the resolvers of other tests.
 func TestPodResolutionReport(t *testing.T) {
 	hostNetworkPod := func() *kubemeta.Pod {
 		p := testPod()
@@ -489,36 +449,32 @@ func TestPodResolutionReport(t *testing.T) {
 		reject   []string
 	}{
 		{
-			// The ordinary pod-network case: hostname IS the pod name.
 			name: "confirmed", hostname: "kubescrape-agent-xyz", pod: testPod,
 			want:   []string{"level=INFO", "confirmed=true"},
 			reject: []string{"proxy"},
 		},
 		{
-			// The DaemonSet shape: hostNetwork, hostname is the node name.
 			name: "hostNetwork", hostname: "node1", pod: hostNetworkPod,
 			want:   []string{"level=INFO", "confirmed=false", "hostNetwork"},
 			reject: []string{"proxy", "NAT"},
 		},
 		{
-			// Nothing this process can see explains the mismatch: keep the
-			// proxy/NAT advice, and name the legitimate cause beside it.
+			// Nothing visible explains the mismatch: keep the proxy/NAT advice and name
+			// the legitimate cause beside it.
 			name: "unexplained", hostname: "someone-else", pod: testPod,
 			wantWarn: true,
 			want:     []string{"level=WARN", "spec.hostname", "proxy or NAT hop", "hostname=someone-else"},
 		},
 		{
-			// hostNetwork is not a blanket excuse: a hostNetwork pod whose
-			// hostname is neither its own name nor its node's was answered by
-			// somebody else, or renamed.
+			// A hostNetwork pod whose hostname is neither its own name nor its node's
+			// was answered by somebody else, or renamed.
 			name: "hostNetwork with a foreign hostname", hostname: "other-node", pod: hostNetworkPod,
 			wantWarn: true,
 			want:     []string{"level=WARN", "proxy or NAT hop"},
 		},
 		{
-			// An unreadable hostname proves nothing either way — including for
-			// a hostNetwork pod, whose node-name match must not be satisfied by
-			// the empty string.
+			// An unreadable hostname proves nothing: the empty string must not
+			// satisfy the node-name match.
 			name: "no hostname", hostname: "", pod: hostNetworkPod,
 			wantWarn: true,
 			want:     []string{"level=WARN"},
@@ -550,13 +506,9 @@ func TestPodResolutionReport(t *testing.T) {
 	}
 }
 
-// ...and the configuration StartPod ships actually WIRES that report to the
-// real hostname: the table above drives podReport directly, so nothing else
-// would notice the OnFirst hook being dropped. Deterministic without any seam —
-// the resolved pod is named after this machine's own hostname, which is exactly
-// what "confirmed" means. Run through podPollConfig, the value StartPod passes
-// to Poll, so the only thing this cannot catch is StartPod calling something
-// else entirely.
+// The table above drives podReport directly, so this checks that StartPod's
+// configuration wires it to the real hostname: the resolved pod is named after this
+// machine.
 func TestStartPodLogsTheResolutionReport(t *testing.T) {
 	host, err := os.Hostname()
 	if err != nil || host == "" {
@@ -581,12 +533,8 @@ func TestStartPodLogsTheResolutionReport(t *testing.T) {
 	}
 }
 
-// A lookup whose answer cannot exist yet must not be made. The metadata service
-// started its self-pod poll BEFORE its informers, so its first lookup missed an
-// empty store on every clean start: a Warn ("resolving this pod's own metadata
-// failed"), an error-outcome lookup and a recovery line five seconds later, all
-// describing nothing but startup order. PollConfig.After holds the first lookup
-// until the source can answer, and a context that ends first never looks up.
+// PollConfig.After holds the first lookup until the source can answer; otherwise every
+// clean start warns about nothing but startup order.
 func TestPollWaitsForAfterBeforeItsFirstLookup(t *testing.T) {
 	var calls atomic.Int32
 	resolve := func(context.Context) (*kubemeta.Pod, error) {
@@ -612,7 +560,6 @@ func TestPollWaitsForAfterBeforeItsFirstLookup(t *testing.T) {
 		t.Fatalf("after After closed: pod=%v calls=%d, want the first lookup to run and succeed once", pod(), calls.Load())
 	}
 
-	// A context that ends while waiting stops the resolver without a lookup.
 	var never atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := make(chan struct{})

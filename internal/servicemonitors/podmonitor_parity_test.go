@@ -2,15 +2,8 @@
 
 package servicemonitors
 
-// The two monitor kinds share one skeleton — parseMonitorSpec (decode, selector
-// bounds, endpoint cap, secret-ref namespacing), upsertMonitor (the
-// invalid-update removal and the resourceVersion re-delivery check),
-// sortedMonitors and namespaceSelector.resolve — and differ only in the WIRING
-// each kind supplies to it: its spec type, its endpoint-list key, its index
-// maps and its exported doors (UpsertPodMonitor, PodMonitors, PodNamespaces).
-// These tests pin that PodMonitor wiring, which is where a regression can still
-// hide: when the kinds were parallel implementations every guard was asserted
-// once, on the ServiceMonitor copy, and these began as the mirrors.
+// The two monitor kinds share one skeleton and differ in the wiring each supplies
+// to it. These tests pin the PodMonitor wiring.
 
 import (
 	"testing"
@@ -22,11 +15,9 @@ func podMonitorObj(namespace, name string, spec map[string]any) *unstructured.Un
 	return crObject("PodMonitor", namespace, name, "", spec)
 }
 
-// Mirror of TestIndexUnparseableUpdateRemoves. A PodMonitor edited into an
-// unparseable spec must be REMOVED, not left serving its previous endpoints —
-// and those endpoints carry the bearerTokenSecret refs AuthSecretRefs
-// allowlists, so a stale one keeps /v1/scrape-auth willing to serve a Secret
-// the live spec no longer names.
+// Mirror of TestIndexUnparseableUpdateRemoves. The removed endpoints carry secret
+// refs, so a stale one keeps /v1/scrape-auth serving a Secret the live spec no
+// longer names.
 func TestPodMonitorUnparseableUpdateRemoves(t *testing.T) {
 	ix := NewIndex()
 	if err := ix.UpsertPodMonitor(podMonitorObj("ns", "a", map[string]any{
@@ -52,19 +43,14 @@ func TestPodMonitorUnparseableUpdateRemoves(t *testing.T) {
 	if got := ix.PodMonitors(); len(got) != 0 {
 		t.Fatalf("stale podmonitor still served after unparseable update: %d", len(got))
 	}
-	// The allowlist must shrink with it, or the refused spec keeps a Secret
-	// reachable through /v1/scrape-auth.
 	if ix.AuthSecretRefs().Has("ns/tok/token") {
 		t.Error("the removed podmonitor's secret ref is still allowlisted")
 	}
 }
 
-// Mirror of TestAllIsDeterministicallyOrdered. When two PodMonitors select the
-// same pod and mint the same URL, the server serves ONE merged target
-// (scrape.MergeMonitorEndpoint): the first monitor in sorted order names it and
-// its relabel chain runs first — so map-iteration order must not decide which
-// monitor's name leads, whose rules apply first, or whose auth wins a
-// conflict on the merged target.
+// When two PodMonitors mint the same URL the first in sorted order names the
+// merged target, runs its relabel chain first and wins an auth conflict, so map
+// iteration order must not decide it.
 func TestPodMonitorsAreDeterministicallyOrdered(t *testing.T) {
 	ix := NewIndex()
 	for _, spec := range []struct{ ns, name string }{
@@ -92,9 +78,8 @@ func TestPodMonitorsAreDeterministicallyOrdered(t *testing.T) {
 	}
 }
 
-// Mirror of the ServiceMonitor namespace-selector coverage. `any: true` is
-// exactly what a fleet-wide PodMonitor sets, and a regression there fails
-// CLOSED and silently — no error, no metric, just pods that stop being scraped.
+// A namespace-selector regression fails closed and silently: pods just stop being
+// scraped.
 func TestPodMonitorNamespaceSelector(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -158,9 +143,6 @@ func TestPodMonitorNamespaceSelector(t *testing.T) {
 	}
 }
 
-// The two kinds must answer the namespace question IDENTICALLY. Both methods
-// delegate to namespaceSelector.resolve today; this pins that the PodMonitor
-// door keeps doing so, rather than growing a rule of its own.
 func TestBothMonitorKindsAgreeOnNamespaces(t *testing.T) {
 	for _, tc := range []struct {
 		name string

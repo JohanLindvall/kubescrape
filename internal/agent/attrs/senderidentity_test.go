@@ -2,12 +2,9 @@
 
 package attrs
 
-// SenderIdentityKeys is a SECURITY-relevant list in two consumers — the ingest
-// splitter strips it before re-labelling a resource as a described object's,
-// and the application-facing receivers strip the reserved subset of it at first
-// receipt — so it is pinned in BOTH directions here, like IdentityKeys: nothing
-// the builder can emit may be missing from it, and nothing may be in it that is
-// neither emitted nor an explicitly documented sender-only sibling.
+// SenderIdentityKeys is security-relevant: the ingest splitter strips it before
+// re-labelling a resource as a described object's. It must hold everything the builder
+// can emit, and otherwise only the documented sender-only siblings.
 
 import (
 	"slices"
@@ -34,10 +31,8 @@ func TestSenderIdentityKeysCoverEveryBuilderIdentityKey(t *testing.T) {
 	}
 }
 
-// Every key a workload or a line must NEVER set has to be one this package
-// recognises as identity — otherwise the receipt-time strip (which is keyed on
-// the reserved set) and the split-time strip (keyed on this one) would disagree
-// about what an identity attribute even is.
+// Otherwise the receipt-time strip, keyed on the reserved set, and the split-time strip,
+// keyed on this one, disagree about what an identity attribute is.
 func TestReservedIdentityIsASubsetOfSenderIdentity(t *testing.T) {
 	sender := SenderIdentityKeys()
 	for _, k := range ReservedIdentityKeys() {
@@ -48,9 +43,7 @@ func TestReservedIdentityIsASubsetOfSenderIdentity(t *testing.T) {
 	}
 }
 
-// The list is package state handed out by value; a consumer appending to it
-// must not extend the original (senderIdentityAttrs in otlpingest does exactly
-// that kind of append).
+// senderIdentityAttrs in otlpingest appends to it.
 func TestSenderIdentityKeysReturnsACopy(t *testing.T) {
 	a := SenderIdentityKeys()
 	a[0] = "mutated"

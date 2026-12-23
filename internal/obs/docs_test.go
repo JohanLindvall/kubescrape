@@ -10,17 +10,9 @@ import (
 	"testing"
 )
 
-// Metric names and label names are a PUBLIC interface: they are what users
-// write dashboards and alert rules against, and a rule that selects a
-// nonexistent series does not error, it silently matches nothing. README once
-// documented kubescrape_transform_reloads_total{result} while the code
-// registered the label as "outcome", so an alert copied out of the README
-// could never fire — for a counter whose whole purpose is reporting that a
-// broken transforms file is still serving stale logic.
-//
-// This pins the direction that matters: everything the docs promise must
-// actually exist. The reverse (an undocumented metric) is not an error — a
-// name is added before its prose.
+// Users write dashboards and alerts against these names, and a rule that selects a
+// nonexistent series silently matches nothing. The reverse, an undocumented metric, is
+// not an error.
 func TestDocumentedMetricsExist(t *testing.T) {
 	docs, err := ParseMetricDocs(".")
 	if err != nil {
@@ -40,15 +32,11 @@ func TestDocumentedMetricsExist(t *testing.T) {
 	}
 
 	nameRE := regexp.MustCompile(`kubescrape_[a-z0-9_]+`)
-	// A documented selector, e.g. kubescrape_transform_reloads_total{outcome}
-	// or ..._total{outcome="failed"}.
+	// A documented selector, e.g. kubescrape_transform_reloads_total{outcome}.
 	selectorRE := regexp.MustCompile(`(kubescrape_[a-z0-9_]+)\{([^}]*)\}`)
 	labelNameRE := regexp.MustCompile(`[a-z_][a-z0-9_]*`)
 
-	// EVERY doc, found by glob rather than listed: the four that were named by
-	// hand left the comparison docs and the Alloy migration guide — which name
-	// metrics too — outside a check whose generated preamble claims prose
-	// anywhere in the repo is covered.
+	// Every doc, found by glob rather than listed.
 	files := []string{"../../README.md", "../../AGENTS.md"}
 	found, err := filepath.Glob("../../docs/*.md")
 	if err != nil {
@@ -67,8 +55,6 @@ func TestDocumentedMetricsExist(t *testing.T) {
 		text := string(b)
 
 		for _, name := range nameRE.FindAllString(text, -1) {
-			// Gauge families rendered with a _bytes/_total suffix in prose are
-			// matched as written; only exact registrations count.
 			if !registered[name] {
 				t.Errorf("%s documents metric %q, which is not registered in internal/obs", doc, name)
 			}

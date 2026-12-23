@@ -10,22 +10,11 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// AuthSecretRefs is the allowlist check on GET /v1/scrape-auth — the ONE route
-// that serves Secret material, guarded by cluster-wide `secrets: get` — and
-// every agent re-asks each credential once a minute. It used to harvest the
-// whole cluster's monitor endpoints on every request, under the index's read
-// lock, which the monitor informer's writes contend with: 27,112 B and 15
-// allocations per request at the 200+200 monitors BenchmarkAuthSecretRefs
-// builds (0.68 MB/s of garbage at 500 nodes × 3 credentials, i.e. 25 requests
-// a second), and all of it identical between requests.
-//
-// The index already publishes the change token that says when it is NOT
-// identical, and the server's monitor→Service cross product is memoised on it
-// one layer up. This is the same memo on the same token.
+// AuthSecretRefs runs on every /v1/scrape-auth request, so while the index's
+// change token stands still it must not harvest every monitor again under the lock
+// the informer's writes contend for.
 func TestAuthSecretRefsIsFreeWhileTheMonitorsAreUnchanged(t *testing.T) {
 	if testrace.Enabled {
-		// The detector's bookkeeping allocations would fail a budget nothing
-		// regressed.
 		t.Skip("allocation budgets are meaningless under -race")
 	}
 	ix := NewIndex()
@@ -56,12 +45,9 @@ func TestAuthSecretRefsIsFreeWhileTheMonitorsAreUnchanged(t *testing.T) {
 	}
 }
 
-// …and the memo must never outlive what it describes: this map is what stands
-// between /v1/scrape-auth and a general secret-read API, so a monitor that
-// stops referencing a Secret has to stop allowlisting it on the very next
-// request. Every mutation the index can make is exercised, because the token is
-// what the memo trusts and a mutation that failed to move it would leave a
-// removed monitor's credential readable.
+// The memo stands between /v1/scrape-auth and a general secret-read API: a
+// mutation that fails to move the change token would leave a removed monitor's
+// credential readable.
 func TestAuthSecretRefsFollowsEveryMutation(t *testing.T) {
 	ix := NewIndex()
 	has := func(what, ref string, want bool) {
@@ -82,7 +68,7 @@ func TestAuthSecretRefsFollowsEveryMutation(t *testing.T) {
 	}
 	has("an added PodMonitor", "pm-0/tok/token", true)
 
-	// An UPDATE that renames the referenced key: the old ref must go.
+	// An update that renames the referenced key: the old ref must go.
 	updated := monitorWithSecret("sm", 0)
 	updated.SetResourceVersion("2")
 	eps, _, _ := unstructured.NestedSlice(updated.Object, "spec", "endpoints")
@@ -100,8 +86,7 @@ func TestAuthSecretRefsFollowsEveryMutation(t *testing.T) {
 	ix.DeletePodMonitor("pm-0", "mon")
 	has("a deleted PodMonitor", "pm-0/tok/token", false)
 
-	// An unparseable UPDATE removes the monitor (the invalid-update-removes
-	// policy), and the allowlist has to shrink with it.
+	// An unparseable update removes the monitor, so the allowlist must shrink.
 	broken := monitorWithSecret("sm", 0)
 	broken.SetResourceVersion("3")
 	if err := unstructured.SetNestedField(broken.Object, "not-a-selector", "spec", "selector"); err != nil {
@@ -111,12 +96,9 @@ func TestAuthSecretRefsFollowsEveryMutation(t *testing.T) {
 		t.Fatal("an unparseable update was accepted")
 	}
 	has("an unparseable update", "sm-0/tok/rotated", false)
-	// (The PodMonitor arm of the unparseable-update removal is pinned with a
-	// warm memo by TestPodMonitorUnparseableUpdateRemoves.)
+	// TestPodMonitorUnparseableUpdateRemoves covers the PodMonitor arm.
 
-	// A re-created ServiceMonitor, then a same-resourceVersion re-delivery of
-	// it — the informer resync — which must neither drop the ref nor rebuild
-	// the allowlist.
+	// An informer resync must neither drop the ref nor rebuild the allowlist.
 	recreated := monitorWithSecret("sm", 0)
 	recreated.SetResourceVersion("4")
 	if err := ix.Upsert(recreated); err != nil {
@@ -132,7 +114,6 @@ func TestAuthSecretRefsFollowsEveryMutation(t *testing.T) {
 		t.Errorf("a same-resourceVersion re-delivery rebuilt the allowlist %d times", got)
 	}
 
-	// A DELETED ServiceMonitor: the one mutation the steps above did not make.
 	ix.Delete("sm-0", "mon")
 	has("a deleted ServiceMonitor", "sm-0/tok/token", false)
 }
@@ -151,10 +132,7 @@ func monitorWithSecret(kind string, i int) *unstructured.Unstructured {
 	})
 }
 
-// BenchmarkAuthSecretRefs reports what the memo above is worth, at a cluster
-// size where the harvest is not free: 200 ServiceMonitors + 200 PodMonitors,
-// one secret-bearing endpoint each. The `Build` arm is what every
-// /v1/scrape-auth request used to pay.
+// 200 ServiceMonitors and 200 PodMonitors with one secret-bearing endpoint each.
 func BenchmarkAuthSecretRefs(b *testing.B) {
 	b.Run("Build", func(b *testing.B) {
 		ix := benchIndex(b)

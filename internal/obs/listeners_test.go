@@ -23,10 +23,9 @@ func listenerStarters(addr string) map[string]func() (func(), error) {
 	}
 }
 
-// A failed bind is RETURNED, never only logged from the serving goroutine: with
-// -self-metrics-interval=0 the metrics port is the only delivery path for every
-// kubescrape_* metric, and a caller that asked for a port and did not get one
-// must be able to refuse to start rather than run on with it closed.
+// A failed bind is returned, not only logged: with -self-metrics-interval=0 the
+// metrics port is the only delivery path for kubescrape_*, so a caller must be able to
+// refuse to start.
 func TestListenersReturnTheirBindFailure(t *testing.T) {
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -48,9 +47,8 @@ func TestListenersReturnTheirBindFailure(t *testing.T) {
 	}
 }
 
-// The success half: the listener is serving by the time the call returns (the
-// bind is synchronous), and its stopper shuts it down and is idempotent, since
-// both mains defer it and an error path may call it too.
+// The bind is synchronous, so the listener serves by the time the call returns. The
+// stopper is idempotent because both a defer and an error path may call it.
 func TestListenersServeUntilStopped(t *testing.T) {
 	for name, path := range map[string]string{"metrics": "/metrics", "pprof": "/debug/pprof/"} {
 		t.Run(name, func(t *testing.T) {
@@ -81,9 +79,8 @@ func TestListenersServeUntilStopped(t *testing.T) {
 	}
 }
 
-// freeLoopbackAddr returns a loopback address that was free a moment ago. The
-// listeners take an address rather than a net.Listener, so a :0 bind would leave
-// the test no way to learn the port it got.
+// freeLoopbackAddr returns a loopback address that was free a moment ago: the
+// listeners take an address, and a :0 bind would hide the port they got.
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

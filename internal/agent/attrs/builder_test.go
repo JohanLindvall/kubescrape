@@ -18,9 +18,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// LoadConfig loads a standalone config file. Production config arrives solely
-// through the unified agent config (cmd/kubescrape-agent -config); this
-// loader survives only for the strict-YAML parse/validate tests here.
+// LoadConfig loads a standalone config file. Production config arrives through the
+// unified agent config, so only the strict-YAML tests here use it.
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -124,13 +123,11 @@ func TestBuilderBadTemplate(t *testing.T) {
 	}
 }
 
-// Construction dry-runs every template against a fully-populated synthetic
-// Context, refusing the two value-INDEPENDENT execution-error classes (a
-// field miss, a regex that does not compile) that used to surface only as a
-// silent per-resource skip at Build time — invisible to -check-config.
+// Construction dry-runs every template against a populated synthetic Context and refuses
+// the failures no value can fix (a field miss, a bad regex), which Build would otherwise
+// skip silently per resource.
 func TestTemplateValidation(t *testing.T) {
-	// A typo'd struct field is broken against every Context: refused, naming
-	// the attribute key and the template's own error.
+	// A typo'd field is broken against every Context.
 	_, err := NewBuilder(&Config{Attributes: map[string]string{"team": `{{ .Pod.Lables }}`}}, nil)
 	if err == nil {
 		t.Fatal("typo'd field must fail construction")
@@ -141,8 +138,7 @@ func TestTemplateValidation(t *testing.T) {
 		}
 	}
 
-	// A bad LITERAL regex is a config error too, and the compile error is
-	// reachable through the wrap chain (the tailsample errPolicy convention).
+	// A bad literal regex is a config error too, reachable through the wrap chain.
 	_, err = NewBuilder(&Config{Attributes: map[string]string{"m": `{{ regexMatch "(" .Pod.Name }}`}}, nil)
 	if err == nil {
 		t.Fatal("bad literal regex must fail construction")
@@ -154,7 +150,6 @@ func TestTemplateValidation(t *testing.T) {
 		t.Fatal("bad literal regexReplace pattern must fail construction")
 	}
 
-	// NewBuilders surfaces the same refusal with the pipeline named.
 	_, err = NewBuilders(&Config{Pipelines: map[string]*Config{
 		"logs": {Attributes: map[string]string{"x": `{{ .Container.Imge }}`}},
 	}}, nil)
@@ -162,9 +157,8 @@ func TestTemplateValidation(t *testing.T) {
 		t.Errorf("NewBuilders error = %v, want the pipeline named", err)
 	}
 
-	// Value-DEPENDENT failures against the zero-value synthetic context are
-	// NOT config errors — each of these works on real production contexts and
-	// must keep relying on the runtime skip:
+	// Value-dependent failures against the synthetic context are not config errors:
+	// each of these works on real contexts and relies on the runtime skip.
 	ok := map[string]string{
 		"owner": `{{ (index .Pod.Owners 0).Name }}`,                  // nil slice at dry-run; every owned pod has index 0
 		"short": `{{ slice .Pod.Name 0 5 }}`,                         // empty name at dry-run
@@ -176,7 +170,7 @@ func TestTemplateValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("value-dependent template refused at construction: %v", err)
 	}
-	// And the runtime behavior is unchanged: applicable ones render, the rest skip.
+	// At runtime the applicable ones render and the rest skip.
 	res := pcommon.NewResource()
 	b.Build(res, testCtx())
 	got := res.Attributes().AsRaw()
@@ -241,20 +235,17 @@ func TestInstancePrefixTopLevel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Top-level applies to pipelines without their own default/override...
 	if got := instanceOf(t, bs.Targets); got != "cluster7-cid" {
 		t.Errorf("targets instance = %q, want cluster7-cid", got)
 	}
-	// ...but the cadvisor pipeline's built-in default still wins over the base
-	// (a pipeline default is only overridden by an explicit pipeline setting).
+	// A pipeline's built-in default is only overridden by an explicit pipeline
+	// setting, not by the base.
 	if got := instanceOf(t, bs.Cadvisor); got != "cadvisor-cid" {
 		t.Errorf("cadvisor instance = %q, want cadvisor-cid", got)
 	}
 }
 
-// Identity derivation is independent of the defaults toggle and runs after
-// templates: a defaults:false pipeline whose resource carries (pre-populated
-// or template-set) identity attributes still gets service.instance.id.
+// Identity derivation is independent of the defaults toggle and runs after templates.
 func TestIdentityWithDefaultsOff(t *testing.T) {
 	off := false
 	b, err := NewBuilder(&Config{
@@ -286,9 +277,7 @@ func TestIdentityWithDefaultsOff(t *testing.T) {
 	}
 }
 
-// A prefix must never be stamped on its own: with no derived instance there is
-// nothing to disambiguate, and a shared bare "cadvisor" instance would be
-// worse than none.
+// With no derived instance a shared bare prefix would be worse than none.
 func TestPrefixInstanceSkipsWithoutInstance(t *testing.T) {
 	off := false
 	prefix := "cadvisor"
@@ -388,7 +377,6 @@ func TestBuildersPipelines(t *testing.T) {
 	res = pcommon.NewResource()
 	bs.Node.Build(res, testCtx())
 	got = res.Attributes().AsRaw()
-	// Pipeline override: defaults off, statics merged, attribute replaced.
 	if got["cluster"] != "prod" || got["scope"] != "node" || got["team"] != "infra" {
 		t.Fatalf("node attrs = %v", got)
 	}
@@ -397,10 +385,8 @@ func TestBuildersPipelines(t *testing.T) {
 	}
 }
 
-// NewBuilders must reject bad pipeline sections itself: the unified agent
-// config unmarshals the resourceAttributes section without going through
-// LoadConfig, so a typo'd pipeline name (a map key strict YAML parsing cannot
-// catch) or a nested pipelines section must not be silently ignored.
+// The unified agent config does not go through LoadConfig, and strict YAML cannot catch a
+// typo'd map key, so NewBuilders must reject bad pipeline sections itself.
 func TestNewBuildersPipelineValidation(t *testing.T) {
 	if _, err := NewBuilders(&Config{
 		Pipelines: map[string]*Config{"bogus": {Static: map[string]string{"a": "b"}}},

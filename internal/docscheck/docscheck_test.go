@@ -14,17 +14,9 @@ import (
 	"time"
 )
 
-// docFiles are the files whose table rows inventory flags: EVERY markdown doc
-// under docs/, found by walking it, plus the README.
-//
-// It was a hardcoded three (CONFIGURATION.md, FLAGS.md, README.md), which meant
-// the package doc's claim to cover "the hand-written docs" was false one file
-// over: the `-buffer-dir` row in docs/FIRST-RUN.md — the operator-facing
-// first-ten-minutes guide — was read by no guard in either direction, so
-// renaming or deleting that flag would have left the row standing. That is the
-// exact `-runtime-metrics` drift this package was written to stop. A walk also
-// covers a doc that does not exist yet, which a list by construction cannot;
-// the row pattern ignores prose, so a doc with no flag table costs nothing.
+// docFiles are the files whose table rows inventory flags: every markdown doc under
+// docs/, plus the README. It walks rather than lists, so a new doc is covered; the
+// row pattern ignores prose.
 func docFiles(t *testing.T) []string {
 	t.Helper()
 	paths, err := markdownUnder(filepath.Join("..", "..", "docs"))
@@ -37,13 +29,8 @@ func docFiles(t *testing.T) []string {
 	return append(paths, filepath.Join("..", "..", "README.md"))
 }
 
-// markdownUnder returns every .md file under root, in a stable order.
-//
-// WALKED, not globbed: `docs/*.md` is the top level only, so a flag table in a
-// docs/<subdir>/ page — the first time the docs grow a section of their own —
-// would have been read by nothing, with the completeness test below (then a
-// flat listing too) agreeing. manifestcheck.ManifestFiles made the same move
-// for the same reason.
+// markdownUnder returns every .md file under root, subdirectories included, in a
+// stable order.
 func markdownUnder(root string) ([]string, error) {
 	var out []string
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -59,10 +46,8 @@ func markdownUnder(root string) ([]string, error) {
 	return out, err
 }
 
-// And the walk really is one: a doc added anywhere under docs/ is scanned
-// without anyone remembering to list it. The tree is enumerated independently
-// here and compared by path RELATIVE to docs/ — a base name would let
-// docs/a/X.md stand in for an unscanned docs/b/X.md.
+// The tree is enumerated independently and compared by path relative to docs/: a
+// base name would let docs/a/X.md stand in for an unscanned docs/b/X.md.
 func TestEveryMarkdownDocIsScannedForFlagRows(t *testing.T) {
 	docsDir := filepath.Join("..", "..", "docs")
 	scanned := map[string]bool{}
@@ -87,9 +72,7 @@ func TestEveryMarkdownDocIsScannedForFlagRows(t *testing.T) {
 	}
 }
 
-// A doc in a SUBDIRECTORY is a doc. The real docs/ has none yet, which is
-// exactly why this is pinned on a fixture: the first nested page would
-// otherwise arrive unscanned with every test green.
+// Pinned on a fixture, since the real docs/ has no nested page.
 func TestNestedDocsAreScanned(t *testing.T) {
 	root := t.TempDir()
 	for _, rel := range []string{"top.md", "guide/nested.md", "guide/deep/deeper.md", "guide/notes.txt"} {
@@ -113,16 +96,9 @@ func TestNestedDocsAreScanned(t *testing.T) {
 	}
 }
 
-// Every flag a doc table documents must be registered by one of the binaries.
-// This is the direction TestFlagsDocIsCurrent (per-binary, generated) cannot
-// cover: a flag deleted from the code stays in the hand-written tables with
-// nothing else to notice — README documented `-runtime-metrics` long after
-// the flag was gone, and only the manifests' copy of that drift had a guard.
-//
-// The registered set is the GENERATED docs/FLAGS.md (see the package doc), so
-// a failure here means one of two things and the message names both: the flag
-// is really gone, or FLAGS.md is stale — which TestFlagsDocIsCurrent reports
-// in the same run.
+// A flag deleted from the code stays in the hand-written tables with nothing else to
+// notice. The registered set is the generated docs/FLAGS.md, so a failure means the
+// flag is gone or that file is stale.
 func TestDocumentedFlagsAreRegistered(t *testing.T) {
 	documented, err := TableFlags(docFiles(t)...)
 	if err != nil {
@@ -148,9 +124,8 @@ func TestDocumentedFlagsAreRegistered(t *testing.T) {
 // flagsDoc is the generated flag inventory, relative to this package.
 var flagsDoc = filepath.Join("..", "..", "docs", "FLAGS.md")
 
-// DocumentedFlags is the one skip rule the inventory and each binary's
-// mention test share: the named harness flags and go test's own "test." flags
-// are left out, everything else is in, in lexical order.
+// Only the named harness flags and go test's own "test." flags are left out; the
+// rest come in lexical order.
 func TestDocumentedFlagsSkipsHarnessAndTestFlags(t *testing.T) {
 	fs := flag.NewFlagSet("x", flag.ContinueOnError)
 	fs.Bool("b-flag", false, "")
@@ -167,10 +142,8 @@ func TestDocumentedFlagsSkipsHarnessAndTestFlags(t *testing.T) {
 	}
 }
 
-// ParseFlagRow is FlagTable's inverse for the name and default cells, pinned by
-// a round trip over the cell shapes FlagTable produces: a plain default, the
-// `—` placeholder for none and for a map's zero value, and a default holding
-// the pipe escapeCell escapes.
+// The cells cover each shape FlagTable produces: a plain default, the `—` placeholder
+// for none and for a map's zero value, and a default with an escaped pipe.
 func TestParseFlagTableRoundTripsFlagTable(t *testing.T) {
 	fs := flag.NewFlagSet("x", flag.ContinueOnError)
 	fs.Duration("interval", 30*time.Second, "a duration | with a pipe")
@@ -188,7 +161,7 @@ func TestParseFlagTableRoundTripsFlagTable(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("ParseFlagTable(FlagTable(fs)) = %+v, want %+v", got, want)
 	}
-	// And the real inventory parses: every row it holds reads back.
+	// The real inventory parses too.
 	b, err := os.ReadFile(flagsDoc)
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +187,7 @@ func (m mapFlag) String() string     { return fmt.Sprint(map[string]string(m)) }
 func (m mapFlag) Set(v string) error { m[v] = v; return nil }
 
 func TestTableFlagsReadsFirstCellOnly(t *testing.T) {
-	// The description cell's cross-reference must not count as inventory.
+	// The description cell's cross-reference is not inventory.
 	dir := t.TempDir()
 	path := dir + "/doc.md"
 	writeFile(t, path, "| `-real-flag` | `1` | see `-other-flag` |\n| (`-enrich`) | `true` | shared |\nprose about `-prose-flag`\n")

@@ -14,13 +14,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// fuzzSeeds are FuzzParse's and FuzzParsePodMonitor's shared corpus: the
-// structural oddities, plus the shapes the parse-door invariants are about —
-// every secret-bearing field, a relabel chain, an oversized keep rule behind a
-// FULL chain (the position the walk once stopped measuring at) and behind a
-// wall of unsupported rules, a keep that depends on an unapplied replace, and
-// an over-long endpoint list. epKey is the kind's endpoint-list key, so the
-// same shapes reach both parsers.
+// fuzzSeeds is the corpus both parsers' fuzzers share. epKey is the kind's
+// endpoint-list key.
 func fuzzSeeds(epKey string) [][]byte {
 	var seeds [][]byte
 	for _, s := range []string{
@@ -91,18 +86,13 @@ func fuzzSeeds(epKey string) [][]byte {
 	return seeds
 }
 
-// checkParsed is the parse door's contract, asserted over whatever a fuzzer
-// hands it. These are the position- and combination-dependent invariants this
-// package has repeatedly got wrong — an oversize verdict that depended on
-// where in the chain the rule sat, a verdict pushed out of a full report — so
-// they are checked on arbitrary input rather than on the fixtures each fix
-// came with:
+// checkParsed is the parse door's contract over arbitrary input:
 //
 //   - the endpoint list, each relabel chain and its bytes are within their
 //     ceilings, and every applied rule is a lower-case keep/drop whose regex
 //     compiles in the agent's form;
-//   - every bounded string is within its ceiling — a secret ref measured NET
-//     of the "<namespace>/" the parser prefixes AFTER the bound is enforced;
+//   - every bounded string is within its ceiling, a secret ref measured net of
+//     the "<namespace>/" the parser prefixes after the bound is enforced;
 //   - a refused endpoint resolves to nothing, retains none of its bounded
 //     strings, and names the reason for every field it was refused for;
 //   - every secret ref is "<the monitor's namespace>/name/key" with exactly
@@ -197,9 +187,8 @@ func fuzzJSONObject(t *testing.T, data []byte) *unstructured.Unstructured {
 	return &unstructured.Unstructured{Object: obj}
 }
 
-// FuzzParse feeds arbitrary JSON (decoded into the unstructured object shape a
-// dynamic informer would deliver) to Parse: it never panics, and a monitor it
-// returns has a selector, answers ServiceNamespaces, and meets checkParsed.
+// FuzzParse checks that Parse never panics and that a monitor it returns has a
+// selector, answers ServiceNamespaces, and meets checkParsed.
 func FuzzParse(f *testing.F) {
 	for _, s := range fuzzSeeds(endpointsKey("ServiceMonitor")) {
 		f.Add(s)
@@ -218,10 +207,8 @@ func FuzzParse(f *testing.F) {
 	})
 }
 
-// FuzzParsePodMonitor is FuzzParse for the other kind. The two share the
-// parse skeleton, which is exactly why the kind-specific half — the spec type,
-// its endpoint-list key — needs its own fuzzer: a door the shared oracle is
-// never pointed at is a door nothing checks.
+// FuzzParsePodMonitor covers the kind-specific half of the shared skeleton: the
+// spec type and its endpoint-list key.
 func FuzzParsePodMonitor(f *testing.F) {
 	for _, s := range fuzzSeeds(endpointsKey("PodMonitor")) {
 		f.Add(s)
@@ -240,9 +227,7 @@ func FuzzParsePodMonitor(f *testing.F) {
 	})
 }
 
-// FuzzIndexUpsert exercises the whole Index lifecycle (Upsert parses, Delete,
-// All) against fuzzed objects so the concurrency-free store paths never panic
-// on malformed input.
+// FuzzIndexUpsert checks that the index lifecycle never panics on malformed input.
 func FuzzIndexUpsert(f *testing.F) {
 	f.Add([]byte(`{"metadata":{"namespace":"n","name":"a"},"spec":{"selector":{}}}`))
 	f.Add([]byte(`{"spec":{"selector":{"matchExpressions":[{"key":"k","operator":"Bad"}]}}}`))

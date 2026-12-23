@@ -12,10 +12,8 @@ import (
 	"testing"
 )
 
-// FuzzNormalizeContainerID checks NormalizeContainerID never panics and is
-// idempotent: normalizing an already-normalized ID must be a no-op, since the
-// server normalizes IDs arriving both raw and already-stripped (agent paths,
-// HTTP path cleaning).
+// FuzzNormalizeContainerID checks that normalising never panics and is idempotent, since
+// IDs arrive both raw and already stripped.
 func FuzzNormalizeContainerID(f *testing.F) {
 	for _, s := range []string{
 		"containerd://abcdef0123456789",
@@ -44,10 +42,9 @@ func FuzzNormalizeContainerID(f *testing.F) {
 	})
 }
 
-// encodeAnnotations is FuzzFilterAnnotations' input format, used to build its
-// seeds: per pair, a 1-byte key length, the key, a 2-byte big-endian value
-// length, and ONE fill byte the value repeats — so a corpus entry of a few
-// bytes can still carry a value past MaxAnnotationValueBytes.
+// encodeAnnotations is FuzzFilterAnnotations' input format: per pair a 1-byte key length,
+// the key, a 2-byte big-endian value length, and one fill byte the value repeats, so a
+// small corpus entry can still carry an oversized value.
 func encodeAnnotations(pairs ...string) []byte {
 	var b []byte
 	for i := 0; i+1 < len(pairs); i += 2 {
@@ -82,12 +79,8 @@ func decodeAnnotations(data []byte) map[string]string {
 	return m
 }
 
-// FuzzFilterAnnotations checks the one door every tenant-authored annotation
-// set passes on its way to the unauthenticated routes. The filter has a
-// length-checked fast path and an ordered slow path that must agree, and
-// nothing but fixed maps exercised either: this mixes refused keys, a forged
-// note, oversized values and budget pressure, and asserts what the served map
-// must satisfy whatever arrives —
+// FuzzFilterAnnotations mixes refused keys, a forged note, oversized values and budget
+// pressure, and checks what the served map must satisfy whatever arrives:
 //
 //   - every served value is within MaxAnnotationValueBytes, and the served set
 //     (the note aside) within MaxAnnotationBytes;
@@ -175,9 +168,9 @@ func FuzzFilterAnnotations(f *testing.F) {
 	})
 }
 
-// FuzzRelabelRegexCostAgreesWithCompile holds what the parse door and the agent
-// rely on: RelabelRegexCost and regexp.Compile agree on whether a string is a
-// regex, and an admitted cost upper-bounds the program the compiler builds.
+// FuzzRelabelRegexCostAgreesWithCompile checks that RelabelRegexCost and regexp.Compile
+// agree on whether a string is a regex, and that an admitted cost upper-bounds the
+// compiled program.
 func FuzzRelabelRegexCostAgreesWithCompile(f *testing.F) {
 	for _, seed := range []string{
 		"", "a)|(b", `(?i)[B-\x{1E942}]`, `[\pL\p{Greek}[:alpha:]\d-]`, `\QA[B\E`, `[\x{41}-\101]`,

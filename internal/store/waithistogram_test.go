@@ -10,9 +10,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// waitObservations is the number of parked lookups observed under one outcome
-// of kubescrape_container_lookup_wait_seconds, read through the same Dump the
-// Prometheus bridge serves.
+// waitObservations is the number of parked lookups observed under one outcome of
+// kubescrape_container_lookup_wait_seconds.
 func waitObservations(t *testing.T, outcome string) uint64 {
 	t.Helper()
 	for _, s := range obs.Registry.Dump() {
@@ -30,10 +29,8 @@ func waitObservations(t *testing.T, outcome string) uint64 {
 	return 0
 }
 
-// TestParkedLookupsAreObservedByOutcome pins the wait histogram's two rules: a
-// lookup that PARKED is observed under the outcome its wait ended in, and a
-// lookup answered from the store never is — the series is the informer's lag
-// behind the kubelet, and a warm hit has no lag to report.
+// Only a lookup that parked is observed, under the outcome its wait ended in: the
+// series is the informer's lag behind the kubelet, and a warm hit has none.
 func TestParkedLookupsAreObservedByOutcome(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 	resolvedBefore, timeoutBefore := waitObservations(t, "resolved"), waitObservations(t, "timeout")
@@ -46,8 +43,8 @@ func TestParkedLookupsAreObservedByOutcome(t *testing.T) {
 		_, ok, _ := s.GetContainer(ctx, "wanted1")
 		got <- ok
 	}()
-	// Parked for certain: a lookup still on its fast path when the upsert lands
-	// is a warm hit, which is never observed, and the count below would read 0.
+	// A lookup still on its fast path when the upsert lands is a warm hit, which
+	// is never observed.
 	waitForCount(t, s, 1)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "wanted1"}))
 	if !<-got {

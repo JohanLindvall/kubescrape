@@ -14,17 +14,13 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// TestConcurrentChurnInvariants hammers the read API from 32 goroutines while
-// writers upsert/delete pods at high rate, checking the invariants that hold
-// at any interleaving:
+// TestConcurrentChurnInvariants churns pods under concurrent readers and checks
+// what holds at any interleaving:
 //
 //   - a GetContainer hit always returns the container's own pod (container
 //     IDs encode their pod, so cross-wiring is detectable);
-//   - after DeletePod returns, the pod is no longer in PodsOnNode (checked
-//     synchronously by the writer that deleted it);
+//   - after DeletePod returns, the pod is no longer in PodsOnNode;
 //   - GetPodByIP never returns a deleted or finished pod.
-//
-// Run under -race; it is the concurrency exerciser for the serving path.
 func TestConcurrentChurnInvariants(t *testing.T) {
 	s := New(time.Minute) // real clock: expiry interplay is not under test here
 	duration := 2 * time.Second
@@ -48,8 +44,8 @@ func TestConcurrentChurnInvariants(t *testing.T) {
 	var reads, writes atomic.Int64
 	var wg sync.WaitGroup
 
-	// Writers: each owns a disjoint pod range, so its delete-then-check is
-	// not raced by another writer resurrecting the pod.
+	// Each writer owns a disjoint pod range, so no other one can resurrect the pod
+	// between its delete and its check.
 	for w := range writers {
 		wg.Go(func() {
 			rv := 0
@@ -83,7 +79,6 @@ func TestConcurrentChurnInvariants(t *testing.T) {
 		})
 	}
 
-	// Readers: random-ish mix over the whole keyspace.
 	readerErr := make(chan string, 1)
 	for r := range readers {
 		wg.Go(func() {

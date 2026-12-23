@@ -12,30 +12,16 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// THE ATTACK: relabelChain walks the endpoint's metricRelabelings ONCE and
-// produces TWO outputs, and the ceilings bounded only one. The `action` and
-// `separator` arms report a TENANT-CHOSEN string verbatim and `continue` above
-// the applied-rule ceiling — which counts APPLIED rules, so a chain that
-// applies none can never reach it however it is tuned. `separator` is the arm
-// that works against every prometheus-operator version, being free-form text
-// where newer CRDs enum-validate `action`.
-//
-// Measured before the bound: a ~1.1 MiB CR fragment of 20,000 keep rules with
-// distinct separators yielded 0 applied rules and 20,000 Ignored entries —
-// 1,180,000 bytes retained on the endpoint in the index for as long as the CR
-// exists, and a Warn line of the same order re-emitted on every edit of the CR
-// (warnIgnored is gated on UpsertChanged's news, not on a first sighting).
-//
-// Reverse-patch check: replacing report(...) with a plain append in the two
-// arms restores 20,000 entries and this fails on the first assertion.
+// Unsupported rules never reach the applied-rule ceiling, yet each reports a
+// tenant-chosen string, so the report needs its own bound. `separator` is
+// free-form under every CRD version; newer CRDs enum-validate `action`.
 func TestUnsupportedRelabelRulesCannotGrowTheReport(t *testing.T) {
 	const n = 20000
 	rules := make([]any, 0, n)
 	for i := range n {
 		rules = append(rules, map[string]any{
 			"action": "keep", "regex": ".*",
-			// TWO sourceLabels, so the separator is actually written and the
-			// rule is skipped (with one or none it is applied as written).
+			// Two sourceLabels, so the separator matters and the rule is skipped.
 			"sourceLabels": []any{"__name__", "job"},
 			// Distinct per rule, so nothing dedupes them away.
 			"separator": strconv.Itoa(i) + strings.Repeat("s", 30),
@@ -63,9 +49,8 @@ func TestUnsupportedRelabelRulesCannotGrowTheReport(t *testing.T) {
 	}
 }
 
-// The same for the `action` arm, and the clip is asserted to keep the
-// DIAGNOSIS: "action=Replace" is the whole answer to "why is my rule ignored?",
-// so the value is clipped rather than dropped.
+// The value is clipped rather than dropped: "action=Replace" is the whole
+// answer to "why is my rule ignored?".
 func TestUnsupportedActionIsReportedClippedNotVerbatim(t *testing.T) {
 	long := strings.Repeat("R", 4096)
 	ep := monitorWithRelabelings(t, []any{
@@ -85,8 +70,7 @@ func TestUnsupportedActionIsReportedClippedNotVerbatim(t *testing.T) {
 	}
 }
 
-// A clip must not cut a rune in half: the entry is written into a log record
-// and a JSON document, where half a rune is a mojibake byte.
+// Half a rune would be a mojibake byte in the log record and the JSON document.
 func TestClipValueCutsOnARuneBoundary(t *testing.T) {
 	for _, s := range []string{strings.Repeat("é", 200), strings.Repeat("𝄞", 200), strings.Repeat("あ", 200)} {
 		got := clipValue(s)
@@ -101,11 +85,9 @@ func TestClipValueCutsOnARuneBoundary(t *testing.T) {
 	}
 }
 
-// One level up: the per-endpoint report is bounded, but a monitor's ENDPOINT
-// LIST multiplies it — maxEndpointsPerMonitor bounds the list at 128, far above
-// what a person reads — and IgnoredFields' whole output is joined into ONE log
-// record by warnIgnored. Every endpoint here contributes DISTINCT entries, so
-// nothing dedupes: unbounded, this is the same growth one level higher.
+// IgnoredFields joins every endpoint's report into one log record, so a long
+// endpoint list multiplies the per-endpoint bound. The entries here are distinct,
+// so nothing dedupes them.
 func TestIgnoredFieldsAcrossEndpointsIsBounded(t *testing.T) {
 	eps := make([]Endpoint, 0, 2000)
 	for i := range 2000 {
@@ -124,15 +106,12 @@ func TestIgnoredFieldsAcrossEndpointsIsBounded(t *testing.T) {
 	if n := len(strings.Join(got, ",")); n > 8<<10 {
 		t.Errorf("the joined warning line is %d bytes", n)
 	}
-	// Cutting happens AFTER the sort, so two identical CRs report identically
-	// whatever order their endpoints were walked in.
+	// Cut after the sort, so the report does not depend on walk order.
 	if !slices.IsSorted(got[:len(got)-1]) {
 		t.Errorf("the kept prefix is not sorted, so it depends on walk order: %v", got)
 	}
 }
 
-// A short report is untouched — the bound must not turn an ordinary
-// partially-applied CR into an unreadable one.
 func TestOrdinaryIgnoredReportIsUntouched(t *testing.T) {
 	got := IgnoredFields([]Endpoint{{Ignored: []string{"oauth2", "params", "oauth2"}}})
 	if !slices.Equal(got, []string{"oauth2", "params"}) {
@@ -140,15 +119,9 @@ func TestOrdinaryIgnoredReportIsUntouched(t *testing.T) {
 	}
 }
 
-// A bound on BYTES that charges only characters is walked past by a list of
-// EMPTY strings. Measured through the real parser and json.Marshal: ONE keep
-// rule with 500,000 empty sourceLabels — a ~1.5 MiB CR, inside etcd's object
-// limit — was charged 2 bytes (its regex), admitted by both ceilings, and
-// marshalled to 1,500,049 bytes in EVERY target the monitor resolves to.
-//
-// Reverse-patch check: dropping relabelLabelBytes from RelabelRuleBytes
-// re-admits the rule and this fails. RelabelRuleBytes is also the merge door's
-// accounting (internal/scrape's appendRelabelChain), so this pins both.
+// Empty source labels must be charged for their JSON framing, or one rule with
+// 500,000 of them passes a byte bound and is marshalled into every target.
+// RelabelRuleBytes is also the merge door's accounting.
 func TestEmptySourceLabelsAreChargedByTheChainCeiling(t *testing.T) {
 	labels := make([]any, 500000)
 	for i := range labels {
@@ -166,9 +139,8 @@ func TestEmptySourceLabelsAreChargedByTheChainCeiling(t *testing.T) {
 	}
 }
 
-// separatorFlood is n endpoints each reporting eight DISTINCT separator echoes
-// (two sourceLabels, so the separator is written and the rule skipped) — the
-// arm that is free-form text under every CRD version.
+// separatorFlood is n endpoints each reporting eight distinct separator echoes,
+// the arm that is free-form text under every CRD version.
 func separatorFlood(n int) []any {
 	return echoFlood(n, func(v string) map[string]any {
 		return map[string]any{
@@ -177,9 +149,9 @@ func separatorFlood(n int) []any {
 	})
 }
 
-// actionFlood is the same with DISTINCT unsupported `action` values, which an
-// older, non-enum-validating CRD admits. `action=` sorts ahead of every
-// `metricRelabelings.regex(...)` verdict, where `separator=` sorts after them.
+// actionFlood is the same with distinct `action` values, which an older CRD
+// admits. `action=` sorts ahead of every `metricRelabelings.regex(...)` verdict,
+// where `separator=` sorts after them.
 func actionFlood(n int) []any {
 	return echoFlood(n, func(v string) map[string]any { return map[string]any{"action": v, "regex": "x"} })
 }
@@ -196,14 +168,9 @@ func echoFlood(n int, rule func(value string) map[string]any) []any {
 	return eps
 }
 
-// The ceiling bounds the TENANT-VALUED echoes and nothing else. It used to cut
-// the sorted list as one, and separator echoes sort under `m` — so a flood of
-// them pushed out every refusal that sorts later: `path(oversize)` on an
-// endpoint that yields NO targets, and a PodMonitor's own
-// `podMetricsEndpoints(capped)` list cap, leaving the warning line naming only
-// relabel clauses.
-//
-// Reverse-patch check: restoring the plain sort-then-cut fails all three cases.
+// The ceiling bounds only the tenant-valued echoes. Cutting the sorted list as a
+// whole would let a flood of them push out a refusal that sorts later, such as
+// `path(oversize)` on an endpoint that yields no targets.
 func TestIgnoredFieldsCeilingNeverDropsARefusal(t *testing.T) {
 	t.Run("ServiceMonitor path oversize", func(t *testing.T) {
 		eps := append([]any{map[string]any{"port": "http", "path": "/" + strings.Repeat("p", maxEndpointPathBytes)}},

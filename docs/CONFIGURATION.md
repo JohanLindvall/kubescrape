@@ -1362,7 +1362,7 @@ exported as fresh occurrences. This reader's own node is never stamped on a
 record — the node an event is about is the involved object's property.
 
 A Pod that does **not** resolve — the metadata service could not answer, or a
-pod of that name exists with a different UID — is still exported, under the
+pod of that name exists but is not the one the event names — is still exported, under the
 identity the event itself carries, and counted
 `kubescrape_events_unresolved_total{reason}` (`lookup` or `uid_mismatch`) with a
 throttled Warn naming the pod. That is lost **correlation**, not lost data,
@@ -1370,7 +1370,11 @@ which is exactly why it needs its own counter: correlation is the point of this
 pipeline, the events keep flowing when it fails, and every other counter stays
 green. A sustained rate means the metadata service is not answering; a
 `uid_mismatch` rate means pods are being recreated under the same name faster
-than the events about them are delivered. Each lookup is bounded at 2s, and one
+than the events about them are delivered. Events about static pods are not
+refused: the kubelet names its own UID for the pod in them, and that UID is
+checked against the mirror pod's `kubernetes.io/config.mirror` and
+`kubernetes.io/config.hash` annotations, by the same rule as
+[the kubelet's statistics](#statssummary--ephemeral-storage-and-volumes). Each lookup is bounded at 2s, and one
 that runs out of it (a metadata service that hangs rather than refuses) pauses
 pod lookups for 30s, with a throttled Warn: the lookups run on the reader's only
 goroutine, so an unbounded hang would stall the event stream itself, and the

@@ -336,6 +336,59 @@ func TestStalePodIdentityRejected(t *testing.T) {
 	}
 }
 
+// A kubelet event about a static pod carries the UID the kubelet minted from
+// the manifest; the API server's mirror pod has another and names the first in
+// an annotation.
+func TestStaticPodEventCarriesItsPod(t *testing.T) {
+	const manifestUID = "3f1c0f8f6f3d1a3f0f4b3f8a9d2e7c55"
+	mirror := func(annotation, uid string) *kubemeta.Pod {
+		return &kubemeta.Pod{
+			Name: "web-abc", Namespace: "default", UID: "mirror-uid", NodeName: "cp-1",
+			Labels:      map[string]string{"app.kubernetes.io/name": "etcd"},
+			Annotations: map[string]string{annotation: uid},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		pod      *kubemeta.Pod
+		accepted bool
+	}{
+		{"config.mirror", mirror("kubernetes.io/config.mirror", manifestUID), true},
+		{"config.hash", mirror("kubernetes.io/config.hash", manifestUID), true},
+		{"mirror of an earlier manifest", mirror("kubernetes.io/config.mirror", "0000000000000000000000000000aaaa"), false},
+		{"unrelated annotation", mirror("example.com/config.mirror", manifestUID), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := obs.EventsUnresolved.WithLabelValues(reasonUIDMismatch).Value()
+			exp := &captureExporter{}
+			r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1, Meta: fakeMeta{pod: tc.pod}})
+			e := event("a", "Unhealthy", "m", "Warning", "10", 1, time.Now())
+			e.InvolvedObject.UID = manifestUID
+			if err := r.handle(context.Background(), watch.Event{Type: watch.Added, Object: e}); err != nil {
+				t.Fatal(err)
+			}
+
+			got := exp.sent[0].ResourceLogs().At(0).Resource().Attributes().AsRaw()
+			want := map[string]any{"k8s.pod.name": "web-abc"}
+			refused := 1.0
+			if tc.accepted {
+				want["k8s.pod.uid"] = "mirror-uid"
+				want["k8s.node.name"] = "cp-1"
+				want["k8s.pod.label.app.kubernetes.io/name"] = "etcd"
+				refused = 0
+			}
+			for _, k := range []string{"k8s.pod.name", "k8s.pod.uid", "k8s.node.name", "k8s.pod.label.app.kubernetes.io/name"} {
+				if got[k] != want[k] {
+					t.Errorf("%s = %v, want %v (resource %v)", k, got[k], want[k], got)
+				}
+			}
+			if d := obs.EventsUnresolved.WithLabelValues(reasonUIDMismatch).Value() - before; d != refused {
+				t.Errorf("uid_mismatch moved by %v, want %v", d, refused)
+			}
+		})
+	}
+}
+
 // logs.rules apply to events exactly as they do to container logs and journal
 // entries, including the synthetic __severity__ key.
 func TestRulesDropEvents(t *testing.T) {

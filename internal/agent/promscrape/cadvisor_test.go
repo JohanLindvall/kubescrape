@@ -837,7 +837,7 @@ func (r *recreatedPodSource) PodByName(_ context.Context, namespace, name string
 
 // The by-name pod cache was keyed by namespace/name alone. After a same-name
 // recreation the still-fresh entry for the PREDECESSOR was served, refused by
-// podAnswersFor, and the new incarnation went out unresolved — service.name
+// AnswersFor, and the new incarnation went out unresolved — service.name
 // "web-0" rather than "web" — for up to podMetaCacheTTL, without the metadata
 // service (which would have placed it) ever being asked.
 func TestRecreatedPodIsAskedAboutAgainNotRefusedFromTheCache(t *testing.T) {

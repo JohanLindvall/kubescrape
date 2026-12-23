@@ -24,8 +24,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// The re module: RE2 with a cached compile, unlocking the OTTL-shaped
-// conditions (IsMatch / replace_pattern) string methods cannot express.
 func TestReBuiltins(t *testing.T) {
 	prog, err := Compile([]byte(`
 logs: |
@@ -60,8 +58,8 @@ logs: |
 	if out.Len() != 1 {
 		t.Fatalf("records = %d, want the StorageRead one dropped", out.Len())
 	}
-	// The surviving record was the SECOND one; run assertions against a fresh
-	// payload where the interesting record survives.
+	// The surviving record was the second one, so assert on a fresh payload
+	// where the interesting record survives.
 	ld2 := logsPayload("user=bob TOKEN=abc123 from 10.0.0.1 and 10.0.0.2 code=42")
 	if err := w.ExportLogs(context.Background(), ld2); err != nil {
 		t.Fatal(err)
@@ -81,8 +79,7 @@ logs: |
 	}
 }
 
-// A bad pattern is a script error (fails the export, counted), not a panic;
-// log() never fails a script.
+// A bad pattern is a script error, not a panic; log() never fails a script.
 func TestReBadPatternAndLog(t *testing.T) {
 	prog, err := Compile([]byte(`
 logs: |
@@ -100,8 +97,7 @@ logs: |
 	}
 }
 
-// The new log-record fields: timestamps (rw), ids (ro, None when zero) and
-// the scope name.
+// Timestamps are writable; ids are read-only and None when zero.
 func TestLogRecordExtendedFields(t *testing.T) {
 	prog, err := Compile([]byte(`
 logs: |
@@ -136,7 +132,6 @@ logs: |
 	}
 }
 
-// The new span fields: kind, duration, ids, status message.
 func TestSpanExtendedFields(t *testing.T) {
 	prog, err := Compile([]byte(`
 traces: |
@@ -186,13 +181,10 @@ traces: |
 	}
 }
 
-// duration_ms of an unfinished span (end unset) or a clock-skewed one (end
-// before start) is 0 — the rule cumagg.SpanSeconds and tailsample's latency
-// policy apply — on BOTH surfaces a script reads it from, the traces batch and
-// the sample hook's read-only spans. It was end-start, i.e. about -1.7e12 ms
-// for an unset end: emit_metric fed that into a histogram (negatives are legal
-// there), and a decide() script disagreed with the built-in latency policy
-// about the very trace both were judging.
+// An unfinished or clock-skewed span has duration 0, the rule
+// cumagg.SpanSeconds and tailsample's latency policy apply, in both the traces
+// batch and the sample hook. end-start would feed large negatives into
+// histograms and make decide() disagree with the latency policy.
 func TestUnfinishedAndSkewedSpansReadAsZeroDuration(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
 	for _, tc := range []struct {
@@ -234,9 +226,9 @@ func TestUnfinishedAndSkewedSpansReadAsZeroDuration(t *testing.T) {
 	}
 }
 
-// route("name"): the script stamps the reserved attribute; the router honors
-// it before the namespace globs, strips it from what it sends, and a typo'd
-// name degrades to the default chain — also stripped.
+// route("name") stamps the reserved attribute; the router honours it before the
+// namespace globs and strips it. An unknown name goes to the default chain,
+// also stripped.
 func TestScriptRouting(t *testing.T) {
 	prog, err := Compile([]byte(`
 logs: |
@@ -279,7 +271,7 @@ logs: |
 	}
 }
 
-// emit_metric: one observation into a DECLARED logMetrics series, grouped by
+// emit_metric adds one observation to a declared logMetrics series, grouped by
 // the item's resource; an undeclared name is a script error.
 func TestEmitMetric(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
@@ -330,7 +322,6 @@ logs: |
 		t.Fatalf("emitted total=%v labelled=%v, want 2/true", total, labelled)
 	}
 
-	// Undeclared metric: a script error, failing the export.
 	bad, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.emit_metric(\"nope\", 1)\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +333,7 @@ logs: |
 	}
 }
 
-// recEmitter records the emit_metric calls that reached the store's door.
+// recEmitter records the emit_metric calls that reached the store.
 type recEmitter struct {
 	calls  int
 	labels map[string]string
@@ -354,13 +345,10 @@ func (e *recEmitter) EmitDirect(_ string, _ float64, lbls map[string]string, _ p
 	return nil
 }
 
-// emit_metric is the one door into the log-metric store no width bound
-// covered: a pushed resource of any width reached the store's quadratic
-// identity fold inside one uninterruptible builtin call (7.7 s for 40,000
-// attributes against the 2 s budget, then SUCCESS). Past maxEmitResourceAttrs
-// the observation is skipped and counted — NOT a script error, which would
-// stop the whole signal on a width the sender controls — and the data itself
-// still ships.
+// The store's identity fold is quadratic in the resource's width and runs in
+// one uninterruptible call. Past maxEmitResourceAttrs the observation is
+// skipped and counted, not a script error: the sender controls the width, and
+// an error would stop the whole signal.
 func TestEmitMetricSkipsAResourceTooWideToKeyASeries(t *testing.T) {
 	prog, err := Compile(logsScript("for r in batch:\n    r.emit_metric(\"m\", 1)\n"))
 	if err != nil {
@@ -372,8 +360,8 @@ func TestEmitMetricSkipsAResourceTooWideToKeyASeries(t *testing.T) {
 	}{{maxEmitResourceAttrs, true}, {maxEmitResourceAttrs + 1, false}, {40_000, false}} {
 		t.Run(fmt.Sprint(tc.width), func(t *testing.T) {
 			ld := logsPayload("hello")
-			// FromRaw rather than PutStr per key: PutStr scans for the key,
-			// which makes building the fixture itself quadratic.
+			// FromRaw, because building the fixture with PutStr is itself
+			// quadratic.
 			raw := map[string]any{"k8s.namespace.name": "ns1"}
 			for i := len(raw); i < tc.width; i++ {
 				raw[fmt.Sprintf("a%d", i)] = "v"
@@ -403,11 +391,8 @@ func TestEmitMetricSkipsAResourceTooWideToKeyASeries(t *testing.T) {
 	}
 }
 
-// One emit_metric call builds its label set with a linear-scan insert per key,
-// so it is quadratic in the count inside one uninterruptible builtin — 32Ki
-// labels held an export for 3.4 s against the 2 s budget and then succeeded,
-// and the dict can be data-derived. The count is refused before anything is
-// built; an ordinary label set is not.
+// Building the label set is quadratic in one uninterruptible call, and the dict
+// can come from data, so the count is refused before anything is built.
 func TestEmitMetricLabelCountIsBounded(t *testing.T) {
 	run := func(n int) (*recEmitter, error) {
 		prog, err := Compile(logsScript(fmt.Sprintf(
@@ -433,12 +418,9 @@ func TestEmitMetricLabelCountIsBounded(t *testing.T) {
 	}
 }
 
-// Fork shares the emit_metric target through a pointer, exactly like the
-// program: main builds the self-chain fork (routing enabled) BEFORE it wires
-// the emitter, so a Fork that copied the interface VALUE froze the fork's at
-// nil forever — and a metrics script's emit_metric then failed the self
-// chain's export every interval. Wiring the parent after the fork exists must
-// reach both.
+// Fork must share the emitter through a pointer: main builds the self-chain
+// fork before it wires the emitter, and a copied value would stay nil and fail
+// that chain's exports.
 func TestEmitMetricThroughForkWiredAfter(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "script_events", Type: "counter", Value: "1",
@@ -462,7 +444,6 @@ logs: |
 		t.Fatalf("emit_metric through a fork wired after Fork: %v", err)
 	}
 
-	// The observation landed in the set, through the fork.
 	exp := &capMetrics{}
 	if err := set.Export(context.Background(), exp, 0); err != nil {
 		t.Fatal(err)
@@ -485,7 +466,7 @@ logs: |
 	}
 }
 
-// capMetrics deep-copies (DynamicMetricSet.Export clears its payload).
+// capMetrics copies, because DynamicMetricSet.Export clears its payload.
 type capMetrics struct{ md []pmetric.Metrics }
 
 func (c *capMetrics) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
@@ -495,14 +476,9 @@ func (c *capMetrics) ExportMetrics(_ context.Context, md pmetric.Metrics) error 
 	return nil
 }
 
-// --- the re module's own amplifiers ---
-
-// re.replace's output is (matches x expanded replacement) bytes, and an empty
-// pattern matches at every position: a 1 MiB replacement over a 128-byte
-// subject is a 129 MiB string built inside ONE interpreter step, where neither
-// the step checkpoint nor the wall-clock check on entry can interrupt it. The
-// charge that used to follow the call measured 805 MiB allocated before it
-// refused, so the bound has to be predictive.
+// An empty pattern matches at every position, so a long replacement builds far
+// more than its subject inside one interpreter step. The bound must be
+// predictive: a charge after the call comes too late.
 func TestRegexReplaceRefusesBeforeItAllocates(t *testing.T) {
 	var err error
 	grew, measured := allocatedBy(func() {
@@ -514,36 +490,27 @@ func TestRegexReplaceRefusesBeforeItAllocates(t *testing.T) {
 	}
 }
 
-// $1 references mean len(repl) is not the size of a replacement: a short repl
-// full of them expands to a multiple of the subject.
+// With $1 references a short replacement expands to a multiple of the subject.
 func TestRegexReplaceBoundsGroupExpansion(t *testing.T) {
 	mustContain(t, runBody(t, "s = \"y\" * (1<<20)\n_x = re.replace(\"(y+)\", \"$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1$1\", s)\n"), "limit for one value")
 }
 
-// ...and the cheap worst case alone would refuse honest scripts, which is why
-// the guard counts the matches when it has to: one long replacement at a
-// handful of places is a legal redaction, not an amplifier.
+// One long replacement at a few places is a legal redaction, so the guard
+// counts the matches rather than refuse on the worst case.
 func TestRegexReplaceKeepsSparseMatchesLegal(t *testing.T) {
 	got := evalToAttr(t, "s = \"a\" * (1<<20) + \"SECRET\"\nout = re.replace(\"SECRET\", \"z\" * (1<<16), s)\nfor r in batch:\n    r.attributes[\"out\"] = str(len(out))\n")
 	if want := fmt.Sprint(1<<20 + 1<<16); got != want {
 		t.Fatalf("len = %s, want %s: a sparse match with a long replacement must not be refused", got, want)
 	}
-	// The everyday shape stays untouched too.
 	if got := evalToAttr(t, "for r in batch:\n    r.attributes[\"out\"] = re.replace(\"y\", \"[REDACTED]\", \"xyz\")\n"); got != "x[REDACTED]z" {
 		t.Fatalf("got %q", got)
 	}
 }
 
-// The bound charges each `$` reference at most the matched text ONCE across all
-// matches — a capture group lies inside its own match and matches never
-// overlap — not the whole subject once PER MATCH. The per-match form refused
-// an ordinary `$1=***` redaction of a 1 MiB log line from its fifteenth match
-// on, and a refusal is a script error: on the tailer the batch rewinds and is
-// rebuilt every sweep, so log shipping stops for every file on the node. The
-// probe that tried to rescue such calls gave up at 64Ki matches and read
-// "full" as "over the limit", refusing a digit redaction whose real output was
-// a few MiB. Each case is checked against Go's own ReplaceAllString on the same
-// subject, so the assertion is the real output, not a length computed here.
+// Each `$` reference costs at most the matched text once over all matches, not
+// the whole subject per match. Refusing an output that fits is a script error,
+// which on the tailer stops log shipping for the node. Checked against Go's
+// ReplaceAllString.
 func TestRegexReplaceAdmitsEveryOutputThatFits(t *testing.T) {
 	for _, tc := range []struct {
 		name, chunk string
@@ -555,16 +522,13 @@ func TestRegexReplaceAdmitsEveryOutputThatFits(t *testing.T) {
 		{"half a million single-digit matches", "a1", 1 << 19, `\d`, "[redacted-digit]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The dense case is bounded by the per-invocation WALL CLOCK under
-			// the race detector (regexp runs several times slower there), not
-			// by the size projection this test is about, so its refusal would
-			// be the detector's, not the projection's.
+			// Under -race regexp is several times slower, so the wall clock
+			// would refuse this one before the size projection.
 			if testrace.Enabled && tc.repeat > 1<<16 {
 				t.Skip("the wall-clock budget, not the size projection, binds under -race")
 			}
 			body := strings.Repeat(tc.chunk, tc.repeat)
 			want := len(regexp.MustCompile(tc.pat).ReplaceAllString(body, tc.repl))
-			// %q is a legal Starlark literal for these ASCII operands.
 			src := fmt.Sprintf("s = %q * %d\nout = re.replace(%q, %q, s)\nfor r in batch:\n    r.attributes[\"out\"] = str(len(out))\n",
 				tc.chunk, tc.repeat, tc.pat, tc.repl)
 			if got := evalToAttr(t, src); got != fmt.Sprint(want) {
@@ -574,14 +538,9 @@ func TestRegexReplaceAdmitsEveryOutputThatFits(t *testing.T) {
 	}
 }
 
-// A same-size (or shrinking) dense substitution builds exactly its subject's
-// length, so it must PROJECT as that. The probe-tier version never credited the
-// bytes a match REMOVES — out = len(s) + matches x len(repl) — so once the
-// no-scan worst case passed the ceiling a digit mask over an 8 MiB body was
-// refused as "could build past 16 MiB" while its real output was 8 MiB; the
-// same happened at any size once the invocation's remaining budget fell below
-// about twice the subject. Driven at the projection with a small ceiling, which
-// is the same arithmetic without allocating the 8 MiB.
+// The projection must credit the bytes a match removes, or a same-size mask
+// over a large body is refused at about half the limit. A small ceiling gives
+// the same arithmetic without the allocation.
 func TestRegexReplaceSameSizeSubstitutionProjectsItsRealSize(t *testing.T) {
 	s := strings.Repeat("0123456789", 100<<10) // 1,024,000 digits
 	for _, tc := range []struct {
@@ -604,13 +563,9 @@ func TestRegexReplaceSameSizeSubstitutionProjectsItsRealSize(t *testing.T) {
 	}
 }
 
-// A pattern that matches nothing builds nothing — the subject comes back as it
-// is — so it must cost nothing either. The budget is per INVOCATION, i.e. per
-// batch, and ReplaceAllString copies the subject whether or not it matched: a
-// redaction list run over every record charged patterns x (the batch's body
-// bytes), so ten patterns that never matched refused a 16 MiB batch — and a
-// refused batch fails identically on every retry. A rewrite that DOES match is
-// still charged, so the cumulative bound keeps its teeth.
+// A pattern that matches nothing builds nothing, so it must not be charged: the
+// budget covers the whole batch, and a refused batch fails the same way on
+// every retry. A rewrite that matches is still charged.
 func TestRegexReplaceThatMatchesNothingIsNotCharged(t *testing.T) {
 	bodies := make([]string, 256)
 	for i := range bodies {
@@ -629,46 +584,39 @@ func TestRegexReplaceThatMatchesNothingIsNotCharged(t *testing.T) {
 	var misses, hits []string
 	for i := range 10 {
 		misses = append(misses, fmt.Sprintf("%q", fmt.Sprintf("NOPE%dSECRET", i)))
-		// Matches once per record and leaves the body as it was, so every one
-		// of the ten passes matches again.
+		// Matches once per record and leaves the body as it was, so every pass
+		// matches.
 		hits = append(hits, `"^b"`)
 	}
 	if err := run(misses, "*"); err != nil {
 		t.Fatalf("ten non-matching patterns over a 16 MiB batch were refused: %v", err)
 	}
-	// Ten MATCHING rewrites of a 16 MiB batch are 160 MiB, past the budget.
+	// Ten matching rewrites of a 16 MiB batch are 160 MiB, past the budget.
 	mustContain(t, run(hits, "b"), "in one invocation")
-	// And the miss really is the subject, unchanged.
 	if got := evalToAttr(t, "for r in batch:\n    r.attributes[\"out\"] = re.replace(\"zz\", \"y\", \"abc\")\n"); got != "abc" {
 		t.Fatalf("got %q", got)
 	}
 }
 
-// re.findall's match count grows with the SUBJECT, and the match limit is the
-// only size argument FindAllString has — so the limit is the bound, and it has
-// to come from the caps rather than from -1.
+// The match count grows with the subject, and FindAllString's limit is the only
+// bound on it, so that limit has to come from the caps rather than be -1.
 func TestRegexFindallBoundsItsMatchCountBeforeBuildingTheList(t *testing.T) {
 	var err error
 	grew, measured := allocatedBy(func() {
 		err = runBody(t, "_x = re.findall(\"\", \"y\" * (8<<20))\n")
 	})
 	mustContain(t, err, "matches")
-	// 8Mi+1 matches, unbounded, is ~400 MiB of headers and boxed values; the
-	// bound stops at the per-value element cap.
+	// Unbounded, 8Mi+1 matches are about 400 MiB.
 	if measured && grew > 128<<20 {
 		t.Fatalf("refused only after allocating %d MiB — the match limit must come from the caps", grew>>20)
 	}
-	// An ordinary findall is unaffected.
 	if got := evalToAttr(t, "for r in batch:\n    r.attributes[\"out\"] = \",\".join(re.findall(\"\\\\d+\", \"a1 b22 c333\"))\n"); got != "1,22,333" {
 		t.Fatalf("got %q", got)
 	}
 }
 
-// The compiled-pattern cache is keyed by the pattern STRING, and a script may
-// build one from data (`re.match(r.attributes["p"], r.body)`), so a bound on
-// the number of entries is not a bound on memory: the cache would sit at its
-// cap holding whatever sizes happened to land there, for the life of the
-// process, with no counter and no recovery short of a restart.
+// A script may build patterns from data, so a bound on the number of cached
+// entries alone would not bound the cache's memory.
 func TestPatternCacheIsBoundedInBytesNotJustEntries(t *testing.T) {
 	t.Run("an over-long pattern is refused rather than cached", func(t *testing.T) {
 		err := runBody(t, "p = \"a\" * (1<<20)\n_x = re.match(p, \"a\")\n")
@@ -676,8 +624,8 @@ func TestPatternCacheIsBoundedInBytesNotJustEntries(t *testing.T) {
 	})
 	t.Run("the retained pattern bytes stay bounded", func(t *testing.T) {
 		resetPatternCache()
-		// Every distinct pattern is a fresh entry; the cache must evict on
-		// bytes as well as on count.
+		// Every distinct pattern is a new entry, so the cache must evict on
+		// bytes too.
 		big := strings.Repeat("b", maxPatternBytes-8)
 		for i := range 512 {
 			if _, err := compiledPattern(fmt.Sprintf("%s%04d", big, i)); err != nil {
@@ -694,11 +642,9 @@ func TestPatternCacheIsBoundedInBytesNotJustEntries(t *testing.T) {
 	})
 }
 
-// A data-derived pattern is usually a VIEW: r.body[0:16] slices the body, and
-// an escape-free lifted JSON attribute aliases the whole line. The cache keeps
-// its key twice (map key, and the Regexp's own source text), so storing the
-// view pinned each subject for the life of the process while reCacheLen
-// counted sixteen bytes — measured at 32 MiB live under a tally of 512.
+// A pattern from data is usually a view of the body or line. The cache must
+// copy it, or each entry pins its whole subject while counting only the
+// pattern's length.
 func TestPatternCacheDoesNotPinTheStringAPatternWasSlicedFrom(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's shadow memory distorts heap measurements")
@@ -729,11 +675,8 @@ func TestPatternCacheDoesNotPinTheStringAPatternWasSlicedFrom(t *testing.T) {
 	}
 }
 
-// log() and print() take the gate on EVERY call, suppressed ones included —
-// those are the calls the throttle exists to make cheap. The gate used to be a
-// sync.Map LoadOrStore that built its candidate Throttle and boxed the signal
-// into an `any` key each time: two allocations per call, 2048 per 1024-record
-// batch for a script logging per record.
+// Suppressed calls take the gate too, and they are the ones the throttle exists
+// to make cheap.
 func TestScriptLogGateIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector adds allocations")
@@ -766,8 +709,7 @@ func resetPatternCache() {
 type patternCacheSnapshot struct{ entries, bytes, insts int }
 
 // patternCacheState reads the cache's tallies and fails the test unless they
-// describe the map exactly — the accounting must track the map, or every bound
-// drifts.
+// match the map: if the accounting drifts, so does every bound.
 func patternCacheState(t *testing.T) patternCacheSnapshot {
 	t.Helper()
 	reMu.Lock()
@@ -785,13 +727,9 @@ func patternCacheState(t *testing.T) patternCacheSnapshot {
 	return got
 }
 
-// A pattern's LENGTH is not its cost: a counted repeat multiplies what it
-// repeats, and a capture group multiplies what every submatch step copies.
-// Inside the 8 KiB text bound, `\w{1000}` x 1000 compiled to a million
-// instructions (42 MB retained per cached entry, 263 ms of compile inside one
-// interpreter step) and 2,700 capture groups made one re.groups call run for
-// ~18 s — both on the data-derived patterns the byte bound exists for. Both are
-// now refused from the parse tree, before any compile.
+// A short pattern can be expensive: a counted repeat multiplies what it
+// repeats, and capture groups multiply what every submatch step copies. Both
+// are refused from the parse tree, before any compile.
 func TestPatternCostIsBoundedNotJustItsLength(t *testing.T) {
 	var alt []string
 	for i := 0; len(strings.Join(alt, "|")) < 8000; i++ {
@@ -800,9 +738,8 @@ func TestPatternCostIsBoundedNotJustItsLength(t *testing.T) {
 	for _, tc := range []struct{ name, pat, want string }{
 		{"a counted repeat of a class", strings.Repeat(`\w{1000}`, 1000), "instructions"},
 		{"an alternation of repeated classes", strings.Join(alt, "|"), "too slow to parse"},
-		// (Nested repeats are already bounded by regexp itself — a product of
-		// counts past 1000 is "invalid repeat count" — so the multiplier
-		// that reaches the cache is a counted repeat of a long subexpression.)
+		// regexp itself bounds nested repeats, so what is left is a counted
+		// repeat of a long subexpression.
 		{"a counted repeat of a long literal", `(?:abcdefghijklmnopqrst){1000}`, "instructions"},
 		{"thousands of capture groups", strings.Repeat("(a)", 2700), "capture groups"},
 	} {
@@ -814,8 +751,8 @@ func TestPatternCostIsBoundedNotJustItsLength(t *testing.T) {
 			start := time.Now()
 			_, err := compiledPattern(tc.pat)
 			mustContain(t, err, tc.want)
-			// Refused from the parse, not after a compile: the million-instruction
-			// compile alone was hundreds of milliseconds.
+			// Refused from the parse: compiling a million instructions is far
+			// slower.
 			if d := time.Since(start); d > 5*time.Second {
 				t.Fatalf("the refusal took %s", d)
 			}
@@ -824,11 +761,10 @@ func TestPatternCostIsBoundedNotJustItsLength(t *testing.T) {
 			}
 		})
 	}
-	// And through a script, where it is an ordinary script error.
 	mustContain(t, runBody(t, "p = \"(a)\" * 100\n_x = re.groups(p, \"a\")\n"), "capture groups")
 
-	// What a human writes is untouched: the estimate is regexp/syntax's own
-	// arithmetic, so it tracks the real program closely.
+	// Ordinary patterns are accepted: the estimate follows regexp/syntax's own
+	// arithmetic.
 	for _, pat := range []string{
 		`^(\S+) (\S+) (\S+) \[([^\]]+)\] "(\S+) (\S+) (\S+)" (\d{3}) (\d+) "([^"]*)" "([^"]*)"$`,
 		`.{0,1000}`, `(?i)token=[a-z0-9]+`, `\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}`,
@@ -840,14 +776,13 @@ func TestPatternCostIsBoundedNotJustItsLength(t *testing.T) {
 	}
 }
 
-// The cache retains PROGRAMS, so it is bounded in their (estimated) size, not
-// only in pattern text: 1 MiB of 8 KiB patterns is 128 entries, and 128
-// near-limit programs would be the gigabytes the text bound was meant to stop.
+// The cache holds programs, so it is bounded by their estimated size too: short
+// patterns can compile to large programs.
 func TestPatternCacheIsBoundedInInstructions(t *testing.T) {
 	resetPatternCache()
 	t.Cleanup(resetPatternCache)
 	for i := range 64 {
-		// 15k instructions each, inside maxPatternInsts, in 123 bytes.
+		// 15k instructions in 123 bytes, inside maxPatternInsts.
 		if _, err := compiledPattern(fmt.Sprintf("q%02d", i) + strings.Repeat(`\w{1000}`, 15)); err != nil {
 			t.Fatal(err)
 		}
@@ -861,9 +796,8 @@ func TestPatternCacheIsBoundedInInstructions(t *testing.T) {
 	}
 }
 
-// The HIT path is lock-free (a sync.Map load), and insertion and eviction still
-// serialise under reMu: run under -race, concurrent hits, misses and evictions
-// must neither race nor drift the tallies from the map.
+// Hits are lock-free while insertion and eviction serialise under reMu. Under
+// -race they must neither race nor let the tallies drift from the map.
 func TestPatternCacheConcurrentHitsAndEvictions(t *testing.T) {
 	resetPatternCache()
 	t.Cleanup(resetPatternCache)
@@ -871,8 +805,8 @@ func TestPatternCacheConcurrentHitsAndEvictions(t *testing.T) {
 	for g := range 4 {
 		wg.Go(func() {
 			for i := range 100 {
-				// A shared hot pattern (hits), plus distinct large ones that
-				// force instruction-bound evictions.
+				// A shared hot pattern for hits, and distinct large ones that
+				// force evictions.
 				if re, err := compiledPattern(`^hot[0-9]+$`); err != nil || !re.MatchString("hot42") {
 					t.Errorf("hot pattern: %v", err)
 					return

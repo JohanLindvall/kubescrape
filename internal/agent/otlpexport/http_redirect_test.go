@@ -14,17 +14,15 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// A collector behind a redirecting ingress makes net/http close the request
-// body twice — the transport when it finishes writing, and Client.do at the
-// bottom of its redirect loop, which runs BEFORE CheckRedirect is consulted.
-// bufpool's Close is Release, so the same buffer went into a package-level
-// pool twice while the writeLoop could still be reading it. Run this with
-// -race; without the fix it reports both the double Put and the Read/reset.
+// On a redirect net/http closes the request body twice, once before
+// CheckRedirect is consulted, while the writeLoop may still be reading it.
+// Releasing the pooled buffer on Close would pool it twice and reset it under
+// that read. Run with -race.
 func TestRedirectDoesNotDoubleReleaseTheGzipBody(t *testing.T) {
 	var wg sync.WaitGroup
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Answer BEFORE reading the body: the writeLoop is then still
-		// streaming it when the client processes the response.
+		// Answer before reading the body, so the writeLoop is still streaming
+		// it.
 		http.Redirect(w, r, "http://127.0.0.1:1/v1/logs", http.StatusFound)
 	}))
 	defer srv.Close()
@@ -37,8 +35,7 @@ func TestRedirectDoesNotDoubleReleaseTheGzipBody(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A body big enough that writing it cannot complete before the redirect
-	// response is processed.
+	// Big enough that writing it cannot complete before the redirect arrives.
 	ld := plog.NewLogs()
 	lrs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()
 	for range 20000 {
@@ -55,7 +52,6 @@ func TestRedirectDoesNotDoubleReleaseTheGzipBody(t *testing.T) {
 	}
 	wg.Wait()
 
-	// The pool must still hand out usable buffers afterwards.
 	if b, err := gzipBody([]byte("still works"), effectiveGzipLevel(0)); err != nil {
 		t.Fatalf("gzip pool unusable after the redirects: %v", err)
 	} else {
@@ -63,13 +59,8 @@ func TestRedirectDoesNotDoubleReleaseTheGzipBody(t *testing.T) {
 	}
 }
 
-// The invariant the redirect path depends on, tested directly because the
-// race it prevents is timing-dependent: net/http may Close a request body
-// TWICE (the transport when it finishes writing, Client.do again at the
-// bottom of its redirect loop) and the second Close can land while the
-// transport is still reading. bufpool.Release resets the handle and returns
-// the storage to a package-level pool, so a Close that released would reset
-// memory under an active Read and hand live storage to another goroutine.
+// The invariant itself, since the race above depends on timing: Close must not
+// release a body the transport may still be reading.
 func TestPooledBodyReleasesOnlyOnceItIsFullyRead(t *testing.T) {
 	gz, err := gzipBody([]byte("a payload net/http is still streaming"), effectiveGzipLevel(0))
 	if err != nil {
@@ -78,7 +69,6 @@ func TestPooledBodyReleasesOnlyOnceItIsFullyRead(t *testing.T) {
 	pb := &pooledBody{buf: gz}
 	size := pb.buf.Len()
 
-	// net/http closes it twice while the write is still in flight.
 	_ = pb.Close()
 	_ = pb.Close()
 	pb.release()
@@ -86,7 +76,7 @@ func TestPooledBodyReleasesOnlyOnceItIsFullyRead(t *testing.T) {
 		t.Fatal("the buffer was released while the transport could still be reading it")
 	}
 
-	// Read to EOF — now the transport provably cannot touch it again.
+	// At EOF the transport cannot touch it again.
 	if _, err := io.Copy(io.Discard, pb); err != nil {
 		t.Fatal(err)
 	}

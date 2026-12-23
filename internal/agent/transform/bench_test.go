@@ -2,12 +2,8 @@
 
 package transform
 
-// Reporting benchmarks for the package's cost-model claim (~1µs per TOUCHED
-// record; see the package doc). Nothing here ENFORCES a budget — transforms
-// are cold relative to the tailer's line path and run once per exported
-// BATCH — but the claim lived in prose with no measurement behind it, so
-// future editors of the host objects had no way to see a 10x regression.
-// Honest reporting only: if the numbers drift, update the doc or the code.
+// These report the cost per touched record and of the whole seam; they enforce
+// no budget.
 
 import (
 	"context"
@@ -19,7 +15,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// benchLogs is a realistic small batch: 256 records under one resource.
+// benchLogs is a small batch: n records under one resource.
 func benchLogs(n int) plog.Logs {
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
@@ -33,9 +29,8 @@ func benchLogs(n int) plog.Logs {
 	return ld
 }
 
-// BenchmarkTransformLogRecord runs transform(batch) over 256 records and
-// reports ns/record: a no-op pass (the iteration floor) and a body-touching
-// pass (the documented ~1µs/touched-record shape).
+// BenchmarkTransformLogRecord reports ns/record for a no-op pass (the iteration
+// floor) and for passes that touch the body.
 func BenchmarkTransformLogRecord(b *testing.B) {
 	const n = 256
 	run := func(b *testing.B, script string) {
@@ -66,10 +61,8 @@ func BenchmarkTransformLogRecord(b *testing.B) {
 	b.Run("touch-body", func(b *testing.B) {
 		run(b, "logs: |\n  def transform(batch):\n      for r in batch:\n          if \"teapot\" in r.body:\n              pass\n")
 	})
-	// `+` is not an operator here: bounding it means it compiles to a call to
-	// the guard in limits.go (rewrite.go), which is the only construct in this
-	// package that got SLOWER for the sake of not being able to allocate 2 GiB
-	// in 74 steps. This is what that costs on the most common shape.
+	// `+` compiles to a call to the guard in limits.go. This is what that costs
+	// on the most common shape.
 	b.Run("concat-body", func(b *testing.B) {
 		run(b, "logs: |\n  def transform(batch):\n      for r in batch:\n          r.body = \"[t] \" + r.body\n")
 	})
@@ -78,22 +71,17 @@ func BenchmarkTransformLogRecord(b *testing.B) {
 	})
 }
 
-// discardExp forwards nothing: the wrapper benchmarks below measure the seam,
-// not a downstream.
+// discardExp forwards nothing, so the wrapper benchmarks measure only the seam.
 type discardExp struct{}
 
 func (discardExp) ExportLogs(context.Context, plog.Logs) error          { return nil }
 func (discardExp) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 func (discardExp) ExportTraces(context.Context, ptrace.Traces) error    { return nil }
 
-// BenchmarkWrapperNoopScript is the whole-seam cost of a `def
-// transform(batch): return` script: "copy" is the unmarked path (deep copy +
-// invocation + prune — the package doc's headline number), "handoff" the
-// marked in-place path (invocation + the post-script prune sweep; a no-op
-// script leaves the reused payload untouched, so iterating over one object is
-// sound). The prune looks the drop marker up in every element's attributes,
-// so "metrics-10k-8attrs" carries attributes on its points: without them the
-// sweep's real cost does not show.
+// BenchmarkWrapperNoopScript is the cost of the whole seam: "copy" is the
+// unmarked path (deep copy, invocation, prune), "handoff" the in-place one. The
+// prune looks for the drop marker in every element's attributes, so the points
+// need attributes for its real cost to show.
 func BenchmarkWrapperNoopScript(b *testing.B) {
 	noop := "  def transform(batch):\n      return\n"
 	prog, err := Compile([]byte("logs: |\n" + noop + "metrics: |\n" + noop))

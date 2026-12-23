@@ -2,10 +2,8 @@
 
 package route
 
-// "Why did this tenant's logs go to the default chain instead of route X?" was
-// unanswerable from this package's output: it had one Warn (a script naming an
-// unknown route), one Error path and no Debug at all, so a route that matched
-// nothing and a route that was never consulted produced the identical silence.
+// The Debug line must answer why a tenant's logs did not take a route: a route
+// that matched nothing and one that was never consulted must not look the same.
 
 import (
 	"bytes"
@@ -30,20 +28,17 @@ func debugRouter(def Exporter, dests []Destination) (*Router, func() string) {
 	return r, buf.String
 }
 
-// The split case: the line must name the attribute that was read, the glob that
-// matched, the destination each group went to, and — for the resources that
-// fell through — WHICH of the two default reasons applied. A count of
-// "defaulted" alone is the report that sends an operator to fix the wrong
-// thing: a missing k8s.namespace.name needs a script marker, a non-matching
-// namespace needs a different glob.
+// The line names the attribute read, the glob that matched, each group's
+// destination and why a resource fell to the default: a missing
+// k8s.namespace.name needs a script marker, a namespace that matches nothing
+// needs another glob.
 func TestRoutingDecisionIsExplainedAtDebug(t *testing.T) {
 	r, dump := debugRouter(&capDest{}, []Destination{
 		{Name: "tenant-a", Namespaces: []string{"team-a-*"}, Exporter: &capDest{}},
 		{Name: "tenant-b", Namespaces: []string{"team-b"}, Exporter: &capDest{}},
 	})
 	ld := nsLogs("team-a-one", "kube-system", "team-b")
-	// A resource with no namespace attribute at all — the self-metrics / node /
-	// cadvisor-rollup shape, which can only ever be default.
+	// No namespace attribute at all, like self-metrics and node resources.
 	rl := ld.ResourceLogs().AppendEmpty()
 	rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("no namespace")
 
@@ -61,8 +56,6 @@ func TestRoutingDecisionIsExplainedAtDebug(t *testing.T) {
 		"namespaceGlob=2",
 		"noGlobMatched=1",
 		"noNamespaceAttribute=1",
-		// The worked examples carry the matching glob and the reason a resource
-		// fell through, which is the half a histogram cannot express.
 		"team-a-one:tenant-a[namespaceGlob=team-a-*]",
 		"kube-system:default[noGlobMatched]",
 	} {
@@ -71,7 +64,7 @@ func TestRoutingDecisionIsExplainedAtDebug(t *testing.T) {
 		}
 	}
 	// slog writes level= itself; a second pair of that name destroys the
-	// record's severity for a logfmt reader (found live on the cluster).
+	// record's severity for a logfmt reader.
 	for line := range strings.SplitSeq(strings.TrimSpace(out), "\n") {
 		if n := strings.Count(line, " level="); n != 1 {
 			t.Errorf("line has %d ` level=` pairs, want exactly 1 (slog's own): %q", n, line)
@@ -79,9 +72,8 @@ func TestRoutingDecisionIsExplainedAtDebug(t *testing.T) {
 	}
 }
 
-// The all-default answer is the one an operator hits when a route is
-// misconfigured, and it must say that no split happened at all — otherwise the
-// absence of a per-route part reads exactly like a delivered-but-empty group.
+// The line must say that no split happened, or a missing part reads like a
+// group delivered empty.
 func TestAllDefaultExportSaysWhyAtDebug(t *testing.T) {
 	r, dump := debugRouter(&capDest{}, []Destination{
 		{Name: "tenant-a", Namespaces: []string{"team-a-*"}, Exporter: &capDest{}},
@@ -97,8 +89,8 @@ func TestAllDefaultExportSaysWhyAtDebug(t *testing.T) {
 	}
 }
 
-// Metrics and traces take the same three call sites, and a signal-less line
-// cannot be correlated with the producer that emitted the payload.
+// Without the signal the line cannot be matched to the producer that emitted
+// the payload.
 func TestEverySignalNamesItselfInTheDecisionLine(t *testing.T) {
 	for _, tc := range []struct {
 		signal string
@@ -120,13 +112,9 @@ func TestEverySignalNamesItselfInTheDecisionLine(t *testing.T) {
 	}
 }
 
-// The Debug line's reasons and worked examples come from decide asked to
-// narrate, the routing from decide through match — and the two differ in how
-// they reach the namespace half: the narration scans the globs (the memo keeps
-// no patterns), the split asks the memo. This pins that asking for the
-// narration never changes WHERE a resource goes, on every branch, on a routed
-// Router and on the destination-less one (the self chain's preRoute), with
-// match run twice so the memo's answer is compared as well as the scan's.
+// The narration scans the globs while the split asks the memo, so this pins
+// that narrating never changes where a resource goes. match runs twice to
+// compare the memo's answer as well as the scan's.
 func TestNarratedDecisionIsTheRoutingDecision(t *testing.T) {
 	type resource struct {
 		name   string
@@ -177,11 +165,9 @@ func TestNarratedDecisionIsTheRoutingDecision(t *testing.T) {
 	}
 }
 
-// The decision line's COUNTS are split's own answer, never the narration's
-// re-run of decide: whatever the narrated decision says, the
-// routed/defaulted/byRoute numbers must be the destinations the router actually
-// used. Driven with answers the narrated decision disagrees with, so a line
-// counting its own re-derivation shows up as the wrong numbers.
+// The routed, defaulted and byRoute counts must be the destinations split used,
+// not the narration's own derivation. The answers here disagree with it, so a
+// line counting its own shows the wrong numbers.
 func TestDecisionLineCountsWhatSplitDecided(t *testing.T) {
 	dests := []Destination{{Name: "tenant-a", Namespaces: []string{"team-a-*"}, Exporter: &capDest{}}}
 	ld := nsLogs("team-a-one", "kube-system") // decided: tenant-a, then default
@@ -205,22 +191,17 @@ func TestDecisionLineCountsWhatSplitDecided(t *testing.T) {
 				t.Errorf("%s: the decision line does not carry %q — it is counting something other than split's answer:\n%s", tc.name, want, out)
 			}
 		}
-		// The REASONS stay the narrated decision's: they name the branch, not the count.
+		// The reasons stay the narration's: they name the branch, not the
+		// count.
 		if !strings.Contains(out, "namespaceGlob=1") || !strings.Contains(out, "noGlobMatched=1") {
 			t.Errorf("%s: the reasons histogram lost the decided branches:\n%s", tc.name, out)
 		}
 	}
 }
 
-// slog evaluates arguments eagerly, so the narration must be built ONLY when
-// Debug is on: with it off the router would walk every resource of every
-// payload, deriving and joining strings nothing renders, on the export path of
-// every producer on the node.
-//
-// The all-default fast path is covered by TestAllDefaultExportIsAllocationFree
-// (an unguarded call there costs 14-19 allocations per export). This is the
-// SPLIT path's half, where the copy allocates anyway and only a budget can tell
-// the narration apart from it.
+// slog evaluates arguments eagerly, so the narration must be built only when
+// Debug is on. TestAllDefaultExportIsAllocationFree covers the fast path; the
+// split path allocates anyway, so only a budget can show it.
 func TestTheDecisionLineIsNotBuiltBelowDebug(t *testing.T) {
 	var buf bytes.Buffer
 	r := New(&capDest{}, []Destination{{Name: "tenant-a", Namespaces: []string{"team-a-*"}, Exporter: &capDest{}}})
@@ -235,9 +216,8 @@ func TestTheDecisionLineIsNotBuiltBelowDebug(t *testing.T) {
 	if testrace.Enabled {
 		return // the detector changes escape analysis and adds bookkeeping allocations
 	}
-	// splitInfoAllocs is the split path's own cost (the per-destination copies)
-	// with nothing narrated. Measured, not derived: raise it only with a reason
-	// that is not "the explanation started running at Info".
+	// splitInfoAllocs is what the split's copies cost, as measured. Do not
+	// raise it because the narration started running at Info.
 	const splitInfoAllocs = 24
 	got := testing.AllocsPerRun(20, func() {
 		if err := r.ExportLogs(context.Background(), ld); err != nil {

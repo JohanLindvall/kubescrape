@@ -11,12 +11,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// A Router with NO destinations is what both agent chains terminate in when no
-// routing: section is configured (and what the self-metrics chain always gets,
-// since it forks below the real router). It exists for exactly one job: strip
-// route.ScriptMarker. Left on, the reserved attribute a transform script's
-// route() stamps ships to the collector as a resource attribute and changes the
-// stream identity — target_info gains a label — of every resource the script
+// Both agent chains end in a Router without destinations when there is no
+// routing section. It must still strip route.ScriptMarker, or the attribute
+// reaches the collector and changes the identity of every stream the script
 // touched.
 func TestDestinationlessRouterStripsTheScriptMarker(t *testing.T) {
 	def := &capDest{}
@@ -41,8 +38,8 @@ func TestDestinationlessRouterStripsTheScriptMarker(t *testing.T) {
 	}
 }
 
-// The caller's payload is retried as-is by its producer, so the strip may only
-// touch the split's COPY — mutating the input would corrupt a retry.
+// The producer retries its payload as it is, so only the split's copy may be
+// stripped.
 func TestMarkerStripDoesNotMutateTheCallersPayload(t *testing.T) {
 	r := New(&capDest{}, nil)
 
@@ -58,8 +55,8 @@ func TestMarkerStripDoesNotMutateTheCallersPayload(t *testing.T) {
 	}
 }
 
-// Metrics take the same path — this is the signal the marker actually reached a
-// backend on, since a stray resource attribute re-identifies every series.
+// Metrics take the same path, and a stray resource attribute there gives every
+// series a new identity.
 func TestDestinationlessRouterStripsTheMarkerOnMetrics(t *testing.T) {
 	def := &capMetrics{}
 	r := New(def, nil)
@@ -81,8 +78,7 @@ func TestDestinationlessRouterStripsTheMarkerOnMetrics(t *testing.T) {
 	}
 }
 
-// An UNMARKED payload must still take the uncopied fast path: the strip is not
-// allowed to cost the 4,000-resource KSM/cadvisor shape a copy per export.
+// Without a marker the payload must be forwarded uncopied.
 func TestUnmarkedPayloadStillTakesTheFastPath(t *testing.T) {
 	r := New(&capDest{}, nil)
 	if groups, _ := r.split("logs", 3, func(int) pcommon.Resource { return pcommon.NewResource() }); groups != nil {

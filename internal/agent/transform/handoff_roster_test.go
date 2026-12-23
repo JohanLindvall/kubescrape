@@ -10,31 +10,13 @@ import (
 	"testing"
 )
 
-// The roster in handoff.go is presented as EXHAUSTIVE — it is one half of a
-// "Who hands off" / "Who must NOT hand off" pair, it carries the assurance
-// "each verified against its failure path, not assumed", and transform.go
-// points readers at it as authoritative — but nothing enforced that. It drifted
-// once already: agent/cgroupstats started marking Handoff at two call sites in
-// cmd/kubescrape-agent and the roster kept naming four producers, so a reviewer
-// auditing the in-place contract would have concluded cgroupstats exports
-// through the copying path. It does not.
-//
-// This is the tripwire. It pins WHERE the marks are, per file, and which roster
-// entries each file's marks belong to. A count that moves is not a failure of
-// this test — it is a new (or removed) promise about a payload nobody is
-// allowed to look at afterwards, which is precisely the moment to re-read the
-// roster. Verify the new marker's FAILURE path, write it into handoff.go's
-// list, then update the map below.
-//
-// Per FILE rather than per package because the drift that happened is invisible
-// at package granularity: cgroupstats' marks live in main.go, which the roster
-// already covered for internal/metrics.
-//
-// The two marker KINDS are pinned apart: a Consumed mark is a second promise —
-// that no retry runs the script over these records again, which is what lets a
-// failed forward count its drops — and a plain Handoff turned Consumed (or the
-// reverse) changes what kubescrape_transform_dropped_total reads during an
-// outage, so it is exactly as much a moment to re-read the roster.
+// The roster in handoff.go ("Who hands off" / "Who must NOT hand off") claims
+// to be exhaustive, so this pins the marks per file. When a count moves, verify
+// the new marker's failure path, add it to that list, then update the map. Per
+// file, because marks in main.go belong to several packages. Handoff and
+// Consumed are counted apart because Consumed also promises that no retry runs
+// the script over these records again, which lets a failed forward count its
+// drops.
 var handoffMarkers = map[string]struct {
 	handoff, consumed int
 	roster            []string
@@ -43,14 +25,12 @@ var handoffMarkers = map[string]struct {
 	"internal/agent/promscrape/session.go": {0, 1, []string{"agent/promscrape"}},
 	"internal/agent/promscrape/summary.go": {0, 1, []string{"agent/promscrape"}},
 	"internal/agent/cumagg/cumagg.go":      {0, 1, []string{"agent/cumagg"}},
-	// The sender retransmits the SAME records: Handoff, never Consumed.
+	// The sender retransmits the same records: Handoff, never Consumed.
 	"internal/agent/otlpingest/server.go": {2, 0, []string{"agent/otlpingest"}},
-	// Six marks, three producers, marked at the call site because that is what
-	// knows the retry policy — which is exactly why none is visible from its
-	// own package's source. obs.Registry (Run and FinalExport) and the cgroup
-	// sampler (Run and FinalExport) are Consumed; the logMetrics set (Run and
-	// the final Export) is a plain Handoff, because its failed chunks' samples
-	// are retained and come back as the same points.
+	// Marked at the call site, which knows the retry policy. obs.Registry and
+	// the cgroup sampler are Consumed; the logMetrics set is a plain Handoff,
+	// because a failed chunk's samples are kept and come back as the same
+	// points.
 	"cmd/kubescrape-agent/main.go": {2, 4, []string{"internal/metrics", "agent/cgroupstats"}},
 }
 
@@ -110,7 +90,7 @@ func TestHandoffRosterNamesEveryProducerThatMarks(t *testing.T) {
 		}
 	}
 
-	// The roster itself must NAME every producer those marks belong to.
+	// The roster must name every producer those marks belong to.
 	list := handsOffSection(t, root)
 	seen := map[string]bool{}
 	for _, m := range handoffMarkers {

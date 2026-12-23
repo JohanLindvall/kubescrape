@@ -17,9 +17,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// ownCapture records, per export, whether the payload was marked as OURS
-// (otlpexport.Own) — the seam that decides whether the disk buffer spools it or
-// passes it through.
+// ownCapture records whether each payload was marked otlpexport.Own, which
+// decides whether the disk buffer spools it or passes it through.
 type ownCapture struct {
 	mu    sync.Mutex
 	owned []bool
@@ -38,9 +37,8 @@ func (c *ownCapture) marks() []bool {
 	return append([]bool(nil), c.owned...)
 }
 
-// A trace decided by the sweep is ours: its sender was acked when the spans were
-// buffered and holds nothing, so the payload must be marked for the disk buffer.
-// This is the whole of the durability fix at this end.
+// The sender was acked when the spans were buffered and holds nothing, so the
+// payload must be marked for the disk buffer.
 func TestDecidedKeepsAreOwned(t *testing.T) {
 	cap := &ownCapture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "5s"}, cap)
@@ -62,7 +60,7 @@ func TestDecidedKeepsAreOwned(t *testing.T) {
 	}
 }
 
-// The shutdown flush is the same case — those spans are just as acked.
+// The shutdown flush is the same case.
 func TestFlushedKeepsAreOwned(t *testing.T) {
 	cap := &ownCapture{}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "5s"}, cap)
@@ -77,10 +75,8 @@ func TestFlushedKeepsAreOwned(t *testing.T) {
 	}
 }
 
-// A span arriving for an ALREADY-decided trace is different: it is still in the
-// payload its sender holds, and a failed send fails the push so the sender's
-// retry recovers it. Marking it would ack a sender for data that has not
-// shipped — the contract the pass-through rule exists to keep.
+// The sender still holds a late span and its retry recovers a failed push.
+// Marking it would ack data that has not shipped.
 func TestLateSpansAreNotOwned(t *testing.T) {
 	cap := &ownCapture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "5s"}, cap)
@@ -91,7 +87,6 @@ func TestLateSpansAreNotOwned(t *testing.T) {
 	clk.advance(6 * time.Second)
 	b.Sweep(ctx) // decides KEEP and caches the verdict
 
-	// A straggler for the same trace: forwarded on the receiving goroutine.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: 2, end: 10})); err != nil {
 		t.Fatal(err)
 	}
@@ -104,9 +99,8 @@ func TestLateSpansAreNotOwned(t *testing.T) {
 	}
 }
 
-// A push that makes a BOUND bind carries spans out of the buffer in the same
-// send. Those are ours, so the payload is marked even though it arrived on the
-// receive path.
+// A push that makes a bound bind also carries buffered spans, so its payload is
+// marked although it left on the receive path.
 func TestEarlyDecidedSpansInAPushAreOwned(t *testing.T) {
 	cap := &ownCapture{}
 	b, _ := newTestBuffer(t, Config{
@@ -124,9 +118,8 @@ func TestEarlyDecidedSpansInAPushAreOwned(t *testing.T) {
 	}
 }
 
-// downstream is a whole otlpexport-shaped collector: logs, metrics and traces,
-// with an outage switch. otlpexport.NewBuffered needs an Exporter (logs +
-// metrics) that also happens to take traces, which is what the real chain is.
+// downstream is a collector for logs, metrics and traces with an outage switch:
+// otlpexport.NewBuffered needs an Exporter that also takes traces.
 type downstream struct {
 	mu    sync.Mutex
 	down  bool
@@ -149,11 +142,8 @@ func (d *downstream) ExportTraces(_ context.Context, td ptrace.Traces) error {
 func (d *downstream) setDown(v bool) { d.mu.Lock(); d.down = v; d.mu.Unlock() }
 func (d *downstream) got() int       { d.mu.Lock(); defer d.mu.Unlock(); return d.spans }
 
-// The two halves composed, which is the fix in one test: a collector outage
-// during a decision becomes a BACKLOG rather than
-// kubescrape_tail_sampling_spans_total{outcome="lost"}. Before the ownership
-// marker the same sweep spent its three retries against the dead collector and
-// dropped the trace.
+// A collector outage during a decision must become a backlog in the disk
+// buffer, not spans counted lost.
 func TestDecidedKeepsSurviveACollectorOutageThroughTheDiskBuffer(t *testing.T) {
 	coll := &downstream{}
 	coll.setDown(true)
@@ -166,7 +156,7 @@ func TestDecidedKeepsSurviveACollectorOutageThroughTheDiskBuffer(t *testing.T) {
 
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "5s"}, spool)
 	ctx := context.Background()
-	// The registry is process-global, so measure the DELTA this test causes.
+	// The registry is process-global, so measure the delta.
 	lost0 := obs.TailSampleSpans.WithLabelValues("lost").Value()
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: 1, end: 10})); err != nil {
 		t.Fatal(err)
@@ -194,9 +184,8 @@ func TestDecidedKeepsSurviveACollectorOutageThroughTheDiskBuffer(t *testing.T) {
 	}
 }
 
-// Id-less spans decided on arrival are the SENDER's, like late spans: the push
-// still holds them, a NACK makes it retransmit, so the forward must not be
-// marked for the spool.
+// The sender still holds id-less spans decided on arrival and retransmits on a
+// NACK, so the forward must not be marked for the spool.
 func TestIdlessSpansDecidedOnArrivalAreNotOwned(t *testing.T) {
 	cap := &ownCapture{}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "5s"}, cap)

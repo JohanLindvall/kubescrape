@@ -2,14 +2,10 @@
 
 package otlpexport
 
-// Header names are case-insensitive on BOTH transports — gRPC lowercases
-// metadata keys, HTTP canonicalises header names — so every layer that merges
-// or validates a header map must be too. It was not: MergeHeaders compared
-// the exact string, so an override spelled `x-scope-orgid` sat BESIDE a base
-// `X-Scope-OrgID` instead of replacing it, Validate passed the pair, and the
-// wire carried one header with two values — gRPC sent both, HTTP whichever
-// its map iteration visited last, so the tenant changed at random between
-// exports.
+// Header names are case-insensitive on both transports, so every layer that
+// merges or validates a header map must be too. Otherwise an override in
+// another case sits beside the base header, and the wire carries both values or
+// a random one.
 
 import (
 	"context"
@@ -57,18 +53,17 @@ func TestHeaderOverrideIsCaseInsensitive(t *testing.T) {
 		t.Fatalf("MergeHeaders wrote through the shared base: %v", base)
 	}
 
-	// ApplyBase: the section's headers over the flag base's.
 	onlyOverride(t, "ApplyBase", (&ExportConfig{Headers: over}).ApplyBase(Config{Headers: base}).Headers)
 
-	// signalConfig: both arms — the override inheriting the base destination
-	// and the override naming its own endpoint (whose base is the section's).
+	// An override that inherits the base destination, and one that names its
+	// own endpoint and so takes only the section's headers.
 	sec := &ExportConfig{Headers: base, Logs: &ExportOverride{Headers: over}}
 	onlyOverride(t, "signalConfig (inherits)", sec.signalConfig(sec.Logs, Config{Endpoint: "collector:4317"}).Headers)
 	own := &ExportConfig{Headers: base, Logs: &ExportOverride{Endpoint: "tenant:4317", Headers: over}}
 	onlyOverride(t, "signalConfig (own endpoint)", own.signalConfig(own.Logs, Config{Endpoint: "collector:4317"}).Headers)
 
-	// And on the wire, both protocols: every export of many carries exactly
-	// the override. Random map order made one export in several the base's.
+	// On the wire, over many exports: random map order would let the base's
+	// value through only in some.
 	const exports = 32
 	t.Run("http", func(t *testing.T) {
 		var mu sync.Mutex
@@ -102,9 +97,8 @@ func TestHeaderOverrideIsCaseInsensitive(t *testing.T) {
 	})
 }
 
-// wireExports builds the per-signal stack the agent builds — section base
-// header, logs override spelling it in lowercase — validates it the way
-// -check-config does, and exports n log payloads through it.
+// wireExports builds the agent's per-signal stack with a section header and a
+// logs override in another case, validates it, and exports n payloads.
 func wireExports(t *testing.T, base Config, n int) {
 	t.Helper()
 	cfg := &ExportConfig{
@@ -138,13 +132,10 @@ func checkTenants(t *testing.T, seen [][]string, n int) {
 	}
 }
 
-// The static headers neither transport can send are refused at Validate —
-// -check-config — rather than failing every export: net/http refuses them
-// client-side ("invalid header field value"), grpc-go with codes.Internal,
-// both TRANSIENT, so the spool retried them forever and filled. So is a
-// static Host (net/http takes it from the URL and ignores the map) and a
-// pair differing only in case (one header, two values). The error names the
-// KEY and never echoes the value: header values are routinely credentials.
+// Headers a transport cannot send fail every export with a transient error, so
+// the spool would retry until full; Validate refuses them. It also refuses a
+// static Host, which net/http ignores, and keys differing only in case. The
+// error names the key and never the value, which is often a credential.
 func TestStaticHeadersNeitherTransportCanSendAreRefused(t *testing.T) {
 	const secret = "s3cret-tenant-token"
 	for _, tc := range []struct {
@@ -183,8 +174,7 @@ func TestStaticHeadersNeitherTransportCanSendAreRefused(t *testing.T) {
 		})
 	}
 
-	// What stays legal: every byte the intersection admits, in the name and in
-	// the value.
+	// Every byte both transports allow stays legal, in the name and the value.
 	ok := Config{Endpoint: "collector:4317", Protocol: "grpc", Insecure: true, Headers: map[string]string{
 		"X-Scope-OrgID":      "platform",
 		"x_custom.header-09": "a value ~ with spaces, punctuation: and =",

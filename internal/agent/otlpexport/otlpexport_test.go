@@ -131,7 +131,6 @@ func TestHTTPExportRetries(t *testing.T) {
 		t.Fatalf("calls = %d, want 3", calls.Load())
 	}
 
-	// Exhausted retries surface the error.
 	calls.Store(-100)
 	if err := c.ExportMetrics(context.Background(), testMetrics()); err == nil {
 		t.Fatal("expected error after exhausted retries")
@@ -260,7 +259,6 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-// Traces over OTLP/HTTP round-trip (gzip default), decoded by the server.
 func TestHTTPTracesExport(t *testing.T) {
 	var gotPath string
 	var gotSpans int
@@ -297,9 +295,8 @@ func TestHTTPTracesExport(t *testing.T) {
 	}
 }
 
-// An UNMARKED traces payload passes through to the inner exporter unbuffered
-// (owned_test.go covers the marked one), and Buffered reports a clear error when
-// the inner exporter cannot handle traces at all.
+// An unmarked traces payload passes through unbuffered (owned_test.go covers
+// the marked one), and an inner exporter without trace support gives an error.
 func TestBufferedTracesPassthrough(t *testing.T) {
 	ls, err := OpenBuffer(t.TempDir(), 0)
 	if err != nil {
@@ -316,7 +313,6 @@ func TestBufferedTracesPassthrough(t *testing.T) {
 		t.Fatalf("traces forwarded = %d", inner.traces)
 	}
 
-	// An inner exporter without trace support yields an error, not a panic.
 	b2 := NewBuffered(&fakeSender{}, ls, nil, nil, 10*time.Millisecond, nil)
 	if err := b2.ExportTraces(context.Background(), testTraces()); err == nil {
 		t.Fatal("expected error for non-traces inner exporter")
@@ -333,9 +329,8 @@ func (t *tracesFakeSender) ExportTraces(context.Context, ptrace.Traces) error {
 	return nil
 }
 
-// An oversized logs payload is delivered as several POSTs, each within
-// MaxSendBytes, reassembling to the original records. This is the end-to-end
-// guarantee that a non-chunking producer's batch is never rejected wholesale.
+// An oversized payload is delivered as several POSTs, each within MaxSendBytes,
+// that reassemble to the original records.
 func TestHTTPExportSplitsOversizedLogs(t *testing.T) {
 	const cap = 16 << 10
 	var mu sync.Mutex
@@ -381,7 +376,7 @@ func TestHTTPExportSplitsOversizedLogs(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 
-	// One resource, many records: forces a within-resource split.
+	// One resource with many records forces a split within the resource.
 	ld := buildLogs(1, 2000, 60)
 	if err := c.ExportLogs(context.Background(), ld); err != nil {
 		t.Fatal(err)
@@ -402,12 +397,10 @@ func TestHTTPExportSplitsOversizedLogs(t *testing.T) {
 	}
 }
 
-// A redirecting endpoint (e.g. an http→https ingress) must surface as a
-// transient status error, never be followed: Go converts a redirected POST
-// into a body-less GET, which either falsely acks (a 200 from whatever page
-// the redirect lands on, committing offsets for undelivered records) or
-// draws a 405 from the collector's GET handler that IsPermanent would treat
-// as a definitive rejection and drain the disk backlog into drops.
+// A redirect must surface as a transient error and never be followed. Go turns
+// a redirected POST into a GET without a body, which either acks records nobody
+// received or draws a 405 that IsPermanent would treat as a rejection, dropping
+// the backlog.
 func TestHTTPRedirectNotFollowed(t *testing.T) {
 	redirectedGET := false
 	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -441,14 +434,9 @@ func TestHTTPRedirectNotFollowed(t *testing.T) {
 	}
 }
 
-// THE DRIFT internal/bearer resolves, from this side of it: a token file that
-// momentarily fails to re-read (the window in which kubelet swaps a projected
-// ServiceAccount token, or an operator replaces a Secret) used to fail the
-// WHOLE EXPORT. The agent's own client-side cache and the metadata service's
-// accept set both kept the last good value through exactly that window; this
-// exporter returned an error, so the batch was retried or — past the retry
-// budget — rewound or spooled, for a credential the process still held and the
-// collector would still have accepted.
+// A token file that briefly fails to re-read (kubelet swapping a projected
+// token, a Secret being replaced) must not fail the export: the last good token
+// is still presented.
 func TestBearerTokenSurvivesAFailedReread(t *testing.T) {
 	var gotAuth atomic.Value
 	gotAuth.Store("")
@@ -468,8 +456,7 @@ func TestBearerTokenSurvivesAFailedReread(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = c.Close() }()
-	// Re-read on every call so the swap window below is reached without waiting
-	// out the production interval.
+	// Re-read on every call, so the swap window needs no waiting.
 	c.token = bearer.NewFile(tokenFile, nil, bearer.WithInterval(time.Nanosecond))
 
 	if err := c.ExportMetrics(context.Background(), testMetrics()); err != nil {
@@ -479,7 +466,6 @@ func TestBearerTokenSurvivesAFailedReread(t *testing.T) {
 		t.Fatalf("Authorization = %q, want Bearer tok42", got)
 	}
 
-	// The swap window: the file is briefly absent.
 	if err := os.Remove(tokenFile); err != nil {
 		t.Fatal(err)
 	}
@@ -491,8 +477,8 @@ func TestBearerTokenSurvivesAFailedReread(t *testing.T) {
 		t.Fatalf("Authorization = %q, want the last good Bearer tok42", got)
 	}
 
-	// With NO good value ever read, the export still fails: there is nothing to
-	// present, and silently exporting unauthenticated would be worse.
+	// With no good value ever read the export fails, rather than going out
+	// unauthenticated.
 	c2, err := New(Config{Endpoint: srv.URL, Protocol: "http", Timeout: 5 * time.Second,
 		BearerTokenFile: filepath.Join(t.TempDir(), "never-existed")})
 	if err != nil {

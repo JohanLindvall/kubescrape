@@ -170,10 +170,8 @@ func TestBufferedFullPropagates(t *testing.T) {
 	b, ls, ms := openBuffer(t, t.TempDir(), &fakeSender{}, 8)
 	defer func() { _ = ls.Close() }()
 	defer func() { _ = ms.Close() }()
-	// A marshaled batch well over the 8-byte cap can NEVER fit: diskqueue
-	// distinguishes that (ErrRecordTooLarge, retrying is futile) from a
-	// backlog that is merely full right now (ErrFull). The producer-facing
-	// handling is the same refusal either way.
+	// A batch over the whole cap can never fit, which diskqueue reports as
+	// ErrRecordTooLarge rather than ErrFull (a backlog that is full right now).
 	if err := b.ExportLogs(context.Background(), logsWith("too big for the cap")); !errors.Is(err, diskqueue.ErrRecordTooLarge) {
 		t.Fatalf("ExportLogs err = %v, want ErrRecordTooLarge", err)
 	}
@@ -279,10 +277,9 @@ func TestBufferedNilSpoolExportsDirectly(t *testing.T) {
 	}
 }
 
-// A poison (transient-erroring) head at a FULL spool must not wedge the
-// signal: the size-neutral rotate-to-back uses AppendForce, so the good
-// batches behind it still drain. Without the fix the requeue ErrFull's, the
-// head never commits, and nothing behind it is ever attempted.
+// A transiently failing head at a FULL spool must not wedge the signal:
+// rotating it to the back is size-neutral, so it must not be refused with
+// ErrFull.
 func TestBufferedFullSpoolDoesNotWedgeOnPoisonHead(t *testing.T) {
 	send := &errSender{errs: map[string]error{"poison": context.DeadlineExceeded}}
 	b, ls, ms := openBuffer(t, t.TempDir(), &send.fakeSender, 600) // small cap: a few frames
@@ -313,10 +310,9 @@ func TestBufferedFullSpoolDoesNotWedgeOnPoisonHead(t *testing.T) {
 	}, "good batch delivered despite a poison head at a full spool")
 }
 
-// With -buffer-dir a producer's Export returns the ENQUEUE error, so a batch
-// over the whole buffer cap must classify permanent: left transient, the
-// tailer rebuilt the identical batch every sweep and its single sweep
-// goroutine never made progress again.
+// With -buffer-dir a producer's Export returns the enqueue error. Left
+// transient, a batch over the whole cap has the tailer rebuild and re-enqueue
+// it forever.
 func TestIsPermanentRecordTooLarge(t *testing.T) {
 	if !IsPermanent(diskqueue.ErrRecordTooLarge) {
 		t.Error("ErrRecordTooLarge is transient; the producer re-enqueues a batch that can never fit")

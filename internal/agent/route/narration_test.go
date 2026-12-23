@@ -14,16 +14,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 )
 
-// A route destination is narrated ONCE. The production destination is an
-// *otlpexport.Client, which reports every wire send it makes; the router used
-// to narrate the same result again, so a tenant outage produced two transition
-// warnings (and two re-warns, two recoveries) — one of them calling a
-// tenant's collector "the OTLP collector". The client now carries the route's
-// name (otlpexport.WithReport) and the router stays quiet for it.
-//
-// Deliberately NOT parallel: both narrators log through slog.Default() when
-// given no logger, so capturing the second one means swapping the process
-// default, which only a sequential test may do.
+// An otlpexport.Client reports its own sends, so the router must not report the
+// same outage a second time. Not parallel: both reporters fall back to
+// slog.Default(), which this test swaps.
 func TestARouteDestinationIsNarratedOnce(t *testing.T) {
 	log, dump := capturedLogger()
 	prev := slog.Default()
@@ -56,8 +49,8 @@ func TestARouteDestinationIsNarratedOnce(t *testing.T) {
 		}
 	}
 
-	// A destination that does not narrate itself — anything but a Client —
-	// keeps the router's narrator, or its outages would be silent.
+	// A destination that is not a Client does not report itself, so the router
+	// must, or its outages are silent.
 	fake := New(&capDest{}, []Destination{{Name: "fake", Namespaces: []string{"x"}, Exporter: &capDest{}}})
 	if fake.health[0] == nil {
 		t.Error("a destination that does not report its own health lost the router's narrator")

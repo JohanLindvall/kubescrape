@@ -2,12 +2,9 @@
 
 package otlpexport
 
-// CONFIGURATION-EXPORT.md promises that a start and -check-config WARN when an
-// own-endpoint export.<signal> stops presenting the flag base's collector
-// credentials. Only DroppedBaseCredentials was tested, so deleting the Warn
-// from ValidateAgainst — the one seam both paths cross — or gating it on the
-// wrong condition failed nothing, and the operator's only evidence became a
-// transient export failure against a backend they believe is authenticated.
+// A start and -check-config both warn, through ValidateAgainst, when a signal
+// with its own endpoint stops presenting the base's credentials. Without the
+// warning the operator sees only a transient export failure.
 
 import (
 	"bytes"
@@ -16,9 +13,8 @@ import (
 	"testing"
 )
 
-// captureDefaultWarns routes the process logger to a buffer at Warn for the
-// rest of the test. slog.Default is process-global, so a caller must not run
-// in parallel (nothing in this package does).
+// captureDefaultWarns routes the process logger to a buffer at Warn.
+// slog.Default is process-global, so callers must not run in parallel.
 func captureDefaultWarns(t *testing.T) func() []string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -65,16 +61,14 @@ func TestValidateAgainstWarnsWhenAnOwnEndpointDropsBaseCredentials(t *testing.T)
 			t.Errorf("the warning does not carry %q:\n%s", want, hits[0])
 		}
 	}
-	// A credential path is named by FLAG, never by its value: the line names
-	// what stopped, not where the secret lives.
+	// The warning names the flag, not where the secret lives.
 	if strings.Contains(hits[0], base.BearerTokenFile) {
 		t.Errorf("the warning names the token file's path:\n%s", hits[0])
 	}
 }
 
-// The negative half: an override that adds headers but keeps the base's
-// destination IS the base, so nothing was dropped and a warning there would
-// train an operator to ignore the one that matters.
+// An override that keeps the base's destination drops nothing, so it must not
+// warn.
 func TestValidateAgainstIsSilentWhenTheOverrideKeepsTheBaseDestination(t *testing.T) {
 	base := Config{Endpoint: "collector.monitoring:4317", Protocol: "grpc",
 		BearerTokenFile: "/var/run/otlp/token", CAFile: "/var/run/otlp/ca.pem"}

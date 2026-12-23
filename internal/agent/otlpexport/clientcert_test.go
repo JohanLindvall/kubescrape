@@ -7,21 +7,12 @@ import (
 	"testing"
 )
 
-// Config.Validate promises "the same checks New makes before it builds
-// anything", and -check-config is built entirely on that promise. It omitted
-// buildTLS's mTLS pairing rule — a pure-shape rule, two strings, no file
-// touched — so a routing route (or an export override, or a shard client)
-// carrying only clientCertFile passed the dry run with exit 0 and then killed
-// the process at `creating OTLP exporter`, which is the one outcome
-// -check-config exists to prevent.
-//
-// The assertion is the EQUIVALENCE, not the existence of an error: both halves
-// of the pair, in both orders, must be judged identically by the dry run and by
-// the constructor, and with the SAME sentence — a refusal the two paths spell
-// differently is a refusal an operator cannot match to their config.
+// -check-config relies on Validate refusing what New refuses. Half a client
+// certificate pair must be refused by both, with the same sentence, or a config
+// passes the dry run and then fails at startup.
 func TestValidateRefusesHalfAClientCertPair(t *testing.T) {
-	// A TLS destination (Insecure false): the plaintext-material refusal must
-	// not be what fails these, or the pairing rule would be untested.
+	// A TLS destination, so that the plaintext-material refusal is not what
+	// fails.
 	base := Config{Endpoint: "collector.example.com:4317", Protocol: "grpc"}
 
 	for _, tc := range []struct {
@@ -50,9 +41,7 @@ func TestValidateRefusesHalfAClientCertPair(t *testing.T) {
 		})
 	}
 
-	// The complete pair on the same TLS destination stays accepted — the rule
-	// is about the PAIR, and refusing mTLS outright would be worse than the
-	// gap it replaces.
+	// A complete pair on the same destination stays accepted.
 	cert, key := writeKeyPair(t)
 	ok := base
 	ok.ClientCertFile, ok.ClientKeyFile = cert, key

@@ -2,10 +2,8 @@
 
 package transform
 
-// The handoff contract's pins: the marker survives the shutdown-context
-// seams, a marked payload is transformed IN PLACE with every wrapper
-// semantic intact (ack-without-send, error-fails-export, drop marks swept),
-// and an UNMARKED payload retried through the wrapper still gets the copy.
+// A marked payload is transformed in place with the wrapper's semantics intact,
+// and an unmarked one retried through the wrapper still gets the copy.
 
 import (
 	"context"
@@ -23,8 +21,8 @@ func TestHandoffSurvivesWithoutCancel(t *testing.T) {
 	if !HandedOff(ctx) {
 		t.Fatal("Handoff did not mark the context")
 	}
-	// Every shutdown flush in the repo detaches via WithoutCancel (never a bare
-	// Background); the marker must ride through it, like otlpexport.Own.
+	// Every shutdown flush detaches with WithoutCancel, so the marker must
+	// survive it.
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	if !HandedOff(dctx) {
@@ -42,10 +40,8 @@ func TestHandoffSurvivesWithoutCancel(t *testing.T) {
 	}
 }
 
-// Consumed is a Handoff with a second promise, never a replacement for it: a
-// consumed payload is transformed in place like any handed-off one, the mark
-// survives the same seams, and a plain Handoff does not read as consumed —
-// that is the difference the drop counter keys on.
+// Consumed is a Handoff with a second promise, so it implies Handoff; a plain
+// Handoff must not read as Consumed, because the drop counter keys on it.
 func TestConsumedImpliesHandoffButNotTheReverse(t *testing.T) {
 	ctx := Consumed(context.Background())
 	if !IsConsumed(ctx) || !HandedOff(ctx) {
@@ -68,8 +64,6 @@ func TestConsumedImpliesHandoffButNotTheReverse(t *testing.T) {
 	}
 }
 
-// A marked logs payload is transformed in place: the caller's object carries
-// the script's mutations after the export — the copy is gone.
 func TestHandoffTransformsLogsInPlace(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.body = \"[t] \" + r.body\n"))
 	if err != nil {
@@ -107,10 +101,8 @@ traces: |
 	w := Wrap(next, next, prog)
 
 	md := pmetric.NewMetrics()
-	// A REAL metric with a data point: this fixture is about renaming, and an
-	// untyped shell would be pruned as empty before the assertion can read it
-	// (pruneDataPoints reports an untyped metric empty, which is what keeps a
-	// point-less metric off the wire).
+	// A data point, because an untyped or empty metric would be pruned before
+	// the assertion can read it.
 	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	m.SetName("original")
 	m.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
@@ -131,8 +123,8 @@ traces: |
 	}
 }
 
-// The in-place path keeps the wrapper's semantics: everything dropped is
-// acked without a send, and the drop marker never leaks off a survivor.
+// A batch dropped whole is acked without a send, and the drop marker never
+// leaks off a survivor.
 func TestHandoffAllDroppedAcksWithoutSend(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.drop()\n"))
 	if err != nil {
@@ -172,9 +164,9 @@ func TestHandoffDropMarkerDoesNotLeak(t *testing.T) {
 	}
 }
 
-// A script error still fails the export on the in-place path. The payload may
-// be left half-transformed — the marker's contract makes that unobservable
-// (the caller rebuilds from source) — so nothing about its state is asserted.
+// A script error still fails the export. The payload may be left
+// half-transformed, which the caller must not observe, so its state is not
+// asserted.
 func TestHandoffRuntimeErrorFailsExport(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      fail(\"boom\")\n"))
 	if err != nil {
@@ -190,9 +182,8 @@ func TestHandoffRuntimeErrorFailsExport(t *testing.T) {
 	}
 }
 
-// An UNMARKED producer retried through the wrapper still gets the copy: the
-// input stays pristine across failed attempts, and the eventually delivered
-// payload carries the script applied exactly once — not once per attempt.
+// The input stays pristine across failed attempts, and the delivered payload
+// has the script applied exactly once.
 func TestUnmarkedRetryStillGetsTheCopy(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.body = \"[t] \" + r.body\n"))
 	if err != nil {
@@ -207,8 +198,6 @@ func TestUnmarkedRetryStillGetsTheCopy(t *testing.T) {
 		if expErr = w.ExportLogs(context.Background(), ld); expErr == nil {
 			break
 		}
-		// Between attempts the input must be untouched — this is the retry
-		// contract the copy exists for.
 		if got := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str(); got != "hello" {
 			t.Fatalf("attempt %d mutated the unmarked input: body = %q", attempt, got)
 		}
@@ -225,8 +214,7 @@ func TestUnmarkedRetryStillGetsTheCopy(t *testing.T) {
 	}
 }
 
-// failN is capExp with the first N ExportLogs calls failing (the retrying
-// unmarked producer's collector).
+// failN is capExp with the first N ExportLogs calls failing.
 type failN struct {
 	capExp
 	fail int

@@ -11,14 +11,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/pdatacheck"
 )
 
-// pruneDataPoints answers "is this metric left empty?" per metric type, and an
-// UNTYPED metric took the default arm and answered `false` — no data points to
-// drop was read as nothing to report, so the metric survived the prune and
-// shipped a name, a description and a unit carrying no measurement. Legal
-// OTLP, rejected by nothing, invisible forever.
-//
-// It runs alongside a metric the script empties and one it leaves alone, so
-// the three verdicts are distinguished rather than merely counted.
+// An untyped metric has no points and must be pruned like any other empty one,
+// or it ships a bare name and description. An emptied and an untouched metric
+// beside it tell the three verdicts apart.
 func TestAnUntypedMetricIsPrunedLikeAnyOtherEmptyOne(t *testing.T) {
 	prog, err := Compile([]byte(`
 metrics: |
@@ -36,13 +31,10 @@ metrics: |
 
 	md := pmetric.NewMetrics()
 	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
-	// Untyped: no points to drop and none to keep.
 	sm.Metrics().AppendEmpty().SetName("untyped")
-	// Typed, and the script drops its only point.
 	emptied := sm.Metrics().AppendEmpty()
 	emptied.SetName("emptied")
 	emptied.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
-	// Typed, untouched.
 	kept := sm.Metrics().AppendEmpty()
 	kept.SetName("kept")
 	kept.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(2)
@@ -74,9 +66,8 @@ metrics: |
 	}
 }
 
-// A payload holding nothing but an untyped metric prunes to nothing, and a
-// payload pruned to nothing is ACKED without a send — the scope and resource
-// go with it rather than shipping as bare framing.
+// A payload pruned to nothing is acked without a send, and its scope and
+// resource go too.
 func TestAPayloadOfOnlyUntypedMetricsIsAckedWithoutASend(t *testing.T) {
 	prog, err := Compile([]byte("metrics: |\n  def transform(batch):\n      pass\n"))
 	if err != nil {

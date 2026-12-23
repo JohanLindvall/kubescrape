@@ -10,10 +10,8 @@ import (
 	"time"
 )
 
-// blockingHandler stands in for a node whose log collector has stopped reading:
-// the write to stderr does not return until something lets it. It is the honest
-// model of the failure the rule exists for — a slog call is a handler call plus
-// an io.Writer write, and neither is bounded.
+// blockingHandler models a node whose log collector has stopped reading: the
+// write to stderr does not return until released.
 type blockingHandler struct {
 	entered chan struct{}
 	release chan struct{}
@@ -32,15 +30,9 @@ func (h *blockingHandler) Handle(context.Context, slog.Record) error {
 	return nil
 }
 
-// Buffer.recover reports a failed reopen, and b.mu is the mutex every enqueue,
-// every drain iteration and every buffer-stats gauge evaluation reads through
-// handles(). If the line is emitted while that WRITE lock is held, one slow log
-// consumer stalls every producer on the node for as long as it takes to read —
-// during a disk failure, which is exactly when the producers need to learn that
-// their batches are being refused.
-//
-// Reverse-patch check: move the b.log.Error call back inside swap (i.e. under
-// b.mu) and this test times out on stats() instead of returning.
+// b.mu is taken by every enqueue, drain iteration and buffer-stats read, so
+// reporting a failed reopen while holding it would let one slow log consumer
+// stall every producer on the node.
 func TestRecoverDoesNotLogUnderTheBufferLock(t *testing.T) {
 	dir := t.TempDir()
 	buf, err := OpenBuffer(dir+"/logs", 0)
@@ -50,9 +42,7 @@ func TestRecoverDoesNotLogUnderTheBufferLock(t *testing.T) {
 	h := &blockingHandler{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	buf.kind, buf.log = "logs", slog.New(h)
 
-	// Make the reopen fail: the queue's directory is replaced by a regular
-	// file, so diskqueue.New cannot open it. That is the "the mount went
-	// read-only / the directory is gone" case the line reports.
+	// Make the reopen fail: the queue's directory becomes a regular file.
 	q, _ := buf.handles()
 	if err := os.RemoveAll(dir + "/logs"); err != nil {
 		t.Fatal(err)
@@ -71,8 +61,8 @@ func TestRecoverDoesNotLogUnderTheBufferLock(t *testing.T) {
 		t.Fatal("the failed reopen was never reported")
 	}
 
-	// The log handler is now blocked mid-write. A reader of the same mutex must
-	// still get through.
+	// The handler is now blocked mid-write; a reader of b.mu must still get
+	// through.
 	got := make(chan struct{})
 	go func() { defer close(got); buf.stats() }()
 	select {

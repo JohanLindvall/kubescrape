@@ -2,16 +2,8 @@
 
 package transform
 
-// The batch iterators are LAZY PER RECORD, not just per field.
-//
-// They used to materialize every record (or span, or metric, or data point)
-// into a slice of host objects before the script's first statement, so the
-// package's "scripts pay only for the fields they touch" claim stopped at the
-// record boundary and a script that broke out early paid for the whole batch.
-// A promscrape metrics chunk is 10,000 data points.
-//
-// The views are still freshly allocated per step rather than reused, which
-// TestIteratedRecordsMayBeRetained pins: a script may keep them.
+// The batch iterators must be lazy per record: a script that stops early must
+// not pay for the whole batch, and a promscrape chunk holds 10,000 data points.
 
 import (
 	"strings"
@@ -43,9 +35,8 @@ func benchMetrics(points int) pmetric.Metrics {
 	return md
 }
 
-// A script that stops at the first element must not pay for the rest of the
-// batch. The ceiling is a small constant plus Starlark's own per-call frames —
-// nothing proportional to n.
+// The ceiling covers Starlark's per-call frames; nothing may be proportional to
+// n.
 func TestIterationIsLazyPerRecord(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
@@ -90,9 +81,8 @@ func TestIterationIsLazyPerRecord(t *testing.T) {
 	})
 }
 
-// The iterator hands out a FRESH view per step, so a script may keep the
-// values past the loop — the natural two-pass shape. Reusing one view would
-// make every element of this list the last record, silently.
+// The iterator must hand out a fresh view per step: with a reused one, every
+// element a script kept would silently be the last record.
 func TestIteratedRecordsMayBeRetained(t *testing.T) {
 	prog := mustCompile(t, strings.Join([]string{
 		"logs: |",

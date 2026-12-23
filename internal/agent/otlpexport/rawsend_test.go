@@ -2,15 +2,9 @@
 
 package otlpexport
 
-// The disk-buffer drain sends SPOOLED BYTES, not a pdata round trip.
-//
-// The whole optimization rests on one equivalence — the ProtoMarshaler
-// encoding the sink spools is byte-for-byte the OTLP ExportRequest body — so
-// that is pinned first, for all three signals. The rest checks that the drain
-// really takes the path (no decode on the common branch, the exact reserved
-// bytes reaching the wire, correct delivery over both transports) and that the
-// COLD branches still work: an over-cap payload decodes so otlpsplit can split
-// it, and a dropped batch decodes so its record counter is not silently 0.
+// The disk-buffer drain sends the spooled bytes without decoding them. Only an
+// over-cap payload (to split it) and a dropped batch (to count its records) are
+// decoded.
 
 import (
 	"bytes"
@@ -37,12 +31,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// TestSpooledBytesAreTheWireBytes is the assumption the raw send path is built
-// on: LogsData and ExportLogsServiceRequest are both
-// `repeated ResourceLogs resource_logs = 1`, and likewise for metrics and
-// traces. If a pdata release ever breaks that, the raw path would ship a body
-// the collector cannot parse, so this must fail loudly rather than at a
-// customer's collector.
+// The raw path relies on the spooled LogsData encoding being byte for byte the
+// ExportLogsServiceRequest body, and likewise for metrics and traces. If a
+// pdata release breaks that, the collector could not parse what is sent.
 func TestSpooledBytesAreTheWireBytes(t *testing.T) {
 	ld := buildLogs(3, 4, 32)
 	spooled, err := (&plog.ProtoMarshaler{}).MarshalLogs(ld)
@@ -84,7 +75,7 @@ func TestSpooledBytesAreTheWireBytes(t *testing.T) {
 	}
 }
 
-// countingSink wires a sink by hand so the decode can be observed.
+// countingSink wires a sink by hand so that decodes can be counted.
 func countingSink(t *testing.T, dir string, maxSendBytes int, sendRaw func(context.Context, []byte) error) (*sink[plog.Logs], *int32) {
 	t.Helper()
 	buf, err := OpenBuffer(dir, 0)
@@ -110,8 +101,7 @@ func countingSink(t *testing.T, dir string, maxSendBytes int, sendRaw func(conte
 	}, &decodes
 }
 
-// The common path must not materialize pdata at all, and the bytes handed to
-// the wire must be exactly the ones that were spooled.
+// The common path must not decode, and must send exactly the spooled bytes.
 func TestDrainSendsSpooledBytesWithoutDecoding(t *testing.T) {
 	ld := buildLogs(2, 8, 64)
 	want, err := (&plog.ProtoMarshaler{}).MarshalLogs(ld)
@@ -120,8 +110,7 @@ func TestDrainSendsSpooledBytesWithoutDecoding(t *testing.T) {
 	}
 	var got [][]byte
 	s, decodes := countingSink(t, t.TempDir(), 1<<20, func(_ context.Context, data []byte) error {
-		// The drain hands over a private copy, but retain a copy of our own so
-		// this assertion cannot depend on that.
+		// Copy, so that the assertion does not depend on the drain's own copy.
 		got = append(got, append([]byte(nil), data...))
 		return nil
 	})
@@ -141,9 +130,8 @@ func TestDrainSendsSpooledBytesWithoutDecoding(t *testing.T) {
 	}
 }
 
-// Over the send cap the drain MUST decode: otlpsplit works on structure, and
-// shipping an over-cap body whole is the wholesale rejection the splitter
-// exists to prevent.
+// Over the send cap the drain must decode: otlpsplit works on structure, and an
+// over-cap body sent whole is rejected whole.
 func TestDrainDecodesOnlyWhenOverTheSendCap(t *testing.T) {
 	ld := buildLogs(4, 32, 256)
 	encoded, err := (&plog.ProtoMarshaler{}).MarshalLogs(ld)
@@ -168,8 +156,7 @@ func TestDrainDecodesOnlyWhenOverTheSendCap(t *testing.T) {
 	}
 }
 
-// A drop still reports HOW MANY records it took: the count is decoded on
-// demand, on the cold branch, rather than on every batch.
+// A drop still counts its records, decoding only then.
 func TestDropStillCountsRecordsWithTheRawPath(t *testing.T) {
 	ld := buildLogs(2, 5, 32) // 10 records
 	s, _ := countingSink(t, t.TempDir(), 1<<20, func(context.Context, []byte) error {
@@ -190,8 +177,8 @@ func TestDropStillCountsRecordsWithTheRawPath(t *testing.T) {
 	}
 }
 
-// End to end over gRPC: a spooled batch reaches a real collector through the
-// raw codec, with a bearer token and the ordinary content type.
+// A spooled batch reaches a real gRPC collector through the raw codec, with a
+// bearer token and the ordinary content type.
 func TestBufferedDrainDeliversRawOverGRPC(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -246,8 +233,7 @@ func TestBufferedDrainDeliversRawOverGRPC(t *testing.T) {
 	}
 }
 
-// End to end over OTLP/HTTP, gzip included: the compressed body must be the
-// spooled bytes and nothing else.
+// Over OTLP/HTTP the compressed body must be the spooled bytes.
 func TestBufferedDrainDeliversRawOverHTTP(t *testing.T) {
 	var (
 		mu       sync.Mutex

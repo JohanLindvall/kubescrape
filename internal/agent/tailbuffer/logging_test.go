@@ -2,14 +2,10 @@
 
 package tailbuffer
 
-// The memory bounds, seen from the operator's side.
-//
-// Every bound here trades trace COMPLETENESS for a smaller buffer, and an early
-// decision is judged on the spans present — so a sustained rate means the
-// sampling an operator configured is not the sampling they are getting. The
-// decision path is allocation-budgeted (TestDropDecisionAllocationBudget,
-// TestKeepDecisionAllocationBudget) and runs under the buffer mutex, so it may
-// only bump a counter; the line is the sweep's.
+// An early decision is judged on the spans present, so a sustained rate means
+// the configured sampling is not what the operator gets. The decision path runs
+// under the mutex on an allocation budget, so it only counts; the sweep writes
+// the line.
 
 import (
 	"bytes"
@@ -45,7 +41,6 @@ func newLoggingBuffer(t *testing.T, cfg Config) (*Buffer, *clock, func() string)
 	return b, c, dump
 }
 
-// maxTraces binding: the oldest trace is decided before its window closes.
 func TestEarlyDecisionsAreReportedBySweep(t *testing.T) {
 	b, _, dump := newLoggingBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 1})
 	ctx := context.Background()
@@ -55,8 +50,7 @@ func TestEarlyDecisionsAreReportedBySweep(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Nothing is due yet — the report rides the sweep, so until one runs the
-	// operator sees only the counter.
+	// The sweep reports, so before one runs there is only the counter.
 	if out := dump(); strings.Contains(out, "decided before their decisionWait") {
 		t.Errorf("the early-decision line was emitted from the receive path:\n%s", out)
 	}
@@ -73,15 +67,14 @@ func TestEarlyDecisionsAreReportedBySweep(t *testing.T) {
 		t.Errorf("the line does not name the configured bound:\n%s", out)
 	}
 
-	// A second sweep with nothing new to report stays silent.
 	b.Sweep(ctx)
 	if n := strings.Count(dump(), "decided before their decisionWait"); n != 1 {
 		t.Errorf("the line repeated with nothing new to say:\n%s", dump())
 	}
 }
 
-// A graceful stop decides every buffered trace early BY DESIGN, so Flush must
-// not print a scary line in every rolling update.
+// A graceful stop decides every buffered trace early by design, so Flush must
+// not warn in every rolling update.
 func TestShutdownFlushDoesNotWarnAboutEarlyDecisions(t *testing.T) {
 	b, _, dump := newLoggingBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m"})
 	ctx := context.Background()
@@ -94,7 +87,6 @@ func TestShutdownFlushDoesNotWarnAboutEarlyDecisions(t *testing.T) {
 	}
 }
 
-// Steady state: traces decided because their window closed say nothing.
 func TestOrdinaryDecisionsAreSilent(t *testing.T) {
 	b, clk, dump := newLoggingBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "10ms"})
 	ctx := context.Background()
@@ -109,14 +101,9 @@ func TestOrdinaryDecisionsAreSilent(t *testing.T) {
 	}
 }
 
-// The counts on the aggregate line must describe the window the line NAMES.
-//
-// The throttle is a minute; the drain that reports runs on the sweep ticker
-// (100ms-1s). Draining the tallies on every sweep and throttling the line
-// afterwards therefore throws away every suppressed sweep's counts, so the line
-// that does escape claims a minute and carries one tick — understating by the
-// tick ratio, which is exactly the direction that makes an operator size a
-// bound too generously. Suppressed drains must leave the tallies standing.
+// The line is throttled to one a minute while sweeps run every second or
+// faster. A suppressed sweep must leave the tallies standing, or the line
+// claims a minute and carries the counts of one tick.
 func TestSuppressedSweepsStillCountTowardsTheReportedWindow(t *testing.T) {
 	b, _, dump := newLoggingBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 1})
 	ctx := context.Background()
@@ -130,16 +117,16 @@ func TestSuppressedSweepsStillCountTowardsTheReportedWindow(t *testing.T) {
 		}
 	}
 
-	// First window: 3 forced out by maxTraces (the 4th stays buffered). The
-	// throttle's zero value fires immediately, so this one is reported.
+	// maxTraces forces out three and the fourth stays buffered. The throttle's
+	// zero value lets the first line through.
 	push(1, 2, 3, 4)
 	b.Sweep(ctx)
 	if n := strings.Count(dump(), "byMaxTraces=3"); n != 1 {
 		t.Fatalf("the first window was not reported as 3:\n%s", dump())
 	}
 
-	// Inside the throttle window: these sweeps must stay silent AND must not
-	// spend the counts they saw.
+	// Inside the throttle window: these sweeps stay silent and must not spend
+	// the counts.
 	b.earlyEvery = time.Hour
 	push(5, 6, 7)
 	b.Sweep(ctx)
@@ -149,8 +136,7 @@ func TestSuppressedSweepsStillCountTowardsTheReportedWindow(t *testing.T) {
 		t.Fatalf("a throttled drain emitted a line:\n%s", dump())
 	}
 
-	// The next line the throttle admits must carry all five, not the two the
-	// final sweep happened to see.
+	// The next line must carry all five.
 	b.earlyEvery = 0
 	b.Sweep(ctx)
 	out := dump()
@@ -162,8 +148,8 @@ func TestSuppressedSweepsStillCountTowardsTheReportedWindow(t *testing.T) {
 	}
 }
 
-// The counterpart: a quiet window must not spend the throttle slot, or the
-// first drain that actually binds is suppressed for a minute.
+// A quiet window must not spend the throttle slot, or the first bind after it
+// goes unreported for a minute.
 func TestQuietSweepsDoNotSpendTheThrottleSlot(t *testing.T) {
 	b, _, dump := newLoggingBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 1})
 	ctx := context.Background()
@@ -183,26 +169,17 @@ func TestQuietSweepsDoNotSpendTheThrottleSlot(t *testing.T) {
 	}
 }
 
-// A graceful stop's early decisions RIDE the line once a real bound has forced
-// one out.
-//
-// any() deliberately leaves reasonShutdown out of the decision to WRITE the
-// line (every rolling update decides its whole buffer early, by design, and a
-// scary line about it would be noise). It says, and the operator needs, that
-// the count still appears when a real bound also bound — which is exactly the
-// window in which "how much of this burst was the stop?" is the question being
-// asked. The field was populated and zeroed and never rendered.
+// A stop's early decisions do not cause the line on their own, but they must
+// appear on it when a real bound also bound.
 func TestEarlyReportNamesShutdownDecisions(t *testing.T) {
 	b, _, dump := newLoggingBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 1})
 	ctx := context.Background()
 
-	// maxTraces forces trace 1 out early; trace 2 stays buffered.
 	for i := uint64(1); i <= 2; i++ {
 		if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: i, span: 1, end: 5})); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// The graceful stop then decides trace 2 early too, in the same window.
 	b.Flush(ctx)
 
 	out := dump()
@@ -217,14 +194,9 @@ func TestEarlyReportNamesShutdownDecisions(t *testing.T) {
 	}
 }
 
-// Every early-decision reason's tally must reach the line.
-//
-// The per-reason tables are arrays, but reportEarly names its reasons one by
-// one, so a reason added to the const block (and given a label and a counter)
-// but left off the line would be counted, would make any() write the line, and
-// would then be missing from it: the operator reading the line for "which
-// bound?" would find every by* key it does carry at zero. Distinct values per
-// reason, so no reason's tally can stand in for another's.
+// reportEarly names its reasons one by one, so a reason added to the const
+// block but not to the line would be counted and never shown. Each reason gets
+// a distinct value, so none can stand in for another.
 func TestEveryEarlyReasonIsReportedOnTheLine(t *testing.T) {
 	b, _, dump := newLoggingBuffer(t, Config{Config: alwaysCfg()})
 	tally := func(r earlyReason) int { return 1000 + int(r) }
@@ -248,17 +220,9 @@ func TestEveryEarlyReasonIsReportedOnTheLine(t *testing.T) {
 	}
 }
 
-// The two failed-export lines hold SEPARATE throttles.
-//
-// They describe one downstream condition and therefore co-occur, but only one
-// of them reports LOSS: ExportTraces' line says a push was NACKed, which costs
-// nothing (the sender still holds every span and retransmits), while the
-// drain's says spans whose senders were acked at buffering time have been
-// destroyed. The NACK line is emitted from every concurrent receive goroutine
-// and is thus far the more frequent, so with one shared gate it claimed the
-// slot and suppressed the only line that names spans actually lost — leaving a
-// log that reads as if the senders had it covered. Same rule as the tailer's
-// unresolved-file / metadata-budget pair.
+// The two failed-export lines need separate throttles. Only the drain's reports
+// loss; the NACK line, whose senders retransmit, is far more frequent and would
+// take a shared slot every time.
 func TestLossReportIsNotStarvedByTheNackReport(t *testing.T) {
 	cap := &capture{}
 	log, dump := capturedLog()
@@ -270,21 +234,19 @@ func TestLossReportIsNotStarvedByTheNackReport(t *testing.T) {
 	b.now = clk.now
 	ctx := context.Background()
 
-	// Decide trace 1 while the collector is healthy, so its keep is cached and
-	// later spans for it are LATE spans: those ride out on the receive path.
+	// Decide trace 1 while the collector is healthy, so later spans for it are
+	// late and leave on the receive path.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: 1, end: 5})); err != nil {
 		t.Fatal(err)
 	}
 	clk.advance(2 * time.Second)
 	b.Sweep(ctx)
 
-	// A permanent rejection: sendRetry does not sleep on one, so the drain
-	// below fails on its first attempt.
+	// Permanent, so sendRetry does not wait and the drain fails at once.
 	cap.fail(&otlpexport.HTTPStatusError{Code: 400, Body: "bad batch"})
 
-	// Three NACKed late-span pushes. Nothing is lost — the senders keep them —
-	// and the line is throttled to one, which is the whole point: it holds the
-	// window.
+	// Three NACKed pushes. Nothing is lost, and the one line they log holds the
+	// throttle window.
 	for i := uint64(2); i <= 4; i++ {
 		if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: i, end: 5})); err == nil {
 			t.Fatal("a failing collector must fail the push")
@@ -294,8 +256,7 @@ func TestLossReportIsNotStarvedByTheNackReport(t *testing.T) {
 		t.Fatalf("the NACK line is not throttled (%d lines):\n%s", n, dump())
 	}
 
-	// Now spans that really are lost: buffered (their senders acked), decided
-	// by the sweep, and refused by the collector on the final attempt.
+	// Now spans that really are lost: acked, decided by the sweep, and refused.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 2, span: 1, end: 5})); err != nil {
 		t.Fatal(err)
 	}
@@ -307,16 +268,9 @@ func TestLossReportIsNotStarvedByTheNackReport(t *testing.T) {
 	}
 }
 
-// The receive path has BOTH events too, and they must not share a gate.
-//
-// A push that carries only the sender's own spans (late spans) and fails is a
-// NACK — nothing lost. A push that also carries keeps a BOUND forced out of the
-// buffer early and fails destroys those keeps: their senders were acked at
-// buffering time and the retransmission re-presents only the pusher's own
-// spans. The second used to be reported through the NACK line's gate, so the
-// frequent harmless line suppressed the only report of the loss — the exact
-// starvation the gate split exists to prevent — and the harmless line in turn
-// claimed "counted lost" for a push that lost nothing.
+// The receive path has both events too. A failed push of late spans loses
+// nothing, but one that also carries keeps forced out by a bound destroys them.
+// The loss must have its own gate, and the NACK line must not claim one.
 func TestReceivePathLossIsNotStarvedByTheNackReport(t *testing.T) {
 	cap := &capture{}
 	log, dump := capturedLog()
@@ -328,18 +282,17 @@ func TestReceivePathLossIsNotStarvedByTheNackReport(t *testing.T) {
 	b.now = clk.now
 	ctx := context.Background()
 
-	// Trace 1's keep is cached while the collector is healthy.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: 1, end: 5})); err != nil {
 		t.Fatal(err)
 	}
 	clk.advance(2 * time.Second)
 	b.Sweep(ctx)
 
-	// A permanent rejection: no retry sleeps, every send fails on attempt one.
+	// Permanent, so every send fails on its first attempt.
 	cap.fail(&otlpexport.HTTPStatusError{Code: 400, Body: "bad batch"})
 
-	// The harmless one first: a late span of trace 1, NACKed back to its
-	// sender. It takes its gate's slot, and it must not claim a loss.
+	// The harmless one first: it takes its own gate's slot and must not claim a
+	// loss.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: 2, end: 5})); err == nil {
 		t.Fatal("a failing collector must fail the push")
 	}
@@ -349,8 +302,8 @@ func TestReceivePathLossIsNotStarvedByTheNackReport(t *testing.T) {
 		t.Errorf("a push that carried only its sender's spans claimed a loss:\n%s", out)
 	}
 
-	// Now a real loss on the receive path: trace 2 is buffered (acked), and
-	// trace 3's push makes maxTraces bind, forcing trace 2 out inside it.
+	// Now a real loss: trace 2 is buffered and acked, and trace 3's push forces
+	// it out.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 2, span: 1, end: 5})); err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +320,7 @@ func TestReceivePathLossIsNotStarvedByTheNackReport(t *testing.T) {
 	}
 }
 
-// slowExport is a downstream whose every export takes d on the buffer's clock.
+// slowExport's every export takes d on the buffer's clock.
 type slowExport struct {
 	capture
 	clk *clock
@@ -379,11 +332,9 @@ func (s *slowExport) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 	return s.capture.ExportTraces(ctx, td)
 }
 
-// The decision loop decides nothing while its own send is in flight, so a slow
-// collector fills the buffer and makes maxSpans (or maxTraces) bind — early
-// decisions caused by EXPORT LATENCY, which a line naming only the bounds reads
-// as a bound sized below the shard's span rate. The line therefore carries the
-// slowest decision-loop export of its window.
+// Nothing is decided while the decision loop's own send is in flight, so a slow
+// collector can make a bound bind. The line carries the window's slowest
+// export, or it reads as a bound that is too small.
 func TestEarlyReportNamesTheSlowestDecisionExport(t *testing.T) {
 	log, dump := capturedLog()
 	next := &slowExport{d: 3 * time.Second}
@@ -396,15 +347,12 @@ func TestEarlyReportNamesTheSlowestDecisionExport(t *testing.T) {
 	next.clk = clk
 	ctx := context.Background()
 
-	// A sweep whose export takes 3s — three windows during which nothing is
-	// decided on time.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 1, span: 1, end: 5})); err != nil {
 		t.Fatal(err)
 	}
 	clk.advance(2 * time.Second)
 	b.Sweep(ctx)
 
-	// A bound binds; the next sweep reports it.
 	for i := uint64(2); i <= 3; i++ {
 		if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: i, span: 1, end: 5})); err != nil {
 			t.Fatal(err)
@@ -421,11 +369,8 @@ func TestEarlyReportNamesTheSlowestDecisionExport(t *testing.T) {
 	}
 }
 
-// ...and ONLY a slow export of the window it reports. A drain that emits
-// nothing must not leave the slowest export standing: kept until the next line,
-// a stall that ended long before an unrelated bind — hours of healthy sweeps
-// earlier — rides that line and points the operator at export latency for a
-// bound that is simply sized below the shard's span rate.
+// Only an export from the reported window counts: a stall that ended long
+// before must not be blamed for a bound that is simply too small.
 func TestEarlyReportForgetsASlowExportFromBeforeTheBind(t *testing.T) {
 	log, dump := capturedLog()
 	next := &slowExport{d: 30 * time.Second}
@@ -451,15 +396,12 @@ func TestEarlyReportForgetsASlowExportFromBeforeTheBind(t *testing.T) {
 		b.Sweep(ctx)
 	}
 
-	// One stall that no bound bound during...
 	decideOnTime(1)
-	// ...then healthy sweeps whose exports are fast.
 	next.d = 10 * time.Millisecond
 	for id := uint64(2); id <= 4; id++ {
 		decideOnTime(id)
 	}
 
-	// Now a bound binds, for reasons of its own, and the next sweep reports it.
 	push(5)
 	push(6)
 	b.Sweep(ctx)

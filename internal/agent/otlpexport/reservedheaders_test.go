@@ -2,11 +2,9 @@
 
 package otlpexport
 
-// Static headers vs the headers the transport sets itself. The two protocols
-// resolved the same config differently — HTTP's Set replaced the OTLP framing
-// and the rotating bearer token, gRPC appended a second value — so the same
-// ConfigMap authenticated (or 415'd) differently depending on -otlp-protocol,
-// with nothing refused at startup.
+// Static headers against the ones the transport sets itself. Left to the
+// transports, HTTP would replace the header and gRPC would append a second
+// value, so one config would behave differently by protocol.
 
 import (
 	"context"
@@ -18,9 +16,8 @@ import (
 	"time"
 )
 
-// The framing keys are the transport's and are refused outright; Authorization
-// is refused only BESIDE a bearer token file, because a static Authorization
-// header is the only way to spell Basic auth here and must stay usable alone.
+// The framing headers belong to the transport. Authorization is refused only
+// beside a bearer token file: alone it is the only way to configure Basic auth.
 func TestReservedStaticHeadersAreRefused(t *testing.T) {
 	base := func(h map[string]string) Config {
 		return Config{Endpoint: "collector:4317", Protocol: "grpc", Insecure: true, Headers: h}
@@ -37,21 +34,16 @@ func TestReservedStaticHeadersAreRefused(t *testing.T) {
 	if err := withToken.Validate(); err == nil {
 		t.Error("an Authorization header beside a bearer token file must be refused: two credentials for one destination")
 	}
-	// Alone it is legitimate — a collector wanting Basic auth has no other
-	// spelling, and -otlp-bearer-token-file only ever writes Bearer.
 	if err := base(map[string]string{"Authorization": "Basic Zm9v"}).Validate(); err != nil {
 		t.Errorf("a static Authorization header without a bearer token file: %v, want accepted", err)
 	}
-	// An ordinary tenancy header is untouched.
 	if err := base(map[string]string{"X-Scope-OrgID": "platform"}).Validate(); err != nil {
 		t.Errorf("X-Scope-OrgID: %v, want accepted", err)
 	}
 }
 
-// And the ordering behind the refusal: the transport's own headers are applied
-// AFTER the static map on the HTTP arm, matching the gRPC arm where the
-// credential is appended last. A key that ever slipped past Validate must not
-// be able to replace the protobuf content type.
+// The transport's own headers are applied after the static ones, so a key that
+// slipped past Validate still cannot replace the protobuf content type.
 func TestTransportHeadersWinOverStaticOnes(t *testing.T) {
 	var ct, enc, auth, tenant atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,10 +64,8 @@ func TestTransportHeadersWinOverStaticOnes(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 
-	// Validate refuses these, so plant them behind its back: this pins the
-	// ORDER, which is the second line of defence rather than the first. Into
-	// headerKV, the flattening BOTH arms send from (the HTTP arm used to range
-	// over cfg.Headers, in random order).
+	// Validate refuses these, so plant them in headerKV, which both protocols
+	// send from.
 	c.headerKV = append(c.headerKV, "Content-Type", "text/plain", "Content-Encoding", "identity")
 
 	if err := c.ExportLogs(context.Background(), testLogsPayload()); err != nil {
@@ -87,8 +77,7 @@ func TestTransportHeadersWinOverStaticOnes(t *testing.T) {
 	if got := enc.Load(); got != "gzip" {
 		t.Errorf("Content-Encoding = %v, want the transport's gzip", got)
 	}
-	// With no bearer token file the static credential is the only one, and it
-	// still ships — the ordering must not silently delete it.
+	// With no bearer token file the static credential still ships.
 	if got := auth.Load(); got != "Basic Zm9v" {
 		t.Errorf("Authorization = %v, want the configured static credential", got)
 	}

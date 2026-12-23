@@ -8,9 +8,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// Data points are where a metric's cost lives: without reaching them a script
-// could only rename or drop whole metrics, so "strip this one noisy label" —
-// the usual reason to write a metrics transform — was inexpressible.
+// Dropping one noisy label, the usual reason for a metrics transform, needs
+// access to the data points.
 func TestMetricDataPointsAccess(t *testing.T) {
 	src := `
 def transform(batch):
@@ -72,8 +71,7 @@ def transform(batch):
 	}
 }
 
-// A metric all of whose points are dropped carries no data and must not ship
-// as bare descriptor overhead.
+// A metric whose points are all dropped carries no data and must not ship.
 func TestMetricEmptiedByDroppedPointsIsPruned(t *testing.T) {
 	prog, err := compileStarlark("metrics", "def transform(batch):\n    for m in batch:\n        for p in m.datapoints:\n            p.drop()\n")
 	if err != nil {
@@ -93,7 +91,7 @@ func TestMetricEmptiedByDroppedPointsIsPruned(t *testing.T) {
 	}
 }
 
-// name/unit/description round-trip, and a bucketed point reports no scalar.
+// A bucketed point reports no scalar value.
 func TestMetricDescriptorFieldsAndBucketedValue(t *testing.T) {
 	prog, err := compileStarlark("metrics", `
 def transform(batch):

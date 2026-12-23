@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for the per-signal destination mux (persignal.go).
 package otlpexport
 
 import (
@@ -23,7 +22,6 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// testLogsPayload is one log record, enough to exercise a send.
 func testLogsPayload() plog.Logs {
 	ld := plog.NewLogs()
 	ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("x")
@@ -40,8 +38,8 @@ func countingCollector(hits *atomic.Int32, tenant *atomic.Value) *httptest.Serve
 	}))
 }
 
-// A logs override routes ONLY logs to its endpoint; metrics stay on the
-// default — and headers merge (section base + override, override winning).
+// A logs override routes only logs to its endpoint, and headers merge with the
+// override winning.
 func TestPerSignalRoutesAndMergesHeaders(t *testing.T) {
 	var defHits, logHits atomic.Int32
 	var defTenant, logTenant atomic.Value
@@ -78,16 +76,16 @@ func TestPerSignalRoutesAndMergesHeaders(t *testing.T) {
 	}
 }
 
-// Shape validation is dry (no files touched) and rejects half a client cert —
-// the section's own (Validate) and an override's (on the merged destination,
-// ValidateAgainst) — and unknown protocols.
+// Validation touches no files. It rejects half a client certificate, both the
+// section's (Validate) and an override's (ValidateAgainst), and unknown
+// protocols.
 func TestExportConfigValidate(t *testing.T) {
 	base := Config{Endpoint: "collector:4317", Protocol: "grpc"}
 	if err := (&ExportConfig{ClientCertFile: "c.pem"}).Validate(); err == nil {
 		t.Fatal("half a client cert pair must be rejected")
 	}
-	// A lone KEY is the half the merge used to drop silently (a pair was taken
-	// only when its certificate was set), so it must reach Config.Validate.
+	// A lone key must reach Config.Validate too: a merge that looks only at the
+	// certificate would drop it silently.
 	for _, o := range []*ExportOverride{
 		{ClientKeyFile: "k.pem"},
 		{Endpoint: "https://loki.example.com:443", Protocol: "http", ClientKeyFile: "k.pem"},
@@ -107,11 +105,11 @@ func TestExportConfigValidate(t *testing.T) {
 }
 
 // A client certificate on a plaintext destination must refuse startup, not
-// silently skip the handshake — for the flag-built base and per-signal
-// overrides alike.
+// silently go unused.
 func TestClientCertOnPlaintextRefused(t *testing.T) {
 	dir := t.TempDir()
-	// New checks plaintext-ness BEFORE loading the pair, so paths suffice.
+	// New checks for plaintext before loading the pair, so the files need not
+	// exist.
 	cert, key := dir+"/c.crt", dir+"/c.key"
 
 	if _, err := New(Config{Endpoint: "h:4317", Protocol: "grpc", Insecure: true,
@@ -122,22 +120,19 @@ func TestClientCertOnPlaintextRefused(t *testing.T) {
 		ClientCertFile: cert, ClientKeyFile: key}); err == nil {
 		t.Fatal("client cert on plain http must be refused")
 	}
-	// The per-signal path surfaces the same refusal.
 	if _, err := BuildExporter(Config{Endpoint: "h:4317", Protocol: "grpc", Insecure: true},
 		&ExportConfig{ClientCertFile: cert, ClientKeyFile: key}); err == nil {
 		t.Fatal("BuildExporter must refuse a base client cert on a plaintext base")
 	}
-	// The dry run (shape-only) catches a scheme-less http override endpoint.
+	// The dry run also catches an http override endpoint without a scheme.
 	if err := (&ExportConfig{Logs: &ExportOverride{Protocol: "http", Endpoint: "loki:3100"}}).ValidateAgainst(Config{Endpoint: "h:4317"}); err == nil {
 		t.Fatal("http override endpoint without a scheme must fail ValidateAgainst")
 	}
 }
 
-// The collectorless shape — a client certificate plus an override for EVERY
-// signal — must start under the default flags (-otlp-protocol=grpc,
-// -otlp-insecure=true). The base is then unreachable, so building it (and
-// refusing it for carrying a cert on a plaintext connection) would reject the
-// documented config for a destination nothing can ever send to.
+// With every signal overridden the base is unreachable. Refusing it for
+// carrying a certificate over plaintext would reject the documented
+// collectorless config under the default flags.
 func TestAllSignalsOverriddenSkipsUnreachableDefault(t *testing.T) {
 	cert, key := writeKeyPair(t)
 	base := Config{Endpoint: "otel-collector.monitoring:4317", Protocol: "grpc", Insecure: true}
@@ -155,13 +150,12 @@ func TestAllSignalsOverriddenSkipsUnreachableDefault(t *testing.T) {
 	if ps.Default != nil {
 		t.Fatal("no signal can reach the default; it must not be built")
 	}
-	// Every signal still resolves to a non-nil client.
 	if ps.logsClient() == nil || ps.metricsClient() == nil || ps.tracesClient() == nil {
 		t.Fatal("a signal resolved to a nil client")
 	}
 
-	// But leave ONE signal on the base and the cert genuinely would be unused
-	// there — that must still be refused rather than silently ignored.
+	// With one signal left on the base the certificate would go unused there,
+	// so it is still refused.
 	if _, err := BuildExporter(base, &ExportConfig{
 		ClientCertFile: cert, ClientKeyFile: key,
 		Logs:    &ExportOverride{Endpoint: "https://loki.example.com/otlp", Protocol: "http"},
@@ -171,8 +165,7 @@ func TestAllSignalsOverriddenSkipsUnreachableDefault(t *testing.T) {
 	}
 }
 
-// writeKeyPair writes a throwaway self-signed certificate and key, for the
-// TLS-carrying destinations that actually load the pair.
+// writeKeyPair writes a throwaway self-signed certificate and key.
 func writeKeyPair(t *testing.T) (certFile, keyFile string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -210,9 +203,8 @@ func writePEM(t *testing.T, path string, b *pem.Block) {
 	}
 }
 
-// ValidateAgainst walks the three signals in a FIXED order, so a section with
-// two mistakes is refused for the same one on every run (the walk used to
-// range a map, and a test of the wording could only pin whichever came first).
+// ValidateAgainst walks the signals in a fixed order, so a section with two
+// mistakes gives the same error on every run.
 func TestExportConfigValidateRefusesSignalsInOrder(t *testing.T) {
 	cfg := &ExportConfig{
 		Logs:   &ExportOverride{Protocol: "carrier-pigeon"},
@@ -226,15 +218,9 @@ func TestExportConfigValidateRefusesSignalsInOrder(t *testing.T) {
 	}
 }
 
-// A per-signal override naming its OWN endpoint names a DIFFERENT host, so it
-// must not inherit the flag base's collector credentials — the bearer token,
-// the CA bundle and the skip-verify trust decision that -otlp-* configure for
-// the deployment's own collector. Copying the base wholesale presented all
-// three to whatever backend the override named (a third-party SaaS host in the
-// documented collectorless shape), with no per-signal field to opt out with.
-//
-// The section's OWN base additions still apply, and so does plaintext-ness:
-// both are argued at signalConfig.
+// An override naming its own endpoint names a different host, so the flag
+// base's bearer token, CA bundle and skip-verify decision must not reach it.
+// The section's own additions and plaintext-ness still apply.
 func TestOwnEndpointSignalDoesNotInheritBaseCredentials(t *testing.T) {
 	base := Config{
 		Endpoint:           "otel-collector.monitoring:4317",
@@ -274,26 +260,23 @@ func TestOwnEndpointSignalDoesNotInheritBaseCredentials(t *testing.T) {
 		t.Error("a flag-base header crossed to the override's own endpoint")
 	}
 
-	// The section's own additions are declared beside the endpoint, at
-	// every-signal scope, and still apply — the documented collectorless
-	// example depends on it.
+	// The section's additions are declared beside the endpoint and apply to
+	// every signal; the documented collectorless example depends on it.
 	if got.Headers["X-Scope-OrgID"] != "platform" {
 		t.Errorf("export.headers = %v, want the section's tenancy header applied", got.Headers)
 	}
 	if got.ClientCertFile != cfg.ClientCertFile || got.ClientKeyFile != cfg.ClientKeyFile {
 		t.Errorf("client cert = %q/%q, want the section's mTLS identity", got.ClientCertFile, got.ClientKeyFile)
 	}
-	// Plaintext-ness is transport to the named host, not a credential.
+	// Plaintext-ness describes the transport, not a credential.
 	if !got.Insecure {
 		t.Error("insecure was not carried; an own-endpoint signal written against a plaintext collector would flip to TLS on upgrade")
 	}
-	// Transport tuning is the inheritable half, by definition.
 	if got.Timeout != base.Timeout || got.RetryAttempts != base.RetryAttempts || got.MaxSendBytes != base.MaxSendBytes {
 		t.Errorf("transport tuning not inherited: %+v", got)
 	}
 
-	// The override's own credentials are still honoured — dropping the base's
-	// is not a refusal to authenticate, it is a refusal to REUSE.
+	// The override's own credentials are still honoured.
 	cfg.Traces.BearerTokenFile = "/var/run/secrets/tempo-token"
 	cfg.Traces.CAFile = "/etc/certs/tempo-ca.crt"
 	yes := true
@@ -304,11 +287,9 @@ func TestOwnEndpointSignalDoesNotInheritBaseCredentials(t *testing.T) {
 	}
 }
 
-// The reflective half of the rule above: with a bare section, NOTHING
-// destination-scoped may reach an own-endpoint signal except the endpoint
-// itself and the plaintext decision. A new credential field on Config fails
-// this test until signalConfig is taught about it — the same job
-// TestConfigFieldsAreClassified does for TransportOnly.
+// With a bare section, no destination-scoped field may reach a signal with its
+// own endpoint, except those listed as carried. A new credential field on
+// Config fails here until signalConfig handles it.
 func TestNoDestinationFieldCrossesToAnOwnEndpointSignal(t *testing.T) {
 	base := fillConfig(t)
 	base.Endpoint = "otel-collector.monitoring:4317"
@@ -329,10 +310,8 @@ func TestNoDestinationFieldCrossesToAnOwnEndpointSignal(t *testing.T) {
 	}
 }
 
-// A signal whose override has no endpoint of its own — or repeats the flag
-// base's — is still aimed at the base destination, so the base's credentials
-// still belong to it. Dropping them there would break every deployment that
-// overrides only headers or a protocol.
+// A signal with no endpoint of its own, or one that repeats the base's, still
+// goes to the base destination and needs its credentials.
 func TestSignalWithoutItsOwnEndpointStillInheritsTheBase(t *testing.T) {
 	base := Config{
 		Endpoint:        "otel-collector.monitoring:4317",
@@ -357,10 +336,8 @@ func TestSignalWithoutItsOwnEndpointStillInheritsTheBase(t *testing.T) {
 	}
 }
 
-// The warning behind the rule fires only where behaviour actually differs from
-// a naive merge: a credential the base does not carry, one the override
-// replaces, or a destination that IS the base has nothing to report, and a
-// warning on those would train an operator to ignore the one that matters.
+// The warning fires only when a credential actually stops being presented; a
+// needless one would train operators to ignore it.
 func TestDroppedBaseCredentialsNamesOnlyWhatActuallyStopped(t *testing.T) {
 	base := Config{Endpoint: "collector:4317", BearerTokenFile: "/tok", CAFile: "/ca", InsecureSkipVerify: true}
 	own := "https://tempo.example.com/otlp"
@@ -389,14 +366,9 @@ func TestDroppedBaseCredentialsNamesOnlyWhatActuallyStopped(t *testing.T) {
 	}
 }
 
-// A routing route and an export.<signal> override are ONE derivation
-// (destinationConfig): carrying the same destination fields, they derive the
-// same client config on every arm — no endpoint, the base's endpoint
-// repeated, an endpoint of their own — with the single deliberate difference
-// that the section's client pair never reaches a route naming its own
-// endpoint. Two copies used to exist, and they disagreed on which endpoint is
-// another host, on whether skip-verify crossed to it, and on what an
-// endpoint-less route did with its own credentials.
+// A routing route and an export.<signal> override with the same fields derive
+// the same client config, with one exception: the section's client pair never
+// reaches a route naming its own endpoint.
 func TestRouteAndSignalDeriveTheSameDestination(t *testing.T) {
 	base := Config{
 		Endpoint:           "otel-collector.monitoring:4317",
@@ -433,8 +405,8 @@ func TestRouteAndSignalDeriveTheSameDestination(t *testing.T) {
 		for oname, o := range overrides {
 			route, signal := sec.RouteConfig(&o, base), sec.signalConfig(&o, base)
 			if sec != nil && sec.ClientCertFile != "" && OwnEndpoint(o.Endpoint, base) && o.ClientCertFile == "" && o.ClientKeyFile == "" {
-				// The one deliberate difference: the section's mTLS identity is
-				// the export: block author's to present, not a route's.
+				// The exception: the section's mTLS identity is for its own
+				// signals, not for a route.
 				if route.ClientCertFile != "" || route.ClientKeyFile != "" {
 					t.Errorf("%s / %s: the section's client pair reached a route naming its own endpoint: %+v", sname, oname, route)
 				}
@@ -450,8 +422,6 @@ func TestRouteAndSignalDeriveTheSameDestination(t *testing.T) {
 	}
 }
 
-// Overrides is the one walk over the three signals, on both sides of the
-// package boundary: fixed order, nil entries kept, nil for no section.
 func TestOverridesWalkTheSignalsInAFixedOrder(t *testing.T) {
 	var none *ExportConfig
 	if got := none.Overrides(); got != nil {
@@ -470,9 +440,8 @@ func TestOverridesWalkTheSignalsInAFixedOrder(t *testing.T) {
 	}
 }
 
-// The flag base is unused only when every signal is overridden with an
-// endpoint of its OWN: an override that inherits the base endpoint (none set)
-// or repeats it still dials the base.
+// The base is unused only when every signal names an endpoint of its own: an
+// override with none, or one that repeats the base's, still dials the base.
 func TestBaseEndpointUnusedOnlyWhenEverySignalNamesItsOwnEndpoint(t *testing.T) {
 	base := Config{Endpoint: "collector:4317"}
 	own := func(ep string) *ExportOverride { return &ExportOverride{Endpoint: ep} }

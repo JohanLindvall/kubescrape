@@ -2,8 +2,6 @@
 
 package otlpexport
 
-// The warm gzip-writer slot: what it guarantees, and what it costs.
-
 import (
 	"bytes"
 	"io"
@@ -16,14 +14,10 @@ import (
 	"github.com/klauspost/compress/gzip"
 )
 
-// A gzip writer must survive a GC between exports. It could not before the warm
-// slot existed: sync.Pool is drained by every collection, and the agent's GC
-// cadence (1.9-2.5 s under load) is the same as the tailer's flush interval, so
-// the pool missed on ~81% of a live node's compressions and each miss rebuilt a
-// level-5 encoder — 17 allocations (about a megabyte) against a hit's 1. The
-// ALLOCATION counts are the claim: a warm-path B/op is one cold construction
-// divided by the iteration count, so it is deliberately not quoted. This is the
-// budget that fails the build if the slot stops holding.
+// A gzip writer must survive a GC between exports. Every collection drains
+// sync.Pool, and the agent collects about as often as the tailer flushes, so
+// without the warm slot most exports would rebuild an encoder (17 allocations,
+// about 1 MiB).
 func TestGzipWriterSurvivesGCAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -45,27 +39,23 @@ func TestGzipWriterSurvivesGCAllocationBudget(t *testing.T) {
 	compress() // fill the warm slot
 
 	got := testing.AllocsPerRun(10, func() {
-		// Two collections: the first moves the sync.Pool's contents to its
-		// victim cache, the second drops them. Only the warm slot can carry a
-		// writer across both, which is the whole point.
+		// The first collection moves the pool's contents to its victim cache
+		// and the second drops them, so only the warm slot can carry a writer
+		// across both.
 		runtime.GC()
 		runtime.GC()
 		compress()
 	})
-	// One allocation is the per-message pooledGzipWriter wrapper. The ceiling
-	// leaves room for the runtime's own accounting around the two collections
-	// and nothing like a rebuilt encoder (17).
+	// One allocation is the per-message wrapper. The rest is slack for the
+	// runtime's own accounting, well below a rebuilt encoder (17).
 	if want := 6.0; got > want {
 		t.Errorf("a compression after two GCs allocates %.1f times, want <= %.1f "+
 			"(a rebuilt klauspost encoder is 17 allocations and ~1 MiB)", got, want)
 	}
 }
 
-// The reader half of the same guarantee. It is the one paid on the SEND path
-// as well as the receive path: grpc-go compresses its responses, so every
-// export decompresses a two-byte OTLP ExportResponse, and a pool miss there
-// built a 32 KiB LZ77 window plus huffman tables to read two bytes — 41,496 B
-// and 10 allocations against a hit's 62 B and 1.
+// The reader half. The send path pays it too: grpc-go decompresses an
+// ExportResponse for every export.
 func TestGzipReaderSurvivesGCAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -96,18 +86,16 @@ func TestGzipReaderSurvivesGCAllocationBudget(t *testing.T) {
 		runtime.GC()
 		decompress()
 	})
-	// One allocation is the per-message pooledGzipReader wrapper (plus the one
-	// bufio the first release of a given reader builds, which is why the
-	// ceiling is not 1). A rebuilt gzip.Reader is 10.
+	// One allocation is the per-message wrapper, plus one bufio on a reader's
+	// first release. A rebuilt gzip.Reader is 10.
 	if want := 6.0; got > want {
 		t.Errorf("a decompression after two GCs allocates %.1f times, want <= %.1f "+
 			"(a rebuilt gzip.Reader is 10 allocations and ~37 kB)", got, want)
 	}
 }
 
-// A writer taken from the warm slot must be usable — Reset onto a new sink and
-// producing a stream the reader half accepts. The cheap way to get this wrong
-// is to hand back a writer that is still pointing at the previous sink.
+// A writer from the warm slot must be reset onto the new sink, not still write
+// to the previous one.
 func TestWarmGzipWriterIsReusable(t *testing.T) {
 	c := &gzipCodec{}
 	for i := range 3 {
@@ -132,29 +120,21 @@ type countingWriter struct{ n int }
 
 func (w *countingWriter) Write(p []byte) (int, error) { w.n += len(p); return len(p), nil }
 
-// finalizedSink is a writer big enough (and pointer-bearing enough) to get its
-// own heap object, so a finalizer on it observes exactly its own reachability.
+// finalizedSink has a pointer field, so it gets its own heap object and a
+// finalizer on it observes only its own reachability.
 type finalizedSink struct{ buf []byte }
 
 func (w *finalizedSink) Write(p []byte) (int, error) { w.buf = append(w.buf, p...); return len(p), nil }
 
-// A pooled writer must not hold the sink it just wrote to. The warm slot is
-// what makes this matter: a sync.Pool entry was dropped by the next collection,
-// so the reference lived a cycle at most; a warm slot holds it for the process'
-// lifetime, and on the gRPC path that sink is grpc-go's assembly writer over
-// its own recycled buffers while on the HTTP path it is a bufpool.Buffer the
-// caller Releases immediately afterwards. Measured with a finalizer, which is
-// the same instrument (and the same argument) as
-// TestPooledGzipReaderReleasesTheMessagesSource.
+// A pooled writer must not hold the sink it wrote to: the warm slot would keep
+// it for the life of the process, and callers recycle that sink's buffers.
 func TestPooledGzipWriterReleasesItsSink(t *testing.T) {
 	c := &gzipCodec{}
 	var collected atomic.Bool
 	func() {
-		// NOT countingWriter: an 8-byte pointer-free struct goes through the
-		// runtime's tiny allocator, where several objects share one block and a
-		// finalizer waits for ALL of them — which made this pass alone and fail
-		// inside the package's full run. The buffer field is what keeps it out
-		// of that path.
+		// Not countingWriter: a small pointer-free struct goes through the tiny
+		// allocator, where a finalizer waits for every object sharing the
+		// block.
 		sink := &finalizedSink{}
 		runtime.SetFinalizer(sink, func(any) { collected.Store(true) })
 		w, err := c.Compress(sink)
@@ -168,9 +148,8 @@ func TestPooledGzipWriterReleasesItsSink(t *testing.T) {
 			t.Fatal(err)
 		}
 	}()
-	// Take the writer back out and hold it ALIVE: the sink must be unreachable
-	// while the writer that wrote to it is still around, or the test would
-	// prove only that both were collected together.
+	// Hold the writer alive: the sink must be unreachable while the writer that
+	// wrote to it still exists.
 	z := c.writers.get()
 	if z == nil {
 		t.Fatal("the writer never reached the cache; this test would prove nothing")
@@ -185,11 +164,8 @@ func TestPooledGzipWriterReleasesItsSink(t *testing.T) {
 	}
 }
 
-// What the warm slot PINS. The doc on gzipWriterCache quotes this figure to
-// justify holding exactly one writer per level; a klauspost or level change
-// that made a warm writer an order of magnitude larger would turn "about a
-// MiB on a 71 MiB DaemonSet" into a claim worth re-arguing, so it is asserted
-// rather than remembered.
+// gzipWriterCache holds one writer per level because a warm one retains about 1
+// MiB. This fails if that changes by an order of magnitude.
 func TestWarmGzipWriterRetainedSize(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the detector's own bookkeeping is charged to the heap this measures")
@@ -217,19 +193,15 @@ func TestWarmGzipWriterRetainedSize(t *testing.T) {
 	per := float64(ms.HeapAlloc-base) / writers
 	runtime.KeepAlive(keep)
 	t.Logf("a warm gzip writer retains %.0f KiB", per/1024)
-	// Measured 996 KiB. The bounds are deliberately wide — this is an alarm on
-	// an order-of-magnitude change, not a pin on an exact allocator layout.
+	// Wide bounds around 1 MiB: an alarm, not a pin on the allocator's layout.
 	if per < 128<<10 || per > 4<<20 {
 		t.Errorf("a warm gzip writer retains %.0f KiB, want roughly 1 MiB "+
 			"(the gzipWriterCache doc's one-slot argument is sized on it)", per/1024)
 	}
 }
 
-// pooledGzipWriter.Close is idempotent, for the reason the reader half's
-// releaseLocked is: the cache is a warm slot backed by a sync.Pool, so a
-// second put would hand ONE writer to two concurrent Compress calls, which
-// would Reset it onto two different sinks and interleave one deflate stream
-// into two gRPC message buffers — two corrupt bodies, rejected as permanent.
+// A second put would hand one writer to two concurrent Compress calls and
+// interleave their streams into two corrupt bodies.
 func TestPooledGzipWriterCloseIsIdempotent(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("sync.Pool deliberately drops one Put in four under the race detector, so pool identity says nothing")

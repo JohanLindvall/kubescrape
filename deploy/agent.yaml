@@ -222,7 +222,8 @@ spec:
             # units, which on many distros exist NOWHERE else. Needs an image
             # built with the `journald` build tag; the default one is, while a
             # `make build TAGS=azure` binary refuses to start with this set,
-            # naming the tag (docs/CONFIGURATION.md, "Build variants").
+            # naming the tag (docs/CONFIGURATION-RUNTIME.md, "Build
+            # variants").
             #
             # Uncomment the flag AND the runlogjournal + machineid volumes
             # and mounts below TOGETHER — BOTH of them, because the two cover
@@ -304,8 +305,8 @@ spec:
             # Kubernetes metadata before forwarding. Uncomment the flag AND the
             # otlp-grpc/otlp-http port entries below TOGETHER — it listens on
             # :4317 and :4318 by default. Read the NetworkPolicy warning above
-            # first, and docs/CONFIGURATION.md, "How an application addresses the
-            # local agent", for how a sender reaches it: without a Service with
+            # first, and docs/CONFIGURATION-INGEST.md, "How an application
+            # addresses the local agent", for how a sender reaches it: without a Service with
             # internalTrafficPolicy: Local (that section carries the manifest) or
             # a hostPort, the listeners are reachable at this pod's IP only.
             #- -ingest

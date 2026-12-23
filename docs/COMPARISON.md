@@ -415,4 +415,4 @@ agent's only reason to link `k8s.io/client-go`, about half the stripped binary),
 and `make verify-tags` asserts the exclusions really happen — which is what
 makes "this agent talks to no Kubernetes API" a property a build can fail on
 rather than a claim on a comparison page. Per-variant sizes are in
-[CONFIGURATION.md](CONFIGURATION.md#build-variants-optional-pipelines).
+[CONFIGURATION-RUNTIME.md](CONFIGURATION-RUNTIME.md#build-variants-optional-pipelines).

@@ -34,7 +34,7 @@ The `logging` block maps to one flag on both binaries: `-log-level`
 (debug/info/warn/error). There is no format choice — kubescrape logs logfmt,
 always, and a `-log-format` in `extraArgs` is `flag provided but not defined`
 plus exit 2 rather than an ignored setting (see
-[CONFIGURATION.md#logging](CONFIGURATION.md#logging)). `livedebugging` maps to the agent's
+[CONFIGURATION-RUNTIME.md#logging](CONFIGURATION-RUNTIME.md#logging)). `livedebugging` maps to the agent's
 `GET /debug/otlp` — the same live-inspection idea, but per HTTP session
 instead of a process-wide toggle: resource-attribute glob filters and a
 sample percentage ride the request, a built-in page lives at
@@ -275,7 +275,7 @@ An Alloy pipeline shipping different signals to different backends (a
 onto the config file's `export` section: per-signal OTLP endpoint/protocol/
 headers/auth overrides riding the same per-signal disk buffer, plus static
 tenancy headers and an mTLS client certificate on the default chain — see
-[Per-signal destinations](CONFIGURATION.md#per-signal-destinations-export-section).
+[Per-signal destinations](CONFIGURATION-EXPORT.md#per-signal-destinations-export-section).
 Loki, Mimir and Tempo all ingest OTLP natively, so no push-protocol or
 remote-write translation is involved.
 
@@ -356,7 +356,7 @@ overrides **are** interpreted — each target is scheduled on its own period —
 so those monitors need no conversion. Relabel actions other than keep/drop,
 `oauth2`, proxy settings, and ConfigMap- or file-backed TLS material
 (`tlsConfig.ca.configMap`, `caFile`/`certFile`/`keyFile`) are still not
-interpreted (see [CONFIGURATION.md#metadata-service](CONFIGURATION.md#metadata-service)
+interpreted (see [CONFIGURATION-METADATA.md#metadata-service](CONFIGURATION-METADATA.md#metadata-service)
 for the full list): convert those monitors to annotated Services or
 metrics-config rules — or, for relabel power the declarative rules lack, the
 transforms file's `targets:` hook, which runs a script per fetched scrape
@@ -373,7 +373,7 @@ for a stock Alloy log pipeline. Container logs are on by default
 `/var/log/containers` files and attributes each one through the metadata
 service, so there is no `discovery.kubernetes` + `discovery.relabel` stage to
 translate — selection moves into the config file's `logs.sources`
-([log sources](CONFIGURATION.md#agent-log-sources)). Arbitrary host files
+([log sources](CONFIGURATION-LOGS.md#agent-log-sources)). Arbitrary host files
 (`local.file_match` + `loki.source.file`) are a *plain* source there, with the
 same rotation and checkpoint machinery. The `loki.process` stages map as
 follows:
@@ -394,7 +394,7 @@ follows:
 | `stage.output` / `stage.template` / `stage.replace` for rewriting | a `logs:` Starlark transform (`-transforms-file`) |
 | `discovery.relabel` keep/drop by namespace or label | a containerd source's `namespaces` / `excludeNamespaces` (read from the file name, so a skipped file is never opened) and `selector` (pod labels) |
 | `loki.source.podlogs` (PodLogs CRD) | the pod annotation `kubescrape.io/logs`: exclude, multiline, `serviceName`, attributes and rules per workload |
-| `loki.write` | OTLP to Loki 3.x, which ingests it natively: an `export.logs` override at Loki's `/otlp` base URL with `protocol: http` (see [OTLP export](CONFIGURATION.md#agent-otlp-export)); resource attributes become index labels or structured metadata on the Loki side |
+| `loki.write` | OTLP to Loki 3.x, which ingests it natively: an `export.logs` override at Loki's `/otlp` base URL with `protocol: http` (see [OTLP export](CONFIGURATION-EXPORT.md#agent-otlp-export)); resource attributes become index labels or structured metadata on the Loki side |
 
 `docs/COMPARISON.md`'s [Migrating off Promtail](COMPARISON.md#migrating-off-promtail)
 lists what does *not* carry over (agent-side control of the Loki label set,
@@ -423,7 +423,7 @@ that exact resource, because `routing` keys tenancy on `k8s.namespace.name`
 and the listeners authenticate nothing. The lookup keys themselves and the
 sender's OTLP service triple are exempt. On a resource that does **not**
 resolve there is nothing to correct with, so those same keys are stripped at
-receipt instead ([OTLP ingest](CONFIGURATION.md#agent-otlp-ingest)).
+receipt instead ([OTLP ingest](CONFIGURATION-INGEST.md#agent-otlp-ingest)).
 
 Traces go to the separate trace tier (`serviceGraph.enabled: true`, flag
 `-service-graph`) rather than to the node's agent: applications point their
@@ -484,7 +484,7 @@ opt-in), so a payload from outside the cluster passes through with its
 descriptive attributes untouched. What is *not* left alone is the sender's
 Kubernetes identity claim, on every push these listeners accept: those keys
 are stripped at first receipt (the identity strip —
-[OTLP ingest](CONFIGURATION.md#agent-otlp-ingest)) and then re-derived for the
+[OTLP ingest](CONFIGURATION-INGEST.md#agent-otlp-ingest)) and then re-derived for the
 resources the receiver can resolve. So "already fully attributed" means
 attributed by *this* cluster, and a sender that ships its own
 `k8s.namespace.name`/`k8s.pod.name` from outside it loses them here — carry
@@ -526,7 +526,7 @@ decision points — `ingest:` per-resource admission on the push listeners,
 `targets:` per scrape target (the relabel-parity gap above), `sample:` as a
 tail-sampling policy body, `parse:` per line of opted-in plain log sources —
 see the transforms section of
-[CONFIGURATION.md](CONFIGURATION.md#agent-transforms-starlark). It is
+[CONFIGURATION-EXPORT.md](CONFIGURATION-EXPORT.md#agent-transforms-starlark). It is
 deliberately narrower than OTTL: batch- and hook-scoped,
 lazy field access, no I/O.
 
@@ -567,7 +567,7 @@ as log lines, and both signals land on the **ARM resource's own identity**
 (`cloud.resource_id`, subscription, resource group, `service.name`). Auth
 covers the same connection-string path plus managed identity (workload
 identity/IMDS). See
-[Agent: Azure diagnostics](CONFIGURATION.md#agent-azure-diagnostics).
+[Agent: Azure diagnostics](CONFIGURATION-OPTIONAL.md#agent-azure-diagnostics).
 
 ### Kubernetes events (`loki.source.kubernetes_events`)
 
@@ -576,7 +576,7 @@ difference: it is a **cluster-singleton** (its own single-replica Deployment
 of the agent binary, leader-elected), not part of the DaemonSet, and each
 event lands on the *involved object's* resource attributes rather than as a
 flat stream. See
-[Agent: Kubernetes events](CONFIGURATION.md#agent-kubernetes-events).
+[Agent: Kubernetes events](CONFIGURATION-OPTIONAL.md#agent-kubernetes-events).
 
 ## Not covered — keep a collector for these
 

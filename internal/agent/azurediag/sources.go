@@ -306,7 +306,7 @@ func rejectDuplicateSources(ks []KafkaConfig, hint string) error {
 // collide in the first place). The name is derived from the topic set rather
 // than an index, so it is stable when the list is reordered or added to.
 //
-// Note for operators, documented in CONFIGURATION.md: growing a namespace
+// Note for operators, documented in CONFIGURATION-OPTIONAL.md: growing a namespace
 // from one consumer to several DOES rename the first one's group, and a
 // group's committed offsets are the resume position — so that transition
 // restarts consumption per -azure-start rather than resuming.

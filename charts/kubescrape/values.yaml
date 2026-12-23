@@ -439,7 +439,7 @@ agent:
   # point is that dropping this pipeline is what lets the agent be static)
   # does not contain the reader, and enabling it here makes the agent REFUSE
   # to start with a message naming the tag — it never silently collects
-  # nothing. See docs/CONFIGURATION.md "Build variants".
+  # nothing. See docs/CONFIGURATION-RUNTIME.md "Build variants".
   journald:
     enabled: false
     dir: ""
@@ -1107,7 +1107,7 @@ serviceGraph:
 # but it needs no leader election: the Kafka consumer group is the
 # coordination, and its committed offsets are the resume position.
 # Behind the `azure` BUILD TAG, which the default image sets; an image built
-# without it refuses to start when this is enabled (docs/CONFIGURATION.md,
+# without it refuses to start when this is enabled (docs/CONFIGURATION-RUNTIME.md,
 # "Build variants").
 azure:
   enabled: false

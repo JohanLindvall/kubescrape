@@ -30,7 +30,7 @@ package promscrape
 // PVC-backed volume the six k8s.volume.* restate the six
 // kubelet_volume_stats_* that the -node-metrics scrape already collects,
 // adding the pod attribution those lack. Two that LOOK like overlaps are not,
-// measured on a live node (docs/CONFIGURATION.md, "What overlaps"):
+// measured on a live node (docs/CONFIGURATION-METRICS.md, "What overlaps"):
 // k8s.pod.process.count is the kubelet's own per-pod figure, not a pre-summed
 // container_processes, and the per-container rootfs ephemeral usage has no
 // per-container cadvisor row to restate on a modern node.

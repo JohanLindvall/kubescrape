@@ -194,7 +194,7 @@ spec:
             # Azure diagnostics from Event Hubs (logs + metrics). Needs an
             # image built with the `azure` build tag — the default one is; a
             # custom `make build TAGS=journald` binary refuses to start with
-            # this set, naming the tag (docs/CONFIGURATION.md, "Build
+            # this set, naming the tag (docs/CONFIGURATION-RUNTIME.md, "Build
             # variants"). Uncomment, and either mount a connection-string
             # secret …
             #- -azure-diagnostics

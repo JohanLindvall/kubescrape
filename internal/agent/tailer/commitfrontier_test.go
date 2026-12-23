@@ -207,7 +207,7 @@ func TestRateDroppedTailIsNotReDeliveredAfterRestart(t *testing.T) {
 	}
 }
 
-// -logs-batch-size is documented (flag help, FLAGS.md, CONFIGURATION.md) as
+// -logs-batch-size is documented (flag help, FLAGS.md, CONFIGURATION-LOGS.md) as
 // "flush after this many entries". The check used to sit at the END of each
 // file's sweep iteration, i.e. after readFile had consumed up to
 // MaxBytesPerSweep and fed every line of it into the batch — so the real

@@ -16,7 +16,7 @@ import (
 
 // The agent's OTLP ingest listeners are reachable at its pod IP and nothing
 // else unless the chart gives an application an address, and the two ways it
-// offers are NOT interchangeable (values.yaml, agent.ingest; CONFIGURATION.md,
+// offers are NOT interchangeable (values.yaml, agent.ingest; CONFIGURATION-INGEST.md,
 // "How an application addresses the local agent"):
 //
 //   - agent.ingest.service.enabled renders a Service whose ONE property that

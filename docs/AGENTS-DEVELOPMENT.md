@@ -45,7 +45,7 @@ goldens.
 The `go` line in `go.mod` is the security and CI-parity floor. Move both
 Dockerfiles' `golang:` tags with it (`TestDockerfilesBuildWithGoModsVersion`),
 and record newly fixed advisories in
-[Toolchain and build floor](CONFIGURATION.md#toolchain-and-build-floor).
+[Toolchain and build floor](CONFIGURATION-RUNTIME.md#toolchain-and-build-floor).
 Other documents point at `go.mod` instead of quoting the version. Review the selected toolchain's `doc/godebug.md` and run
 `make vulncheck`. Container base tags float; a current Go binary alone does
 not ensure current native libraries in cached image layers.

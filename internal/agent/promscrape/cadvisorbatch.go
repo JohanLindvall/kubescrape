@@ -500,7 +500,7 @@ func (cb *cadvisorBatcher) fillResource(res pcommon.Resource, ident cadvisorIden
 	// carries no namespace, pod or container label, so lookupContainerID
 	// withholds its id and resolveContext issues no request at all. Counting
 	// it put two increments per pod per scrape on every healthy CRI-O or kata
-	// node, on a counter whose help, CONFIGURATION.md and FIRST-RUN.md all
+	// node, on a counter whose help, CONFIGURATION-METRICS.md and FIRST-RUN.md all
 	// read a sustained rate as "the metadata service is not answering".
 	resolved, _ := cb.s.objects.fillIdentityResource(cb.ctx, res, ident)
 	switch {

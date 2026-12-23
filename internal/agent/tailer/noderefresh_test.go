@@ -2,8 +2,8 @@
 
 package tailer
 
-// Regressions for the node-metadata half of a file's resource: it is rendered
-// from whatever the provider yields NOW, not latched at first resolve.
+// Node metadata in a file's resource is rendered from what the provider yields now, not
+// fixed when the file resolves.
 
 import (
 	"context"
@@ -16,9 +16,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
 )
 
-// zoneBuilder is the operator template from attrs.Config's own doc comment and
-// docs/CONFIGURATION.md — the documented way to lift a node label onto every
-// record, and the thing a latched resource silently drops.
+// zoneBuilder is the documented template for lifting a node label onto every record.
 func zoneBuilder(t *testing.T) *attrs.Builder {
 	t.Helper()
 	b, err := attrs.NewBuilder(&attrs.Config{
@@ -32,9 +30,8 @@ func zoneBuilder(t *testing.T) *attrs.Builder {
 	return b
 }
 
-// nodeProvider is the shipped wiring's shape: selfmeta.Poll hands back a seeded
-// placeholder (the bare node name, no labels) synchronously and swaps in a
-// freshly allocated value on every successful resolve.
+// nodeProvider behaves like selfmeta.Poll: a placeholder without labels first, then a
+// freshly allocated value on every resolve.
 type nodeProvider struct {
 	v atomic.Pointer[attrs.NodeInfo]
 }
@@ -45,25 +42,21 @@ func (p *nodeProvider) set(labels map[string]string) {
 
 func (p *nodeProvider) get() *attrs.NodeInfo { return p.v.Load() }
 
-// lastZone returns the k8s.node.zone of the most recently exported batch.
+// lastZone is the k8s.node.zone of the last exported batch.
 func lastZone(exp *fakeExporter) any {
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
 	return exp.resAttrs["k8s.node.zone"]
 }
 
-// TestPlaceholderNodeMetadataDoesNotLatchAResolvedFile pins the fix for a file
-// that resolves in the window before the first GET /v1/nodes/{name}/metadata
-// lands. The shipped agent seeds selfmeta.Poll with a non-nil placeholder, so
-// that window is not hypothetical — it is every file discovered before the
-// first fetch, and a latched resource kept the label-less shape for the whole
-// life of the file while files discovered a second later carried the real one.
+// The agent starts with a placeholder, so files discovered before the first node fetch
+// resolve against it. They must pick up the real labels.
 func TestPlaceholderNodeMetadataDoesNotLatchAResolvedFile(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	prov := &nodeProvider{}
-	prov.set(nil) // the placeholder: name only, no labels
+	prov.set(nil) // the placeholder: no labels
 
 	tl := New(Config{
 		Dir:           dir,
@@ -101,11 +94,8 @@ func TestPlaceholderNodeMetadataDoesNotLatchAResolvedFile(t *testing.T) {
 	}
 }
 
-// TestNodeRelabelReachesAnAlreadyResolvedPlainFile needs no race at all: it is
-// -node-metadata-refresh doing the job it is documented to do (".Node | ...
-// refreshed per -node-metadata-refresh") for a file that was already tailing.
-// Plain sources are the sharp case — they take no metadata lookup, so they
-// resolve on sweep #1 and used to latch whatever the provider held then.
+// Plain sources take no metadata lookup, so they resolve on the first sweep and must still
+// follow -node-metadata-refresh.
 func TestNodeRelabelReachesAnAlreadyResolvedPlainFile(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -140,7 +130,7 @@ func TestNodeRelabelReachesAnAlreadyResolvedPlainFile(t *testing.T) {
 		t.Fatalf("setup: want zone eu-1a on the first export, got %v", got)
 	}
 
-	// The node is relabelled and the provider refreshes.
+	// The node is relabelled.
 	prov.set(map[string]string{"topology.kubernetes.io/zone": "eu-1b"})
 
 	writeLines(t, path, "after relabel")
@@ -153,10 +143,8 @@ func TestNodeRelabelReachesAnAlreadyResolvedPlainFile(t *testing.T) {
 	}
 }
 
-// TestPodAnnotationAttributesSurviveANodeMetadataRefresh pins the seam the
-// re-render opens: everything that shapes the resource must be applied by the
-// renderer, not once beside the resolve. The pod annotation's overrides are
-// the workload's own statement about itself and must outlive a node relabel.
+// The renderer must apply everything that shapes the resource: a pod annotation's
+// attributes must outlive a node relabel.
 func TestPodAnnotationAttributesSurviveANodeMetadataRefresh(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

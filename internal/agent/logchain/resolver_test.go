@@ -15,11 +15,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// attrString must render EXACTLY as pcommon.Value.AsString: the resolver's
-// cross-pipeline parity rests on it, and the float arm diverged once — a bare
-// FormatFloat('f') against pcommon's ES6 rendering meant the same lifted field
-// minted label "0.0000005" through the lifted-resource path and "5e-7" through
-// the record-attribute path, two series for one value.
+// Lifted attributes render through attrString and record attributes through pcommon: any
+// difference splits one value into two series ("0.0000005" and "5e-7").
 func TestAttrStringMatchesPcommon(t *testing.T) {
 	for _, f := range []float64{
 		0, 1, -1, 2.5, math.Copysign(0, -1), 5e-7, 9.99e-7, 1e-6, 1e21,
@@ -41,12 +38,9 @@ func TestAttrStringMatchesPcommon(t *testing.T) {
 	}
 }
 
-// A LIFTED attribute is read through attrString when a rule or label resolves
-// it off the resource, and through pcommon once Put has stored it on a record:
-// the two must read the same text for the same line field. -0.0 split them
-// ("-0" lifted, "0" stored, since a whole float is stored as an int), and so
-// did a whole float past 2^53 (the stored int "70000000000001728" against the
-// shortest decimal "70000000000001730").
+// A lifted attribute must read the same off the resource as it does once Put has stored
+// it. Whole floats are stored as ints, which makes -0.0 and values past 2^53 the hard
+// cases.
 func TestLiftedAttributeReadsAsItIsStored(t *testing.T) {
 	e, err := logattrs.New(&logattrs.Config{Rules: []logattrs.Rule{{Key: "a"}}})
 	if err != nil {
@@ -69,7 +63,6 @@ func TestLiftedAttributeReadsAsItIsStored(t *testing.T) {
 	}
 }
 
-// maps builds a record/resource attribute pair from literal string maps.
 func maps(rec, res map[string]string) (pcommon.Map, pcommon.Map) {
 	r, s := pcommon.NewMap(), pcommon.NewMap()
 	for k, v := range rec {
@@ -81,12 +74,8 @@ func maps(rec, res map[string]string) (pcommon.Map, pcommon.Map) {
 	return r, s
 }
 
-// SeverityKey is available to RULES only. It is synthesized from a field that
-// carries the CURRENT record's severity, so folding the check down into
-// Resolver.label — where it would be shared by labels, values and rules — makes
-// every log-derived metric configured with `__severity__` mint a label out of
-// whichever record the resolver happens to be pointed at, with no key of that
-// name existing anywhere in production and the whole suite still green.
+// SeverityKey is synthesized for rules only. Shared with labels, it would give a
+// `__severity__` metric label the severity of whichever record the resolver points at.
 func TestSeverityKeyIsRuleOnly(t *testing.T) {
 	rec, res := maps(map[string]string{"http.status": "500"}, map[string]string{"k8s.pod.name": "web-abc"})
 	r := New()
@@ -104,7 +93,6 @@ func TestSeverityKeyIsRuleOnly(t *testing.T) {
 		t.Errorf("ValueFn(%s) = %v (ok=%v present=%v), want no value and no attribute: severity is not a number, and reporting it PRESENT would stop a metric reading the line's own field",
 			SeverityKey, v, ok, present)
 	}
-	// The synthetic key must not shadow ordinary lookups either.
 	if got := r.RuleFn()("http.status"); got != "500" {
 		t.Errorf("RuleFn(http.status) = %q, want 500", got)
 	}
@@ -113,9 +101,7 @@ func TestSeverityKeyIsRuleOnly(t *testing.T) {
 	}
 }
 
-// A real attribute literally named __severity__ (a log line that happens to
-// carry the key) still resolves for labels: the ban is on SYNTHESIZING one,
-// not on a key the record genuinely has.
+// Only synthesizing the key is banned for labels: one the record really has resolves.
 func TestSeverityKeyFromARealAttributeStillResolves(t *testing.T) {
 	rec, res := maps(map[string]string{SeverityKey: "from-the-line"}, nil)
 	r := New()
@@ -123,15 +109,13 @@ func TestSeverityKeyFromARealAttributeStillResolves(t *testing.T) {
 	if got := r.LabelFn()(SeverityKey); got != "from-the-line" {
 		t.Errorf("LabelFn = %q, want the record's own attribute value", got)
 	}
-	// ...and the synthetic value wins for rules, which is what `__severity__`
-	// means there.
+	// For rules the synthetic value wins.
 	if got := r.RuleFn()(SeverityKey); got != "error" {
 		t.Errorf("RuleFn = %q, want the enriched severity %q", got, "error")
 	}
 }
 
-// Record attributes shadow resource attributes: the line's own field is more
-// specific than the pod/unit/ARM-resource identity it was collected under.
+// Record attributes are more specific than the identity they were collected under.
 func TestRecordAttributesWinOverResource(t *testing.T) {
 	rec, res := maps(
 		map[string]string{"service.name": "from-the-line", "only.record": "r"},
@@ -155,12 +139,9 @@ func TestRecordAttributesWinOverResource(t *testing.T) {
 	}
 }
 
-// The resolved-identity keys are the exception to record-first: identity is a
-// resource concern, so a record-level (or lifted) copy must not shadow the
-// resource's for a rule key or a metric label. Record-first, a pushed record
-// declaring k8s.namespace.name=payments satisfied a namespace keep-allowlist
-// while the resource it shipped under — the one routing reads — said default.
-// Without a resource value the lower ranks still answer.
+// Identity keys resolve resource-first: a record claiming another k8s.namespace.name must
+// not satisfy a namespace allowlist its resource does not. Without a resource value the
+// lower ranks answer.
 func TestIdentityKeysResolveResourceFirst(t *testing.T) {
 	rec, res := maps(
 		map[string]string{
@@ -195,8 +176,7 @@ func TestIdentityKeysResolveResourceFirst(t *testing.T) {
 		}
 	}
 
-	// The VALUE half ranks the same way, so a metric's label and value name
-	// the same attribute.
+	// Values rank like labels, so both name the same attribute.
 	num := pcommon.NewMap()
 	num.PutInt("k8s.pod.uid", 1)
 	resNum := pcommon.NewMap()
@@ -207,13 +187,11 @@ func TestIdentityKeysResolveResourceFirst(t *testing.T) {
 	}
 }
 
-// Set re-points the resolver at the next record. One Resolver is kept per
-// flush/convert and reused for every record in it, so anything remembered from
-// the previous record is a cross-record attribute leak: record N's severity or
-// pod name landing on record N+1's metric labels and rule decisions.
+// One Resolver serves every record of a flush, so anything left over from the previous
+// record leaks into the next one's labels and rule decisions.
 func TestSetRepointsWithoutStaleState(t *testing.T) {
 	r := New()
-	label, rule := r.LabelFn(), r.RuleFn() // bound ONCE, as the callers do
+	label, rule := r.LabelFn(), r.RuleFn() // bound once, as the callers do
 
 	rec1, res1 := maps(map[string]string{"tenant": "a"}, map[string]string{"k8s.pod.name": "pod-a"})
 	r.Set(rec1, res1, "error")
@@ -221,7 +199,6 @@ func TestSetRepointsWithoutStaleState(t *testing.T) {
 		t.Fatalf("first record: tenant = %q", got)
 	}
 
-	// The next record has neither key.
 	rec2, res2 := maps(nil, map[string]string{"k8s.pod.name": "pod-b"})
 	r.Set(rec2, res2, "info")
 	if got := label("tenant"); got != "" {
@@ -234,19 +211,14 @@ func TestSetRepointsWithoutStaleState(t *testing.T) {
 		t.Errorf("rule severity = %q, want info; the previous record's severity survived Set", got)
 	}
 
-	// Closures captured before the first Set must see the same state — they
-	// are bound at construction precisely so no closure is allocated per
-	// record.
+	// Closures are bound once at construction and must follow Set.
 	if label("k8s.pod.name") != r.LabelFn()("k8s.pod.name") {
 		t.Error("a closure taken before Set disagrees with one taken after: the resolver is not re-pointed in place")
 	}
 }
 
-// Metric VALUES are numeric. A log line's field arrives as a JSON number (Int
-// or Double after logattrs' typing) or as a plain string when it came from
-// logfmt or a regex capture, and all three have to work — while a non-numeric
-// field must be REJECTED rather than silently observed as 0, which would drag
-// every histogram/summary it feeds toward zero.
+// Values may be JSON numbers or numeric strings (logfmt, regex captures). A non-numeric
+// field must be rejected, not observed as 0.
 func TestValueFnParsesNumbersAndRejectsTheRest(t *testing.T) {
 	rec := pcommon.NewMap()
 	rec.PutInt("bytes", 4096)
@@ -281,15 +253,12 @@ func TestValueFnParsesNumbersAndRejectsTheRest(t *testing.T) {
 			t.Errorf("ValueFn(%s) = %v (ok=true); a non-numeric field must not be observed as a number", key, got)
 		}
 	}
-	// A bool is not a number: pcommon renders it "true", which ParseFloat
-	// rejects.
 	if got, ok, _ := value("ok"); ok {
 		t.Errorf("ValueFn(ok) = %v (ok=true), want rejected", got)
 	}
 
-	// present is the LABEL tier's answer for the same key, from the same walk:
-	// it is what decides whether the log-metrics engine reads the line instead,
-	// so it must agree with LabelFn on every rank, EMPTY renderings included.
+	// present decides whether the log-metrics engine reads the line instead, so it must
+	// agree with LabelFn on every rank, empty renderings included.
 	label := r.LabelFn()
 	for _, key := range []string{
 		"bytes", "duration", "count_str", "msg", "ok", "empty", "k8s.pod.name", "absent",
@@ -302,26 +271,21 @@ func TestValueFnParsesNumbersAndRejectsTheRest(t *testing.T) {
 	}
 }
 
-// LowerSeverity is the ONE normalisation for SeverityKey selectors. There were
-// five copies and only the tailer's handled WARNING, so `drop __severity__=warn`
-// matched a container log and not the journal entry beside it. The constant
-// fast paths exist to keep the hot path allocation-free, so they must agree
-// with the general fallback rather than diverging from it.
+// LowerSeverity normalises for every pipeline's SeverityKey selectors. Its constant fast
+// paths must agree with the general fallback.
 func TestLowerSeverity(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"", ""},
-		// Fast paths, both spellings.
+		// Fast paths.
 		{"TRACE", "trace"}, {"trace", "trace"},
 		{"DEBUG", "debug"}, {"debug", "debug"},
 		{"INFO", "info"}, {"info", "info"},
 		{"WARN", "warn"}, {"warn", "warn"},
-		// WARNING is NOT WARN: the copy that lacked this case lowered it via a
-		// path that never ran, so the same line selected differently depending
-		// on which pipeline carried it.
+		// WARNING stays distinct from WARN.
 		{"WARNING", "warning"}, {"warning", "warning"},
 		{"ERROR", "error"}, {"error", "error"},
 		{"FATAL", "fatal"}, {"fatal", "fatal"},
-		// General fallback: mixed case, unknown words, non-letters untouched.
+		// General fallback.
 		{"Warning", "warning"}, {"WaRn", "warn"}, {"Error", "error"},
 		{"CRITICAL", "critical"}, {"Notice", "notice"},
 		{"EMERG-1", "emerg-1"}, {"Level 5", "level 5"},
@@ -332,14 +296,11 @@ func TestLowerSeverity(t *testing.T) {
 		}
 	}
 
-	// WARN and WARNING must stay DISTINCT: collapsing them would silently
-	// widen every `__severity__=warn` drop rule to cover WARNING too.
+	// Merging them would widen every `__severity__=warn` drop rule to WARNING.
 	if LowerSeverity("WARNING") == LowerSeverity("WARN") {
 		t.Error("WARNING and WARN normalised to the same value; a rule selecting one would select both")
 	}
 
-	// Every constant fast path must produce exactly what the general fallback
-	// would, or the two disagree for the inputs that take the fast path.
 	for _, in := range []string{
 		"TRACE", "DEBUG", "INFO", "NOTICE", "WARN", "WARNING",
 		"ERROR", "ERR", "CRIT", "ALERT", "EMERG", "FATAL",
@@ -351,12 +312,8 @@ func TestLowerSeverity(t *testing.T) {
 	}
 }
 
-// journald stamps the syslog severity texts lowercase (its severity()); every one
-// must take an allocation-free path — the journal is the pipeline whose
-// allocation-free severity lowering this function replaced, and five of its
-// eight texts used to miss the constant list and allocate per entry. Any
-// already-lower input is free now (the fallback returns it unchanged), which
-// this pins alongside the constants.
+// journald stamps lowercase syslog texts, one per entry, so already-lower input must not
+// allocate.
 func TestLowerSeverityIsAllocationFreeForLowercase(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -384,9 +341,7 @@ func asciiLowerReference(s string) string {
 	return string(out)
 }
 
-// The closures are bound at construction so evaluating a record allocates
-// nothing: the tailer's per-line budget (BenchmarkIngestLine, 0 allocs/op)
-// depends on it.
+// The tailer's per-line budget (BenchmarkIngestLine, 0 allocs/op) depends on this.
 func TestResolverIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -404,12 +359,8 @@ func TestResolverIsAllocationFree(t *testing.T) {
 	}
 }
 
-// A logAttributes rule that lifts a line field onto the RESOURCE must be
-// visible to rules and metric labels. Every producer but the tailer builds
-// its exported resource before running the chain, so it sees them; the tailer
-// resolves against the file's base resource with the lifted attributes still
-// pending. Without them ranking between record and resource, one config
-// selected differently depending on which pipeline carried the line.
+// The tailer resolves against the base resource with lifted attributes still pending, so
+// they must rank between record and resource, as in the other producers.
 func TestLiftedResourceAttributesRankBetweenRecordAndResource(t *testing.T) {
 	rec := pcommon.NewMap()
 	rec.PutStr("only.record", "r")
@@ -433,9 +384,9 @@ func TestLiftedResourceAttributesRankBetweenRecordAndResource(t *testing.T) {
 	for _, tc := range []struct{ key, want string }{
 		{"only.record", "r"},
 		{"only.resource", "R"},
-		{"both", "from-record"}, // the record still wins
-		{"tenant", "lifted"},    // lifted beats the base resource
-		{"count", "7"},          // typed values render like pcommon
+		{"both", "from-record"},
+		{"tenant", "lifted"},
+		{"count", "7"}, // typed values render like pcommon
 		{"ratio", "1.5"},
 		{"on", "true"},
 		{"absent", ""},
@@ -449,8 +400,7 @@ func TestLiftedResourceAttributesRankBetweenRecordAndResource(t *testing.T) {
 		t.Errorf("value(count) = %v, %v, present=%v; want 7, true, true", v, ok, present)
 	}
 
-	// Set clears them: a resolver re-pointed at the next record must not carry
-	// the previous line's lifted attributes.
+	// Set must clear the previous line's lifted attributes.
 	r.Set(rec, res, "info")
 	if got := label("tenant"); got != "base" {
 		t.Errorf("after Set, label(tenant) = %q; the previous line's lifted attributes leaked", got)
@@ -478,7 +428,6 @@ func TestRecordSeverityNumberBands(t *testing.T) {
 			t.Errorf("number %d: %q, want %q", tc.n, got, tc.want)
 		}
 	}
-	// Text always wins over the number.
 	lr.SetSeverityNumber(plog.SeverityNumberError)
 	lr.SetSeverityText("WARNING")
 	if got := RecordSeverity(lr); got != "warning" {
@@ -486,34 +435,14 @@ func TestRecordSeverityNumberBands(t *testing.T) {
 	}
 }
 
-// __severity__ resolves to the PRODUCER's own severity word, lowercased, and a
-// rule literal that selects records today must keep selecting them.
-//
-// There is a real defect underneath this, and it is deliberately NOT fixed
-// here: the two vocabularies that reach the key disagree on the same level.
-// journald stamps the syslog word (priority 4 is "warning", 3 "err", 2 "crit")
-// while logenrich.Apply overwrites SeverityText with enrich's word ("warn",
-// "error", "fatal") whenever it parses a level out of the BODY, so `drop
-// __severity__=warn` applies to whichever priority-4 entries happen to be
-// parseable. Operators spell around it with a regex — `__severity__=~^(warn|
-// warning)$` — and the exported severity_number is unaffected.
-//
-// Canonicalising the key onto enrich's six level words looks like the fix and
-// is a far worse trade, which is what this test exists to keep out. It
-// un-matches every other spelling with no startup error, no -check-config
-// complaint and no counter, and it does so in the direction that costs data:
-// the NEGATED form INVERTS. `{action: drop, match: ["__severity__!=err"]}` —
-// ship only the priority-3 journal entries — stops matching "err" on any record
-// at all and drops the node's entire journal. Fixing the split honestly means
-// canonicalising BOTH sides of the comparison, which the exact-selector DSL
-// does not do (and a regex selector could not be canonicalised at all), and no
-// startup guard can cover the pod-annotation rules of kubescrape.io/logs, which
-// compile from cluster data and are deliberately IGNORED when malformed rather
-// than refused.
+// __severity__ is the producer's own severity word, lowercased, so journald's "warning"
+// and enrich's "warn" differ for the same level. Do not canonicalise the key: rules naming
+// any other spelling would silently stop matching, and `drop __severity__!=err` would then
+// drop the node's entire journal. Canonicalising the rules as well is not possible: a
+// selector may be a regex.
 func TestRecordSeverityKeepsProducerSpellingsSelectable(t *testing.T) {
 	lr := plog.NewLogRecord()
-	// journald's severity() texts, with the numbers it stamps beside them: six
-	// of the eight are spellings no canonical vocabulary contains.
+	// journald's severity texts and numbers.
 	for _, tc := range []struct {
 		text string
 		n    plog.SeverityNumber
@@ -535,8 +464,7 @@ func TestRecordSeverityKeepsProducerSpellingsSelectable(t *testing.T) {
 		}
 	}
 
-	// The inversion itself, through the real rule engine rather than by
-	// inspection of the resolved string.
+	// The inverted rule, through the real engine.
 	f, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", Match: []string{"__severity__!=err"}},
 	})
@@ -555,8 +483,6 @@ func TestRecordSeverityKeepsProducerSpellingsSelectable(t *testing.T) {
 		t.Error("`drop __severity__!=err` dropped the priority-3 entry it exists to keep: the selector " +
 			"inverted, so it now drops every entry on the node and nothing reports it")
 	}
-	// The other half of the rule must still work, or the assertion above would
-	// pass for a filter that keeps everything.
 	if keep("info", plog.SeverityNumberInfo, "started unit") {
 		t.Error("`drop __severity__!=err` kept a priority-6 entry: the rule is not being applied at all")
 	}

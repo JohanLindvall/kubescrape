@@ -13,8 +13,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
 )
 
-// drivePlainTailer builds a plain (non-containerd) source tailer driven
-// synchronously by the test, BatchSize huge so no mid-sweep auto-flush.
+// drivePlainTailer has a plain (non-containerd) source and flushes only when told to.
 func drivePlainTailer(dir string, exp *fakeExporter) *Tailer {
 	tl := New(Config{
 		Sources: []Source{{
@@ -37,13 +36,9 @@ func hasRecord(got []string, s string) bool {
 	return slices.Contains(got, s)
 }
 
-// TestPlainRotationExportFailureNoLoss guards the plain-path (non-containerd)
-// analogue of the segment-recording invariant: fed-but-uncommitted lines must
-// survive a rename rotation whose export fails, because the rotated-away inode
-// is then the only copy. feedPlainLine sets streamState.lastEnd (mirroring
-// feedLine's CRI streams) so fedEnd() advances and rotate.go records a segment
-// for the old inode; without that the plain stream's lastEnd stayed at zero,
-// fedEnd()==committed, no segment was recorded, and a,b were lost outright.
+// When a rename rotation's export fails, the rotated-away inode is the only copy of the
+// lines fed but not committed. feedPlainLine must advance lastEnd like feedLine: otherwise
+// fedEnd() equals committed and no segment is recorded.
 func TestPlainRotationExportFailureNoLoss(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -51,7 +46,7 @@ func TestPlainRotationExportFailureNoLoss(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(dir, "app.log")
 
-	// 1) Old inode: two lines. Discover then sweep reads them into the batch.
+	// Two lines in the old inode, read into the batch.
 	writeLines(t, path, "a", "b")
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
@@ -59,23 +54,21 @@ func TestPlainRotationExportFailureNoLoss(t *testing.T) {
 		t.Fatalf("expected a,b in batch, got %v", bodies(tl))
 	}
 
-	// 2) kubelet-style rename rotation: rename aside, create a fresh inode.
+	// A rename rotation.
 	if err := os.Rename(path, path+".1"); err != nil {
 		t.Fatal(err)
 	}
 	writeLines(t, path, "c", "d")
 
-	// 3) Sweep detects the inode change and reopen()s, recording a segment for
-	//    the old inode's owed [committed, fedEnd) range.
+	// The sweep detects it and records a segment for the old inode's [committed, fedEnd).
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
 
-	// 4) Flush the batch (holding a,b under the old segment) with the export
-	//    failing so failBatch rewinds. The old inode is re-read via the segment.
-	exp.fail = 3 // exhaust all 3 retries so failBatch actually rewinds
+	// The export fails, so the old inode is read again through the segment.
+	exp.fail = 3 // all 3 attempts, so failBatch rewinds
 	tl.flush(ctx)
 
-	// 5) Drive to completion; the new inode's c,d must ship too.
+	// The new inode's lines must ship too.
 	driveUntil(t, ctx, tl, func() bool {
 		g := exp.get()
 		return hasRecord(g, "c") && hasRecord(g, "d")
@@ -88,10 +81,7 @@ func TestPlainRotationExportFailureNoLoss(t *testing.T) {
 	}
 }
 
-// TestContainerdRotationExportFailureNoLoss is the containerd contrast: feedLine
-// sets lastEnd, so fedEnd tracks the fed boundary, a segment is recorded across
-// the rotation, and the failed export's lines are re-read and delivered. It
-// pins that the plain fix brings feedPlainLine to parity with this path.
+// The same on the containerd path.
 func TestContainerdRotationExportFailureNoLoss(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}

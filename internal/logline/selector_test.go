@@ -56,11 +56,9 @@ func TestEmptySelectorsMatchAll(t *testing.T) {
 	}
 }
 
-// A selector grammar too lenient compiled into silent misbehavior: "=" (empty
-// label) resolved every lookup to "" and matched EVERY line — one such drop
-// rule silently discarded a node's whole log stream, defeating the deliberate
-// empty-match refusal in NewLineFilter — "!" compiled into a dead
-// never-matching rule, and "a!b" read as a != "b" instead of erroring.
+// Leniency here is silent misbehaviour: "=" (empty label) would match every line, so a
+// drop rule would discard the whole log stream; "!" would never match; "a!b" would read as
+// a != "b".
 func TestParseSelectorRejectsMalformedGrammar(t *testing.T) {
 	t.Parallel()
 	for _, in := range []string{"=", "!", "=x", "!=x", "a!b", "!x=y"} {
@@ -71,16 +69,14 @@ func TestParseSelectorRejectsMalformedGrammar(t *testing.T) {
 			t.Errorf("regex selector %q: want error", in)
 		}
 	}
-	// Still legal: an empty VALUE ("label=" matches an absent/empty label).
+	// An empty value is legal: it matches an absent or empty label.
 	if _, err := ParseSelectors([]string{"level="}, nil); err != nil {
 		t.Errorf("empty value: %v", err)
 	}
 }
 
-// Regex selector patterns are RE2 passed VERBATIM. The old unescape layer
-// rewrote `C:\\data` — the standard spelling for the literal `C:\data` — into
-// `C:\data`, where \d is a digit class: the rule missed `C:\data` and matched
-// `C:5ata` instead.
+// Regex patterns are RE2 passed verbatim: unescaping `C:\\data` first would turn the
+// literal into a digit class, `\d`.
 func TestRegexSelectorsAreVerbatim(t *testing.T) {
 	t.Parallel()
 	set, err := ParseSelectors(nil, []string{`path=C:\\data`})
@@ -99,9 +95,8 @@ func TestRegexSelectorsAreVerbatim(t *testing.T) {
 	}
 }
 
-// Exact-selector unescaping is one left-to-right pass. The sequential
-// ReplaceAll pair made the language ambiguous: pass one manufactured a \" that
-// pass two consumed, so `\\"` (literal backslash + bare quote) decoded to `"`.
+// Unescaping is one left-to-right pass: in two passes the first can produce a \" that the
+// second consumes.
 func TestExactSelectorUnescapeSinglePass(t *testing.T) {
 	t.Parallel()
 	set, err := ParseSelectors([]string{`msg=a\\"b`}, nil)
@@ -120,17 +115,14 @@ func TestExactSelectorUnescapeSinglePass(t *testing.T) {
 	}
 }
 
-// The memo is a table keyed by the selector hash: every stored outcome must
-// read back, hashes sharing their low bits (the index) must not shadow each
-// other, and Reset must forget everything — including across the wrap of the
-// per-line stamp, where a slot written 2^32 lines ago would otherwise read as
-// current.
+// Hashes sharing their low bits (the index) must not shadow each other, and Reset must
+// forget everything, including when the per-line stamp wraps.
 func TestMatchContextMemoizesEveryHashUntilReset(t *testing.T) {
 	t.Parallel()
 	var c MatchContext
 	c.Reset()
 	const n = 1000
-	// Every hash shares its low 16 bits, so they all probe from one slot.
+	// All hashes share their low 16 bits, so they probe from one slot.
 	hash := func(i int) uint64 { return uint64(i+1)<<16 | 0x5a5a }
 	for i := range n {
 		if _, known := c.Cached(hash(i)); known {
@@ -150,8 +142,7 @@ func TestMatchContextMemoizesEveryHashUntilReset(t *testing.T) {
 			t.Fatalf("hash %d survived Reset", i)
 		}
 	}
-	// Across the stamp's wrap: an entry written under the stamp the wrap
-	// restarts at must not read as current afterwards.
+	// An entry written before the wrap must not read as current after it.
 	var w MatchContext
 	w.Reset() // stamp 1
 	w.Store(hash(7), true)
@@ -172,10 +163,8 @@ func TestMatchContextMemoizesEveryHashUntilReset(t *testing.T) {
 	}
 }
 
-// memoRules builds n two-selector rule sets sharing their FIRST selector
-// (true for every line) with a distinct, false second one — the shape that
-// made the old slice memo quadratic: n distinct outcomes stored per line, and
-// the shared true one looked up n times.
+// memoRules builds n rule sets sharing a true first selector, each with its own false
+// second one: n outcomes stored per line, and the shared one looked up n times.
 func memoRules(tb testing.TB, n int) []*Selectors {
 	tb.Helper()
 	rules := make([]*Selectors, n)
@@ -196,9 +185,7 @@ func memoLookup(k string) string {
 	return "other"
 }
 
-// Matching a line against hundreds of rules through one context allocates
-// nothing once the context is warm — the table grows only past the largest
-// line it has seen.
+// The table grows only past the largest line it has seen.
 func TestMatchContextIsAllocationFreeWhenWarm(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector adds allocations")
@@ -218,8 +205,7 @@ func TestMatchContextIsAllocationFreeWhenWarm(t *testing.T) {
 	}
 }
 
-// BenchmarkSelectorMemo is the per-line cost of evaluating every rule through
-// the memo, which must stay flat per rule as the rule count grows.
+// The cost per rule must stay flat as the rule count grows.
 func BenchmarkSelectorMemo(b *testing.B) {
 	for _, n := range []int{10, 50, 200} {
 		b.Run(fmt.Sprintf("rules=%d", n), func(b *testing.B) {

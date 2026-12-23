@@ -4,10 +4,8 @@ package tailer
 
 import "testing"
 
-// Namespace selection is read from the CRI FILENAME at discovery, so a
-// non-matching file is never opened, tracked or read. A logs.rules drop can
-// express the same intent but only after paying the read, parse and enrich —
-// it saves egress, not node CPU.
+// Namespaces are read from the CRI filename at discovery, so a non-matching file is never
+// opened. A logs.rules drop would first pay for reading and parsing it.
 func TestSourceNamespaceSelection(t *testing.T) {
 	cases := []struct {
 		name string
@@ -37,8 +35,7 @@ func TestSourceNamespaceSelection(t *testing.T) {
 	}
 }
 
-// Pod labels are only known once metadata resolves, so the selector is applied
-// there: the file is tracked but no data is ever read from it.
+// Pod labels are known only once metadata resolves: the file is tracked but never read.
 func TestSourceLabelSelector(t *testing.T) {
 	cs := compileSources([]Source{{
 		Containerd: true,
@@ -58,22 +55,14 @@ func TestSourceLabelSelector(t *testing.T) {
 		t.Error("a pod with no labels must not match a non-empty selector")
 	}
 
-	// No selector accepts everything, including unlabeled pods.
 	none := compileSources([]Source{{Containerd: true}}, "/var/log/containers", true)[0]
 	if !none.wantLabels(nil) {
 		t.Error("an empty selector must accept every pod")
 	}
 }
 
-// Kubernetes selector semantics: the key must be PRESENT, not merely compare
-// equal. A bare `lbls[k] != v` reads a MISSING key as "", so a selector entry
-// with an empty value matched every pod lacking the label entirely — the
-// opposite of the intent, and indistinguishable from a pod that genuinely
-// carries `key: ""`.
-//
-// This is the case the suite above did not cover, which is why the matcher
-// carried the bug while the metadata service's twin (services.selects) had the
-// presence check and a comment explaining it from the start.
+// The label must be present: a missing key reads as "", so an empty selector value would
+// otherwise match every pod without the label.
 func TestSourceSelectorEmptyValueRequiresThePresentLabel(t *testing.T) {
 	cs := compileSources([]Source{{
 		Containerd: true,
@@ -93,8 +82,7 @@ func TestSourceSelectorEmptyValueRequiresThePresentLabel(t *testing.T) {
 		t.Error("a pod with a different value must not match")
 	}
 
-	// The same distinction inside a multi-key selector, where the empty-valued
-	// entry is the one that must still be checked for presence.
+	// The same in a multi-key selector.
 	both := compileSources([]Source{{
 		Containerd: true,
 		Selector:   map[string]string{"app": "api", "tenant": ""},
@@ -107,10 +95,8 @@ func TestSourceSelectorEmptyValueRequiresThePresentLabel(t *testing.T) {
 	}
 }
 
-// A malformed namespace pattern must fail startup. path.Match returns
-// ErrBadPattern for EVERY input when the pattern is bad, and deniesNamespace/
-// allowsNamespace read that as "no match" — so an unvalidated typo silently collects NOTHING
-// for the source, with no warning, no metric and -check-config green.
+// path.Match fails for every input on a malformed pattern, which reads as "no match":
+// unvalidated, a typo would silently collect nothing.
 func TestInvalidNamespacePatternRejected(t *testing.T) {
 	for _, s := range []Source{
 		{Name: "a", Include: []string{"/var/log/containers/*.log"}, Containerd: true, Namespaces: []string{"prod["}},
@@ -120,7 +106,6 @@ func TestInvalidNamespacePatternRejected(t *testing.T) {
 			t.Errorf("source %q: an invalid namespace pattern must be rejected at startup", s.Name)
 		}
 	}
-	// A valid one still passes.
 	if _, err := ValidateSources([]Source{{
 		Name: "ok", Include: []string{"/var/log/containers/*.log"}, Containerd: true,
 		Namespaces: []string{"team-*", "prod"},

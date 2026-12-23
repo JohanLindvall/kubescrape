@@ -8,11 +8,8 @@ import (
 	"testing"
 )
 
-// A single unreadable subdirectory under a `**` include must not blind the
-// tailer to every readable file under that include. The glob still reports the
-// listing incomplete (ok=false, so pruning/gone-detection stay off), but the
-// readable file is discovered. Regression for the FilepathGlob(WithFailOnIOErrors)
-// abort-the-whole-walk-and-return-nothing behavior.
+// An unreadable directory under a `**` include must not hide the readable files. The
+// listing is still reported incomplete (ok=false), so pruning and gone-detection stay off.
 func TestGlobCollectsReadableFilesPastAnUnreadableDir(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, "good"), 0o755); err != nil {
@@ -28,7 +25,6 @@ func TestGlobCollectsReadableFilesPastAnUnreadableDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "bad", "b.log"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	// Make the sibling dir unreadable so the `**` walk hits an IO error.
 	if err := os.Chmod(filepath.Join(root, "bad"), 0o000); err != nil {
 		t.Fatal(err)
 	}

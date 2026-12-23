@@ -8,15 +8,11 @@ import (
 	"testing"
 )
 
-// asciiIndexFold is a security primitive: it is the whole of the "bearer" and
-// "basic-auth" prefilters, and a prefilter that is NARROWER than its regex
-// ships the secret in clear. Its implementation is an IndexByte-driven scan
-// with two cursors rather than the obvious walk, so it is pinned against the
-// obvious walk — which is the DEFINITION — on every input these tests can
-// reach.
+// asciiIndexFold is the whole of the "bearer" and "basic-auth" prefilters: finding less
+// than their regex would ship a secret in clear. It is checked against the naive walk that
+// defines it.
 
-// naiveIndexFold is the specification: the first offset at which lowerSub
-// occurs, comparing ASCII-case-insensitively.
+// naiveIndexFold is the specification.
 func naiveIndexFold(s, lowerSub string) int {
 	n := len(lowerSub)
 	if n == 0 {
@@ -42,9 +38,8 @@ func naiveIndexFold(s, lowerSub string) int {
 
 func TestAsciiIndexFoldMatchesTheNaiveWalk(t *testing.T) {
 	needles := []string{"bearer", "basic", "b", "ab", "@k"}
-	// Exhaustive over a small alphabet that contains both cases of the needles'
-	// bytes, the case-adjacent punctuation ('[' is 'Z'+1, '`' is 'a'-1 — the
-	// bytes a sloppy fold condition wrongly folds) and a filler.
+	// Both cases of the needles' bytes, the punctuation next to the letters in ASCII ('['
+	// is 'Z'+1, '`' is 'a'-1), which a sloppy fold gets wrong, and a filler.
 	alphabet := []byte("bBaA@k[`x")
 	var buf []byte
 	var rec func(n int)
@@ -82,25 +77,21 @@ func FuzzAsciiIndexFold(f *testing.F) {
 	})
 }
 
-// The cursor pair exists to keep the scan LINEAR on a line that is dense in
-// one case of the needle's first byte and holds the other only at the very
-// end. A per-candidate restart is quadratic there — 1 MiB of 'b' would be
-// ~10^12 byte comparisons — so this asserts the answer on exactly that shape
-// at a size that would not finish if the implementation regressed.
+// A line dense in one case of the needle's first byte, with the other only at the end, is
+// quadratic if the scan restarts per candidate: this size would not finish.
 func TestAsciiIndexFoldIsLinearOnACaseDenseLine(t *testing.T) {
 	s := strings.Repeat("b", 1<<20) + "Bearer x"
 	if got, want := asciiIndexFold(s, "bearer"), 1<<20; got != want {
 		t.Fatalf("index = %d, want %d", got, want)
 	}
-	// The mirror: dense uppercase, the lowercase needle byte only at the end.
+	// The mirror image.
 	s = strings.Repeat("B", 1<<20) + "bearer x"
 	if got, want := asciiIndexFold(s, "bearer"), 1<<20; got != want {
 		t.Fatalf("index = %d, want %d", got, want)
 	}
 }
 
-// A needle longer than the line, and an empty line, must not index out of
-// range — the limit guard is what makes the cursor loop safe to dereference.
+// Must not index out of range.
 func TestAsciiIndexFoldShortInputs(t *testing.T) {
 	for _, tc := range []struct{ s, sub string }{
 		{"", "bearer"}, {"b", "bearer"}, {"bearе", "bearer"}, {"bearer", "bearer"}, {"", ""}, {"x", ""},
@@ -111,8 +102,7 @@ func TestAsciiIndexFoldShortInputs(t *testing.T) {
 	}
 }
 
-// A random differential sweep over log-shaped bytes, so the exhaustive test's
-// tiny alphabet is not the only evidence.
+// Log-shaped bytes, beyond the exhaustive test's small alphabet.
 func TestAsciiIndexFoldRandomDifferential(t *testing.T) {
 	r := rand.New(rand.NewPCG(7, 11))
 	alphabet := []byte("bBaAsSiIcCeErR ={}\"'@/0189")

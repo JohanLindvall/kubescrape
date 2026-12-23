@@ -10,52 +10,33 @@ import (
 	"testing"
 )
 
-// A JSON-escaped credential is the ORDINARY shape: any logging library that
-// stringifies a payload into a message field writes `password=\"hunter2\"`,
-// and the same happens one level up when the message is itself JSON
-// (`{\"password\":\"hunter2\"}`). The value alternation had no branch starting
-// at a backslash, so it fell through to the unquoted class, matched the lone
-// `\` and stopped at the quote:
-//
-//	{"msg":"password=\"hunter2\" tail"}  ->  {"msg":"password=[REDACTED]"hunter2\" tail"}
-//
-// That is WORSE than not matching at all. The line says the credential was
-// redacted and still carries it, so an operator reviewing a sample — the way a
-// "reviewable compliance control" is actually reviewed — stops at the
-// [REDACTED] and never sees the secret three bytes later.
+// A payload stringified into a message field carries `password=\"hunter2\"`. Taking only
+// the lone backslash as the value would print [REDACTED] with the secret still beside it,
+// which is worse than not matching.
 func TestSecretKVRedactsEscapeQuotedValues(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	cases := []struct{ in, want string }{
-		// The reported shapes.
 		{`{"msg":"password=\"hunter2\" tail"}`, `{"msg":"password=\"[REDACTED]\" tail"}`},
 		{`{"msg":"token=\"abc123\" tail"}`, `{"msg":"token=\"[REDACTED]\" tail"}`},
-		// The escaped closing quote is the value's terminator and stays on the
-		// line, exactly as the plain-quote branches leave theirs — so the
-		// record is still well-formed for logattrs/enrich/log-metrics, which
-		// all run AFTER scrubbing.
+		// The escaped closing quote stays, so the record remains well-formed for logattrs,
+		// enrich and log-metrics, which run after scrubbing.
 		{`{"msg":"user=bob password=\"hunter2\" ok=true"}`, `{"msg":"user=bob password=\"[REDACTED]\" ok=true"}`},
 		{`{"msg":"api_key=\"sk-12345\", next"}`, `{"msg":"api_key=\"[REDACTED]\", next"}`},
-		// The whole value goes, delimiters inside the quotes included — the
-		// same property the plain-quote branches carry.
+		// Delimiters inside the quotes go with the value.
 		{`{"msg":"password=\"a b,c;d]e\" done"}`, `{"msg":"password=\"[REDACTED]\" done"}`},
-		// JSON inside JSON: the KEY's closing quote is escaped too.
+		// JSON inside JSON: the key's closing quote is escaped too.
 		{`{\"password\":\"hunter2\"}`, `{\"password\":\"[REDACTED]\"}`},
 		{`{\"access_token\":\"ya29.SECRET\"}`, `{\"access_token\":\"[REDACTED]\"}`},
-		// Single quotes escaped the same way (shell/SQL-ish embedding).
+		// Escaped single quotes.
 		{`password=\'hunter2\'`, `password=\'[REDACTED]\'`},
-		// An unterminated escaped value (a cut log line) redacts to the end
-		// rather than not at all.
+		// An unterminated value (a cut line) is redacted to the end.
 		{`{"msg":"password=\"hunter2`, `{"msg":"password=\"[REDACTED]`},
-		// An EMPTY escaped value is not a credential: it must match nothing,
-		// like `password=""` does. The old unquoted fall-through "redacted"
-		// the lone backslash here too.
+		// An empty value matches nothing.
 		{`password=\"\"`, `password=\"\"`},
 		{`password=\"`, `password=\"`},
-		// A backslash that is NOT an escaped quote is ordinary value content
-		// and must still be redacted WHOLE — narrowing the unquoted class to
-		// exclude every backslash would ship the tail of this one.
+		// A backslash that is not an escaped quote is value content.
 		{`password=C:\Users\svc`, `password=[REDACTED]`},
-		// The unescaped forms are untouched by all of it.
+		// The unescaped forms.
 		{`password="plainquoted" tail`, `password="[REDACTED]" tail`},
 		{`{"password":"hunter2"}`, `{"password":"[REDACTED]"}`},
 		{`password=hunter2`, `password=[REDACTED]`},
@@ -68,31 +49,20 @@ func TestSecretKVRedactsEscapeQuotedValues(t *testing.T) {
 	}
 }
 
-// The MIRROR of the case above, one level in, and the one the escaped-value
-// branches did NOT cover: a `\"` inside a PLAINLY-quoted value is escaped
-// CONTENT, not that value's closing quote. `[^"]+` stopped at it and produced
-//
-//	{"password":"he said \"hi\" ok"}  ->  {"password":"[REDACTED]"hi\" ok"}
-//
-// — the identical report-success-while-failing output, on a line any JSON
-// encoder writes for a passphrase containing a quote. The plain branches now
-// take an escape and its escapee as one unit and stop only at a BARE quote.
+// A `\"` inside a plainly quoted value is content, not its closing quote: stopping there
+// would leave the rest of the secret beside a [REDACTED].
 func TestSecretKVRedactsQuotedValuesContainingEscapedQuotes(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	cases := []struct{ in, want string }{
 		{`{"password":"he said \"hi\" ok"}`, `{"password":"[REDACTED]"}`},
 		{`{"password":"a\"b"}`, `{"password":"[REDACTED]"}`},
 		{`{"api_key":"a\"b","user":"bob"}`, `{"api_key":"[REDACTED]","user":"bob"}`},
-		// Symmetrically for single quotes (Python/JS repr of a passphrase
-		// containing an apostrophe).
+		// Single quotes likewise.
 		{`secret='don\'t tell'`, `secret='[REDACTED]'`},
-		// An escaped BACKSLASH is content too, and must not be read as the
-		// escape of the closing quote — `\\` then `"` ends the value there.
+		// `\\` then `"` ends the value: the quote is not escaped.
 		{`{"password":"C:\\path\\to"}`, `{"password":"[REDACTED]"}`},
 		{`{"password":"a\\","user":"bob"}`, `{"password":"[REDACTED]","user":"bob"}`},
-		// A backslash before an ordinary character stays ordinary content: the
-		// unit rule must not narrow the value the way excluding every
-		// backslash would.
+		// A backslash before an ordinary character is content.
 		{`password="C:\Users\svc"`, `password="[REDACTED]"`},
 	}
 	for _, c := range cases {
@@ -102,19 +72,13 @@ func TestSecretKVRedactsQuotedValuesContainingEscapedQuotes(t *testing.T) {
 	}
 }
 
-// quoteCarrier is a shape that DELIMITS a value — one in which the scrubber can
-// see where the credential ends, and therefore one where removing all of it is
-// a guarantee rather than a guess.
+// quoteCarrier is a shape that delimits its value, so all of the value can be removed.
 type quoteCarrier struct {
 	name string
-	// tmpl takes the credential verbatim via one %s.
+	// tmpl takes the credential through one %s.
 	tmpl string
-	// quote is the byte this carrier's terminator is spelled with. A value
-	// containing that terminator is not a value this carrier can EXPRESS, so
-	// such a pair is skipped: it would test an unrepresentable input, not the
-	// scrubber. escaped carriers are closed by `\`+quote, inside which no form
-	// of the quote can appear at all; plain ones are closed by a BARE quote,
-	// so an escaped one is legal content.
+	// quote closes the value: `\`+quote in an escaped carrier, a bare quote in a plain
+	// one. A value containing its carrier's terminator cannot be expressed and is skipped.
 	quote   byte
 	escaped bool
 }
@@ -134,19 +98,13 @@ func hasBareQuote(v string, q byte) bool {
 	return false
 }
 
-// The scrubber's CORE guarantee, checked as a cross product rather than as a
-// list of remembered lines: inside a shape that delimits its value, the WHOLE
-// value is replaced and nothing around it moves. The assertion is the exact
-// output — a partial redaction, an over-run past the terminator and a dropped
-// opening quote each fail it, which a `!strings.Contains(out, secret)` check
-// would not (it passes happily while half the value is still on the line).
+// In a carrier that delimits its value, the whole value is replaced and nothing around it
+// moves. The exact output is compared: checking only that the secret is absent passes with
+// half the value left.
 //
-// The credential axis deliberately carries every byte class that has broken
-// this before: the value-delimiter set, the OTHER quote kind, an ESCAPED quote
-// of the carrier's own kind, backslashes that are not escapes, and \v (not in
-// Go regexp's \s). Nothing here is curated around a hole — the shapes that
-// genuinely have one are enumerated in TestKnownPartialRedactions, and they
-// are the shapes that do NOT delimit their value.
+// The credentials cover the value delimiters, the other quote kind, an escaped quote of
+// the carrier's own kind, backslashes that are not escapes, and \v (not in Go regexp's
+// \s). Shapes that do not delimit their value are in TestKnownPartialRedactions.
 func TestQuotedCredentialsAreRemovedWhole(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	carriers := []quoteCarrier{
@@ -176,10 +134,10 @@ func TestQuotedCredentialsAreRemovedWhole(t *testing.T) {
 	values := []string{
 		"hunter2",
 		"hunter2 with spaces",
-		`p@ss,w0rd;x&y]z}q)`,  // every byte of the unquoted value class' exclusion set
-		`don't tell`,          // the OTHER quote kind, bare
-		`he said "go away"`,   // ...twice
-		`he said \"go away\"`, // an ESCAPED quote of the carrier's own kind
+		`p@ss,w0rd;x&y]z}q)`,  // every delimiter the unquoted value class excludes
+		`don't tell`,          // the other quote kind, bare
+		`he said "go away"`,   // twice
+		`he said \"go away\"`, // an escaped quote of the carrier's own kind
 		`C:\Users\svc`,        // backslashes that are not escapes
 		"\vraw",               // \v is not in Go regexp's \s
 	}
@@ -200,9 +158,7 @@ func TestQuotedCredentialsAreRemovedWhole(t *testing.T) {
 			}
 		}
 	}
-	// A representability rule that quietly emptied an axis would pass
-	// vacuously — the exact way the corpus-curation this test replaced hid its
-	// holes.
+	// The skip rule must not empty the credential axis unnoticed.
 	for _, c := range carriers {
 		if checked[c.name] < 4 {
 			t.Errorf("carrier %q only checked %d values; the skip rule has eaten the axis", c.name, checked[c.name])
@@ -295,24 +251,12 @@ func TestSecretKVUnquotedValueAfterWideSeparators(t *testing.T) {
 	}
 }
 
-// The invariant behind the cases above, over the shapes whose credential the
-// scrubber can DELIMIT — a quoted value of any of the forms above, an unquoted
-// value with no delimiter inside it, a Bearer token, an AWS key id, a DSN
-// password: a line the scrubber REWROTE must not still contain the credential.
-// Redacting nothing is a known limitation an operator can measure
-// (obs.LogScrubbed stays flat, the secret is visibly there); redacting a
-// fragment and leaving the rest is a control that reports success while
-// failing, and no counter can tell the two apart.
+// Where the scrubber can delimit a credential, a rewritten line must not still contain it.
+// Redacting nothing shows as a flat obs.LogScrubbed; redacting a fragment reports success
+// with the rest still there, and no counter can tell.
 //
-// SCOPE, stated because the previous version of this test did not: it is NOT
-// true of every line containing a credential, and asserting that while quietly
-// leaving the failing shapes out of the corpus was the same
-// report-success-while-failing this package exists to prevent. The shapes
-// where the scrubber CANNOT see where the value ends — an unquoted value
-// containing one of its own delimiters, more than one level of escaping, and
-// nested or prefixed values — are enumerated, explained and pinned by TestKnownPartialRedactions. A case
-// added here that belongs there is the overclaim; a case there that starts
-// passing here belongs here.
+// Shapes whose end it cannot see are in TestKnownPartialRedactions; a case belongs in
+// exactly one of the two.
 func TestRedactionNeverClaimsMoreThanItRemoved(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	cases := []struct{ line, secret string }{
@@ -324,17 +268,14 @@ func TestRedactionNeverClaimsMoreThanItRemoved(t *testing.T) {
 		{`password="don't tell"`, "don't"},
 		{`secret='he said "go away"'`, "go away"},
 		{`{"password":"p@ss w0rd"}`, "p@ss"},
-		// The escaped quote INSIDE a plainly-quoted value: the shape this test
-		// used to be silent about, and the one it now covers because the regex
-		// was fixed rather than the corpus trimmed.
+		// An escaped quote inside a plainly quoted value.
 		{`{"password":"he said \"hi\" ok"}`, "hi"},
 		{`secret='don\'t tell'`, "t tell"},
 		{`password=hunter2`, "hunter2"},
 		{`api_key=sk-12345`, "sk-12345"},
 		{`Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig`, "eyJhbGciOiJIUzI1NiJ9"},
 		{`dial failed: postgres://svc:s3cr3t@db-1:5432/app`, "s3cr3t"},
-		// A DSN password containing '@' — the other shape that used to be left
-		// out of this corpus because it failed.
+		// A DSN password containing '@'.
 		{`dial failed: postgres://svc:p@ss@db-1:5432/app`, "ss"},
 		{`leaked AKIAIOSFODNN7EXAMPLE in env`, "AKIAIOSFODNN7EXAMPLE"},
 	}
@@ -350,28 +291,19 @@ func TestRedactionNeverClaimsMoreThanItRemoved(t *testing.T) {
 	}
 }
 
-// The residual holes in the invariant above, named and pinned rather than left
-// out of a corpus. They are shapes where the scrubber cannot see where the
-// value ENDS, so redacting to the end would corrupt the record instead — and
-// scrubbing runs BEFORE logAttributes, enrich, logMetrics and the rules, so a
-// corrupted line kills every field extraction downstream of it.
+// Accepted residuals: shapes where the scrubber cannot see where the value ends. Redacting
+// to the end of the line would corrupt the record for logAttributes, enrich, logMetrics
+// and the rules, which run after scrubbing.
 //
-// These outputs are pinned EXACTLY, in both directions. If a change makes one
-// of them redact the whole credential, this test fails and the case belongs in
-// TestRedactionNeverClaimsMoreThanItRemoved. If a change makes one of them
-// redact LESS, or opens another hole, this test fails too. That is the whole
-// point: the decision gets re-made here, deliberately, instead of a case
-// quietly disappearing from a corpus.
+// The outputs are pinned exactly so that a change in either direction is deliberate. A
+// case that becomes fully redacted belongs in TestRedactionNeverClaimsMoreThanItRemoved.
 func TestKnownPartialRedactions(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 
-	// HOLE 1 — an UNQUOTED value containing one of the value class' own
-	// delimiters. `password=a&b` is a query string with two parameters and it
-	// is a password containing an ampersand; nothing on the line distinguishes
-	// them. The delimiter class is what keeps `{"password":nospaces}` from
-	// swallowing the closing brace (TestScrubKeepsJSONWellFormed), so widening
-	// it trades a bounded leak for a corrupted record on every JSON line. This is
-	// the one hole that quoting the value closes.
+	// HOLE 1: an unquoted value containing one of the value class's delimiters.
+	// `password=a&b` may be two query parameters or one password. The delimiters keep
+	// `{"password":nospaces}` from swallowing the brace (TestScrubKeepsJSONWellFormed).
+	// Quoting the value closes this hole.
 	for _, c := range []struct{ in, want string }{
 		{`password=a&b`, `password=[REDACTED]&b`},
 		{`password=p@ss,w0rd`, `password=[REDACTED],w0rd`},
@@ -386,19 +318,14 @@ func TestKnownPartialRedactions(t *testing.T) {
 		}
 	}
 
-	// HOLE 2 — more than ONE level of escaping. The branches decode exactly one
-	// (`\"` terminates an escaped value, `\\` is content); at two levels the
-	// terminator is `\\\"` and `\"` is content, which is the OPPOSITE rule, and
-	// no regular expression can hold both without committing to a depth. Two
-	// sub-shapes, and only the second is a false claim:
+	// HOLE 2: more than one level of escaping. At one level `\"` ends an escaped value; at
+	// two levels it is content and `\\\"` ends it. A regular expression has to commit to
+	// one depth.
 	for _, c := range []struct{ in, want string }{
-		// The doubly-escaped KEY matches nothing at all — the visible kind of
-		// miss, which obs.LogScrubbed reports by staying flat.
+		// A doubly escaped key matches nothing, so obs.LogScrubbed stays flat.
 		{`{"msg":"{\\\"password\\\":\\\"hunter2\\\"}"}`, `{"msg":"{\\\"password\\\":\\\"hunter2\\\"}"}`},
-		// The doubly-escaped VALUE stops at the inner `\"` and leaves the rest:
-		// a claim with a leak, accepted only because the alternative is
-		// unrepresentable. An operator whose logs are double-stringified should
-		// add a user rule.
+		// A doubly escaped value stops at the inner `\"` and leaves the rest.
+		// Double-stringified logs need a user rule.
 		{`password=\"he said \\\"hi\\\" ok\"`, `password=\"[REDACTED]\"hi\\\" ok\"`},
 	} {
 		if got := s.Scrub(c.in); got != c.want {
@@ -407,9 +334,9 @@ func TestKnownPartialRedactions(t *testing.T) {
 		}
 	}
 
-	// HOLE 3 — nested or prefixed values. Finding their end needs a scanner, not
-	// a regular expression, and accepting any text before a quote would run
-	// `{"msg":"token=b","user":"bob"}` into the next field.
+	// HOLE 3: nested or prefixed values. Finding their end needs a scanner, and accepting
+	// any text before a quote would run `{"msg":"token=b","user":"bob"}` into the next
+	// field.
 	for _, c := range []struct{ in, want string }{
 		{`{"secret":{"data":"hunter2"}}`, `{"secret":[REDACTED]"data":"hunter2"}}`},
 		{`{"token":[{"v":"hunter2"}]}`, `{"token":[REDACTED]"v":"hunter2"}]}`},
@@ -429,46 +356,29 @@ func TestKnownPartialRedactions(t *testing.T) {
 	}
 }
 
-// The accepted OVER-redactions, pinned the way
-// TestSecretValueSuffixOverReachesOnSDKCallNames pins its own: over-redaction
-// is far safer than under-redaction, but it is not free — scrubbing runs before
-// every downstream extraction — so each class is visible here rather than
-// discovered in production.
+// Accepted over-redactions, which are safer than leaks but cost the later stages a field:
 //
-// CLASS 1, from `(?:\\?["'])?` on the separator: prose that NAMES a key by
-// quoting it and follows with `:` or `=` is byte-for-byte an assignment, and
-// RE2 has no way to tell them apart. The bare-quote spelling always
-// over-redacted this way; allowing the ESCAPED spelling (which the JSON-in-JSON
-// key `{\"password\":\"…` requires) extends the same class to messages that
-// were stringified into a JSON field. The damage is bounded to one token — the
-// unquoted value class stops at the first delimiter — so the record stays
-// parseable.
+// CLASS 1: prose that quotes a key and follows it with `:` or `=` looks exactly like an
+// assignment. The damage is one token, so the record stays parseable.
 //
-// CLASS 2, from `\\[\s\S]` in the plain-quoted value branches: a literal
-// UNPAIRED backslash immediately before a closing quote (malformed JSON) reads
-// as an escape, so the value runs on to the next quote.
+// CLASS 2: an unpaired backslash before a closing quote (malformed JSON) reads as an
+// escape, so the value runs on to the next quote.
 //
-// CLASS 3, from private-key running first: a PEM header with no END marker is
-// redacted to the end of the record, taking the fields after it.
+// CLASS 3: private-key runs first, and a PEM header with no END marker is redacted to the
+// end of the record.
 //
-// CLASS 4: an assignment that ends its string, with or without an opener, takes
-// the closing quote for an opening one and runs into the next field.
+// CLASS 4: an assignment that ends its string, with or without an opener, takes the
+// closing quote for an opening one and runs into the next field.
 func TestKnownOverRedactionsAreAccepted(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, c := range []struct{ in, want string }{
-		// CLASS 1, escaped spelling — the one the separator widening added.
+		// CLASS 1, escaped spelling.
 		{`{"msg":"unknown field \"token\": ignoring"}`, `{"msg":"unknown field \"token\": [REDACTED]"}`},
 		{`{"msg":"decoding \"secret\": unexpected EOF"}`, `{"msg":"decoding \"secret\": [REDACTED] EOF"}`},
 		{`{"msg":"config \"api_key\"= missing, using default"}`, `{"msg":"config \"api_key\"= [REDACTED], using default"}`},
-		// CLASS 1, bare spelling — the same class, and it predates the
-		// widening. Pinned beside it so the two cannot be told apart by
-		// accident: narrowing the escaped form while leaving this one would be
-		// a distinction without a reason.
+		// CLASS 1, bare spelling.
 		{`unknown field "token": ignoring`, `unknown field "token": [REDACTED]`},
-		// ...and the BOUND on class 1: a quoted keyword with no assignment
-		// after it is ordinary prose and must survive. Without these the class
-		// above would read as "any sentence mentioning a keyword", which is the
-		// over-redaction that makes operators turn the defaults off.
+		// The bound on class 1: a quoted keyword with no assignment after it survives.
 		{`{"msg":"missing key \"api_key\" in config"}`, `{"msg":"missing key \"api_key\" in config"}`},
 		{`{"msg":"reading \"secret\" from disk"}`, `{"msg":"reading \"secret\" from disk"}`},
 		{`the \"token\" was rotated`, `the \"token\" was rotated`},
@@ -489,12 +399,9 @@ func TestKnownOverRedactionsAreAccepted(t *testing.T) {
 	}
 }
 
-// Each value branch captures the quote that OPENED it and the replacement
-// re-emits it, so the original terminator on the line still closes a quoted
-// value. A branch added without its ${n} silently drops that opening quote
-// (`password=[REDACTED]"` instead of `password="[REDACTED]"`), which reads as
-// the value having ENDED at the redaction and breaks every field extraction
-// downstream — logattrs, enrich and log-metrics all run after scrubbing.
+// The replacement must re-emit the quote each value branch captured. A branch without its
+// ${n} drops the opening quote, so the value seems to end at the redaction and later field
+// extraction breaks.
 func TestSecretKVReplacementReferencesEveryGroup(t *testing.T) {
 	p := builtins["secret-kv"]
 	if p.re.NumSubexp() < 2 {

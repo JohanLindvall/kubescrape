@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Shared fixtures and drivers for the tailer tests: the fake metadata
-// client and exporter, tailer constructors, file writers and sweep drivers.
 package tailer
 
 import (
@@ -39,7 +37,7 @@ func (fakeMeta) Container(_ context.Context, id string, _ time.Duration) (*kubem
 
 type fakeExporter struct {
 	mu         sync.Mutex
-	permanentN int // reject this many exports definitively (never retryable)
+	permanentN int // reject this many exports for good
 	fail       int // fail this many exports before succeeding
 	records    []string
 	full       []plog.Logs    // deep copies of the exported batches
@@ -83,8 +81,7 @@ func (f *fakeExporter) get() []string {
 	return append([]string(nil), f.records...)
 }
 
-// batchSizes returns the record count of each exported batch, in order — what
-// -logs-batch-size is a bound on.
+// batchSizes returns the record count of each exported batch, in order.
 func (f *fakeExporter) batchSizes() []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -124,8 +121,7 @@ func writeLog(t *testing.T, dir string, lines ...string) {
 	writeLines(t, filepath.Join(dir, logName), lines...)
 }
 
-// testDirScanEvery is the discovery cadence startTailer gives a Run-driven
-// tailer (see defaultDirScanEvery).
+// testDirScanEvery is startTailer's discovery cadence (see defaultDirScanEvery).
 const testDirScanEvery = 20 * time.Millisecond
 
 func newTestTailer(dir, checkpoint string, exp *fakeExporter) *Tailer {
@@ -144,27 +140,18 @@ func newTestTailer(dir, checkpoint string, exp *fakeExporter) *Tailer {
 		Exporter:      exp,
 	})
 	tl.retryBackoff = 10 * time.Millisecond
-	// A vanished file is drained on the sweep that finds it gone, not after
-	// defaultGoneGrace: the gone-drain tests assert per sweep, and the grace
-	// is a wall-clock hold that its own tests exercise (TestGoneGrace*). A
-	// Run-driven rotation test needs holdAcrossRotation.
+	// Drain a vanished file on the sweep that finds it gone: the gone-drain tests assert
+	// per sweep, and TestGoneGrace* covers the grace. A Run-driven rotation test needs
+	// holdAcrossRotation.
 	tl.goneGrace = 0
 	return tl
 }
 
-// startTailer runs the tailer and returns after its initial directory scan
-// has certainly happened, so files created afterwards are treated as new
-// (read from the beginning) rather than pre-existing (skipped to the end).
-// "Certainly" is the initialScanned hook Run closes after that scan; a fixed
-// sleep here used to be the only thing ordering the two, so a Run goroutine
-// scheduled late on a loaded CI machine discovered the test's file at startup,
-// -logs-unknown-files=auto resolved it to "end", and the test timed out
-// waiting for records.
+// startTailer returns once the initial scan has closed initialScanned, so files created
+// afterwards are new (read from the beginning) and not history (skipped to the end).
 //
-// It also shortens the discovery cadence (testDirScanEvery) unless the test set
-// its own: every Run in this package goes through here, almost none with a
-// watcher, so the production 2s dirTicker was the whole wait for every file a
-// test creates after start — and most of this package's wall clock.
+// It shortens the discovery cadence unless the test set its own: without a watcher a new
+// file would wait out the production one.
 func startTailer(t *testing.T, tl *Tailer) (stop func()) {
 	t.Helper()
 	if tl.dirScanEvery == defaultDirScanEvery {
@@ -202,9 +189,8 @@ func waitFor(t *testing.T, cond func() bool, what string) {
 	t.Fatalf("timed out waiting for %s", what)
 }
 
-// driveUntil pumps sweep+flush on a synchronously-driven tailer (no Run
-// goroutine) until cond holds, failing after 10s. It is the driven twin of
-// waitFor, which watches a tailer already running its own sweep loop.
+// driveUntil sweeps and flushes a tailer without a Run goroutine until cond holds, failing
+// after 10s. waitFor is its twin for a running tailer.
 func driveUntil(t *testing.T, ctx context.Context, tl *Tailer, cond func() bool, what string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
@@ -219,10 +205,8 @@ func driveUntil(t *testing.T, ctx context.Context, tl *Tailer, cond func() bool,
 	t.Fatalf("timed out driving until %s", what)
 }
 
-// refillTokens credits every rate-limited file with a second's worth of tokens
-// by backdating its bucket, for a synchronously-driven tailer. The limit itself
-// stays low, so a pause a test sets up cannot lapse on a slow machine, and the
-// test does not wait out the refill.
+// refillTokens backdates each rate-limited file's bucket by a second. The limit itself
+// stays low, so a pause cannot lapse on a slow machine.
 func refillTokens(tl *Tailer) {
 	for _, f := range tl.files {
 		if !f.lastRefill.IsZero() {
@@ -251,10 +235,9 @@ func newMultilineTailer(dir, checkpoint string, exp *fakeExporter, pos *position
 	return tl
 }
 
-// holdAcrossRotation lifts the wall-clock limits on carrying a file across a
-// rename rotation. A Run-driven test needs it: a sweep may land in the gap
-// between the rename and the new file, where a zero goneGrace finalizes and
-// releases the old one, and a stalled machine can outlast any short limit.
+// holdAcrossRotation lifts the wall-clock limits on carrying a file across a rename
+// rotation. In a Run-driven test a sweep may land between the rename and the new file,
+// where a zero goneGrace would release the old one.
 func holdAcrossRotation(tl *Tailer) {
 	tl.goneGrace = time.Hour
 	tl.cfg.MultilineTimeout = time.Hour
@@ -274,11 +257,8 @@ func writeLines(t *testing.T, path string, lines ...string) {
 	}
 }
 
-// panicLines builds a Go panic to split across a rename rotation: the first
-// frames go in the old inode, the rest (and the terminating line) in the new
-// inode. The CRI timestamps must be near now, or the multiline stage's
-// age-out (FlushBefore against the real clock) flushes the group before the
-// continuation arrives.
+// panicLines is a Go panic to split across a rename rotation. Its timestamps must be near
+// now, or the age-out flushes the group before the rest arrives.
 func panicLines() (start, rest []string) {
 	ts := timeNowCRI()
 	start = []string{
@@ -289,7 +269,7 @@ func panicLines() (start, rest []string) {
 	rest = []string{
 		ts + " stderr F main.main()",
 		ts + " stderr F \t/app/main.go:10 +0x20",
-		ts + " stderr F normal line", // the trace's own stream: it ENDS the group
+		ts + " stderr F normal line", // same stream as the trace, so it ends the group
 	}
 	return start, rest
 }
@@ -308,7 +288,7 @@ func panicRecords(exp *fakeExporter) (joined, count int) {
 	return joined, count
 }
 
-// panicLines3 splits a Go panic into three parts for a double rename rotation.
+// panicLines3 is panicLines in three parts, for a double rotation.
 func panicLines3() (a, b, c []string) {
 	ts := timeNowCRI()
 	a = []string{
@@ -321,7 +301,7 @@ func panicLines3() (a, b, c []string) {
 	}
 	c = []string{
 		ts + " stderr F \t/app/main.go:10 +0x20",
-		ts + " stderr F normal line", // the trace's own stream: it ENDS the group
+		ts + " stderr F normal line", // same stream as the trace, so it ends the group
 	}
 	return a, b, c
 }
@@ -344,8 +324,7 @@ func mustOpenPositions(t *testing.T, path string) *positions.Store {
 	return s
 }
 
-// rotateAway renames the live log file aside (the first half of a kubelet
-// rename+recreate rotation), leaving the path momentarily absent.
+// rotateAway renames the live log aside, leaving the path absent.
 func rotateAway(t *testing.T, dir string, seq int) {
 	t.Helper()
 	path := filepath.Join(dir, logName)
@@ -371,16 +350,15 @@ func bodies(tl *Tailer) []string {
 	return out
 }
 
-// driveTailer builds a tailer that is driven synchronously by the test (no Run
-// goroutine), so the sweep/flush interleavings below are exact. It takes the
-// bare LogExporter so a test can substitute a fakeExporter that also perturbs
-// the tailer's state mid-export.
+// driveTailer has no Run goroutine: the test drives sweeps and flushes, so their
+// interleaving is exact. It takes a LogExporter so that an exporter can disturb the tailer
+// mid-export.
 func driveTailer(dir string, exp LogExporter) *Tailer {
 	tl := New(Config{
 		Dir:           dir,
 		PollInterval:  20 * time.Millisecond,
 		FlushInterval: time.Millisecond,
-		BatchSize:     1 << 20, // never auto-flush mid-sweep; the test flushes
+		BatchSize:     1 << 20, // never flush mid-sweep; the test flushes
 		MetadataWait:  time.Second,
 		Metadata:      fakeMeta{},
 		Exporter:      exp,
@@ -390,9 +368,8 @@ func driveTailer(dir string, exp LogExporter) *Tailer {
 	return tl
 }
 
-// driveMultilineTailer is driveTailer with stack-trace joining enabled and a
-// small entry cap — multiline is baked into the compiled sources at New()
-// time, so it cannot be toggled on a driveTailer after construction.
+// driveMultilineTailer is driveTailer with stack-trace joining and a small entry cap.
+// Multiline is compiled into the sources by New, so it cannot be set later.
 func driveMultilineTailer(dir string, exp *fakeExporter) *Tailer {
 	tl := New(Config{
 		Dir:              dir,
@@ -446,8 +423,7 @@ func writeGzip(t *testing.T, path string, lines ...string) {
 	}
 }
 
-// newArchiveTailer builds a tailer over a single compressed (*.log.gz) source
-// in dir — the fixture nearly every archive test uses.
+// newArchiveTailer has a single compressed (*.log.gz) source in dir.
 func newArchiveTailer(dir string, exp *fakeExporter) *Tailer {
 	return newSourceTailer(exp, []Source{{
 		Name:    "archives",
@@ -455,9 +431,8 @@ func newArchiveTailer(dir string, exp *fakeExporter) *Tailer {
 	}}, false)
 }
 
-// appendGzip appends a fresh gzip member (its own lines) to an existing
-// archive — a valid multi-member gzip, head intact, so the file grows without
-// its identity changing.
+// appendGzip appends a gzip member: the head stays intact, so the file grows without
+// changing identity.
 func appendGzip(t *testing.T, path string, lines ...string) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -480,7 +455,7 @@ func appendGzip(t *testing.T, path string, lines ...string) {
 	}
 }
 
-// rateLines writes n single-fragment CRI lines with current timestamps.
+// rateLines writes n CRI lines with current timestamps.
 func rateLines(t *testing.T, dir string, from, n int) {
 	t.Helper()
 	lines := make([]string, 0, n)
@@ -490,8 +465,7 @@ func rateLines(t *testing.T, dir string, from, n int) {
 	writeLog(t, dir, lines...)
 }
 
-// pass runs n rounds of discovery, sweep and flush on a synchronously-driven
-// tailer.
+// pass runs n rounds of discovery, sweep and flush.
 func pass(ctx context.Context, tl *Tailer, n int) {
 	for range n {
 		tl.scanDir(nil, false)

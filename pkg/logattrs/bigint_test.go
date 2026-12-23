@@ -4,10 +4,7 @@ package logattrs
 
 import "testing"
 
-// A JSON integer beyond 2^53 must survive exactly. Decoding every number as
-// float64 rounded 64-bit ids (snowflake, order/user ids) silently — and the
-// result still looked like an exact integer downstream, because Put then
-// stored every whole float with PutInt (now only inside ±2^53, storedAsInt).
+// float64 cannot hold 64-bit ids (snowflake, order, user) past 2^53 exactly.
 func TestLargeJSONIntegerKeepsPrecision(t *testing.T) {
 	t.Parallel()
 	e, err := New(&Config{Rules: []Rule{
@@ -31,7 +28,6 @@ func TestLargeJSONIntegerKeepsPrecision(t *testing.T) {
 	if v, ok := got["small"].(int64); !ok || v != 42 {
 		t.Errorf("small = %#v, want int64 42", got["small"])
 	}
-	// Non-integral tokens stay float64.
 	if v, ok := got["frac"].(float64); !ok || v != 1.5 {
 		t.Errorf("frac = %#v, want float64 1.5", got["frac"])
 	}

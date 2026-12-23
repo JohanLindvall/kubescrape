@@ -85,8 +85,7 @@ func TestApplyGUIDTraceID(t *testing.T) {
 }
 
 func TestApplyStacktraceDeduped(t *testing.T) {
-	// Pattern-parsed exceptions: the trace is a verbatim slice of the body
-	// and must not be duplicated as an attribute.
+	// Pattern-parsed: the trace is already in the body, so it is not duplicated.
 	lr := newRecord()
 	line := "Unhandled exception. System.InvalidOperationException: boom\n   at Acme.Worker.Run() in /src/Worker.cs:line 42"
 	Apply(lr, line)
@@ -97,8 +96,7 @@ func TestApplyStacktraceDeduped(t *testing.T) {
 		t.Errorf("exception.type = %q", v.Str())
 	}
 
-	// JSON-carried exceptions: the body is the raw JSON, the unescaped trace
-	// is new information and stays.
+	// JSON-carried: the unescaped trace is new information and stays.
 	lr = newRecord()
 	Apply(lr, `{"@l":"Error","@m":"boom","@x":"System.InvalidOperationException: boom\r\n   at Acme.Worker.Run()"}`)
 	if v, ok := lr.Attributes().Get("exception.stacktrace"); !ok || !strings.Contains(v.Str(), "at Acme.Worker.Run()") {
@@ -124,12 +122,11 @@ func TestParseHexID(t *testing.T) {
 	}
 }
 
-// ApplyBodyText (the ingest path) fills only what the sender left unset.
+// The ingest path fills only what the sender left unset.
 func TestApplyBodyNeverOverwrites(t *testing.T) {
 	lr := plog.NewLogRecord()
 	lr.Body().SetStr(`{"level":"error","message":"boom","ts":"2026-07-11T10:00:00Z"}`)
 
-	// Sender set nothing: severity and timestamp come from the body.
 	ApplyBodyText(lr, lr.Body().Str())
 	if lr.SeverityNumber() != plog.SeverityNumberError {
 		t.Fatalf("severity = %v", lr.SeverityNumber())
@@ -138,7 +135,6 @@ func TestApplyBodyNeverOverwrites(t *testing.T) {
 		t.Fatal("timestamp not filled from body")
 	}
 
-	// Sender-set fields are authoritative.
 	lr2 := plog.NewLogRecord()
 	lr2.Body().SetStr(`{"level":"error","message":"boom"}`)
 	lr2.SetSeverityNumber(plog.SeverityNumberInfo)
@@ -149,15 +145,11 @@ func TestApplyBodyNeverOverwrites(t *testing.T) {
 	}
 }
 
-// Enrichment reads a ZONE-LESS timestamp as UTC, so a container running with TZ
-// set to anything else hands every record a time off by that zone's offset. On
-// the overwrite path that silently discarded the kernel-accurate CRI/journal
-// time in favour of a value hours away, for that workload's whole history.
-// enrich reports that ambiguity (Result.TimeHasZone), so the rule is exact: a
-// wall clock never displaces a producer timestamp, and an instant always may.
+// A zone-less timestamp is read as UTC and may be hours off, so it never displaces a
+// producer timestamp. One that states its zone always may.
 func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 	ingest := time.Date(2026, 1, 2, 8, 4, 5, 0, time.UTC)
-	// America/New_York wall clock for the same instant, with no zone on it.
+	// New York wall clock for the same instant, without a zone.
 	lr := newRecord()
 	lr.SetTimestamp(pcommon.NewTimestampFromTime(ingest))
 	before := obs.LogEnrichTimeRejected.Value()
@@ -168,16 +160,12 @@ func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 	if got := obs.LogEnrichTimeRejected.Value() - before; got != 1 {
 		t.Errorf("kubescrape_log_enrich_time_rejected_total moved by %v, want 1", got)
 	}
-	// The severity from the same line is still applied: only the timestamp is
-	// in doubt.
+	// Only the timestamp is in doubt; the severity still applies.
 	if lr.SeverityNumber() != plog.SeverityNumberInfo {
 		t.Errorf("severity = %v, want info", lr.SeverityNumber())
 	}
 
-	// Every zone-less shape is refused the same way whatever the displacement
-	// happens to be — including the cases the quarter-hour-grid heuristic this
-	// replaced could not see: a stamp seconds away, one a few minutes away, and
-	// a minute-precision one whose truncation puts it off any grid.
+	// However small or large the displacement.
 	for _, line := range []string{
 		"2026-01-02 08:04:03 INFO handled request",              // seconds apart
 		"2026-01-02 08:01:05 INFO handled request",              // three minutes
@@ -200,10 +188,8 @@ func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 		}
 	}
 
-	// A timestamp that states its own offset is an instant, not a guess, and
-	// wins however far it is from the ingest time: an archived file or a
-	// backfilled batch legitimately reads hours or years old, and nothing about
-	// it is ambiguous.
+	// A timestamp with an offset is an instant, and wins however far it is from the ingest
+	// time: archives and backfills legitimately read years old.
 	for _, line := range []string{
 		"2019-03-04T05:06:07Z INFO handled request",           // years old, UTC
 		"2019-03-04 05:06:07.000 +02:00 [main] INFO: handled", // offset after a space
@@ -222,9 +208,6 @@ func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 		}
 	}
 
-	// The zoned spelling of the very first line resolves to exactly the instant
-	// the producer stamped — which is the whole point: the zone was the missing
-	// information, not the value.
 	zoned := newRecord()
 	zoned.SetTimestamp(pcommon.NewTimestampFromTime(ingest))
 	Apply(zoned, "2026-01-02T03:04:05-05:00 INFO handled request")
@@ -232,10 +215,8 @@ func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 		t.Errorf("timestamp = %v, want %v", got, ingest)
 	}
 
-	// With NO producer timestamp there is nothing better to keep, and the parsed
-	// time is taken whole however old and however ambiguous — which is what keeps
-	// a plain (non-CRI) source, whose records carry none, reading an archive
-	// correctly.
+	// With no producer timestamp the parsed time is taken as it is, so plain (non-CRI)
+	// archives keep their times.
 	none := newRecord()
 	before = obs.LogEnrichTimeRejected.Value()
 	Apply(none, "2019-03-04 05:06:07 INFO handled request")
@@ -246,8 +227,7 @@ func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 		t.Errorf("counted as rejected (%v) with no producer timestamp to keep", got)
 	}
 
-	// Same on the ingest path (ApplyBodyText), where the sender set no timestamp: a
-	// zone-less body stamp still fills it.
+	// The same on the ingest path when the sender set no timestamp.
 	body := plog.NewLogRecord()
 	body.Body().SetStr("2019-03-04 05:06:07 INFO handled request")
 	ApplyBodyText(body, body.Body().Str())
@@ -256,13 +236,9 @@ func TestZonelessParsedTimeKeepsTheProducerTimestamp(t *testing.T) {
 	}
 }
 
-// A ZONED parsed time wins over the producer's, but only if an OTLP timestamp
-// can hold it: pcommon.NewTimestampFromTime is uint64(t.UnixNano()), which
-// wraps a pre-1970 instant into a value centuries in the future and is
-// undefined past 2262. Those used to replace the producer's accurate time with
-// the wrapped value — 1969-12-31T23:59:59Z shipped as 18446744072709551616 —
-// with no counter moving. They are refused like a zone-less stamp: counted, and
-// the record keeps what it had (0 with no producer timestamp, "unset").
+// An OTLP timestamp is uint64 nanoseconds: an instant before 1970 or past the range wraps
+// to a wrong time. Such a stamp is refused and counted like a zone-less one, and the
+// record keeps what it had (0 when unset).
 func TestUnrepresentableParsedTimeIsRefused(t *testing.T) {
 	ingest := time.Date(2026, 1, 2, 8, 4, 5, 0, time.UTC)
 	for _, line := range []string{
@@ -291,7 +267,7 @@ func TestUnrepresentableParsedTimeIsRefused(t *testing.T) {
 			}
 		}
 	}
-	// The edges of what IS representable still win.
+	// The edges of the representable range still win.
 	for _, tc := range []struct {
 		line string
 		want time.Time
@@ -308,17 +284,8 @@ func TestUnrepresentableParsedTimeIsRefused(t *testing.T) {
 	}
 }
 
-// TestAzureAttributeKeys pins the record attributes an Azure-shaped line
-// stamps, and the SHAPE of each value — the pair is what makes the key names
-// load-bearing rather than cosmetic.
-//
-// `azure.resource_group.id` carries the resource group's own full ARM resource
-// ID, never its bare name. It was spelled `azure.resource_group` until a
-// semconv v1.44.0 audit: the registry defines `azure.resource_group.name` (the
-// bare name) and nothing else in that namespace, so the bare key sat one dot
-// from a real attribute while holding a different shape of its value — the
-// silent-conflict case semconv's naming guidance warns about. Renaming to
-// `.id` was wire-visible, so this test exists to make a revert deliberate.
+// `azure.resource_group.id` holds the full ARM resource ID, never the bare name, which
+// semconv calls `azure.resource_group.name`. The keys are wire-visible.
 func TestAzureAttributeKeys(t *testing.T) {
 	lr := newRecord()
 	line := `{"resourceId":"/SUBSCRIPTIONS/11111111-1111-1111-1111-111111111111/RESOURCEGROUPS/SHOP/PROVIDERS/MICROSOFT.WEB/SITES/ORDERS","eventCategory":"Administrative"}`
@@ -341,13 +308,12 @@ func TestAzureAttributeKeys(t *testing.T) {
 		}
 	}
 
-	// The pre-audit spelling must not come back alongside the new one.
+	// The bare key is not semconv's and must not be emitted.
 	if _, ok := lr.Attributes().Get("azure.resource_group"); ok {
 		t.Error("azure.resource_group is the pre-semconv-audit key; only azure.resource_group.id may be emitted")
 	}
-	// This path never mints the registry's own key: it holds the BARE name,
-	// which enrich does not extract. Only the azurediag converter, which parses
-	// the ARM id from the envelope, is authoritative enough to set it.
+	// Only the azurediag converter, which parses the envelope's ARM id, sets the bare
+	// name.
 	if _, ok := lr.Attributes().Get("azure.resource_group.name"); ok {
 		t.Error("azure.resource_group.name is the converter's to set, from the envelope's own resourceId")
 	}

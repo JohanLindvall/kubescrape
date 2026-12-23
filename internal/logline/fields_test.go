@@ -14,9 +14,8 @@ import (
 
 func TestRawScalarString(t *testing.T) {
 	t.Parallel()
-	// The raw-token renderer must match what DecodeAny + a type switch
-	// produced: strings unescaped, bools as literals, numbers round-tripped
-	// through float64; objects/arrays/null/malformed rejected.
+	// Strings are unescaped, bools are literals, numbers round-trip through float64;
+	// objects, arrays, null and malformed tokens are rejected.
 	cases := []struct {
 		raw  string
 		want string
@@ -28,7 +27,7 @@ func TestRawScalarString(t *testing.T) {
 		{`true`, "true", true},
 		{`false`, "false", true},
 		{`42`, "42", true},
-		{`42.50`, "42.5", true}, // float64 round-trip, as before
+		{`42.50`, "42.5", true}, // float64 round-trip
 		{`-0.125`, "-0.125", true},
 		{`1e3`, "1000", true},
 		{`null`, "", false},
@@ -47,9 +46,8 @@ func TestRawScalarString(t *testing.T) {
 	}
 }
 
-// Logfmt values must decode their escapes like the JSON path does: the same
-// logical value must not match selectors or mint label values differently
-// depending on the line format (raw `a \"b\" c` vs decoded `a "b" c`).
+// The same logical value must match selectors and mint labels alike in logfmt and JSON, so
+// logfmt escapes are decoded.
 func TestLogfmtValuesUnescaped(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()
@@ -65,10 +63,8 @@ func TestLogfmtValuesUnescaped(t *testing.T) {
 	}
 }
 
-// UNQUOTED values hold no escapes — go-kit/logrus/slog quote only for a
-// space, quote or '='. Unescaping them anyway deleted the backslashes of a
-// Windows path or a regex, and for a recognised letter minted a label value
-// with a real control character in it.
+// Unquoted values hold no escapes: decoding them would strip a Windows path's or a regex's
+// backslashes, or put control characters in a label.
 func TestUnquotedLogfmtValuesAreVerbatim(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()
@@ -88,9 +84,8 @@ func TestUnquotedLogfmtValuesAreVerbatim(t *testing.T) {
 	}
 }
 
-// A 64-bit id used as a logMetrics label must not lose precision: float64
-// cannot hold one, so adjacent ids collapsed into a single series while the
-// record attribute lifted from the same field stayed exact.
+// float64 cannot hold a 64-bit id: adjacent ids would share one series while the lifted
+// record attribute stayed exact.
 func TestIntegerFieldsKeepFullPrecision(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ in, want string }{
@@ -107,11 +102,8 @@ func TestIntegerFieldsKeepFullPrecision(t *testing.T) {
 	}
 }
 
-// Extracted values live in a slot slice parallel to the KeyIndex's keys, not a
-// map keyed by the line's own bytes (which cost an allocation per key per
-// line). The slots are per-Fields state reused across lines, so a key present
-// on one line must not survive into the next, and a key no rule registered must
-// not resolve at all.
+// Slots are reused across lines, so a key on one line must not survive into the next, and
+// an unregistered key must not resolve.
 func TestFieldsSlotsResetBetweenLines(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()
@@ -127,7 +119,7 @@ func TestFieldsSlotsResetBetweenLines(t *testing.T) {
 		t.Fatalf("b = %q, want 2", got)
 	}
 
-	// b is absent from the second line: its slot must be cleared, not stale.
+	// b is absent from this line.
 	f.Reset(`a=9`)
 	if got := ki.Get(&f, "a"); got != "9" {
 		t.Errorf("a = %q, want 9", got)
@@ -136,7 +128,7 @@ func TestFieldsSlotsResetBetweenLines(t *testing.T) {
 		t.Errorf("b = %q; the previous line's value leaked through the slot", got)
 	}
 
-	// Same across a format switch, where a different arm of Parse fills them.
+	// A format switch fills the slots from another arm of Parse.
 	f.Reset(`{"a":"json"}`)
 	if got := ki.Get(&f, "a"); got != "json" {
 		t.Errorf("a = %q, want json", got)
@@ -145,14 +137,12 @@ func TestFieldsSlotsResetBetweenLines(t *testing.T) {
 		t.Errorf("b = %q, want empty", got)
 	}
 
-	// A key nothing registered resolves empty rather than indexing a slot.
 	if got := ki.Get(&f, "never-registered"); got != "" {
 		t.Errorf("unregistered key = %q, want empty", got)
 	}
 }
 
-// An empty logfmt value must read as empty and must not trip the zero-length
-// aliasing of the line.
+// An empty value must not trip the zero-length aliasing of the line.
 func TestEmptyLogfmtValue(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()
@@ -168,10 +158,7 @@ func TestEmptyLogfmtValue(t *testing.T) {
 	}
 }
 
-// Values now alias the line rather than copying it. A value read out before the
-// Fields is reused must keep reading the line it came from — Go strings are
-// immutable and the header pins the old backing array, so the reuse cannot
-// rewrite it under the caller.
+// Values alias the line, so one read out before the Fields is reused must keep its text.
 func TestLogfmtValueSurvivesReset(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()
@@ -188,12 +175,9 @@ func TestLogfmtValueSurvivesReset(t *testing.T) {
 	}
 }
 
-// A JSON number renders the same string here as it does through the record and
-// lifted-attribute paths (pcommon's ES6 rendering, which logattrs.FloatString
-// replicates). Fixed-point here meant a line field read "0.0000005" where an
-// attribute lifted from the very same key read "5e-7": adding or removing an
-// unrelated logAttributes rule silently renamed every log-metric series
-// labelled by it, and a selector written for one spelling stopped matching.
+// A number must render as it does through the record and lifted-attribute paths
+// (logattrs.FloatString): otherwise an unrelated logAttributes rule would rename every
+// series labelled by the field.
 func TestRawScalarStringMatchesAttributeRendering(t *testing.T) {
 	t.Parallel()
 	for _, tok := range []string{
@@ -215,10 +199,8 @@ func TestRawScalarStringMatchesAttributeRendering(t *testing.T) {
 	}
 }
 
-// liftedRendering is the RECORD-ATTRIBUTE path for a JSON scalar token: the
-// logAttributes extractor lifts field "a" of {"a":tok}, logattrs.Put stores it
-// on a record, and pcommon renders it — which is what a selector or a label
-// reading that attribute sees.
+// liftedRendering is the record-attribute path for a JSON scalar: lifted by logAttributes,
+// stored by logattrs.Put, rendered by pcommon.
 func liftedRendering(t testing.TB, tok string) (string, bool) {
 	t.Helper()
 	e, err := logattrs.New(&logattrs.Config{Rules: []logattrs.Rule{{Key: "a"}}})
@@ -238,11 +220,8 @@ func liftedRendering(t testing.TB, tok string) (string, bool) {
 	return v.AsString(), true
 }
 
-// A line field read straight off the line (KeyIndex.Get: selectors, metric
-// labels) and the attribute lifted from the same field must render the same
-// text, for ANY token, or adding an unrelated logAttributes rule renames every
-// series labelled by that key. The one documented residual is an integer token
-// past int64's range (IsIntegerToken's doc), which is skipped.
+// A field read off the line must render like the attribute lifted from it, for any token.
+// The documented exception, an integer past int64 (IsIntegerToken), is skipped.
 func FuzzKeyIndexMatchesLiftedRendering(f *testing.F) {
 	for _, seed := range []string{
 		"-0", "-0.0", "00", "007", "-01", "0", "1.0", "1e2", "-0.5", "5e-7", "1e21",
@@ -254,8 +233,8 @@ func FuzzKeyIndexMatchesLiftedRendering(f *testing.F) {
 	ki.Add("a")
 	f.Fuzz(func(t *testing.T, tok string) {
 		line := `{"a":` + tok + `}`
-		// The value token itself, as the parser hands it to both paths (tok
-		// may carry whitespace, a trailing comma, …).
+		// The token as the parser hands it to both paths: tok may carry whitespace or a
+		// trailing comma.
 		raws, err := ljson.GetPaths([]byte(line), [][]string{{"a"}}, nil)
 		if err == nil && len(raws) == 1 && logattrs.IsIntegerToken(raws[0]) {
 			if _, err := strconv.ParseInt(string(raws[0]), 10, 64); err != nil {
@@ -267,8 +246,8 @@ func FuzzKeyIndexMatchesLiftedRendering(f *testing.F) {
 		got := ki.Get(&lf, "a")
 		want, lifted := liftedRendering(t, tok)
 		if !lifted {
-			// A field no attribute is lifted from reads as absent on the line
-			// too — an object, an array, null, or a malformed token.
+			// What cannot be lifted (object, array, null, malformed) reads as absent on
+			// the line too.
 			if got != "" {
 				t.Fatalf("token %q: the line field reads %q but nothing is lifted from it", tok, got)
 			}
@@ -280,12 +259,9 @@ func FuzzKeyIndexMatchesLiftedRendering(f *testing.F) {
 	})
 }
 
-// A BARE logfmt key yields the sentinel "true", which is prose, not a field:
-// `weight=10 disk error` must not resolve error="true" and fire a selector
-// written as `error=true`. It cannot be admitted even in principle, because
-// whether the words are scanned at all depends on an unrelated '=' elsewhere on
-// the line (the no-'=' fast path), so the identical sentence would resolve two
-// ways depending on its neighbours.
+// `weight=10 disk error` is prose: error must not resolve to "true" and match
+// `error=true`. The words are only scanned because of an unrelated '=', so the same
+// sentence would resolve two ways.
 func TestBareLogfmtKeysResolveToNothing(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()
@@ -308,11 +284,8 @@ func TestBareLogfmtKeysResolveToNothing(t *testing.T) {
 	}
 }
 
-// Duplicate keys resolve FIRST-wins in JSON (lightning's GetPaths contract) and
-// LAST-wins in logfmt (the scan overwrites the slot). Both inputs are
-// malformed and neither reader dictates an answer, so the asymmetry is
-// documented rather than papered over — this pins what the documentation says,
-// here and in the twin extractor in pkg/logattrs.
+// JSON keeps the first duplicate and logfmt the last. Both inputs are malformed, so the
+// difference is documented rather than fixed, here and in pkg/logattrs.
 func TestDuplicateKeyResolutionIsAsDocumented(t *testing.T) {
 	t.Parallel()
 	ki := NewKeyIndex()

@@ -28,12 +28,8 @@ func inodeOf(t *testing.T, path string) uint64 {
 	return sys.Ino
 }
 
-// TestUnchangedDocumentIsNotRewritten: a save writes, fsyncs the file, renames
-// and fsyncs the directory — ~11 ms of it fsync on ext4/nvme — and it runs on
-// the tailer's single sweep goroutine, which serves every log file on the node.
-// Writing bytes that are already durable at that path achieves nothing, so it
-// is skipped. The rename replaces the inode, which is what makes "did a write
-// happen?" answerable exactly.
+// A save fsyncs twice on the tailer's one sweep goroutine, so unchanged bytes are not
+// written. The rename replaces the inode, which shows whether a write happened.
 func TestUnchangedDocumentIsNotRewritten(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "positions.json")
 	s, err := Open(path)
@@ -54,15 +50,14 @@ func TestUnchangedDocumentIsNotRewritten(t *testing.T) {
 		t.Fatalf("an unchanged document was rewritten (inode %d -> %d): five saves is ten fsyncs "+
 			"on the sweep goroutine for no change on disk", first, got)
 	}
-	// The cursor lives in the same document, so changing it must write.
+	// The cursor is in the same document, so changing it writes.
 	if err := s.SetJournalCursor("s=abc;i=1"); err != nil {
 		t.Fatal(err)
 	}
 	if got := inodeOf(t, path); got == first {
 		t.Fatal("a changed document was not written")
 	}
-	// And the skip is per DOCUMENT, not per section: setting the cursor back
-	// to what it already is writes nothing more.
+	// The skip covers the whole document: setting the same cursor writes nothing.
 	after := inodeOf(t, path)
 	if err := s.SetJournalCursor("s=abc;i=1"); err != nil {
 		t.Fatal(err)
@@ -71,8 +66,7 @@ func TestUnchangedDocumentIsNotRewritten(t *testing.T) {
 		t.Fatal("a redundant cursor write rewrote the document")
 	}
 
-	// Everything is still readable from scratch — the skip must never leave the
-	// file behind the in-memory document.
+	// The skip must not leave the file behind the in-memory document.
 	s2, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -82,10 +76,8 @@ func TestUnchangedDocumentIsNotRewritten(t *testing.T) {
 	}
 }
 
-// TestFirstSaveOfAProcessAlwaysWrites: the skip is keyed on a document THIS
-// process wrote. The file on disk may have been left by an older build or an
-// operator's editor, and re-marshalling what we loaded is not proof that the
-// bytes match — so the identity starts invalid.
+// The skip applies only to a document this process wrote: the file on disk may come from
+// an older build or an editor, so its bytes may differ.
 func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "positions.json")
 	s, err := Open(path)
@@ -97,7 +89,6 @@ func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	}
 	before := inodeOf(t, path)
 
-	// A second process opens the same file and saves the identical document.
 	s2, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -111,15 +102,8 @@ func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	}
 }
 
-// TestAFailedSaveRecordsNoIdentity. The skip is keyed on "this process wrote
-// these exact bytes and the write returned success". A write that FAILED must
-// leave no identity behind: today every error path returns before the rename
-// (a failed CreateTemp, a failed write or fsync — the temp is removed), so the
-// file still holds the last good document and skipping would happen to be
-// harmless, but that is a property of the current error paths and not of the
-// skip. Recording an identity for a write that did not happen is the shape of
-// bug that turns a full disk into silently stale offsets, so the invariant is
-// pinned directly rather than through a scenario that only holds by accident.
+// A failed write must record no identity: skipping the retry would leave stale offsets
+// after a full disk.
 func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: permissions cannot make a write fail")
@@ -149,7 +133,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 			"managed to rename is durable, and an unchanged save after it would skip")
 	}
 
-	// And it recovers: the next save writes and the document is readable.
+	// The next save recovers.
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -165,11 +149,8 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 	}
 }
 
-// TestSetLogsOwnedTakesTheMapAndStillHandsOutCopies pins both halves of the
-// ownership transfer: the store must not copy on the way in (that copy is the
-// whole point — the tailer builds a fresh map on every save), and Logs must
-// still copy on the way out, because callers use the result on their own
-// goroutine outside this store's mutex.
+// The tailer builds a fresh map per save, so the store takes it without copying. Logs
+// still copies, because callers use the result outside the mutex.
 func TestSetLogsOwnedTakesTheMapAndStillHandsOutCopies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "positions.json")
 	s, err := Open(path)
@@ -180,22 +161,18 @@ func TestSetLogsOwnedTakesTheMapAndStillHandsOutCopies(t *testing.T) {
 	if err := s.SetLogsOwned(m); err != nil {
 		t.Fatal(err)
 	}
-	// Taken, not copied — the copy SetLogs makes is exactly what this method
-	// exists to skip, and pointer identity is the only way to say so (a copy is
-	// otherwise indistinguishable from the original).
+	// Only pointer identity can tell a copy from the original.
 	if reflect.ValueOf(s.doc.Logs).UnsafePointer() != reflect.ValueOf(m).UnsafePointer() {
 		t.Fatal("SetLogsOwned copied the map: the tailer builds a fresh one on every save and drops " +
 			"it on return, so that copy duplicates every entry and every Pending slice on the sweep " +
 			"goroutine for nothing")
 	}
-	// Handed out as a copy, deep through Pending.
 	out := s.Logs()
 	out["/a.log"].Pending[0].From = 99
 	delete(out, "/a.log")
 	if got := s.Logs()["/a.log"]; got.Offset != 1 || len(got.Pending) != 1 || got.Pending[0].From != 0 {
 		t.Fatalf("a caller mutating the map Logs returned reached the store: %+v", got)
 	}
-	// And what reached disk is the map that was handed over.
 	s2, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -205,10 +182,8 @@ func TestSetLogsOwnedTakesTheMapAndStillHandsOutCopies(t *testing.T) {
 	}
 }
 
-// TestEncodeMatchesMarshal pins the document save writes to be byte-identical
-// to json.Marshal of the doc, in every combination of the two sections and
-// across a cursor-only change that reuses the cached log section — the on-disk
-// format and the identity skip both depend on it.
+// The on-disk format and the identity skip depend on save writing exactly json.Marshal's
+// bytes, including after a cursor-only change that reuses the cached log section.
 func TestEncodeMatchesMarshal(t *testing.T) {
 	odd := `s=<a>&"b"\c;é` // HTML-escaped and quoted by encoding/json
 	logs := map[string]LogPos{
@@ -252,10 +227,8 @@ func TestEncodeMatchesMarshal(t *testing.T) {
 	check("logs and start")
 }
 
-// A journald cursor commit — once per settled batch, every
-// -journald-flush-interval — must not re-marshal the tailer's whole unchanged
-// log section: at 3000 tracked files that was ~6000 allocations per commit,
-// under the mutex the tailer's own saves wait on.
+// A cursor commit runs once per settled batch under the mutex the tailer's saves wait on,
+// so it must not re-marshal the unchanged log section.
 func TestCursorCommitDoesNotReencodeTheLogSection(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")

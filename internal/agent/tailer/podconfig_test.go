@@ -56,7 +56,6 @@ func TestPodAnnotationRulesAndAttributes(t *testing.T) {
 		t.Fatal("no record")
 	}
 	_ = rec
-	// Resource attrs: service.name overridden, team added.
 	var f *file
 	for _, ff := range tl.files {
 		f = ff
@@ -107,7 +106,7 @@ func TestPodAnnotationMalformedIsIgnored(t *testing.T) {
 	if got := exp.get(); !strings.Contains(got[0], "still collected") {
 		t.Fatalf("records = %v", got)
 	}
-	// Ignored is not silent: counted, and named on /debug/tailer.
+	// Counted, and named on /debug/tailer.
 	if got := obs.LogPodConfigInvalid.Value(); got != before+1 {
 		t.Errorf("LogPodConfigInvalid = %v, want %v", got, before+1)
 	}
@@ -118,14 +117,13 @@ func TestPodAnnotationMalformedIsIgnored(t *testing.T) {
 	}
 }
 
-// The multiline pod-annotation override must affect the file's INITIAL
-// pipeline (it was wired at discovery, before the annotation was read),
-// including for files that never rotate.
+// The first pipeline is wired at discovery, before the annotation is read, so the override
+// must reach it too.
 func TestPodAnnotationMultilineOverrideOnInitialPipeline(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
-	// Source default multiline OFF (driveTailer); the annotation turns it ON.
+	// The source default is off; the annotation turns it on.
 	tl := driveTailer(dir, exp)
 	tl.cfg.MultilineTimeout = 50 * time.Millisecond
 	tl.cfg.Metadata = annotatedMeta{annotation: `{"multiline": true}`}
@@ -136,20 +134,16 @@ func TestPodAnnotationMultilineOverrideOnInitialPipeline(t *testing.T) {
 	tl.scanDir(nil, false)
 	driveUntil(t, ctx, tl, func() bool { j, _ := panicRecords(exp); return j == 1 }, "panic trace joined")
 
-	// The stack-trace fragments joined into ONE record (main.go:10 present in
-	// the same record as "panic: boom") — the override reached the initial
-	// pipeline. Without the fix the trace stage was nil and they'd be split.
+	// One record holds the whole trace.
 	joined, count := panicRecords(exp)
 	if joined != 1 || count != 1 {
 		t.Fatalf("multiline override not applied to initial pipeline: joined=%d count=%d", joined, count)
 	}
 }
 
-// A pod annotation is authoritative about the workload's own DESCRIPTION, never
-// about the identity the agent resolved from the API server. k8s.namespace.name
-// in particular is what internal/agent/route keys tenancy on, so an unfiltered
-// write let any user who can annotate a pod in their own namespace ship that
-// pod's logs to another tenant's endpoint (and remove them from their own).
+// An annotation describes the workload; it must not change the identity the agent
+// resolved. Routing keys tenancy on k8s.namespace.name, so forging it would ship logs to
+// another tenant's endpoint.
 func TestPodAnnotationCannotForgeResolvedIdentity(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -181,14 +175,14 @@ func TestPodAnnotationCannotForgeResolvedIdentity(t *testing.T) {
 		v, _ := f.resource.Attributes().Get(k)
 		return v.Str()
 	}
-	// The descriptive keys the annotation legitimately owns still apply.
+	// Descriptive keys apply.
 	if got := attr("team"); got != "payments" {
 		t.Errorf("descriptive attribute lost: team=%q, want payments", got)
 	}
 	if got := attr("service.name"); got != "checkout" {
 		t.Errorf("serviceName override lost: service.name=%q, want checkout", got)
 	}
-	// The resolved identity is the agent's, and must survive verbatim.
+	// The resolved identity survives.
 	for _, c := range []struct{ key, want string }{
 		{"k8s.namespace.name", "ns1"},
 		{"k8s.pod.name", "pod1"},
@@ -207,12 +201,9 @@ func TestPodAnnotationCannotForgeResolvedIdentity(t *testing.T) {
 	}
 }
 
-// The pod annotation's serviceName/attributes are TENANT-authored and land
-// after the builder, so they must still go through the operator's
-// resourceAttributes enable/disable filter — or anyone who can annotate a pod
-// exports keys the operator's `disable` list drops, or that an `enable`
-// allowlist excludes. Both renders are covered: the resolve-time one and the
-// re-render a node relabel triggers (buildResource).
+// Annotation attributes are tenant-authored, so they must pass the operator's
+// resourceAttributes filter, both when the file resolves and when a node relabel renders
+// the resource again.
 func TestPodAnnotationAttributesHonourTheGlobalFilter(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -244,8 +235,7 @@ func TestPodAnnotationAttributesHonourTheGlobalFilter(t *testing.T) {
 				t.Errorf("%s: the operator disabled %q, but the pod annotation exported %v", when, k, v)
 			}
 		}
-		// The filter is a filter, not a refusal of the annotation: what the
-		// operator did not disable still lands.
+		// What the operator did not disable still lands.
 		if res["tier"] != "gold" {
 			t.Errorf("%s: undisabled annotation attribute lost: %v", when, res)
 		}
@@ -263,22 +253,17 @@ func TestPodAnnotationAttributesHonourTheGlobalFilter(t *testing.T) {
 	check("after a node-metadata re-render", f.resource.Attributes().AsRaw())
 }
 
-// A restart restores checkpointed Pending segments (initFile) before metadata
-// can say the pod opted out. Exclusion is authoritative and reaches that
-// backlog too: left in place, the segments never replay (the sweep never reads
-// an excluded file) and never retire, so their stale Prefix entries were
-// rewritten by every checkpoint save for the process lifetime — and a later
-// deletion handed them to drainGone, which exported the very content the pod
-// opted out of. The drop is intent, not loss: no counter moves, and the plain
-// offset entry stays with the tracked file.
+// Checkpointed Pending segments are restored before metadata can say that the pod opted
+// out. They must be dropped: an excluded file never replays them, so they would be saved
+// forever, and a deletion would export them. No loss is counted, and the offset entry
+// stays.
 func TestExcludedFileDropsRestoredCheckpointSegments(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
 	path := filepath.Join(dir, logName)
 
-	// A rotated-away file the restored segment could genuinely replay from:
-	// were exclusion not covering the backlog, its content would export.
+	// A rotated file the restored segment could replay from.
 	rot := path + ".1"
 	writeLines(t, rot, timeNowCRI()+" stdout F rotated-secret")
 	rotIno := inodeOfPath(t, rot)
@@ -334,12 +319,8 @@ func TestExcludedFileDropsRestoredCheckpointSegments(t *testing.T) {
 	}
 }
 
-// The gone path must never feed an excluded file's backlog, wherever the
-// segments came from: dropExcludedBacklog runs at resolve time, but the
-// exclusion contract ("nothing is read") has to hold even with a segment still
-// present when the deletion is noticed — drainGone's feed would read the
-// rotated file (findRotated resolves it via targetDir) and export content the
-// workload opted out of.
+// The gone path must not feed an excluded file's backlog, even if a segment is still
+// present when the deletion is noticed.
 func TestExcludedGoneFileReleasesWithoutExporting(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -363,15 +344,14 @@ func TestExcludedGoneFileReleasesWithoutExporting(t *testing.T) {
 		t.Fatal("setup: file not tracked or not excluded")
 	}
 
-	// A segment present at deletion time (the resolve-time drop makes this
-	// unreachable today; the guard must hold whatever the ordering) — fully
-	// recoverable, so a missing guard would export it.
+	// Fully recoverable, so a missing guard would export it. The resolve-time drop
+	// normally removes it first.
 	f.segSeq++
 	f.segments = append(f.segments, &segment{
 		id: f.segSeq, inode: inodeOfPath(t, rot), committed: 0, to: rst.Size(),
 	})
 	f.segmentsFed = false
-	f.targetDir = dir // what watchTarget would have cached had the file ever been opened
+	f.targetDir = dir // what watchTarget would have cached
 
 	prefixBefore := obs.LogPrefixLost.Value()
 	if err := os.Remove(path); err != nil {
@@ -391,9 +371,8 @@ func TestExcludedGoneFileReleasesWithoutExporting(t *testing.T) {
 	}
 }
 
-// The per-pod rule bounds: these regexes run on the single sweep goroutine that
-// serves every log file on the node, against every record including the whole
-// raw body, and they come from an annotation any workload author controls.
+// Any workload author can set these rules, and they run against every record on the one
+// sweep goroutine, so their number and size are bounded.
 func TestPodAnnotationRuleBounds(t *testing.T) {
 	many := make([]string, 0, maxPodRules+1)
 	for i := 0; i <= maxPodRules; i++ {
@@ -410,7 +389,6 @@ func TestPodAnnotationRuleBounds(t *testing.T) {
 			t.Errorf("%s: accepted, want a bound error", c.name)
 		}
 	}
-	// A reasonable annotation still compiles.
 	if _, _, err := parsePodLogConfig(`{"rules":[{"action":"drop","matchRegexp":["__line__=debug"]}]}`); err != nil {
 		t.Errorf("ordinary pod rules refused: %v", err)
 	}

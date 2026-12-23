@@ -23,6 +23,10 @@ import (
 // a fake whose seeks behave as measured against libsystemd 252 and 255.
 
 // fakeJournal is the journal on disk: it outlives the readers opened on it.
+//
+// As in libsystemd, entries of one file are ordered as they were appended.
+// Entries of different files that share neither a sequence-number ID nor a boot
+// are ordered by their realtime stamps.
 type fakeJournal struct {
 	// version is the libsystemd version whose behaviour after a SeekTail that
 	// found nothing to step back to is reproduced. Everything else the reader
@@ -36,6 +40,7 @@ type fakeJournal struct {
 }
 
 type fakeJournalEntry struct {
+	file      string
 	unit, msg string
 	usec      uint64
 }
@@ -47,10 +52,14 @@ func (f *fakeJournal) write(unit string, msgs ...string) {
 }
 
 func (f *fakeJournal) writeAt(at time.Time, unit string, msgs ...string) {
+	f.writeFileAt("system", at, unit, msgs...)
+}
+
+func (f *fakeJournal) writeFileAt(file string, at time.Time, unit string, msgs ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, m := range msgs {
-		f.entries = append(f.entries, fakeJournalEntry{unit: unit, msg: m, usec: uint64(at.UnixMicro())})
+		f.entries = append(f.entries, fakeJournalEntry{file: file, unit: unit, msg: m, usec: uint64(at.UnixMicro())})
 	}
 }
 
@@ -82,6 +91,7 @@ type fakeLocation int
 const (
 	atHead  fakeLocation = iota // before every entry
 	atTail                      // after every entry
+	atTime                      // before the first entry stamped usec or later
 	atSeek                      // before entry pos
 	atEntry                     // on entry pos
 )
@@ -92,6 +102,7 @@ type fakeHandle struct {
 	units []string
 	loc   fakeLocation
 	pos   int
+	usec  uint64
 }
 
 func (h *fakeHandle) matches(i int) bool {
@@ -116,15 +127,7 @@ func (h *fakeHandle) SeekCursor(c string) error {
 }
 
 func (h *fakeHandle) SeekRealtimeUsec(usec uint64) error {
-	h.f.mu.Lock()
-	defer h.f.mu.Unlock()
-	h.loc, h.pos = atSeek, len(h.f.entries)
-	for i, e := range h.f.entries {
-		if e.usec >= usec {
-			h.pos = i
-			break
-		}
-	}
+	h.loc, h.usec = atTime, usec
 	return nil
 }
 
@@ -135,51 +138,72 @@ func (h *fakeHandle) Next() (uint64, error) {
 		h.f.failNext--
 		return 0, errors.New("injected read error")
 	}
-	first := 0
-	switch h.loc {
-	case atTail:
+	if h.loc == atTail {
 		if h.f.version >= 255 {
 			return 0, nil // never leaves the tail
 		}
 		// 252 lands on the newest match, past the rest of the burst.
-		return h.stepBack(len(h.f.entries) - 1), nil
-	case atSeek:
-		first = h.pos
-	case atEntry:
-		first = h.pos + 1
+		return h.step(-1, func(int) bool { return true }), nil
 	}
-	for i := first; i < len(h.f.entries); i++ {
-		if h.matches(i) {
-			h.loc, h.pos = atEntry, i
-			return 1, nil
+	return h.step(1, func(i int) bool {
+		switch h.loc {
+		case atTime:
+			return h.f.entries[i].usec >= h.usec
+		case atSeek:
+			return i == h.pos || h.f.before(h.pos, i)
+		case atEntry:
+			return h.f.before(h.pos, i)
 		}
-	}
-	return 0, nil
+		return true
+	}), nil
 }
 
 func (h *fakeHandle) Previous() (uint64, error) {
 	h.f.mu.Lock()
 	defer h.f.mu.Unlock()
-	last := len(h.f.entries) - 1
-	switch h.loc {
-	case atHead:
-		return 0, nil
-	case atSeek, atEntry:
-		last = h.pos - 1
-	}
-	return h.stepBack(last), nil
+	return h.step(-1, func(i int) bool {
+		switch h.loc {
+		case atHead:
+			return false
+		case atTime:
+			return h.f.entries[i].usec < h.usec
+		case atSeek, atEntry:
+			return h.f.before(i, h.pos)
+		}
+		return true
+	}), nil
 }
 
-// stepBack moves to the newest match at or before last. With none the location
-// is unchanged, which is what the tail case turns on.
-func (h *fakeHandle) stepBack(last int) uint64 {
-	for i := last; i >= 0; i-- {
-		if h.matches(i) {
-			h.loc, h.pos = atEntry, i
-			return 1
+// before is the order of two entries.
+func (f *fakeJournal) before(i, j int) bool {
+	a, b := f.entries[i], f.entries[j]
+	if a.file == b.file {
+		return i < j
+	}
+	if a.usec != b.usec {
+		return a.usec < b.usec
+	}
+	return a.file < b.file
+}
+
+// step moves to the first (dir 1) or last (dir -1) match among the entries that
+// eligible admits. With none the location is unchanged, which is what the tail
+// case turns on.
+func (h *fakeHandle) step(dir int, eligible func(i int) bool) uint64 {
+	best := -1
+	for i := range h.f.entries {
+		if !h.matches(i) || !eligible(i) {
+			continue
+		}
+		if best < 0 || dir > 0 && h.f.before(i, best) || dir < 0 && h.f.before(best, i) {
+			best = i
 		}
 	}
-	return 0
+	if best < 0 {
+		return 0
+	}
+	h.loc, h.pos = atEntry, best
+	return 1
 }
 
 func (h *fakeHandle) current() (fakeJournalEntry, error) {
@@ -249,6 +273,13 @@ var journalStarts = []struct {
 		f.writeAt(time.Now().Add(-time.Hour), "other.service", "other")
 		f.writeAt(time.Now().Add(-time.Hour), "a.service", "old")
 	}},
+	{"no matching entry, another unit's an hour ahead", func(f *fakeJournal) {
+		f.writeFileAt("skewed", time.Now().Add(time.Hour), "other.service", "ahead")
+	}},
+	{"older match, another unit's an hour ahead", func(f *fakeJournal) {
+		f.writeAt(time.Now().Add(-time.Hour), "a.service", "old 1", "old 2")
+		f.writeFileAt("skewed", time.Now().Add(time.Hour), "other.service", "ahead")
+	}},
 }
 
 // forEachStart runs fn for every starting journal under both libsystemd
@@ -303,6 +334,15 @@ func TestFirstEntriesAfterTheStartAreDelivered(t *testing.T) {
 		f.write("other.service", "unrelated")
 		f.write("a.service", "new 3", "new 4")
 		wantRecords(t, exp, "new 1", "new 2", "new 3", "new 4")
+	})
+}
+
+// Before a restart nothing depends on the clock, also when no entry matched yet.
+func TestFirstEntriesAfterTheClockIsSetBackAreDelivered(t *testing.T) {
+	forEachStart(t, func(t *testing.T, f *fakeJournal) {
+		exp, _ := startOn(t, f, nil)
+		f.writeAt(time.Now().Add(-10*time.Minute), "a.service", "new 1", "new 2")
+		wantRecords(t, exp, "new 1", "new 2")
 	})
 }
 

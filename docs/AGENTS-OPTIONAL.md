@@ -24,11 +24,13 @@ named journald scope. Truncate oversized bodies on a rune boundary, mark their
 original length, and count truncation. Report invalid UTF-8 (in the message
 or the syslog identifier) and missing timestamps as entry defects.
 
-Resume with SeekCursor and skip its entry once. A first start takes the newest
-entry of any unit, found with SeekTail plus Previous before the unit matches are
-added, and resumes from that cursor; on an empty journal it takes the time and
-uses SeekRealtimeUsec. Never read from a tail that Previous could not step back
-from: libsystemd then skips entries. Persist the starting position as soon as
+Resume with SeekCursor and skip its entry once. A first start applies the unit
+matches, then resumes behind the newest match, found with SeekTail plus
+Previous. With no match it reads from the head and saves the time, from which a
+restart resumes with SeekRealtimeUsec. Never read from a tail that Previous could
+not step back from: libsystemd then skips entries. Never anchor on an entry the
+matches exclude: files with unrelated sequence numbers are ordered by the clock,
+so a newer stamp there hides new matches. Persist the starting position as soon as
 the journal is open, and commit the cursor after successful export, both
 through the unified positions store. The fake in `position_test.go` reproduces
 the seeks as measured on libsystemd 252 and 255. A hard kill may replay the
@@ -104,9 +106,11 @@ The client's poll does not return for an empty fetch, and neither an assignment,
 a successful fetch nor an error-free poll proves read permission. The reader is
 ready once a record is received, the broker accepted a commit for every
 assigned partition (check each partition's code), or the group settled with no
-partition for this member. Re-commit an existing commit unchanged. Retry failed
-starting positions only on the exporting goroutine, only before the first
-record and only for partitions still owned, so that no newer commit is rewound.
+partition for this member. Re-commit an existing commit unchanged. Retry each
+failed starting position, also when the reader is ready, but only on the polling
+goroutine, only before that partition's first record and only while it is owned,
+so that no newer commit is rewound. Bound each lookup and the commit on their own:
+one hub's error must not cost the others their commit.
 Readiness latches: a rebalance or rebuilt consumer does not clear it, while an
 unproven consumer starts over.
 

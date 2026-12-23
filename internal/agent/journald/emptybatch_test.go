@@ -32,7 +32,7 @@ func TestAllDroppedBatchCommitsWithoutExporting(t *testing.T) {
 	exp := &captureExporter{}
 	r := New(Config{Exporter: exp, FlushInterval: 20 * time.Millisecond, Chain: logchain.Config{Rules: rules}, Positions: pos})
 	r.open = fakeOpener(entries, false)
-	r.cursorPersistEvery = 0 // see startReader
+	r.positionPersistEvery = 0 // see startReader
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()

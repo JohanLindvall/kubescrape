@@ -65,8 +65,8 @@ type doc struct {
 	Logs          map[string]LogPos `json:"logs,omitempty"`
 	JournalCursor string            `json:"journalCursor,omitempty"`
 	// JournalStart is the realtime (microseconds) at which the journald reader
-	// first started on an empty journal: the resume position until there is an
-	// entry whose cursor can take its place. An agent that predates it ignores
+	// first started without a matching entry: the resume position until there is
+	// one whose cursor can take its place. An agent that predates it ignores
 	// it, and drops it on the next save.
 	JournalStart uint64 `json:"journalStart,omitempty"`
 }

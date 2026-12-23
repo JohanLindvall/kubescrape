@@ -50,8 +50,8 @@ type Config struct {
 	Units []string
 	// Positions persists the position across restarts (nil = no persistence;
 	// every start then begins at the tail). It is written when a first start
-	// fixes its position, then at most every cursorPersistEvery and once more
-	// at shutdown, so a hard kill replays up to that much (saveCursor).
+	// fixes its position, then at most every positionPersistEvery and once more
+	// at shutdown, so a hard kill replays up to that much (savePosition).
 	Positions *positions.Store
 
 	BatchSize     int           // flush after this many entries
@@ -169,26 +169,23 @@ type Reader struct {
 
 	batch      []entry
 	batchBytes int // summed body sizes of the buffered entries
-	// cursor is that of the last successfully exported entry or, before the
-	// first export, of the newest entry the first start found.
-	cursor string
-	// since is the start time of a first start on an empty journal. It means
-	// something only while cursor is empty.
-	since       uint64
+	// pos is behind the last successfully exported entry or, before the first
+	// export, where the first start began.
+	pos         position
 	batchCursor string // cursor of the newest buffered entry
 	// saved is the position the positions file holds as far as this reader
-	// knows (the one it loaded, or the last it wrote), and lastCursorSave when
-	// it last wrote one. cursorPersistEvery rate-limits those writes — see
-	// saveCursor — and now is the clock it reads, injectable for tests (the
+	// knows (the one it loaded, or the last it wrote), and lastPositionSave when
+	// it last wrote one. positionPersistEvery rate-limits those writes — see
+	// savePosition — and now is the clock it reads, injectable for tests (the
 	// store.now pattern).
-	saved              position
-	lastCursorSave     time.Time
-	cursorPersistEvery time.Duration
-	now                func() time.Time
-	// cursorOutage narrates an unwritable positions file: the first failure of
-	// each outage warns, the repeats at most every cursorWarnEvery, and the
-	// first write that lands after one says so (saveCursor).
-	cursorOutage logdedupe.Outage
+	saved                position
+	lastPositionSave     time.Time
+	positionPersistEvery time.Duration
+	now                  func() time.Time
+	// positionOutage narrates an unwritable positions file: the first failure of
+	// each outage warns, the repeats at most every positionWarnEvery, and the
+	// first write that lands after one says so (savePosition).
+	positionOutage logdedupe.Outage
 	// pending is the batch converted to OTLP, held across export retries
 	// under logchain.Pending's convert-once/clear-with-the-batch discipline.
 	pending logchain.Pending
@@ -237,7 +234,7 @@ func New(cfg Config) *Reader {
 	}
 	return &Reader{
 		cfg: cfg, log: cfg.Logger, open: openJournal,
-		cursorPersistEvery: cursorPersistEvery, now: time.Now,
+		positionPersistEvery: positionPersistEvery, now: time.Now,
 		// One gate per defect class, built here so reportDefect's lookup can
 		// never mint one lazily on the reader goroutine's hot path — and so a
 		// class added without a gate reports its counter and stays silent
@@ -268,7 +265,7 @@ func (r *Reader) Run(ctx context.Context) {
 	// token on every startup line.
 	r.log.Info("journal reader starting", "start", r.startLabel(), "dir", r.cfg.Dir,
 		"units", len(r.cfg.Units), "interval", r.cfg.FlushInterval,
-		"cursorPersisted", r.cfg.Positions != nil)
+		"positionPersisted", r.cfg.Positions != nil)
 	bo := backoff.New(r.cfg.RestartBackoff)
 	for ctx.Err() == nil {
 		// No batch can reach this point: stream retries a failed export IN
@@ -306,16 +303,16 @@ func (r *Reader) Run(ctx context.Context) {
 	if err := r.flush(fctx); err != nil {
 		r.log.Warn("final journal flush failed", "error", err)
 	}
-	// Whatever the final flush did: r.cursor only ever holds the start or a
+	// Whatever the final flush did: r.pos only ever holds the start or a
 	// cursor whose batch settled, so writing it is always safe, and it is what the
-	// rate-limited saves during the run may still owe (saveCursor).
-	r.saveCursor(true)
+	// rate-limited saves during the run may still owe (savePosition).
+	r.savePosition(true)
 }
 
-// cursorPersistEvery is how often a committed cursor is written to the
+// positionPersistEvery is how often a changed position is written to the
 // positions file — the tailer's checkpoint cadence, and for the same reason
-// (saveCursor).
-const cursorPersistEvery = 10 * time.Second
+// (savePosition).
+const positionPersistEvery = 10 * time.Second
 
 // maxDebugUnits and unitDebugEvery bound the per-unit Debug report (see
 // Reader.unitDebug). A node runs tens of units, so the cap is only ever reached
@@ -333,7 +330,7 @@ const (
 // and retries it in place, so the entries are never re-read and the per-record
 // chain never runs over them twice.
 func (r *Reader) stream(ctx context.Context) error {
-	src, start, err := r.open(r.cfg, r.position())
+	src, start, err := r.open(r.cfg, r.pos)
 	if err != nil {
 		return err
 	}
@@ -351,8 +348,8 @@ func (r *Reader) stream(ctx context.Context) error {
 	}
 	// A first start's position is kept at once: entries written from here on
 	// are owed, across a reopen and a restart, before anything was exported.
-	r.cursor, r.since = start.cursor, start.since
-	r.saveCursor(false)
+	r.pos = start
+	r.savePosition(false)
 
 	// The CONVERTED payload belongs to the batch discarded here, and goes with
 	// it (resetBatch): this reopen re-reads those entries from the committed
@@ -427,7 +424,7 @@ func (r *Reader) stream(ctx context.Context) error {
 			} else {
 				// A quiet journal settles no batch, so a write that failed or
 				// was held back by the rate limit is retried here.
-				r.saveCursor(false)
+				r.savePosition(false)
 			}
 		case e, ok := <-entries:
 			if !ok {
@@ -661,16 +658,16 @@ func (r *Reader) settleBatch(ctx context.Context, delivered int) {
 	r.resetBatch()
 	if cursor != "" {
 		// The commit is IN MEMORY at once — it is where a reader restart
-		// reopens — and durable at the positions file's cadence (saveCursor).
-		r.cursor = cursor
-		persisted := r.saveCursor(false)
+		// reopens — and durable at the positions file's cadence (savePosition).
+		r.pos = position{cursor: cursor}
+		persisted := r.savePosition(false)
 		// The commit is what a restart resumes from, so an operator chasing a
 		// gap needs to see that it moved (and whether the positions file holds
 		// it yet: with no positions store it never will). The cursor itself is
 		// opaque and unbounded, so its length stands in for it — the same
 		// substitution the startup line makes. Every argument is a field read
 		// or a len.
-		r.log.Debug("journal cursor committed", "cursorLen", len(r.cursor),
+		r.log.Debug("journal cursor committed", "cursorLen", len(cursor),
 			"persisted", persisted)
 	}
 }
@@ -688,24 +685,16 @@ func (r *Reader) resetBatch() {
 }
 
 // startLabel names where the source opens: at the kept cursor, at the time a
-// first start found the journal empty, or — with neither — at the journal TAIL,
+// first start found no match, or — with neither — at the journal TAIL,
 // so nothing already in the journal is exported (see Run).
 func (r *Reader) startLabel() string {
 	switch {
-	case r.cursor != "":
+	case r.pos.cursor != "":
 		return "cursor"
-	case r.since != 0:
+	case r.pos.since != 0:
 		return "time"
 	}
 	return "tail"
-}
-
-// position is where the next open resumes.
-func (r *Reader) position() position {
-	if r.cursor != "" {
-		return position{cursor: r.cursor}
-	}
-	return position{since: r.since}
 }
 
 // debugBatch reports one settled batch and the units in it, at Debug.
@@ -749,15 +738,15 @@ func (r *Reader) debugBatch(ctx context.Context, delivered, truncated int) {
 
 func (r *Reader) loadPosition() {
 	if r.cfg.Positions != nil {
-		r.cursor, r.since = r.cfg.Positions.JournalCursor(), r.cfg.Positions.JournalStart()
+		r.pos = position{cursor: r.cfg.Positions.JournalCursor(), since: r.cfg.Positions.JournalStart()}
 	}
-	r.saved = r.position()
+	r.saved = r.pos
 }
 
-// saveCursor persists the position to the shared positions store and reports
+// savePosition persists the position to the shared positions store and reports
 // whether the store now holds it.
 //
-// It is RATE-LIMITED to cursorPersistEvery unless forced (Run's end), because
+// It is RATE-LIMITED to positionPersistEvery unless forced (Run's end), because
 // the write is not a cursor write: positions.Store rewrites the WHOLE shared
 // document — every tailed file's offset as well — with write + fsync + rename +
 // directory fsync, under the mutex the tailer's own saves take. Measured at
@@ -768,52 +757,51 @@ func (r *Reader) loadPosition() {
 // while a cursor resume reads a backlog.
 //
 // What the limit costs is replay, never loss: the stored cursor stays a lower
-// bound on what was delivered (r.cursor only ever holds the start or a settled
+// bound on what was delivered (r.pos only ever holds the start or a settled
 // batch's cursor), so a hard kill re-reads at most one interval of entries — the
 // at-least-once duplicates a crash already produced. The ONE exception is a
 // store holding NO position yet: the next start would begin at the journal
 // TAIL and skip whatever was written in between. The first position is
 // therefore written at once, and retried without the limit until it lands.
-func (r *Reader) saveCursor(force bool) bool {
+func (r *Reader) savePosition(force bool) bool {
 	if r.cfg.Positions == nil {
 		return false
 	}
-	pos := r.position()
-	switch pos {
+	switch r.pos {
 	case position{}:
 		return false
 	case r.saved:
 		return true
 	}
 	now := r.now()
-	if !force && r.saved != (position{}) && now.Sub(r.lastCursorSave) < r.cursorPersistEvery {
+	if !force && r.saved != (position{}) && now.Sub(r.lastPositionSave) < r.positionPersistEvery {
 		return false
 	}
-	r.lastCursorSave = now
+	r.lastPositionSave = now
 	var err error
-	if pos.cursor != "" {
-		err = r.cfg.Positions.SetJournalCursor(pos.cursor)
+	if r.pos.cursor != "" {
+		err = r.cfg.Positions.SetJournalCursor(r.pos.cursor)
 	} else {
-		err = r.cfg.Positions.SetJournalStart(pos.since)
+		err = r.cfg.Positions.SetJournalStart(r.pos.since)
 	}
 	if err != nil {
 		// Throttled, like the tailer's write to the SAME store: a read-only
 		// mount or a full disk persists, and the write is retried every
-		// cursorPersistEvery — six identical lines a minute from every node for
+		// positionPersistEvery — six identical lines a minute from every node for
 		// one unchanging fact, which kubescrape_positions_save_errors_total
 		// already counts. The first failure of every run warns.
-		if _, loud := r.cursorOutage.Fail(now, cursorWarnEvery); loud {
-			r.log.Warn("writing journal cursor to positions file", "error", err)
+		if _, loud := r.positionOutage.Fail(now, positionWarnEvery); loud {
+			r.log.Warn("writing journal position to positions file", "error", err)
 		}
 		return false
 	}
-	if failures, lasted, ok := r.cursorOutage.Recover(now); ok {
-		r.log.Info("journal cursor write recovered", "failures", failures, "outage", lasted)
+	if failures, lasted, ok := r.positionOutage.Recover(now); ok {
+		r.log.Info("journal position write recovered", "failures", failures, "outage", lasted)
 	}
-	r.saved = pos
+	r.saved = r.pos
 	return true
 }
 
-// cursorWarnEvery re-warns about an unwritable positions file at this cadence
+// positionWarnEvery re-warns about an unwritable positions file at this cadence
 // — the tailer's, for the same store.
-const cursorWarnEvery = time.Minute
+const positionWarnEvery = time.Minute

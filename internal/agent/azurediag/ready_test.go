@@ -6,8 +6,10 @@ package azurediag
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -40,14 +42,7 @@ func (rr *runningReader) wantNotReady(t *testing.T) {
 // waitLogged waits for n lines containing every one of wants.
 func (rr *runningReader) waitLogged(t *testing.T, n int, wants ...string) {
 	t.Helper()
-	ctx := testContext(t)
-	for len(rr.log.linesWith(wants...)) < n {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %d log lines with %q", n, wants)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
+	waitUntil(t, fmt.Sprintf("%d log lines with %q", n, wants), func() bool { return len(rr.log.linesWith(wants...)) >= n })
 }
 
 func refuseCommits(cluster *kfake.Cluster, count int) *kfake.FaultHandle {
@@ -89,34 +84,23 @@ func TestReaderWithoutReadPermissionStaysNotReady(t *testing.T) {
 			name = "with an existing commit"
 		}
 		t.Run(name, func(t *testing.T) {
-			cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, testHub),
+			cluster := newCluster(t, kfake.SeedTopics(1, testHub),
 				kfake.EnableSASL(), kfake.EnableACLs(),
 				kfake.Superuser("PLAIN", "admin", "admin"),
 				kfake.User("PLAIN", "reader", "reader-pw",
 					kfake.ACL{Resource: kmsg.ACLResourceTypeTopic, Name: testHub, Pattern: kmsg.ACLResourcePatternTypeLiteral, Operation: kmsg.ACLOperationDescribe, Allow: true},
 					kfake.ACL{Resource: kmsg.ACLResourceTypeGroup, Name: testGroup, Pattern: kmsg.ACLResourcePatternTypeLiteral, Operation: kmsg.ACLOperationAll, Allow: true},
 				))
-			if err != nil {
-				t.Skipf("kfake unavailable: %v", err)
-			}
-			t.Cleanup(cluster.Close)
 			if committed {
 				commitAs(t, cluster, testHub, 0, 0, kgo.SASL(plain.Auth{User: "admin", Pass: "admin"}.AsMechanism()))
 			}
 			before := obs.AzureCommitErrors.Value()
 
-			rr := startReader(t, cluster, StartEnd, func(c *Config) {
-				c.Kafka.Mechanism = plain.Auth{User: "reader", Pass: "reader-pw"}.AsMechanism()
+			rr := startReader(t, cluster, StartEnd, func(r *Reader) {
+				r.cfg.Kafka.Mechanism = plain.Auth{User: "reader", Pass: "reader-pw"}.AsMechanism()
 			})
 			// The third attempt follows the evaluation of the first two.
-			ctx := testContext(t)
-			for obs.AzureCommitErrors.Value()-before < 3 {
-				select {
-				case <-ctx.Done():
-					t.Fatal("timed out waiting for three refused attempts")
-				case <-time.After(20 * time.Millisecond):
-				}
-			}
+			waitUntil(t, "three refused attempts", func() bool { return obs.AzureCommitErrors.Value()-before >= 3 })
 			rr.wantNotReady(t)
 			if got := rr.log.linesWith("starting position", testHub, "TOPIC_AUTHORIZATION_FAILED"); len(got) != 1 {
 				t.Errorf("want one warning naming the hub and the refusal, got %q", got)
@@ -171,11 +155,7 @@ func TestRetryDoesNotRewindAnExportedPosition(t *testing.T) {
 
 // Once a partition has gone to another member, its position is that member's.
 func TestRetryLeavesAPartitionThatMovedAlone(t *testing.T) {
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, testHub))
-	if err != nil {
-		t.Skipf("kfake unavailable: %v", err)
-	}
-	t.Cleanup(cluster.Close)
+	cluster := newCluster(t, kfake.SeedTopics(2, testHub))
 	produceNamed(t, cluster, testHub, time.Now().Add(-time.Hour), names("backlog", 0, 20)...)
 
 	fault := refuseCommits(cluster, -1)
@@ -202,7 +182,7 @@ func TestRetryLeavesAPartitionThatMovedAlone(t *testing.T) {
 	}
 	fault.Remove()
 	const theirs = 7
-	if _, err := commitPosition(testContext(t), other, commits{testHub: {partition: {Epoch: -1, Offset: theirs}}}); err != nil {
+	if _, err := commitPosition(testContext(t), other, byPartition[kgo.EpochOffset]{testHub: {partition: {Epoch: -1, Offset: theirs}}}); err != nil {
 		t.Fatal(err)
 	}
 	rr.waitReady(t)
@@ -214,22 +194,49 @@ func TestRetryLeavesAPartitionThatMovedAlone(t *testing.T) {
 
 func TestReplicaWithoutPartitionsIsReady(t *testing.T) {
 	cluster := newHubCluster(t, testHub)
-	soon := func(c *Config) { c.emptySettle = time.Millisecond }
-	first := startReader(t, cluster, StartEnd, soon)
-	first.waitReady(t)
-	second := startReader(t, cluster, StartEnd, soon)
+	startReader(t, cluster, StartEnd).waitReady(t)
+	second := startReader(t, cluster, StartEnd, func(r *Reader) { r.emptySettle = time.Millisecond })
 	second.waitReady(t)
+	g, err := cluster.WaitGroupInfo(testContext(t), testGroup, func(g *kfake.GroupInfo) bool {
+		return g.State == "Stable" && len(g.Members) == 2 && g.NumAssigned() == 1
+	})
+	if err != nil {
+		t.Fatalf("the group never settled: %v; last seen %+v", err, g)
+	}
+	second.waitLogged(t, 1, "partitions assigned", "partitions=0")
+	if got := second.log.linesWith("partitions assigned", "partitions=1"); len(got) != 0 {
+		t.Errorf("the second replica was assigned the partition, so it proves nothing: %q", got)
+	}
+}
+
+func TestOwningNothingSettlesAfterFifteenSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := New(Config{})
+		s := newStarter(r.log, StartEnd, time.Now(), r.emptySettle)
+		wait := func(d time.Duration, want bool, when string) {
+			t.Helper()
+			time.Sleep(d)
+			if got := s.settle(t.Context(), nil); got != want {
+				t.Errorf("%s: proven = %v, want %v", when, got, want)
+			}
+		}
+		wait(time.Hour, false, "before joining the group")
+		s.assigned(nil)
+		wait(15*time.Second-1, false, "just before 15 s without a partition")
+		wait(1, true, "after 15 s without a partition")
+
+		s.assigned(map[string][]int32{testHub: {0}})
+		s.revoked(map[string][]int32{testHub: {0}})
+		wait(15*time.Second-1, false, "just before 15 s after the last partition was revoked")
+		wait(1, true, "15 s after the last partition was revoked")
+	})
 }
 
 // A joining replica owns nothing until the others have given partitions up.
 // That is not yet a replica without partitions.
 func TestAssignmentStillMovingIsNotReady(t *testing.T) {
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(2, testHub))
-	if err != nil {
-		t.Skipf("kfake unavailable: %v", err)
-	}
-	t.Cleanup(cluster.Close)
-	never := func(c *Config) { c.emptySettle = time.Hour }
+	cluster := newCluster(t, kfake.SeedTopics(2, testHub))
+	never := func(r *Reader) { r.emptySettle = time.Hour }
 	first := startReader(t, cluster, StartEnd, never)
 	first.waitReady(t)
 
@@ -244,21 +251,17 @@ func TestAssignmentStillMovingIsNotReady(t *testing.T) {
 
 // A rebuilt consumer has to prove itself like the first one did.
 func TestReadyAfterARejectedCredentialIsReplaced(t *testing.T) {
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, testHub),
+	cluster := newCluster(t, kfake.SeedTopics(1, testHub),
 		kfake.EnableSASL(), kfake.Superuser("PLAIN", "admin", "admin"))
-	if err != nil {
-		t.Skipf("kfake unavailable: %v", err)
-	}
-	t.Cleanup(cluster.Close)
 	var replaced atomic.Bool
-	rr := startReader(t, cluster, StartEnd, func(c *Config) {
-		c.Kafka.Mechanism = plain.Plain(func(context.Context) (plain.Auth, error) {
+	rr := startReader(t, cluster, StartEnd, func(r *Reader) {
+		r.cfg.Kafka.Mechanism = plain.Plain(func(context.Context) (plain.Auth, error) {
 			if replaced.Load() {
 				return plain.Auth{User: "admin", Pass: "admin"}, nil
 			}
 			return plain.Auth{User: "admin", Pass: "expired"}, nil
 		})
-		c.Kafka.Invalidate = func() { replaced.Store(true) } // called between consumers
+		r.cfg.Kafka.Invalidate = func() { replaced.Store(true) } // called between consumers
 	})
 	rr.waitLogged(t, 1, "consumer stopped; reopening")
 	rr.waitReady(t)

@@ -152,7 +152,7 @@ func startReaderWith(t *testing.T, cfg Config, open openFunc, failures int) (*ca
 	// Every commit durable at once, so a test waiting on the positions file
 	// does not depend on how the entries happened to split into batches
 	// (TestCursorPersistIsRateLimited pins the production cadence).
-	r.cursorPersistEvery = 0
+	r.positionPersistEvery = 0
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -257,8 +257,8 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 		if err := r.flush(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if r.cursor != cursor {
-			t.Fatalf("in-memory commit = %q after exporting %s; the commit must not wait for the file", r.cursor, cursor)
+		if r.pos.cursor != cursor {
+			t.Fatalf("in-memory commit = %q after exporting %s; the commit must not wait for the file", r.pos.cursor, cursor)
 		}
 	}
 
@@ -267,7 +267,7 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 		t.Fatalf("first commit persisted as %q, want c00 at once: with no stored cursor a crash reopens at the tail", got)
 	}
 	commit("c01")
-	now = now.Add(cursorPersistEvery - time.Second)
+	now = now.Add(positionPersistEvery - time.Second)
 	commit("c02")
 	if got := pos.JournalCursor(); got != "c00" {
 		t.Fatalf("stored cursor = %q inside the interval, want c00: the positions file was rewritten per batch", got)
@@ -281,7 +281,7 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 	if got := pos.JournalCursor(); got != "c03" {
 		t.Fatalf("stored cursor = %q right after a write, want c03", got)
 	}
-	if !r.saveCursor(true) || pos.JournalCursor() != "c04" {
+	if !r.savePosition(true) || pos.JournalCursor() != "c04" {
 		t.Fatalf("forced save left %q, want c04", pos.JournalCursor())
 	}
 }
@@ -436,7 +436,7 @@ func TestJournalPermanentRejectionSkips(t *testing.T) {
 	cfg := Config{Positions: pos, Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 10 * time.Millisecond}
 	r := New(cfg)
 	r.open = fakeOpener(entries, false)
-	r.cursorPersistEvery = 0 // see startReader
+	r.positionPersistEvery = 0 // see startReader
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -477,7 +477,7 @@ func TestJournalPermanentRejectionCountsRecords(t *testing.T) {
 	}
 	r := New(cfg)
 	r.open = fakeOpener(entries, false)
-	r.cursorPersistEvery = 0 // see startReader
+	r.positionPersistEvery = 0 // see startReader
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -806,7 +806,7 @@ func TestStalePayloadIsNotReusedAfterRestart(t *testing.T) {
 	r := New(Config{Exporter: exp, FlushInterval: time.Hour, RestartBackoff: time.Millisecond})
 	// A cursor HAS been committed before, so Run's restart path applies (with
 	// none it deliberately retries the pending batch instead of reopening).
-	r.cursor = "c00"
+	r.pos = position{cursor: "c00"}
 	ctx := context.Background()
 
 	r.open = fakeOpener(first, true)
@@ -825,7 +825,7 @@ func TestStalePayloadIsNotReusedAfterRestart(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("entry %q was never exported, but the cursor advanced to %q (exported: %v)",
-				want, r.cursor, got)
+				want, r.pos.cursor, got)
 		}
 	}
 }

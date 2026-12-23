@@ -183,8 +183,8 @@ func TestKgoLoggerLevels(t *testing.T) {
 	}
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if lv := kgoLoggerFor(quiet).Level(); lv != kgo.LogLevelWarn {
-		t.Errorf("Level() = %v under an Info logger, want Warn (kgo must not format its chatter)", lv)
+	if lv := kgoLoggerFor(quiet).Level(); lv != kgo.LogLevelInfo {
+		t.Errorf("Level() = %v under an Info logger, want Info (kgo must not format its Debug chatter)", lv)
 	}
 }
 

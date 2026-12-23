@@ -12,8 +12,8 @@ github.com/JohanLindvall/lightning v0.0.109 h1:hMPWPsYKKx+rrhW96lvNnb66Wn0f4ClAu
 github.com/JohanLindvall/lightning v0.0.109/go.mod h1:mBw/H3k20Q6gATaMgpQqU7dHOpFcfSPWFVQs7oM0i9Y=
 github.com/JohanLindvall/logfmt v0.0.26 h1:RzbRp/nBtelL4YBwNjNNWRiVDqA8jAgYC/0twZubnME=
 github.com/JohanLindvall/logfmt v0.0.26/go.mod h1:Iq1eVC2DqVa+LwlXdW0bW38v2nL9F/HE4tCT5XUqDO8=
-github.com/JohanLindvall/multiline v0.0.16 h1:y26hr1vYz7dVgLK/CzHBn5zllPfK01vtSFe7RDjTlGc=
-github.com/JohanLindvall/multiline v0.0.16/go.mod h1:vfQiA/IdBuVxf2ckHscR8qyO/mX9y192q6C3PDQPvUM=
+github.com/JohanLindvall/multiline v0.0.17 h1:BS+bC9pvum+lPhfBuLIxxKnIGl/+iFhql1PmRN4reKU=
+github.com/JohanLindvall/multiline v0.0.17/go.mod h1:vfQiA/IdBuVxf2ckHscR8qyO/mX9y192q6C3PDQPvUM=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/bmatcuk/doublestar/v4 v4.10.7 h1:zcFCzVP2tosKRCXLXISX2dQ9YWXAvB3u7bhc1CDLc64=

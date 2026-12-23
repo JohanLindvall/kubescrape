@@ -98,7 +98,7 @@ func (t *Tailer) rebuildPipeline(f *file) {
 	// Emission is synchronous inside Add/Flush*, so the state's lastEnd is
 	// exactly the end offset of the line's last fragment.
 	if f.source.containerd {
-		f.criStage = cri.New(t.criEmitFunc(f), multiline.WithMaxBytes(t.cfg.MaxEntryBytes))
+		f.criStage = cri.NewWithEmitter(t.criEmitFunc(f), multiline.WithMaxBytes(t.cfg.MaxEntryBytes))
 	} else {
 		f.criStage = nil
 	}
@@ -139,10 +139,14 @@ func (t *Tailer) traceEmitFunc(f *file) func(context.Context, multiline.Entry[ti
 			return nil
 		}
 		start, end := items[0].start, items[n-1].end
+		truncated := e.Truncated
+		for _, item := range items[:n] {
+			truncated = truncated || item.cut
+		}
 		st.pop(n)
 		t.emit(f, entry{
 			time: e.Data, stream: st.stream, body: e.Text,
-			truncated: e.Truncated, match: e.Match, start: start, end: end,
+			truncated: truncated, match: e.Match, start: start, end: end,
 		})
 		return nil
 	}
@@ -159,9 +163,9 @@ func (t *Tailer) traceEmitFunc(f *file) func(context.Context, multiline.Entry[ti
 // still describe the emitted run: the old deferred-to-the-next-line emission
 // (closed/closedStart/closedEnd/nextStart/hasNext) is gone with the library
 // behaviour that needed it.
-func (t *Tailer) criEmitFunc(f *file) func(context.Context, string, string, time.Time, pos) error {
-	return func(ctx context.Context, key, line string, when time.Time, rawStart pos) error {
-		st := f.stateFor(key)
+func (t *Tailer) criEmitFunc(f *file) cri.Emitter[pos] {
+	return func(ctx context.Context, e cri.Entry[pos]) error {
+		st := f.stateFor(e.Key)
 		var start pos
 		if st.hasRun {
 			start = st.runStart
@@ -175,19 +179,22 @@ func (t *Tailer) criEmitFunc(f *file) func(context.Context, string, string, time
 			// tail here put the fragment in a segment newer than its
 			// bytes — the watermark clamp then read the old segment as
 			// unconstrained and retired it with lines still buffered.
-			start = rawStart
+			start = e.Data
 		}
 		st.hasRun = false
 		end := st.lastEnd
 		if f.traces == nil {
-			t.emit(f, entry{time: when, stream: st.stream, body: line, start: start, end: end})
+			t.emit(f, entry{
+				time: e.When, stream: st.stream, body: e.Line,
+				truncated: e.Truncated, start: start, end: end,
+			})
 			return nil
 		}
-		st.push(logItem{start: start, end: end})
-		if err := f.traces.AddAt(ctx, key, line, when, when); err != nil {
+		st.push(logItem{start: start, end: end, cut: e.Truncated})
+		if err := f.traces.AddAt(ctx, e.Key, e.Line, e.When, e.When); err != nil {
 			return err
 		}
-		return t.boundGroup(ctx, f, st, key)
+		return t.boundGroup(ctx, f, st, e.Key)
 	}
 }
 

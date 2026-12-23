@@ -44,7 +44,9 @@ CRI parsing rejoins partial fragments before application multiline joining.
 Stage emission inside Add/Flush is synchronous. `Entry.Lines` accounts for
 every consumed line and pops offset-range FIFOs; unmatched emissions are
 dropped with a counter and throttled warning. Bound never-ending groups by
-FIFO size and CRI partial runs by consumed bytes.
+FIFO size and CRI partial runs by consumed bytes. Either stage may cut at
+`MaxEntryBytes`; carry the CRI stage's `Truncated` through the FIFO so that an
+entry containing a cut line is marked `log.truncated`.
 
 Offsets commit only after successful export and never beyond a buffered
 stream's watermark. A transient failure rewinds to committed positions and

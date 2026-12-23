@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for exposition-to-OTLP conversion (convert.go): family shape
-// handling and the point/byte-bounded chunker.
+// Tests for exposition-to-OTLP conversion (convert.go).
 package promscrape
 
 import (
@@ -48,16 +47,12 @@ func convertExposition(t *testing.T, body string) (*converter, map[string]pmetri
 	return conv, byName
 }
 
-// A bare sample named after a histogram FAMILY — which neither exposition format
-// defines — must not claim the family's OTLP name: it is refused and counted
-// malformed, and the histogram and the rest of the scrape survive. It used to
-// arrive as a gauge named `lat`; here, after the family flushed, that gauge hit
-// the Histogram-shaped metric and was dropped as a collision, which is the
-// benign order (see TestBareHistogramFamilyNameInsideItsRunIsRefused for the
-// one that lost the whole histogram).
+// A bare sample named after a histogram FAMILY must not claim the family's OTLP name: it is
+// refused and counted malformed, and the histogram and the rest of the scrape survive. Here
+// it arrives after the family flushed; TestBareHistogramFamilyNameInsideItsRunIsRefused
+// covers the other order.
 func TestNumberSampleOnHistogramFamilySkipped(t *testing.T) {
-	// The bare "lat 42" arrives AFTER the histogram family flushed (the family
-	// switch at ok_total emits it).
+	// The switch to ok_total flushes the histogram family before "lat 42".
 	body := `# TYPE lat histogram
 lat_bucket{le="1"} 5
 lat_bucket{le="+Inf"} 7
@@ -83,12 +78,11 @@ lat 42
 	}
 }
 
-// The collision branch itself (numberDataPoint's default arm) still guards a
-// name reused across incompatible shapes: here a family REDECLARED as a gauge
-// after its histogram flushed.
+// numberDataPoint's default arm guards a name reused across incompatible shapes: here a
+// family REDECLARED as a gauge after its histogram flushed.
 func TestNumberSampleOnRedeclaredHistogramNameCollides(t *testing.T) {
-	// ok_total between them flushes the histogram first, so the Histogram-
-	// shaped metric owns the name when the gauge sample reaches the batcher.
+	// ok_total flushes the histogram first, so the Histogram-shaped metric owns the name
+	// when the gauge sample arrives.
 	body := `# TYPE lat histogram
 lat_bucket{le="+Inf"} 7
 lat_count 7
@@ -126,14 +120,10 @@ func histPoints(t *testing.T, m pmetric.Metric) map[string]string {
 	return out
 }
 
-// Inside the family's own run the bare name was the destructive order: it
-// arrived as a GAUGE named `lat` before the family flushed, claimed the OTLP
-// name, and every accumulated histogram point then collided and was dropped —
-// the whole histogram lost with malformed=0. Classifying it as the family's own
-// is not enough on its own either: carrying an `le` label, the stray would fold
-// in as a BUCKET, fabricating an attribute-less point or silently rewriting a
-// real label set's counts. Each shape must leave the histogram exactly as it is
-// without the stray, and count one malformed line.
+// Inside the family's run, a bare sample taken as a GAUGE would claim the OTLP name and
+// drop every histogram point as a collision; one carrying `le`, taken as a BUCKET, would
+// rewrite real counts. Each shape must leave the histogram untouched and count one
+// malformed line.
 func TestBareHistogramFamilyNameInsideItsRunIsRefused(t *testing.T) {
 	const head = "# TYPE lat histogram\n" +
 		"lat_bucket{path=\"/a\",le=\"1\"} 1\n" +
@@ -172,8 +162,8 @@ func TestBareHistogramFamilyNameInsideItsRunIsRefused(t *testing.T) {
 	}
 }
 
-// Negative/NaN cumulative counts wrap uint64 into ~9.2e18 garbage; such
-// exposition must be counted malformed, not exported.
+// Negative or NaN cumulative counts would wrap uint64 to ~9.2e18, so they are counted
+// malformed and not exported.
 func TestNegativeCountCountedMalformed(t *testing.T) {
 	body := `# TYPE rpc summary
 rpc_sum 8000
@@ -286,9 +276,7 @@ func convertBody(t *testing.T, cb chunker, body string, openMetrics bool) {
 	}
 }
 
-// HELP and UNIT are the standard Prometheus -> OTLP mapping for a metric's
-// Description and Unit — what Grafana and every other OTLP consumer displays.
-// Every family shape must carry them, on every batcher.
+// HELP and UNIT map to Description and Unit, on every family shape and every batcher.
 func TestHelpAndUnitOnExportedMetrics(t *testing.T) {
 	bt := newBatcher(func(pcommon.Resource) {}, time.Unix(1, 0), time.Unix(2, 0))
 	convertBody(t, bt, helpUnitBody, true)
@@ -307,9 +295,8 @@ func TestHelpAndUnitOnExportedMetrics(t *testing.T) {
 	}
 }
 
-// The split and cadvisor batchers emit one resource per DESCRIBED object, each
-// with its own copy of the descriptor — the description must be on all of them,
-// not only the first.
+// The split and cadvisor batchers emit one resource per DESCRIBED object, each with its own
+// copy of the descriptor; the description must be on all of them.
 func TestHelpAndUnitOnPerObjectResources(t *testing.T) {
 	s := New(Config{
 		Node: "node1", Interval: time.Hour, Timeout: time.Second,
@@ -367,9 +354,8 @@ container_cpu_usage_seconds_total{id="/kubepods"} 100
 	})
 }
 
-// The chunk-size estimate gates every flush; a description it does not charge
-// for is a chunk that encodes past the collector's receive limit. The estimate
-// must grow by at least what the descriptions actually add to the payload.
+// The size estimate must grow by at least what descriptions add to the payload, or a chunk
+// encodes past the collector's receive limit.
 func TestDescriptionsChargedToSizeEstimate(t *testing.T) {
 	help := strings.Repeat("x", 300)
 	build := func(withHelp bool) (est, encoded int) {
@@ -395,8 +381,8 @@ func TestDescriptionsChargedToSizeEstimate(t *testing.T) {
 	}
 }
 
-// grpcDefaultLimit is the collector's default max_recv_msg_size. A payload past
-// it is rejected wholesale, so every export of that target would fail.
+// grpcDefaultLimit is the collector's default max_recv_msg_size; a larger payload is
+// rejected wholesale.
 const grpcDefaultLimit = 4 << 20
 
 func serve(t *testing.T, body string) string {
@@ -404,9 +390,8 @@ func serve(t *testing.T, body string) string {
 	return serveBody(t, body).URL
 }
 
-// TestChunksStayUnderCollectorLimit: a label-rich family of 10k series marshals
-// to well over 4 MiB at the default 10k-point BatchPoints. The byte bound must
-// split it so no single payload can be rejected.
+// A label-rich family marshals to well over 4 MiB at the default BatchPoints, so the byte
+// bound must split it.
 func TestChunksStayUnderCollectorLimit(t *testing.T) {
 	var body strings.Builder
 	body.WriteString("# TYPE http_requests counter\n")
@@ -436,9 +421,8 @@ func TestChunksStayUnderCollectorLimit(t *testing.T) {
 	}
 }
 
-// TestHistogramFamilyDoesNotOvershoot: a single histogram family emits all its
-// points at once when it ends. The chunk check must run BETWEEN those points,
-// not only after the next parsed sample, or one family blows the limit.
+// A histogram family emits all its points at once when it ends, so the chunk check must run
+// BETWEEN those points or one family blows the limit.
 func TestHistogramFamilyDoesNotOvershoot(t *testing.T) {
 	var body strings.Builder
 	body.WriteString("# TYPE latency histogram\n")
@@ -473,9 +457,8 @@ func TestHistogramFamilyDoesNotOvershoot(t *testing.T) {
 	}
 }
 
-// TestPartialScrapeExportedOnSampleLimit: hitting MaxSamples aborts the scrape,
-// but everything converted up to that point must still be exported — dropping
-// it would lose a whole scrape's worth of samples silently.
+// Hitting MaxSamples aborts the scrape, but everything converted before that must still be
+// exported.
 func TestPartialScrapeExportedOnSampleLimit(t *testing.T) {
 	var body strings.Builder
 	body.WriteString("# TYPE things counter\n")
@@ -498,8 +481,7 @@ func TestPartialScrapeExportedOnSampleLimit(t *testing.T) {
 	}
 }
 
-// TestPartialScrapeExportedOnTruncatedBody: a target that dies mid-body (or a
-// scrape that times out reading it) must still yield what was already parsed.
+// A target that dies mid-body must still yield what was already parsed.
 func TestPartialScrapeExportedOnTruncatedBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", "100000") // promise more than we send
@@ -529,11 +511,9 @@ func TestPartialScrapeExportedOnTruncatedBody(t *testing.T) {
 	}
 }
 
-// Exemplar-rich scrapes must respect the byte bound too: exemplar labels land
-// in FilteredAttributes and are unbounded by the parser, so charging a flat
-// 48 bytes per exemplar let a conforming OpenMetrics endpoint (two ~50-char
-// exemplar labels per bucket) build 8.6 MiB chunks — over the collector's
-// 4 MiB receive limit, i.e. wholesale rejection of every export.
+// Exemplar labels are unbounded by the parser, so the size estimate must charge their
+// actual bytes; a flat charge lets a conforming OpenMetrics endpoint build chunks over the
+// collector's 4 MiB limit.
 func TestExemplarChunksStayUnderCollectorLimit(t *testing.T) {
 	var body strings.Builder
 	body.WriteString("# TYPE lat histogram\n")
@@ -574,9 +554,8 @@ func TestExemplarChunksStayUnderCollectorLimit(t *testing.T) {
 	}
 }
 
-// Duplicate quantiles in malformed exposition ("0.5" twice, "0.50") must
-// dedup keep-last like the bucket path — not emit multiple entries for one
-// quantile on a single Summary point.
+// Duplicate quantiles ("0.5" twice, "0.50") dedup keep-last like the bucket path, so one
+// Summary point never carries two entries for one quantile.
 func TestDuplicateQuantilesDedupKeepLast(t *testing.T) {
 	body := `# TYPE rpc summary
 rpc{quantile="0.5"} 1
@@ -605,10 +584,9 @@ rpc_count 4
 	}
 }
 
-// An exemplar timestamp can be parseable yet beyond the ms→ns int64 range (the
-// parser bounds timestamps to int64 MILLISECONDS): the bare multiplication
-// wrapped and stamped garbage on the exemplar, while the identical sample-path
-// conversion (pointTS) fell back to the scrape time. The two paths must agree.
+// The parser bounds timestamps to int64 MILLISECONDS, so the ms→ns multiplication can
+// overflow. An exemplar must then fall back to the scrape time, as pointTS does for
+// samples.
 func TestExemplarTimestampOverflowFallsBack(t *testing.T) {
 	fallback := pcommon.NewTimestampFromTime(time.Unix(1700000000, 0))
 	dp := pmetric.NewMetrics().ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().
@@ -636,13 +614,10 @@ func TestExemplarTimestampOverflowFallsBack(t *testing.T) {
 	}
 }
 
-// An exemplar's trace_id/span_id become the OTLP id fields when the value is
-// EXACTLY an id's hex encoding, and an attribute otherwise. Decoding them used
-// to cost hex.DecodeString's heap copy per id per exemplar and, for an
-// over-long value (the target's choice), an allocation of half its length
-// before the length check refused it. Both are compared against a baseline
-// rather than pinned to a number, so the pdata cost of the exemplar itself is
-// not what this measures.
+// An exemplar's trace_id/span_id become the OTLP id fields when the value is EXACTLY an
+// id's hex encoding, and an attribute otherwise. Neither case may allocate for the decode,
+// whatever length the target sends. Compared against a baseline, so pdata's own cost is not
+// measured.
 func TestExemplarIDsDecodeWithoutAllocating(t *testing.T) {
 	fallback := pcommon.NewTimestampFromTime(time.Unix(1700000000, 0))
 	const traceHex, spanHex = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"

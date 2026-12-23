@@ -17,9 +17,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// LoadMetricsConfig loads a standalone config file. Production config arrives solely
-// through the unified agent config (cmd/kubescrape-agent -config); this
-// loader survives only for the strict-YAML parse/validate tests here.
+// LoadMetricsConfig loads a standalone config file for the strict-YAML parse and validation
+// tests. Production config arrives through cmd/kubescrape-agent -config.
 func LoadMetricsConfig(path string) (*MetricFilters, []*Splitter, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -40,12 +39,9 @@ func LoadMetricsConfig(path string) (*MetricFilters, []*Splitter, error) {
 	return filters, splitters, nil
 }
 
-// keepReference is the unmemoized definition of a filter's verdict — the rules
-// in order, the first whose name regex and label matchers all accept the series
-// deciding, a series no rule matches kept — which the memoizing session must
-// agree with. It lives here and not in filter.go because no pipeline runs it:
-// every one filters through session(), and a production copy was a second,
-// unexercised spelling of first-match-wins. Safe on a nil filter.
+// keepReference is the unmemoized definition of a filter's verdict, which the memoizing
+// session must agree with: the first rule whose name regex and label matchers all accept
+// the series decides, and an unmatched series is kept. Safe on a nil filter.
 func keepReference(f *MetricFilter, name string, labels []Label) bool {
 	if f == nil {
 		return true
@@ -145,12 +141,9 @@ func TestMetricFilterValidation(t *testing.T) {
 	}
 }
 
-// Every scrape pipeline in filterPipelineNames is registered by the list alone:
-// a rule under its name reaches filterFor(name), and reaches NO other
-// pipeline. The second half is the regression that storing only the non-nil
-// filters would introduce — filterFor falls back to the targets filter for a
-// name it has no entry for, so a targets-only drop would silently apply to
-// cadvisor, node and summary as well.
+// A rule under a pipeline's name reaches that pipeline and NO other. filterFor falls back
+// to the targets filter for a name it has no entry for, so storing only non-nil filters
+// would apply a targets-only drop to cadvisor, node and summary too.
 func TestEveryFilterPipelineGetsOnlyItsOwnRules(t *testing.T) {
 	for _, p := range filterPipelineNames {
 		if p == filterAllPipeline {
@@ -170,8 +163,7 @@ func TestEveryFilterPipelineGetsOnlyItsOwnRules(t *testing.T) {
 			}
 		}
 	}
-	// The concrete shape of the regression: a targets-only rule, cadvisor's
-	// own series.
+	// A targets-only rule against cadvisor's own series.
 	f := mustFilters(t, map[string][]FilterRule{pipelineTargets: {{Action: "drop", Metrics: `container_.+`}}})
 	if !f.filterFor(pipelineCadvisor).session().Keep("container_cpu_usage_seconds_total", nil) {
 		t.Error("a targets-only drop rule was applied to the cadvisor pipeline")
@@ -298,12 +290,9 @@ func TestFilterSession(t *testing.T) {
 	}
 }
 
-// Filtering happens between the parse and the conversion, and used to be
-// entirely unmeasured: kubescrape_scrape_samples_total documents itself as the
-// count BEFORE filtering, kubescrape_scrapes_total reports success, and the
-// converter simply never sees what the filter refused. A keep rule whose regex
-// stopped matching — or a monitor's metricRelabelings dropping everything —
-// therefore emptied a whole pipeline with every metric on the dashboard green.
+// kubescrape_scrape_samples_total counts samples BEFORE filtering and
+// kubescrape_scrapes_total reports success, so without this counter a rule that drops a
+// whole pipeline leaves every metric looking healthy.
 func TestScrapeFilterDropsAreCounted(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprint(w, "keep_me 1\ndrop_me 2\ndrop_me_too 3\n")
@@ -332,8 +321,7 @@ func TestScrapeFilterDropsAreCounted(t *testing.T) {
 	}
 }
 
-// A scrape whose filter keeps everything must leave the counter alone, or the
-// rate is unreadable in the healthy case.
+// A filter that keeps everything must leave the counter alone.
 func TestScrapeNoFilterDropsNoCount(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprint(w, "keep_me 1\nkeep_me_too 2\n")

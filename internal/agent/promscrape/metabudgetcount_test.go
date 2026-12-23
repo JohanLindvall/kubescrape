@@ -13,12 +13,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// The exhaustion counter is the only signal for the objects a spent allowance
-// never asks about: no request is issued, so kubescrape_metadata_requests_total
-// cannot move, and kubescrape_summary_unresolved_total covers the summary
-// pipeline alone. It must count SCRAPES, not shed objects — a 200-pod node
-// reporting 200 would not be comparable with kubescrape_scrapes_total, which is
-// the rate an operator divides it by.
+// No request is issued once the allowance is spent, so kubescrape_metadata_requests_total
+// cannot show the objects never asked about; this counter does. It must count SCRAPES, not
+// shed objects: operators divide it by kubescrape_scrapes_total.
 func TestExhaustedAllowanceIsCountedOncePerScrape(t *testing.T) {
 	before := obs.ScrapeMetaBudgetExhausted.WithLabelValues(pipelineSummary).Value()
 	s := New(Config{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -37,12 +34,9 @@ func TestExhaustedAllowanceIsCountedOncePerScrape(t *testing.T) {
 	}
 }
 
-// `unattributed` is documented as the count of OBJECTS never asked about, and
-// it is most of what the line is for ("how much of this node's cadvisor and
-// summary data should an operator not trust to join"). One cadvisor container
-// row issues TWO lookups — the container id, then its pod — so charging per
-// LOOKUP reported 400 for the 200 objects a 200-pod node shed, with an
-// inflation factor between 1x and 2x that the line itself cannot disclose.
+// `unattributed` counts OBJECTS never asked about. One cadvisor container row issues TWO
+// lookups (the container id, then its pod), so charging per lookup would inflate it by up
+// to 2x.
 func TestShedObjectsAreCountedOncePerObjectNotPerLookup(t *testing.T) {
 	s := New(Config{
 		Node: "n1", Interval: time.Hour, Timeout: time.Second,
@@ -55,25 +49,23 @@ func TestShedObjectsAreCountedOncePerObjectNotPerLookup(t *testing.T) {
 	b := metaBudgetFrom(ctx)
 	b.spent.Add(int64(time.Hour)) // allowance spent
 
-	// The cadvisor container row: a container id the cache does not know, plus
-	// namespace+pod labels — the two-lookup shape.
+	// A container id the cache does not know plus namespace and pod labels: the two-lookup
+	// shape.
 	if _, resolved, _ := s.objects.resolveContext(ctx, appCID, "ns1", "pod1", uid1, "app"); resolved {
 		t.Fatal("a lookup resolved past a spent allowance")
 	}
 	if got := b.shed.Load(); got != 1 {
 		t.Fatalf("shed = %d for ONE object, want 1: the count is per object, not per lookup", got)
 	}
-	// A second object charges a second time — the dedupe is per resolution.
+	// The dedupe is per resolution, so a second object charges again.
 	if _, _, _ = s.objects.resolveContext(ctx, "", "ns1", "pod1", "", ""); b.shed.Load() != 2 {
 		t.Fatalf("shed = %d after a second object, want 2", b.shed.Load())
 	}
 }
 
-// The line's two numbers must relate. The allowance is half of the SCRAPE
-// BUDGET, which is the minimum of -scrape-timeout and whatever intervals clamp
-// it; printing the unclamped flag beside it read `allowance=15s
-// scrapeTimeout=60s`, and an operator raising the timeout as the line's own
-// comment advises moved the allowance not at all.
+// The allowance is half of the SCRAPE BUDGET, the minimum of -scrape-timeout and the
+// intervals that clamp it. The line must print that budget: raising a timeout the interval
+// clamps does not move the allowance.
 func TestExhaustedAllowanceNamesTheBudgetItWasCutFrom(t *testing.T) {
 	var buf strings.Builder
 	s := New(Config{
@@ -104,11 +96,9 @@ func TestExhaustedAllowanceNamesTheBudgetItWasCutFrom(t *testing.T) {
 	}
 }
 
-// And per object across the whole SCRAPE, not per chunk: a batcher clears its
-// per-chunk resource map on every flush and a refused lookup caches nothing, so
-// an object present in several chunks reached the shed path once per chunk —
-// the same inflation, by the chunk count instead of the lookup count. The line
-// must say the same number however the scrape happened to be chunked.
+// Counted per object across the whole SCRAPE: a batcher clears its resource map on every
+// flush and a refused lookup caches nothing, so an object present in several chunks reaches
+// the shed path once per chunk.
 func TestShedObjectsAreCountedOncePerScrapeAcrossChunks(t *testing.T) {
 	shed := func(batchPoints int) (int64, int) {
 		exp := &captureExporter{}
@@ -141,11 +131,9 @@ func TestShedObjectsAreCountedOncePerScrapeAcrossChunks(t *testing.T) {
 	}
 }
 
-// A metadata-service blackhole exhausts every enriched pipeline's allowance in
-// the same cycle, and the line exists to say WHICH pipeline shed HOW MANY
-// objects. One shared keyless gate let whichever scrape ended first take the
-// window, so the other pipeline's `unattributed=` count was suppressed — and
-// the same ordering repeated every window, so it never appeared at all.
+// A metadata outage exhausts every pipeline's allowance in the same cycle, and the line
+// says WHICH pipeline shed HOW MANY objects. A shared throttle would let whichever scrape
+// ended first silence the others every window.
 func TestExhaustedAllowanceIsReportedPerPipeline(t *testing.T) {
 	var buf strings.Builder
 	s := New(Config{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
@@ -157,7 +145,7 @@ func TestExhaustedAllowanceIsReportedPerPipeline(t *testing.T) {
 			t.Fatal("a lookup was issued past a spent allowance")
 		}
 		b.shed.Store(shed)
-		cancel() // reports, as every scrape entry point's deferred cancel does
+		cancel() // Reports, as every scrape entry point's deferred cancel does.
 	}
 	exhaust(pipelineSummary, 100)
 	exhaust(pipelineCadvisor, 200)
@@ -173,8 +161,7 @@ func TestExhaustedAllowanceIsReportedPerPipeline(t *testing.T) {
 			t.Errorf("the exhausted-allowance line for %q is missing: one pipeline's report suppressed another's:\n%s", want, out)
 		}
 	}
-	// Still ONE line per pipeline per window: the throttle is per pipeline, not
-	// gone.
+	// Still ONE line per pipeline per window.
 	exhaust(pipelineCadvisor, 1)
 	if n := strings.Count(buf.String(), "metadata allowance"); n != 3 {
 		t.Errorf("%d allowance lines for three pipelines and a repeat inside the window, want 3:\n%s", n, buf.String())

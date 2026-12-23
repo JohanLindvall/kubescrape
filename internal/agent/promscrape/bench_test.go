@@ -193,10 +193,8 @@ func histSummBody(sets int) string {
 	return sb.String()
 }
 
-// BenchmarkHistogramConvert isolates the component-grouping path: every sample
-// here routes through converter.hist/summ, i.e. through labelKey. The mixed
-// BenchmarkConvertScrape dilutes it with counters and gauges, which never touch
-// it.
+// BenchmarkHistogramConvert isolates component grouping: every sample routes through
+// converter.hist/summ, and so through labelKey.
 func BenchmarkHistogramConvert(b *testing.B) {
 	input := histSummBody(400)
 	var points int
@@ -222,21 +220,18 @@ func BenchmarkHistogramConvert(b *testing.B) {
 	}
 }
 
-// discardSink is a converter sink that emits nothing, so an allocation count
-// taken through it is the CONVERTER's own and not pdata's.
+// discardSink emits nothing, so allocations counted through it are the converter's own and
+// not pdata's.
 type discardSink struct{}
 
 func (discardSink) addNumber(Sample, bool)        {}
 func (discardSink) addHistogram(string, *histAcc) {}
 func (discardSink) addSummary(string, *summAcc)   {}
 
-// A converter lives for one scrape, so its freelists start empty and the
-// largest histogram/summary family of every scrape builds a FRESH accumulator
-// per label set. Growing that accumulator's labels and buckets one append at a
-// time cost ~9 allocations per series; presized from the previous label set
-// (converter.bucketHint/quantHint) it is the struct, the key, the labels and
-// the buckets — four. BenchmarkHistogramConvert reports it; this is what fails
-// a build.
+// A converter lives for one scrape, so the largest histogram/summary family of every scrape
+// builds a FRESH accumulator per label set. Presizing it from the previous set
+// (bucketHint/quantHint) keeps that at four allocations: the struct, the key, the labels
+// and the buckets.
 func TestHistogramConvertAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -264,9 +259,7 @@ func TestHistogramConvertAllocationBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Four per fresh accumulator plus the per-converter maps and order slice
-	// growing: measured 3,276 for the 800 series here, against 7,670 with the
-	// accumulators grown one append at a time.
+	// Four per fresh accumulator, plus the per-converter maps and order slice growing.
 	const ceiling = 5 * 2 * sets
 	if allocs := testing.AllocsPerRun(20, convert); allocs > ceiling {
 		t.Fatalf("converting %d histogram and %d summary series allocates %v times, want <= %d "+
@@ -313,12 +306,8 @@ func BenchmarkConvertScrape(b *testing.B) {
 	}
 }
 
-// The scrape loop calls fs.Keep once per SAMPLE — 100k times for the target
-// size this package exists to survive. The per-scrape name->rule-bitmask memo
-// and the per-(matcher,value) label-regex memo are what make that free after
-// the first sample of a family; a regexp.MatchString on a converted string, or
-// a map keyed by a struct built per call, would put an allocation back on every
-// sample and only a benchmark would notice.
+// fs.Keep runs once per SAMPLE. The name and label-value memos must make it allocation-free
+// after the first sample of a family.
 func TestFilterSessionAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -344,10 +333,8 @@ func TestFilterSessionAllocationBudget(t *testing.T) {
 		t.Fatalf("the per-sample filter path allocates %v times, want 0", allocs)
 	}
 
-	// Past maxMemoBytes the memo stops growing and mask() computes into the
-	// session's scratch words instead — the path a target naming thousands of
-	// long series lands on for the rest of its scrape, and one that must not
-	// trade the memo's allocation for a per-sample one.
+	// Past maxMemoBytes, mask() computes into the session's scratch words, which must not
+	// cost an allocation per sample either.
 	spent := filter.session()
 	spent.budget.bytes = maxMemoBytes
 	if allocs := testing.AllocsPerRun(200, func() {
@@ -359,8 +346,8 @@ func TestFilterSessionAllocationBudget(t *testing.T) {
 		t.Fatalf("the spent session still memoized %d names", len(spent.offsets))
 	}
 
-	// A filter past 128 rules takes a three-word mask; a memo hit is still a
-	// reslice of the flat backing array.
+	// Past 128 rules a mask takes three words; a memo hit is still a reslice of the flat
+	// backing array.
 	many := make([]FilterRule, 0, 130)
 	for i := range 129 {
 		many = append(many, FilterRule{Action: "drop", Metrics: fmt.Sprintf("never_%d_.+", i)})
@@ -399,11 +386,9 @@ func relabelBenchChain(tb testing.TB) *relabelFilter {
 	return f
 }
 
-// The relabel chain runs once per SAMPLE for every target a monitor with
-// metricRelabelings selects. Its per-rule last-seen memo must cost nothing on
-// either path: a HIT is a memcmp against a buffer the rule already owns, and a
-// MISS re-copies into that buffer's existing capacity. Two label sets
-// alternate here so every call exercises the pod rule's miss.
+// The relabel chain runs once per SAMPLE. Its last-seen memo must be free on a hit and on a
+// miss, which re-copies into the buffer's existing capacity. The two alternating label sets
+// make every call miss on the pod rule.
 func TestRelabelChainAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -421,9 +406,8 @@ func TestRelabelChainAllocationBudget(t *testing.T) {
 	}
 }
 
-// BenchmarkRelabelKeep REPORTS the relabel chain's per-sample cost over a
-// family-ordered exposition's label sets; TestRelabelChainAllocationBudget is
-// what fails a build.
+// BenchmarkRelabelKeep reports the relabel chain's per-sample cost;
+// TestRelabelChainAllocationBudget enforces it.
 func BenchmarkRelabelKeep(b *testing.B) {
 	f := relabelBenchChain(b)
 	sets := make([][]Label, 64)
@@ -442,9 +426,8 @@ func BenchmarkRelabelKeep(b *testing.B) {
 	}
 }
 
-// protoHistBody synthesizes a delimited-protobuf exposition of one classic
-// histogram family: `metrics` label sets of 12 buckets each, the shape
-// -scrape-native-histograms puts EVERY classic family of every target on.
+// protoHistBody synthesizes a delimited-protobuf exposition of one classic histogram
+// family: `metrics` label sets of 12 buckets each.
 func protoHistBody(tb testing.TB, metrics int) []byte {
 	tb.Helper()
 	bounds := []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, math.Inf(1)}
@@ -471,7 +454,7 @@ func protoHistBody(tb testing.TB, metrics int) []byte {
 
 const protoBenchMetrics = 500
 
-// protoBenchScraper feeds one protobuf exposition through the protobuf front.
+// protoBenchScrape feeds one protobuf exposition through the protobuf front.
 func protoBenchScrape(tb testing.TB, s *Scraper, body []byte) {
 	tb.Helper()
 	cb := newBatcher(func(pcommon.Resource) {}, time.Unix(1, 0), time.Unix(2, 0))
@@ -484,8 +467,8 @@ func protoBenchScrape(tb testing.TB, s *Scraper, body []byte) {
 	}
 }
 
-// BenchmarkProtoClassicHistograms REPORTS the protobuf front's per-sample cost;
-// TestProtoClassicHistogramAllocationBudget is what fails a build.
+// BenchmarkProtoClassicHistograms reports the protobuf front's per-sample cost;
+// TestProtoClassicHistogramAllocationBudget enforces it.
 func BenchmarkProtoClassicHistograms(b *testing.B) {
 	body := protoHistBody(b, protoBenchMetrics)
 	s := New(Config{
@@ -500,15 +483,10 @@ func BenchmarkProtoClassicHistograms(b *testing.B) {
 	}
 }
 
-// The protobuf front rebuilt three family-invariant names ("_bucket", "_sum",
-// "_count") inside the per-Metric loop and rendered the same bucket bound with
-// fmt.Sprintf — a string plus interface boxing — once per bucket of every
-// metric. -scrape-native-histograms puts EVERY classic family of every target
-// on this front, so at the package's 100k-series target that was ~1M avoidable
-// allocations per scrape per target. It also copied the metric's whole label
-// slice into a fresh array for every bucket row (one component slice per
-// Metric now, only its le slot rewritten): 50,617 -> 44,620 allocs per scrape
-// here, 7.23 -> 6.37 per sample, which is what the ceiling of 7 pins.
+// -scrape-native-histograms puts EVERY classic family of every target on this front, so
+// component names are built once per family, each distinct bound is rendered once, and one
+// component label slice is reused with only its le slot rewritten. One extra
+// allocation per bucket row breaks the ceiling.
 func TestProtoClassicHistogramAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -527,23 +505,10 @@ func TestProtoClassicHistogramAllocationBudget(t *testing.T) {
 	}
 }
 
-// BenchmarkScrapeSession drives the WHOLE production text front, which no
-// other benchmark in this package covers: parseAndExportFiltered ->
-// scrapeSession.accept (the MaxSamples bound, the filter session, the relabel
-// chain) -> converter.add -> converter.check -> exportIfFull, over a live
-// batcher whose chunk bound actually flushes.
-//
-// BenchmarkConvertScrape deliberately measures the CONVERTER, so it calls
-// fs.Keep and conv.add directly and builds its converter with a NIL emit hook.
-// The consequence is that the per-sample fullness poll — two interface calls
-// through the batch interface, once per data point — is invisible to it, as is
-// everything accept does. Both are on the real path for every one of the 100k
-// samples this package exists to survive, so a regression in either would have
-// shown up in no benchmark at all.
-//
-// The exporter must DISCARD: captureExporter retains every chunk, which grows
-// the live heap across iterations until the GC, not the parse path, is what is
-// being measured.
+// BenchmarkScrapeSession drives the whole production text front, including accept (sample
+// bound, filter, relabel chain) and the per-sample exportIfFull poll, which
+// BenchmarkConvertScrape bypasses. The exporter must DISCARD: a retaining one makes the GC
+// what is measured.
 func BenchmarkScrapeSession(b *testing.B) {
 	input := k8sScrapeBody(4000)
 	filters, err := NewMetricFilters(map[string][]FilterRule{

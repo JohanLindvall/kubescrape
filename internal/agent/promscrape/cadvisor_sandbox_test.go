@@ -13,12 +13,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/cgroupid"
 )
 
-// The cgroup layouts a live kubelet's /metrics/cadvisor actually emits. These
-// are the SPECIFICATION for sandbox detection, so they are built from captured
-// shapes rather than invented: the systemd driver's kubepods.slice tree, the
-// same tree rooted under kubelet.slice (a kubelet run with --cgroup-root, which
-// is what kind and several distros do), and the cgroupfs driver's plain
-// directories.
+// Cgroup layouts as a live kubelet's /metrics/cadvisor emits them: the systemd driver's
+// kubepods.slice tree, the same tree under kubelet.slice (--cgroup-root, as kind does), and
+// the cgroupfs driver's plain directories.
 func systemdPodSlice(uid string) string {
 	return "/kubepods.slice/kubepods-besteffort.slice/kubepods-besteffort-pod" +
 		strings.ReplaceAll(uid, "-", "_") + ".slice"
@@ -42,16 +39,14 @@ func containerdScope(podSlice, cid string) string {
 
 const pauseImage = "registry.k8s.io/pause:3.10"
 
-// containerdCadvisorBody renders the THREE row shapes one pod produces on a
-// modern containerd node, in cadvisor's own label order:
+// containerdCadvisorBody renders the THREE row shapes one pod produces on a containerd
+// node, in cadvisor's own label order:
 //
 //	the workload container   container="app", its own scope, the workload image
 //	the pause container      container="",    its own scope, the pause image
 //	the pod cgroup           container="",    the pod slice,  no image, no name
 //
-// The last two are what a container="POD"-only predicate conflated: they are
-// different cgroups measuring different things, and only the cgroup path tells
-// them apart.
+// Only the cgroup path tells the last two apart.
 func containerdCadvisorBody(podSlice string) string {
 	appScope := containerdScope(podSlice, appCID)
 	pauseScope := containerdScope(podSlice, pauseCID)
@@ -64,10 +59,8 @@ container_network_receive_bytes_total{container="",id=%q,image="",interface="eth
 `, appScope, appCID, pauseScope, pauseImage, pauseCID, podSlice, podSlice)
 }
 
-// legacyCadvisorBody is the same pod as dockershim (and CRI-O) reports it: the
-// infra container is labelled container="POD". Removed from Kubernetes in 1.24
-// and emitted by zero rows on a live containerd node, but CRI-O still annotates
-// its infra container this way, so the convention must keep working.
+// legacyCadvisorBody is the same pod with the infra container labelled container="POD":
+// dockershim's convention, which CRI-O still uses.
 func legacyCadvisorBody() string {
 	podSlice := cgroupfsPodSlice(uid1)
 	return fmt.Sprintf(`# TYPE container_cpu_usage_seconds_total counter
@@ -79,12 +72,10 @@ container_network_receive_bytes_total{container="",id=%q,image="",interface="eth
 `, podSlice+"/"+appCID, uid1, podSlice+"/"+pauseCID, uid1, podSlice, podSlice)
 }
 
-// cadvisorPoints scrapes body and flattens every exported point into
-// "<metric>|<data point attrs>|<value>" strings, grouped by the same
-// pod-uid/container-id/container-name resource key resourcesByIdentity uses.
-// The second result is each resource's container.image.name — how a phantom
-// pause resource announces itself — and the third its whole attribute set,
-// which is what a wrongly folded row strips.
+// cadvisorPoints scrapes body and flattens every exported point into "<metric>|<data point
+// attrs>|<value>" strings, grouped by resourcesByIdentity's key. It also returns each
+// resource's container.image.name, which reveals a phantom pause resource, and its whole
+// attribute set, which a wrongly folded row strips.
 func cadvisorPoints(t *testing.T, body string, disableRollups bool) (map[string][]string, map[string]string, map[string]map[string]any) {
 	t.Helper()
 	srv := serveBody(t, body)
@@ -121,12 +112,9 @@ func cadvisorPoints(t *testing.T, body string, disableRollups bool) (map[string]
 	return points, images, resAttrs
 }
 
-// TestCadvisorSandboxFoldsIntoThePodResourceOnEveryRuntime is the regression
-// pin for the phantom pause resource. container="POD" is the dockershim and
-// CRI-O convention and was never containerd's: there the sandbox is reported as
-// container="" under its own cri-containerd scope, so the fold never fired, the
-// pause container id resolved against nothing, and every pod grew a third,
-// unresolved resource carrying container.image.name = the pause image.
+// Containerd reports the sandbox as container="" under its own scope, not as
+// container="POD". A fold that misses it gives every pod an extra, unresolved resource
+// carrying the pause image.
 func TestCadvisorSandboxFoldsIntoThePodResourceOnEveryRuntime(t *testing.T) {
 	cases := []struct{ name, body string }{
 		{"containerd/systemd", containerdCadvisorBody(systemdPodSlice(uid1))},
@@ -157,10 +145,9 @@ func TestCadvisorSandboxFoldsIntoThePodResourceOnEveryRuntime(t *testing.T) {
 			if len(points[pod]) != 3 {
 				t.Fatalf("pod resource points = %v, want the pod-cgroup cpu row, the pause cpu row and the network row", points[pod])
 			}
-			// No double-counting: the pause point and the pod-cgroup point are
-			// two different cgroups of the same family on one resource, so they
-			// must stay two series — identical attribute sets would make them one
-			// series downstream and the two values would collide.
+			// The pause and pod-cgroup points are different cgroups of one family on one
+			// resource, so they must stay two series; identical attribute sets would
+			// collide.
 			var cpu []string
 			for _, p := range points[pod] {
 				if strings.HasPrefix(p, "container_cpu_usage_seconds_total|") {
@@ -170,8 +157,8 @@ func TestCadvisorSandboxFoldsIntoThePodResourceOnEveryRuntime(t *testing.T) {
 			if len(cpu) != 2 || cpu[0] == cpu[1] {
 				t.Fatalf("pod-cgroup and pause cpu points = %v, want two distinguishable points", cpu)
 			}
-			// The distinguisher is the sandbox row's `id`: the pod-cgroup row's
-			// is elided as resource-redundant.
+			// The sandbox row's `id` distinguishes it: the pod-cgroup row's is elided as
+			// resource-redundant.
 			if !strings.Contains(strings.Join(cpu, " "), pauseCID) {
 				t.Errorf("the sandbox point must keep its cgroup id, its only distinguisher: %v", cpu)
 			}
@@ -179,11 +166,9 @@ func TestCadvisorSandboxFoldsIntoThePodResourceOnEveryRuntime(t *testing.T) {
 	}
 }
 
-// Network counters are measured on the pod's sandbox network namespace. Which
-// cgroup cadvisor hangs them off differs by runtime and version — the pod slice
-// on the nodes captured for this fix, the pause scope elsewhere — so BOTH must
-// reach the pod resource, and both must survive -cadvisor-rollups=false, which
-// keeps genuinely pod-scoped families.
+// Which cgroup cadvisor hangs the pod's network counters off differs by runtime and version
+// (pod slice or pause scope). BOTH must reach the pod resource and survive
+// -cadvisor-rollups=false, which keeps pod-scoped families.
 func TestCadvisorNetworkOnTheSandboxScopeReachesThePod(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	body := fmt.Sprintf(`# TYPE container_network_receive_bytes_total counter
@@ -204,19 +189,10 @@ container_network_receive_bytes_total{container="",id=%q,image=%q,interface="eth
 	}
 }
 
-// What -cadvisor-rollups=false does with the folded sandbox row is a DECISION,
-// not a consequence, and this pins it: the row is dropped with the pod-cgroup
-// row, so the pause container's own cpu/memory/fs is not reported at all in
-// that mode.
-//
-// It is NOT dropped as a duplicate — unlike the pod-cgroup row it is a
-// COMPONENT of the pod's sum, and nothing else reports it once the pod row is
-// gone. It is dropped because the flag's contract is per-WORKLOAD-container
-// series and the sandbox is pod infrastructure whose ~1 mcore no dashboard
-// queries, distinguishable from the pod row only by the raw cgroup path in
-// `id`; keeping it would also give back most of what the flag saves here, one
-// point per family per pod. Anyone tempted to let it survive should change
-// this test deliberately, not by accident.
+// Deliberate: -cadvisor-rollups=false drops the folded sandbox row with the pod-cgroup row,
+// so the pause container's cpu/memory/fs is not reported at all in that mode. The row is a
+// component of the pod's sum and not a duplicate, but the flag's contract is
+// per-WORKLOAD-container series, and keeping it would give back most of what the flag saves.
 func TestCadvisorSandboxCPURowObeysTheRollupFilter(t *testing.T) {
 	points, images, _ := cadvisorPoints(t, containerdCadvisorBody(systemdPodSlice(uid1)), true)
 	container := uid1 + "/" + appCID + "/app"
@@ -238,9 +214,8 @@ func TestCadvisorSandboxCPURowObeysTheRollupFilter(t *testing.T) {
 	}
 }
 
-// The structural rule stands alone: containerd's sandbox_image is configurable,
-// so a fleet running its own mirror under its own name must not regrow the
-// phantom. Detection may never REQUIRE the pause image.
+// containerd's sandbox_image is configurable, so detection may never REQUIRE the pause
+// image.
 func TestCadvisorSandboxWithACustomSandboxImageStillFolds(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	body := fmt.Sprintf(`# TYPE container_cpu_usage_seconds_total counter
@@ -254,10 +229,8 @@ container_cpu_usage_seconds_total{container="",id=%q,image="registry.internal:50
 	}
 }
 
-// The image is the FALLBACK when the pod segment does not parse: a kubelet run
-// with a custom --cgroup-root can produce a container scope whose ancestors
-// carry no pod<uid>, and then only the image plus the pod label say the row is
-// the sandbox. Without it that row would mint the phantom resource again.
+// The image is the FALLBACK when a custom --cgroup-root leaves no pod<uid> in the path:
+// then only the image and the pod label identify the sandbox.
 func TestCadvisorSandboxUnderAnUnparseableCgroupRootFoldsByImage(t *testing.T) {
 	body := fmt.Sprintf(`# TYPE container_cpu_usage_seconds_total counter
 container_cpu_usage_seconds_total{container="app",id=%q,image="img:1",name=%q,namespace="ns1",pod="pod1"} 12.5
@@ -266,8 +239,7 @@ container_cpu_usage_seconds_total{container="",id=%q,image=%q,name=%q,namespace=
 		"/customroot/workload/cri-containerd-"+pauseCID+".scope", pauseImage, pauseCID)
 
 	points, images, _ := cadvisorPoints(t, body, false)
-	// The workload container still resolves by its own container id; the pause
-	// row folds onto the pod, which podMeta resolves by namespace/name.
+	// The pause row folds onto the pod, which podMeta resolves by namespace/name.
 	container := uid1 + "/" + appCID + "/app"
 	pod := uid1 + "//"
 	if len(points) != 2 || len(points[container]) != 1 || len(points[pod]) != 1 {
@@ -278,14 +250,11 @@ container_cpu_usage_seconds_total{container="",id=%q,image=%q,name=%q,namespace=
 	}
 }
 
-// A workload container is never mistaken for the sandbox: the rule keys on the
-// ABSENCE of a container name under a pod slice, and cadvisor always carries
-// io.kubernetes.container.name for a real CRI container. Losing this would fold
-// every container of a pod onto one resource and merge their series.
+// A workload container is never the sandbox: cadvisor always carries a container name for a
+// real CRI container. Folding one would merge every container of the pod onto one resource.
 func TestCadvisorWorkloadContainersAreNotSandboxes(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
-	// A second container of the same pod, unknown to the metadata service, whose
-	// image name starts with "pause-" — the image is corroboration only and must
+	// An unknown second container whose image name starts with "pause-": the image must
 	// never override a present container name.
 	body := fmt.Sprintf(`# TYPE container_cpu_usage_seconds_total counter
 container_cpu_usage_seconds_total{container="app",id=%q,image="img:1",name=%q,namespace="ns1",pod="pod1"} 12.5
@@ -301,32 +270,29 @@ container_cpu_usage_seconds_total{container="sidecar",id=%q,image="registry.exam
 	}
 }
 
-// impostorRow is a cgroup that an absence-based sandbox rule ("no container
-// name under a pod slice") folds onto the pod's resource. Every shape here is
-// one a kubelet's /metrics/cadvisor really carries.
+// impostorRow is a cgroup that an absence-based sandbox rule ("no container name under a
+// pod slice") would wrongly fold onto the pod's resource. Every shape here is one a kubelet
+// really reports.
 type impostorRow struct {
 	name   string
 	labels []Label
 	why    string
-	// podCgroupShape marks a row whose path yields no container id at all, so it
-	// is indistinguishable from the POD's OWN cgroup and shares the pod resource
-	// however this predicate is written. That is a pre-existing property of
-	// cgroupid parsing, not of the fold, and it is why such a row is excluded
-	// from the strip test below — it is documented as a known gap on isSandbox.
+	// podCgroupShape marks a row whose path yields no container id, so it is
+	// indistinguishable from the pod's OWN cgroup and is excluded from the strip test. It
+	// is a known gap documented on isSandbox.
 	podCgroupShape bool
 }
 
-// impostors are the rows that must keep their pre-fold behaviour: their own
-// resource, never the pod's. All but the last carry NO pod attribution, which
-// is exactly what makes folding them destructive — see
+// impostors are the rows that must keep their own resource, never the pod's. Most carry NO
+// pod attribution, which is what makes folding them destructive; see
 // TestCadvisorImpostorRowsCannotStripThePodResource.
 func impostors(podSlice string) []impostorRow {
 	return []impostorRow{
 		{
 			name: "raw-handler-scope",
 			// cadvisor's raw handler reports every cgroup it cannot resolve to a CRI
-			// container — a container whose CRI lookup failed included. Same shape as
-			// the sandbox, no pod attribution whatsoever.
+			// container, a failed CRI lookup included: the sandbox's shape with no pod
+			// attribution.
 			labels: []Label{
 				{Name: "id", Value: containerdScope(podSlice, ghostCID)},
 				{Name: "name", Value: ghostCID},
@@ -343,13 +309,10 @@ func impostors(podSlice string) []impostorRow {
 		},
 		{
 			name: "crio-conmon-scope/supervising-a-known-container",
-			// The same shape as the one above, with the id of a container the
-			// metadata service DOES know. That is the ordinary case on a CRI-O
-			// node — conmon carries the id of the container it supervises, so
-			// every conmon scope beside a running container has one — and it is
-			// the case a fixture built on an unresolvable id cannot reach: the
-			// impostor only becomes a twin of the real container once the lookup
-			// it must not make would have SUCCEEDED.
+			// The same shape with the id of a container the service DOES know, which is the
+			// ordinary case on CRI-O: conmon carries the id of the container it supervises.
+			// Only a lookup that would SUCCEED can turn the impostor into a twin of the
+			// real container.
 			labels: []Label{
 				{Name: "id", Value: podSlice + "/crio-conmon-" + appCID + ".scope"},
 				{Name: "name", Value: "crio-conmon-" + appCID + ".scope"},
@@ -367,8 +330,8 @@ func impostors(podSlice string) []impostorRow {
 		},
 		{
 			name: "nested-helper-scope",
-			// Pod-attributed, but the scope hangs below a helper slice rather than
-			// directly under the pod's. The sandbox is always an immediate child.
+			// Pod-attributed, but below a helper slice; the sandbox is always an immediate
+			// child of the pod's.
 			labels: []Label{
 				{Name: "container", Value: ""},
 				{Name: "id", Value: podSlice + "/helper.slice/cri-containerd-" + ghostCID + ".scope"},
@@ -380,9 +343,8 @@ func impostors(podSlice string) []impostorRow {
 	}
 }
 
-// cadvisorRow renders one exposition line from a label set, so the impostor
-// shapes are declared ONCE and drive both the predicate test and the end-to-end
-// one.
+// cadvisorRow renders one exposition line from a label set, so the impostor shapes can
+// drive both the predicate test and the end-to-end one.
 func cadvisorRow(family string, labels []Label, value float64) string {
 	var sb strings.Builder
 	sb.WriteString(family)
@@ -397,11 +359,9 @@ func cadvisorRow(family string, labels []Label, value float64) string {
 	return sb.String()
 }
 
-// TestIsSandboxIdentifiesTheSandboxPositively pins the predicate itself. The
-// rule must key on evidence a sandbox HAS, never on what a workload container
-// lacks: "a container cgroup under a pod slice with no container label" is
-// satisfied by every cgroup cadvisor cannot attribute, and folding one of those
-// rewrites the identity of the pod's whole cadvisor resource.
+// The predicate must key on evidence a sandbox HAS, never on what a workload container
+// lacks: every cgroup cadvisor cannot attribute also lacks a container label, and folding
+// one rewrites the identity of the pod's whole resource.
 func TestIsSandboxIdentifiesTheSandboxPositively(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	pauseScope := containerdScope(podSlice, pauseCID)
@@ -485,8 +445,8 @@ func TestIsSandboxIdentifiesTheSandboxPositively(t *testing.T) {
 		if ident.sandbox {
 			t.Errorf("%s: folded onto the pod resource, but %s", c.name, c.why)
 		}
-		// Not folding must leave the row exactly as it was: its own container id
-		// and image are what keep it on its own resource.
+		// An unfolded row must keep its own container id and image, which keep it on its
+		// own resource.
 		var wantCID, wantImage string
 		for _, l := range c.labels {
 			switch l.Name {
@@ -503,16 +463,10 @@ func TestIsSandboxIdentifiesTheSandboxPositively(t *testing.T) {
 	}
 }
 
-// TestCadvisorImpostorRowsCannotStripThePodResource is the pin for the damage a
-// too-broad fold does, which is strictly worse than the phantom resource the
-// fold removes.
-//
-// scope() fills a resource from the FIRST identity that reaches its key, and a
-// folded row is keyed exactly like the pod's own cgroup row. An impostor
-// carrying no pod attribution therefore CREATES the pod resource without
-// k8s.pod.name, k8s.namespace.name, the owner chain or service.name — the
-// Prometheus job — and every container_cpu/memory series of that pod exports
-// unidentified for the whole scrape. So the impostor is placed FIRST here.
+// scope() fills a resource from the FIRST identity that reaches its key, and a folded row
+// shares the pod cgroup's key. A folded impostor with no pod attribution would therefore
+// strip k8s.pod.name, the owner chain and service.name from every series of the pod. The
+// impostor is placed FIRST to exercise that.
 func TestCadvisorImpostorRowsCannotStripThePodResource(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	const impostorValue = 99
@@ -538,8 +492,7 @@ func TestCadvisorImpostorRowsCannotStripThePodResource(t *testing.T) {
 						want.key, got, want.value, attrs[pod])
 				}
 			}
-			// The impostor keeps its pre-fold behaviour: its own resource, and its
-			// point is not on the pod's.
+			// The impostor's point is on its own resource and not on the pod's.
 			onPod, elsewhere := false, false
 			for key, ps := range points {
 				for _, p := range ps {
@@ -559,8 +512,7 @@ func TestCadvisorImpostorRowsCannotStripThePodResource(t *testing.T) {
 			if !elsewhere {
 				t.Errorf("the impostor row vanished; it must keep its own resource: %v", points)
 			}
-			// The real sandbox still folds with an impostor in the scrape: the pod
-			// keeps the pod-cgroup cpu row, the pause cpu row and the network row.
+			// The real sandbox still folds with an impostor in the scrape.
 			if len(points[pod]) != 3 {
 				t.Errorf("pod resource points = %v, want the pod-cgroup cpu row, the pause cpu row and the network row", points[pod])
 			}
@@ -583,8 +535,8 @@ func TestIsPauseImage(t *testing.T) {
 		{"", false},
 		{"img:1", false},
 		{"registry.k8s.io/kube-proxy:v1.33.1", false},
-		// The match is on the repository's LAST path segment: a registry host or
-		// a namespace containing "pause" must not turn a workload into a sandbox.
+		// The match is on the repository's LAST path segment, so "pause" in a registry host
+		// or namespace does not make a workload a sandbox.
 		{"pause.example.com/myapp:1", false},
 		{"registry.example.com/pause-images/myapp:1", false},
 		{"registry.example.com/pauseless:1", false},
@@ -596,13 +548,9 @@ func TestIsPauseImage(t *testing.T) {
 	}
 }
 
-// crioCadvisorBody is one pod as a CRI-O node reports it with the default
-// conmon_cgroup = "pod" (mandatory under cgroup_manager = "cgroupfs", and the
-// pair Kubernetes' own container-runtimes doc prescribes): beside each
-// container's own scope sits crio-conmon-<containerID>.scope, the SUPERVISOR's
-// cgroup, which cadvisor's raw handler reports with no namespace/pod/container
-// labels at all — and whose name carries the supervised container's id, which
-// pkg/cgroupid.Parse extracts on purpose.
+// crioCadvisorBody is one pod as CRI-O reports it with conmon_cgroup = "pod". Beside each
+// container's scope sits its SUPERVISOR's, crio-conmon-<containerID>.scope, which carries
+// no pod labels but whose name yields the supervised container's id.
 func crioCadvisorBody(podSlice string) string {
 	return fmt.Sprintf(`# TYPE container_cpu_usage_seconds_total counter
 container_cpu_usage_seconds_total{container="app",id=%q,image="img:1",name="k8s_app_pod1_ns1",namespace="ns1",pod="pod1"} 12.5
@@ -618,21 +566,16 @@ container_cpu_usage_seconds_total{container="",id=%q,image="",name="",namespace=
 		podSlice)
 }
 
-// resourceShape is one emitted ResourceMetrics reduced to IDENTITY: its
-// rendered attribute set, plus the rendered attribute set of every data point
-// under each metric name. Values are deliberately absent — two ResourceMetrics
-// rendering one attribute set are ONE Prometheus series downstream however far
-// apart their values are, which is exactly what makes the duplicate invisible
-// in every counter the agent publishes.
+// resourceShape is one emitted ResourceMetrics reduced to IDENTITY: its rendered
+// attributes, and those of every data point by metric name. Values are left out because two
+// resources rendering one attribute set are ONE Prometheus series whatever their values.
 type resourceShape struct {
 	attrs  string
 	points map[string][]string
 }
 
-// cadvisorShapes scrapes body and returns the shapes per EXPORTED BATCH. Per
-// batch, because a batch is the payload a duplicate identity is a duplicate
-// in: one resource legitimately reappears in a later chunk when the byte
-// budget splits a scrape.
+// cadvisorShapes scrapes body and returns the shapes per EXPORTED BATCH: a resource may
+// legitimately reappear in a later chunk, so duplicates only count within one payload.
 func cadvisorShapes(t *testing.T, body string, disableRollups bool) [][]resourceShape {
 	t.Helper()
 	srv := serveBody(t, body)
@@ -669,13 +612,10 @@ func cadvisorShapes(t *testing.T, body string, disableRollups bool) [][]resource
 	return out
 }
 
-// assertDistinctCadvisorIdentities is the whole invariant in one place: inside
-// one exported payload, no two ResourceMetrics may render the same attribute
-// set, and no two data points of one metric on one resource may render the same
-// attributes. Either collapses into a single Prometheus series receiving two
-// conflicting samples per scrape — and for the cumulative container_* families
-// that is not a lost point but a fabricated counter reset on every scrape,
-// with every scrape counter reading healthy.
+// assertDistinctCadvisorIdentities requires that, inside one payload, no two
+// ResourceMetrics render the same attribute set and no two points of one metric on one
+// resource do. Either gives one Prometheus series two conflicting samples per scrape, which
+// fabricates counter resets.
 func assertDistinctCadvisorIdentities(t *testing.T, body string, disableRollups bool) {
 	t.Helper()
 	for b, batch := range cadvisorShapes(t, body, disableRollups) {
@@ -707,21 +647,10 @@ func assertDistinctCadvisorIdentities(t *testing.T, body string, disableRollups 
 	}
 }
 
-// TestConmonScopeDoesNotDuplicateTheContainerResource is the pin for the CRI-O
-// supervisor scope.
-//
-// isSandbox correctly declines to FOLD a conmon row (it carries no pod
-// attribution, so nothing says WHOSE sandbox it would be), which buys it its
-// own resource KEY — but nothing stopped the metadata lookup from filling that
-// resource with the SUPERVISED container's metadata, since the row's cgroup
-// path carries that container's id. The result was two ResourceMetrics with
-// byte-identical attribute sets, each carrying the same cumulative container_*
-// families with attribute-less points holding unrelated values: the workload's
-// 12.5 and its supervisor's 0.02 landing on one series every scrape.
-//
-// Both halves of the fix are load-bearing and this test needs both:
-// lookupContainerID refuses the lookup, and keepsCgroupID keeps the `id` label
-// on a row whose identity came from the path alone.
+// A conmon row's cgroup path carries the SUPERVISED container's id. lookupContainerID must
+// refuse to look it up, and keepsCgroupID must keep the `id` label; otherwise the
+// supervisor's row renders the same identity as the workload's and both values land on one
+// series.
 func TestConmonScopeDoesNotDuplicateTheContainerResource(t *testing.T) {
 	for _, podSlice := range []string{systemdPodSlice(uid1), cgroupfsPodSlice(uid1)} {
 		for _, disableRollups := range []bool{false, true} {
@@ -729,9 +658,7 @@ func TestConmonScopeDoesNotDuplicateTheContainerResource(t *testing.T) {
 				body := crioCadvisorBody(podSlice)
 				assertDistinctCadvisorIdentities(t, body, disableRollups)
 
-				// The workload's own resource must still be the enriched one, and
-				// must still carry exactly its own point: refusing the impostor's
-				// lookup may not cost the real row its identity.
+				// Refusing the impostor's lookup must not cost the real row its identity.
 				points, _, attrs := cadvisorPoints(t, body, disableRollups)
 				container := uid1 + "/" + appCID + "/app"
 				if attrs[container]["service.name"] != "dep1" || attrs[container]["k8s.pod.name"] != "pod1" {
@@ -745,14 +672,10 @@ func TestConmonScopeDoesNotDuplicateTheContainerResource(t *testing.T) {
 	}
 }
 
-// TestCadvisorImpostorRowsCannotDuplicateARealResource runs every impostor
-// shape through a full scrape of the pod it is parked in and asserts the same
-// invariant. It is the general form of the conmon case: an unattributable
-// cgroup must never render an attribute set identical to a real container's or
-// to the pod cgroup's, whether it reached that identity through a metadata
-// lookup (conmon, whose path yields a resolvable container id) or by sharing
-// the pod's resource key outright (kata's kata_<id>, whose path yields no
-// container id at all and so keys exactly like the pod's own cgroup).
+// The general form of the conmon case: an unattributable cgroup must never render the
+// identity of a real container or of the pod cgroup, whether it gets there by a metadata
+// lookup (conmon) or by sharing the pod's resource key (kata's kata_<id>, whose path yields
+// no container id).
 func TestCadvisorImpostorRowsCannotDuplicateARealResource(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	for _, imp := range impostors(podSlice) {
@@ -767,15 +690,10 @@ func TestCadvisorImpostorRowsCannotDuplicateARealResource(t *testing.T) {
 	}
 }
 
-// The pod-LEVEL resource must be named by a row that CARRIES the pod's
-// identity, whatever order cadvisor emits its rows in. An unattributable child
-// of a pod slice — kata's kata_<sandbox-id>, whose name yields no container id
-// — parses to (uid, "") exactly as the pod's own cgroup row does, and the key
-// omitted namespace and pod, so the two shared one resource and whichever
-// arrived FIRST filled it. With the helper first, container_network_* and every
-// pod-cgroup rollup row went out carrying only k8s.pod.uid: no
-// k8s.namespace.name, no k8s.pod.name, hence no service.name and no Prometheus
-// job — and it flapped between scrapes with cadvisor's row order.
+// The pod-LEVEL resource must be named by a row that CARRIES the pod's identity, whatever
+// cadvisor's row order. kata's kata_<sandbox-id> parses to (uid, "") like the pod's own
+// cgroup; sharing its key would let a helper row arriving first strip the namespace, pod
+// name and service.name.
 func TestUnattributableCgroupCannotNameThePodResource(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	helper := cadvisorRow("container_cpu_usage_seconds_total", []Label{

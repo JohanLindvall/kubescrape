@@ -8,14 +8,10 @@ import (
 	"time"
 )
 
-// The parse table itself lives with the shared parser (internal/promdur);
-// what stays here is the scraper's own edge rule around it.
-
-// An overflowing duration reaches parseTargetDuration through the exact path a
-// valid one does. The CRD admits `[0-9]+`, so a wrapped value passed the caller's
-// `d <= 0` gate as a tiny cadence — a scrapeTimeout every scrape deadline-exceeds
-// (total metric loss) with no warning. It must warn once and fall back like any
-// other invalid value; the compound-sum overflow ("292y52w") takes the same path.
+// The CRD admits `[0-9]+`, so a duration can overflow. Wrapped, it would pass the caller's
+// `d <= 0` gate as a tiny cadence and every scrape would exceed its deadline. It must warn
+// once and fall back like any other invalid value, the compound-sum overflow ("292y52w")
+// included.
 func TestOverflowDurationWarnsAndFallsBack(t *testing.T) {
 	h := &countingHandler{}
 	s := New(Config{Interval: time.Minute, Timeout: 30 * time.Second, Logger: slog.New(h)})

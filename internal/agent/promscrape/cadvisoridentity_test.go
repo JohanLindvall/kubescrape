@@ -2,8 +2,8 @@
 
 package promscrape
 
-// The identity rule the two kubelet endpoints share: whether a pod the metadata
-// service answers for BY NAME is the pod the kubelet was describing.
+// The two kubelet endpoints must agree on whether a pod the metadata service answers for BY
+// NAME is the pod the kubelet was describing.
 
 import (
 	"context"
@@ -19,18 +19,14 @@ import (
 // carries. Its container sibling is staticPodCgroup (summary_test.go).
 const staticPodSlice = "/kubepods/besteffort/pod" + staticPodUID
 
-// staticPodImpostor is an ordinary API pod that merely SHARES the static pod's
-// namespace and name — the shape a name reuse takes, and the shape the live
-// reproduction took: a static pod whose mirror object never made it into the
-// API server (its namespace did not exist), and later an unrelated pod created
-// under that name, on ANOTHER NODE.
+// staticPodImpostor is an ordinary API pod that shares the static pod's namespace and name
+// but runs on ANOTHER NODE, as after a name reuse when the static pod has no mirror object.
 func staticPodImpostor() kubemeta.Pod {
 	p := apiserverMirrorPod
 	p.UID = "77777777-8888-9999-aaaa-bbbbccccdddd"
 	p.NodeName = "node2"
 	p.PodIP = "10.244.2.247"
-	// An ordinary API-created pod: no config.hash, no config.mirror, so nothing
-	// ties it to the static pod whose UID the kubelet reported.
+	// No config.hash or config.mirror, so nothing ties it to the static pod.
 	p.Annotations = map[string]string{"kubernetes.io/config.source": "api"}
 	p.Labels = map[string]string{"impostor": "yes"}
 	p.Owners = []kubemeta.Owner{{Kind: "Deployment", Name: "successor"}}
@@ -38,29 +34,14 @@ func staticPodImpostor() kubemeta.Pod {
 	return p
 }
 
-// The two kubelet endpoints describe the SAME objects, and their series are
-// only worth having while they JOIN — which is decided entirely by the resource
-// attributes. So a pod one of them refuses to place must be a pod the other
-// refuses to place, under one rule rather than two implementations of it.
+// Cadvisor and summary series JOIN only on identical resource attributes, so both must
+// accept or refuse a by-name answer under one rule. The kubelet reports a STATIC pod under
+// a UID the API server never assigned; a mismatch is accepted only from a pod that says it
+// mirrors that UID.
 //
-// The case that pulls them apart is the STATIC pod, because the UID the kubelet
-// reports for one is not a UID the API server ever assigned: /stats/summary
-// carries it in podRef.uid and /metrics/cadvisor carries it in the cgroup path.
-// The summary path checks a by-name answer against it and accepts a mismatch
-// only from a pod that SAYS it mirrors that UID; the cadvisor path used to
-// accept any pod of that name, because cgroupid dropped a static pod's undashed
-// UID and a by-name lookup with nothing to check against accepts everything.
-//
-// Measured on a live kind cluster before the fix, from one static pod on
-// kubescrape-worker2 and one same-named ordinary pod on kubescrape-worker: the
-// cadvisor resource carried the OTHER pod's uid, its labels, its pod IP and its
-// NODE — statistics measured on worker2 exported as worker's — while the
-// summary resource for the same cgroup carried the kubelet's own identity.
-//
-// Both halves of the rule are pinned here: the impostor subtest fails if the
-// cross-check is missing or vacuous, and the mirror subtest fails if it is
-// merely strict (refusing the mirror pod loses the control plane, which is the
-// half the summary pipeline was built to fix).
+// The impostor subtest fails if the cross-check is missing: another pod's identity and node
+// would be stamped on the statistics. The mirror subtest fails if it is merely strict,
+// which would lose the control plane.
 func TestCadvisorAndSummaryAgreeOnAStaticPodsIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -83,8 +64,8 @@ func TestCadvisorAndSummaryAgreeOnAStaticPodsIdentity(t *testing.T) {
 			pod:     staticPodImpostor(),
 			wantUID: staticPodUID, // the kubelet's own, i.e. the label fallback
 			wantIn: map[string]any{
-				// The statistics were measured by node1's kubelet; the impostor
-				// runs on node2, and attrs.Pod would stamp ITS node.
+				// The statistics were measured on node1; attrs.Pod would stamp the
+				// impostor's node2.
 				"k8s.node.name": "node1",
 			},
 			wantOut: []string{"k8s.pod.label.impostor", "k8s.deployment.name", "k8s.pod.ip"},
@@ -134,12 +115,9 @@ func cadvisorPodResource(t *testing.T, pod kubemeta.Pod) map[string]any {
 	return pts[0].res
 }
 
-// summaryPodResource converts the static-pod summary fixture and returns the
-// resource its POD-LEVEL statistics landed on. Pod level, because that is where
-// the two pipelines describe the same object from the same identity: a summary
-// element carries no container id, so an UNRESOLVED container's resource
-// legitimately differs from the cadvisor row's (the documented join loss), and
-// comparing those would assert the wrong thing.
+// summaryPodResource converts the static-pod summary fixture and returns the resource its
+// POD-LEVEL statistics landed on. Container level would not compare: a summary element
+// carries no container id, so an unresolved container legitimately differs from cadvisor's.
 func summaryPodResource(t *testing.T, pod kubemeta.Pod) map[string]any {
 	t.Helper()
 	exp := &captureExporter{}

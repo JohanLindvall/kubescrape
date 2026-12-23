@@ -13,9 +13,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// The cadvisor pipeline's unresolved rows moved NOTHING before this: they
-// export, they look healthy, and they have lost their owner chain and their pod
-// labels. `ghost` is the body's pod the fake metadata source does not know.
+// Unresolved cadvisor rows still export and look healthy, but have lost their owner chain
+// and pod labels, so they must be counted and named. `ghost` is the pod the fake metadata
+// source does not know.
 func TestUnresolvedCadvisorRowsAreCountedAndNamed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, "/metrics/cadvisor") {
@@ -43,31 +43,26 @@ func TestUnresolvedCadvisorRowsAreCountedAndNamed(t *testing.T) {
 	if !strings.Contains(got, "did not place a cadvisor row") || !strings.Contains(got, "pod=ghost") {
 		t.Errorf("the unresolved row was not named at Debug; log %q", got)
 	}
-	// objectLevel, never "level": slog writes level= itself, and a second pair
-	// of that name makes a logfmt reader resolve the record's severity to
-	// "container" — the line reads DEBUG to a human and level=container to
-	// Loki, where a severity filter drops it. The METRIC label above stays
-	// "level"; only the log key moved. internal/cli's
-	// TestNoLogCallUsesASlogReservedKey is the repo-wide guard.
+	// The log key is objectLevel, never "level": slog writes level= itself, and a second
+	// pair makes a logfmt reader such as Loki take "container" as the severity. The METRIC
+	// label stays "level".
 	if !strings.Contains(got, "objectLevel=container") {
 		t.Errorf("the object level must not collide with slog's level key; log %q", got)
 	}
-	// The invariant is per LINE: exactly one ` level=` pair (slog's own).
+	// Exactly one ` level=` pair (slog's own) per LINE.
 	for line := range strings.SplitSeq(strings.TrimSpace(got), "\n") {
 		if n := strings.Count(line, " level="); n != 1 {
 			t.Errorf("line has %d ` level=` pairs, want exactly 1 (slog's own): %q", n, line)
 		}
 	}
-	// The fold decision is the other half of "why does this pod's resource set
-	// look like that", and the pause row folds into pod1.
+	// The pause row folds into pod1, and the fold is logged.
 	if !strings.Contains(got, "folded a pod sandbox row") {
 		t.Errorf("the sandbox fold was not reported; log %q", got)
 	}
 }
 
-// A 403 on /metrics/cadvisor takes both kubelet pipelines down on every node at
-// once, and "status 403" alone does not say whether the ClusterRole or the
-// token is at fault.
+// A 403 on /metrics/cadvisor hits every node at once, and "status 403" alone does not say
+// whether the ClusterRole or the token is at fault.
 func TestKubeletRefusalNamesTheRBACRule(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -86,8 +81,8 @@ func TestKubeletRefusalNamesTheRBACRule(t *testing.T) {
 			t.Errorf("log is missing %q; got %q", want, got)
 		}
 	}
-	// Once per process: the operator has to go and edit a ClusterRole, and
-	// until they do there is nothing new to say — but the counter keeps moving.
+	// The line is said once per process, since only a ClusterRole edit changes anything,
+	// but the counter keeps moving.
 	before := obs.ScrapeFailures.WithLabelValues(pipelineCadvisor, reasonUnauthorized).Value()
 	_, _ = s.scrapeCadvisor(context.Background())
 	s.reportScrapeFailure(pipelineCadvisor, srv.URL, srv.URL, &statusError{code: 403}, false)
@@ -99,11 +94,9 @@ func TestKubeletRefusalNamesTheRBACRule(t *testing.T) {
 	}
 }
 
-// kubescrape_cadvisor_unresolved_total is read as "the metadata service is not
-// answering" (its help, CONFIGURATION-METRICS.md, FIRST-RUN.md). A row cadvisor itself
-// could not attribute — CRI-O's crio-conmon-<id>.scope, kata's kata_<id> — names
-// no namespace, pod or container, so it is never looked up; counting it put two
-// increments per pod per scrape on every HEALTHY CRI-O or kata node.
+// kubescrape_cadvisor_unresolved_total means the metadata service is not answering. A row
+// cadvisor itself could not attribute (CRI-O's crio-conmon-<id>.scope, kata's kata_<id>) is
+// never looked up, so counting it would alarm on every HEALTHY CRI-O or kata node.
 func TestUnresolvedCounterIgnoresRowsCadvisorCouldNotAttribute(t *testing.T) {
 	podSlice := systemdPodSlice(uid1)
 	const head = "# TYPE container_cpu_usage_seconds_total counter\n"

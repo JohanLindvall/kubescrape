@@ -2,13 +2,8 @@
 
 package promscrape
 
-// The response Content-Type is the TARGET's bytes: a header a workload chooses,
-// of whatever length the transport accepted. It reaches three log lines here —
-// the protobuf refusal (Warn) and reportNegotiation's two Debug lines — and
-// every other target-supplied value on a line in this package goes through
-// clipForLog. These are that rule applied to the header, not a paraphrase of
-// it: a megabyte of chosen bytes in a log record is a second flood wearing the
-// shape of one line.
+// The response Content-Type is chosen by the TARGET and may be of any length the transport
+// accepts, so every log line carrying it must clip it with clipForLog.
 
 import (
 	"context"
@@ -55,9 +50,8 @@ func TestRefusedProtoContentTypeIsClippedOnTheLine(t *testing.T) {
 	}
 }
 
-// The two Debug lines are the same header on a path an operator turns on
-// DURING an incident, i.e. the worst moment to multiply every scrape's log
-// volume by the size of a header the target picked.
+// The Debug lines are turned on DURING an incident, the worst moment to let a target's
+// header size multiply the log volume.
 func TestNegotiationDebugClipsTheContentType(t *testing.T) {
 	pad := strings.Repeat("b", ctPadding)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -66,8 +60,8 @@ func TestNegotiationDebugClipsTheContentType(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	// NativeHistograms on: the agent asks for protobuf and the target answers
-	// classic text, which is reportNegotiation's first arm.
+	// The agent asks for protobuf and the target answers classic text: reportNegotiation's
+	// first arm.
 	s, dump := scraperWithLog(t, srv.URL, true)
 	if _, err := s.scrapeTarget(context.Background(), testTarget(srv.URL), s.cfg.Timeout); err != nil {
 		t.Fatal(err)

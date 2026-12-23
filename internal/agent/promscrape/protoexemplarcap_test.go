@@ -24,25 +24,18 @@ func exemplarWith(n int, nameOf func(int) string) *dto.Exemplar {
 	return e
 }
 
-// runeExemplar builds a protobuf exemplar whose label set is exactly `runes`
-// code points: a 1-rune name and a value of two-byte runes, so a BYTE bound
-// would refuse what the spec allows.
+// runeExemplar builds an exemplar whose label set is exactly `runes` code points, with
+// two-byte runes so that a BYTE bound would refuse what the spec allows.
 func runeExemplar(runes int) *dto.Exemplar {
 	return &dto.Exemplar{Value: new(1.0), Label: []*dto.LabelPair{
 		{Name: new("t"), Value: new(strings.Repeat("é", runes-1))},
 	}}
 }
 
-// An exemplar's label block is bounded by the OpenMetrics rule — 128 code
-// points of names plus values, Prometheus's exemplar.ExemplarMaxLabelSetLength —
-// exactly as the text front bounds it (promparse's
-// TestExemplarLabelSetIsBoundedInRunes), and it needs the bound MORE than a
-// metric needs protoLabels' cap: the labels end up in pmetric.Exemplar's
-// FilteredAttributes through PutStr, which probes the map linearly before every
-// insert, so the WRITE is quadratic on top of the duplicate scan — measured
-// 10.5s at 80k labels. The per-sample label cap this used to take was not
-// enough: 4096 labels still cost ~50 ms per exemplar, one exemplar per bucket
-// row, so one metric of 85 exemplar-bearing buckets ran 4 s past its deadline.
+// An exemplar's label block is bounded at 128 code points of names plus values,
+// OpenMetrics' rule and the text front's (promparse's
+// TestExemplarLabelSetIsBoundedInRunes). The per-sample label cap is not enough: PutStr
+// probes the map linearly, so the write is quadratic, once per bucket row.
 func TestProtoExemplarLabelSetIsBoundedInRunes(t *testing.T) {
 	ss := protoExemplarSession(t)
 	var scratch Exemplar
@@ -60,10 +53,8 @@ func TestProtoExemplarLabelSetIsBoundedInRunes(t *testing.T) {
 		t.Errorf("the refusal counted %d bad exemplars, want 1 — it is a bad exemplar, not a malformed sample", got)
 	}
 
-	// A label COUNT past the bound is refused before a single label is read
-	// (every accepted name costs at least one rune), and cheaply: neither the
-	// duplicate scan nor setExemplar's quadratic write ever runs. 200k labels
-	// is half the count that fits inside one 4 MiB message.
+	// Every accepted name costs at least one rune, so a label COUNT past the bound is
+	// refused before any label is read, and neither quadratic loop runs.
 	for _, n := range []int{maxExemplarLabelSetRunes + 1, maxLabelsPerSample, 200_000} {
 		start := time.Now()
 		if e := ss.protoExemplar(exemplarWith(n, seqName), &scratch); e != nil {
@@ -77,11 +68,9 @@ func TestProtoExemplarLabelSetIsBoundedInRunes(t *testing.T) {
 
 func seqName(i int) string { return "l" + strconv.Itoa(i) }
 
-// A repeated label name is refused whole, exactly as the text front refuses the
-// exemplar suffix that carries one: labelValue resolves the FIRST match while
-// PutStr keeps the LAST, so shipping one of the two would attribute the
-// exemplar to a value nothing else in the pipeline agrees on. An empty name is
-// refused for the same reason protoLabels refuses it.
+// A repeated label name is refused whole, as on the text front: labelValue resolves the
+// FIRST match while PutStr keeps the LAST. An empty name is refused as protoLabels refuses
+// it.
 func TestProtoExemplarWithARepeatedLabelNameIsRefused(t *testing.T) {
 	var scratch Exemplar
 	for _, tc := range []struct {
@@ -113,10 +102,8 @@ func TestProtoExemplarWithARepeatedLabelNameIsRefused(t *testing.T) {
 	}
 }
 
-// The whole guarantee end to end: the SAMPLE still ships (an exemplar is
-// decoration, and kubescrape_scrape_malformed_total means data was DROPPED),
-// the exemplar does not, and the protobuf front reports it on the same counter
-// the text front uses — which it did not report at all before.
+// The SAMPLE still ships (kubescrape_scrape_malformed_total means data was DROPPED), the
+// exemplar does not, and it moves the same counter the text front uses.
 func TestProtoRefusedExemplarStillExportsItsSampleAndCounts(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("http_requests_total"), Type: dto.MetricType_COUNTER.Enum(),

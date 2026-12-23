@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// The splitter's exponential-histogram path: native points route through the
-// same groupBy/dropLabels machinery as every other kind, so splitter-backed
-// targets can accept the protobuf exposition.
+// Native histogram points route through the same groupBy/dropLabels machinery as every
+// other kind.
 package promscrape
 
 import (
@@ -76,9 +75,7 @@ func TestSplitBatcherExponential(t *testing.T) {
 	}
 }
 
-// The protobuf path reaches the batcher through an expSink type assertion
-// (addNativeHistogram), so the interface must actually be satisfied — a
-// direct-call test would still pass if the assertion silently failed and
-// counted every native family malformed.
+// addNativeHistogram reaches the batcher through an expSink type assertion; if that failed,
+// every native family would be counted malformed.
 var _ expSink = (*splitBatcher)(nil)
 var _ expSink = (*batcher)(nil)

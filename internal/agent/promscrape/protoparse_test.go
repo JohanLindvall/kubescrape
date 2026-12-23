@@ -43,10 +43,9 @@ func protoBody(t testing.TB, families ...*dto.MetricFamily) []byte {
 	return out
 }
 
-// A native histogram converts to an OTLP exponential histogram: scale =
-// schema, zero bucket carried, span/delta buckets decoded to dense counts
-// with the right offset; classic families in the same exposition convert as
-// usual.
+// A native histogram converts to an OTLP exponential histogram: scale = schema, zero bucket
+// carried, span/delta buckets decoded to dense counts with the right offset. Classic
+// families in the same exposition convert as usual.
 func TestNativeHistogramScrape(t *testing.T) {
 	nh := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),
@@ -138,11 +137,9 @@ func TestNativeHistogramScrape(t *testing.T) {
 	}
 }
 
-// The protobuf path must carry exemplars exactly as the OpenMetrics text path
-// does, under the SAME -scrape-exemplars gate: -scrape-native-histograms makes
-// the Accept header prefer protobuf, so a target honouring it would otherwise
-// lose every exemplar and the two flags would be mutually exclusive in
-// practice. HELP/UNIT ride along on the same messages.
+// The protobuf path must carry exemplars as the OpenMetrics text path does, under the SAME
+// -scrape-exemplars gate: -scrape-native-histograms makes targets answer protobuf, so the
+// two flags would otherwise exclude each other. HELP/UNIT ride along.
 func TestProtoExemplarsAndDescriptions(t *testing.T) {
 	const traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
 	const spanID = "00f067aa0ba902b7"
@@ -248,12 +245,12 @@ func TestProtoExemplarsAndDescriptions(t *testing.T) {
 	if hex.At(0).DoubleValue() != 0.3 || hex.At(0).TraceID().String() != traceID {
 		t.Errorf("bucket exemplar = %v/%s", hex.At(0).DoubleValue(), hex.At(0).TraceID())
 	}
-	// A bucket exemplar with no timestamp falls back to the scrape time, never 0.
+	// A bucket exemplar with no timestamp falls back to the scrape time.
 	if hex.At(0).Timestamp() == 0 {
 		t.Error("timestamp-less exemplar must fall back to the scrape time")
 	}
 
-	// The gate: with -scrape-exemplars off, nothing is attached.
+	// With -scrape-exemplars off, nothing is attached.
 	off := run(t, false)
 	if n := off["http_requests_total"].Sum().DataPoints().At(0).Exemplars().Len(); n != 0 {
 		t.Errorf("counter exemplars with the flag off = %d", n)
@@ -311,8 +308,8 @@ func TestProtoNativeHistogramExemplars(t *testing.T) {
 	}
 }
 
-// Span decoding rejects hostile shapes instead of allocating unbounded
-// buckets or wrapping counts.
+// Span decoding rejects hostile shapes instead of allocating unbounded buckets or wrapping
+// counts.
 func TestDecodeSpansGuards(t *testing.T) {
 	// Gap past the cap.
 	_, _, ok := decodeSpans([]*dto.BucketSpan{
@@ -334,12 +331,9 @@ func TestDecodeSpansGuards(t *testing.T) {
 	}
 }
 
-// Span indexes are the TARGET's int32 offsets and uint32 lengths, and in int32
-// arithmetic they wrap: a running index driven past MaxInt32 came back as a
-// small (or negative) one, so the gap check — computed from the wrapped values
-// — saw a legal gap and the point shipped with buckets at a mathematically
-// impossible index. The guard's job is to REFUSE hostile shapes, so leaving
-// int32 range is rejected rather than folded back into it.
+// Span offsets and lengths are the TARGET's, and in int32 arithmetic a running index can
+// wrap back into a legal-looking gap. Leaving int32 range must be rejected, or the point
+// ships with buckets at an impossible index.
 func TestDecodeSpansRejectsIndexOverflow(t *testing.T) {
 	if _, _, ok := decodeSpans([]*dto.BucketSpan{
 		{Offset: new(int32(math.MaxInt32)), Length: new(uint32(1))},
@@ -355,10 +349,8 @@ func TestDecodeSpansRejectsIndexOverflow(t *testing.T) {
 	}
 }
 
-// A FLOAT native histogram (spans plus absolute positive_count, no deltas) is
-// well formed — Prometheus parses it into a FloatHistogram. Reading only the
-// delta encoding made it "malformed" and dropped the family WHOLE: no buckets,
-// no count, no sum, no classic fallback.
+// A FLOAT native histogram (spans plus absolute positive_count, no deltas) is well formed
+// and must convert, not be dropped as malformed.
 func TestFloatNativeHistogramConverts(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),
@@ -396,10 +388,8 @@ func TestFloatNativeHistogramConverts(t *testing.T) {
 }
 
 // An exporter that materialises default fields sends a CLASSIC histogram whose
-// schema/zero_threshold/zero_count are all present and all zero. A presence
-// test read that as an empty NATIVE histogram: the classic buckets never
-// converted and the exported point carried count and sum with no buckets at
-// all. Detection is on the VALUES, exactly as Prometheus decides it.
+// schema/zero_threshold/zero_count are present and zero. Native detection must therefore be
+// on the VALUES, as Prometheus does it, or the point loses all its buckets.
 func TestClassicHistogramWithZeroValuedNativeFields(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),
@@ -435,9 +425,8 @@ func TestClassicHistogramWithZeroValuedNativeFields(t *testing.T) {
 	}
 }
 
-// A native histogram with no observations declares itself with a zero-length
-// no-op span; the value-based detection must still find it, or the ecosystem's
-// own convention breaks.
+// A native histogram with no observations declares itself with a zero-length no-op span,
+// which the value-based detection must still find.
 func TestNoOpSpanIsStillNative(t *testing.T) {
 	h := &dto.Histogram{
 		SampleCount:  new(uint64(0)),
@@ -449,10 +438,8 @@ func TestNoOpSpanIsStillNative(t *testing.T) {
 	}
 }
 
-// GAUGE_HISTOGRAM buckets are a CURRENT snapshot and may decrease, so the
-// cumulative monotonic histogram the HISTOGRAM path builds misdeclares their
-// temporality — and the text front degrades the same family to gauges, so the
-// two formats disagreed about one target. Both ship gauges now.
+// GAUGE_HISTOGRAM buckets are a CURRENT snapshot and may decrease, so a cumulative
+// monotonic histogram would misdeclare their temporality. Both fronts ship gauges.
 func TestGaugeHistogramConvertsToGauges(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("cache_entries"),
@@ -522,9 +509,8 @@ func scrapeProtoFamilies(t *testing.T, families ...*dto.MetricFamily) map[string
 	return out
 }
 
-// The protobuf path must count each classic sample ONCE (emit counts it via
-// the shared counter; the family must not also add it to c.samples). A
-// double-count inflated scrape_samples_scraped and halved MaxSamples.
+// Each classic sample is counted ONCE: emit counts it, so the family must not. A double
+// count inflates scrape_samples_scraped and halves MaxSamples.
 func TestProtoClassicSampleCountAccurate(t *testing.T) {
 	c := &dto.Counter{Value: new(1.0)}
 	g1 := &dto.Gauge{Value: new(2.0)}
@@ -543,7 +529,7 @@ func TestProtoClassicSampleCountAccurate(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: 5 * time.Second,
 		NativeHistograms: true, Targets: staticTargets{testTarget(srv.URL)}, Exporter: exp, StartTime: time.Now()})
 
-	// 3 real samples (1 counter + 2 gauges); scrapeProto reports the count.
+	// 1 counter + 2 gauges.
 	got, err := s.scrapeProto(context.Background(), strings.NewReader(string(body)), newBatcher(func(pcommon.Resource) {}, time.Now(), time.Now()), nil, "t", "t")
 	if err != nil {
 		t.Fatal(err)
@@ -553,20 +539,12 @@ func TestProtoClassicSampleCountAccurate(t *testing.T) {
 	}
 }
 
-// A HISTOGRAM family whose Metric omits the histogram submessage yields nil
-// from GetHistogram(). isNative's raw field reads (h.Schema, h.ZeroThreshold,
-// h.ZeroCount) dereferenced it — the generated GetSchema() above them is
-// nil-safe and hid the hazard.
+// A HISTOGRAM family whose Metric omits the histogram submessage yields nil from
+// GetHistogram(). Any target can send this, and nothing in the agent recovers a panic, so
+// reading the nil's fields would crash-loop the node's DaemonSet pod.
 //
-// This is reachable from the WIRE by any target the agent scrapes, and nothing
-// in the agent recovers a panic, so the whole process died and the same target
-// was re-scraped every cycle: a permanent CrashLoopBackOff for the node's
-// DaemonSet, triggerable by an ordinary annotated workload serving a few bytes
-// of malformed protobuf.
-//
-// The family must degrade to the classic path (all nil-safe getters), which for
-// an absent histogram means _sum 0 / _count 0 and no buckets — and the rest of
-// the exposition must still convert.
+// The family must degrade to the classic path (_sum 0, _count 0, no buckets) and the rest
+// of the exposition must still convert.
 func TestProtoHistogramWithNoHistogramSubmessage(t *testing.T) {
 	for _, mt := range []dto.MetricType{dto.MetricType_HISTOGRAM, dto.MetricType_GAUGE_HISTOGRAM} {
 		t.Run(mt.String(), func(t *testing.T) {
@@ -575,7 +553,7 @@ func TestProtoHistogramWithNoHistogramSubmessage(t *testing.T) {
 				Type:   mt.Enum(),
 				Metric: []*dto.Metric{{Label: []*dto.LabelPair{{Name: new("a"), Value: new("b")}}}}, // no Histogram
 			}
-			// A well-formed family after it: the exposition must keep parsing.
+			// A well-formed family after it, which must still be parsed.
 			good := &dto.MetricFamily{
 				Name:   new("http_requests_total"),
 				Type:   dto.MetricType_COUNTER.Enum(),
@@ -616,10 +594,9 @@ func TestProtoHistogramWithNoHistogramSubmessage(t *testing.T) {
 	}
 }
 
-// conv.finish() emits through the converter's own exportIfFull hook, so it can
-// ship the whole chunk itself and return with nothing left. flushIfFull then
-// exported an EMPTY payload — a wasted OTLP RPC, and a wasted durable record
-// with -buffer-dir. The three sibling export sites all guard.
+// conv.finish() emits through the converter's own exportIfFull hook and can ship the whole
+// chunk itself. The flush after it must then not export an EMPTY payload: a wasted RPC, and
+// a wasted durable record with -buffer-dir.
 func TestProtoFlushDoesNotExportEmptyChunks(t *testing.T) {
 	classic := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),
@@ -669,9 +646,9 @@ func TestProtoFlushDoesNotExportEmptyChunks(t *testing.T) {
 	}
 }
 
-// protoConvert runs one protobuf exposition through the protobuf front and
-// returns the exported metrics by name plus the malformed count — which
-// scrapeProtoFamilies' full-scrape path cannot show.
+// protoConvert runs one protobuf exposition through the protobuf front and returns the
+// exported metrics by name plus the malformed count, which scrapeProtoFamilies does not
+// show.
 func protoConvert(t *testing.T, families ...*dto.MetricFamily) (map[string]pmetric.Metric, int) {
 	t.Helper()
 	body := protoBody(t, families...)
@@ -705,12 +682,10 @@ func protoConvert(t *testing.T, families ...*dto.MetricFamily) (map[string]pmetr
 	return out, malformed
 }
 
-// The protobuf front must not export shapes the text grammar structurally
-// cannot produce: an unset family name decodes cleanly (type defaulting to
-// COUNTER) and became an empty-named OTLP metric, and an unset label-pair name
-// became an empty attribute key — both junk a downstream OTLP→Prometheus
-// translation rejects per-series. Both are rejected as malformed, mirroring
-// the text front's whole-line reject; well-formed neighbours still convert.
+// An unset family or label name decodes cleanly in protobuf, but would become an
+// empty-named metric or attribute key that downstream translation rejects. Both are refused
+// as malformed, like the text front's whole-line reject; well-formed neighbours still
+// convert.
 func TestProtoRejectsEmptyNames(t *testing.T) {
 	nameless := &dto.MetricFamily{ // Name unset entirely
 		Metric: []*dto.Metric{{Counter: &dto.Counter{Value: new(1.0)}}},
@@ -743,11 +718,9 @@ func TestProtoRejectsEmptyNames(t *testing.T) {
 	}
 }
 
-// dto's *_float count fields override their integer counterparts ("Overrides
-// sample_count if > 0"), which is how a FLOAT histogram carries its counts —
-// classic buckets included. Reading the integer fields turned every observation
-// of such a target into a zero, with nothing counted: the series was alive and
-// empty.
+// dto's *_float count fields override their integer counterparts, which is how a FLOAT
+// histogram carries its counts, classic buckets included. Reading only the integer fields
+// exports zeros.
 func TestProtoClassicHistogramFloatCounts(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),
@@ -772,8 +745,7 @@ func TestProtoClassicHistogramFloatCounts(t *testing.T) {
 		t.Fatalf("malformed = %d, want 0", malformed)
 	}
 	dp := m.Histogram().DataPoints().At(0)
-	// 6.5 and 2.5 round to nearest (countOf), exactly as a float NATIVE
-	// histogram's counts do.
+	// 6.5 and 2.5 round to nearest (countOf), as a float NATIVE histogram's counts do.
 	if dp.Count() != 7 {
 		t.Errorf("count = %d, want 7 (sample_count_float overrides the zero integer field)", dp.Count())
 	}
@@ -785,12 +757,8 @@ func TestProtoClassicHistogramFloatCounts(t *testing.T) {
 	}
 }
 
-// TestFloatCountConvertsIdenticallyClassicAndNative: one float count becomes
-// one uint64 whichever representation carries it. The classic converter used to
-// TRUNCATE (and refuse anything at or past 2^63) while the native path ROUNDED
-// (and accepted up to 2^64), so the same float histogram exported count=2 as
-// classic buckets and count=3 as a native one — and a classic count of 1e19,
-// which a uint64 represents exactly, was counted malformed and lost.
+// One float count becomes one uint64 whichever representation carries it: rounded, and
+// accepted up to 2^64.
 func TestFloatCountConvertsIdenticallyClassicAndNative(t *testing.T) {
 	for _, v := range []float64{2.5, 2.4, 0.5, 1e19} {
 		classic := &dto.MetricFamily{
@@ -833,8 +801,7 @@ func TestFloatCountConvertsIdenticallyClassicAndNative(t *testing.T) {
 	}
 }
 
-// The same override on the GAUGE_HISTOGRAM branch, which ships its buckets as
-// gauges: a float gauge histogram got a correct _gcount beside all-zero buckets.
+// The same override on the GAUGE_HISTOGRAM branch, which ships its buckets as gauges.
 func TestProtoGaugeHistogramFloatBucketCounts(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("cache_entries"),
@@ -870,13 +837,10 @@ func TestProtoGaugeHistogramFloatBucketCounts(t *testing.T) {
 	}
 }
 
-// An NHCB message (schema -53) span-encodes its counts and puts the BOUNDS in
-// custom_values, which this client_model does not generate — so there is
-// nothing to convert. Falling through to the classic branch shipped an OTLP
-// Histogram with no bounds and one overflow bucket: a correct count and sum
-// beside a distribution every histogram_quantile reads as nonsense, and nothing
-// counted. The loss must be visible, and the rest of the exposition must
-// survive it.
+// An NHCB message (schema -53) puts its BOUNDS in custom_values, which this client_model
+// does not generate, so it cannot be converted. The classic branch would ship a histogram
+// with no bounds, which every histogram_quantile reads as nonsense. The loss must be
+// counted, and the rest of the exposition must survive.
 func TestProtoNHCBIsRefusedRatherThanShippedBucketless(t *testing.T) {
 	nhcb := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),
@@ -909,12 +873,10 @@ func TestProtoNHCBIsRefusedRatherThanShippedBucketless(t *testing.T) {
 	}
 }
 
-// isNative/isNHCB are evaluated per Metric, but the OTLP TYPE is per metric
-// NAME: a family whose children mix representations used to have its type fixed
-// by whichever converted first, and the other child's points were then dropped
-// by the batcher's type guard — moving only the unlabelled collision counter, so
-// a whole child could vanish with nothing naming it. The family resolves once,
-// native wins, and the loser is counted with a pipeline label.
+// The OTLP TYPE is per metric NAME, so a family whose children mix representations must
+// resolve once: native wins, and the losers are counted with a pipeline label. Resolved per
+// Metric, the batcher's type guard would drop a child with only the unlabelled collision
+// counter moving.
 func TestProtoMixedHistogramFamilyResolvesOnceAndCountsTheLoser(t *testing.T) {
 	nativeChild := &dto.Metric{
 		Label: []*dto.LabelPair{{Name: new("svc"), Value: new("a")}},
@@ -971,15 +933,10 @@ func TestProtoMixedHistogramFamilyResolvesOnceAndCountsTheLoser(t *testing.T) {
 	}
 }
 
-// schema and zero_threshold are the TARGET's values and are stamped verbatim
-// onto the OTLP point (scale, zero region). Prometheus only defines exponential
-// schemas in [-4, 8] (-53, NHCB, is routed off before this path), and a zero
-// region cannot be negative or non-finite: a point built from anything else is
-// spec-invalid and a strict backend rejects the whole BATCH carrying it — the
-// target's co-batched metrics, every cycle. Such a histogram is refused and
-// counted malformed like any other hostile shape (no clamp — a silent rewrite
-// hides the producer bug), and the rest of the exposition survives; the full
-// range Prometheus defines, boundaries included, still converts.
+// schema and zero_threshold are the TARGET's values and are stamped onto the OTLP point.
+// Outside [-4, 8], or with a negative or non-finite zero region, the point is spec-invalid
+// and a strict backend rejects the whole BATCH. Such a histogram is refused and counted
+// malformed, not clamped, since a silent rewrite hides the producer bug.
 func TestNativeHistogramSchemaAndZeroThresholdBounds(t *testing.T) {
 	mk := func(schema int32, zeroTh float64) *dto.MetricFamily {
 		return &dto.MetricFamily{
@@ -1047,19 +1004,10 @@ func TestNativeHistogramSchemaAndZeroThresholdBounds(t *testing.T) {
 	}
 }
 
-// TestFloatNativeHistogramBucketsNeverExceedTheirCount pins the reconciliation
-// in addNativeHistogram.
-//
-// A FLOAT native histogram carries its counts as floats, and OTLP buckets are
-// uint64, so countOf is applied to the sample count, the zero count and
-// every absolute bucket count — INDEPENDENTLY. A message that is perfectly
-// consistent on the wire (0.6+0.6+0.6 == 1.8) therefore converted to count=2
-// against buckets [1 1 1]: three observations claimed by a point declaring two.
-// The error is not a ±1 artifact, it scales with the bucket count — twenty
-// 0.6 buckets against a count of 12 shipped a 67% overclaim — and the point is
-// invalid in both OTLP and Prometheus' own model, so a validating collector may
-// answer by rejecting the whole chunk and costing every other target in it,
-// with kubescrape_scrape_malformed_total flat at 0 throughout.
+// countOf rounds a FLOAT native histogram's sample count, zero count and every bucket
+// INDEPENDENTLY, so a consistent message (0.6+0.6+0.6 == 1.8) can yield buckets [1 1 1]
+// under count=2. addNativeHistogram must reconcile them: a point whose buckets exceed its
+// count is invalid, and a validating collector may reject the whole chunk.
 func TestFloatNativeHistogramBucketsNeverExceedTheirCount(t *testing.T) {
 	mk := func(name string, sampleCount, zero float64, counts []float64) *dto.MetricFamily {
 		return &dto.MetricFamily{
@@ -1119,13 +1067,9 @@ func TestFloatNativeHistogramBucketsNeverExceedTheirCount(t *testing.T) {
 	}
 }
 
-// The reconciliation is ONE-DIRECTIONAL, and this is the half that must NOT
-// move: a count LARGER than the bucket population is a legitimate Prometheus
-// shape — a NaN observation increments count without entering any bucket — so
-// it is the target's own number and is passed through, not clamped down the way
-// the classic path clamps its buckets. Anyone tempted to make the identity
-// symmetric ("just clamp count to the buckets") would silently delete those
-// observations from every histogram that has them.
+// The reconciliation is ONE-DIRECTIONAL: a count LARGER than the buckets is legitimate,
+// since a NaN observation increments count without entering any bucket. Clamping count to
+// the buckets would delete those observations.
 func TestNativeHistogramCountAboveItsBucketsIsPassedThrough(t *testing.T) {
 	fam := &dto.MetricFamily{
 		Name: new("h_nan_observations"),
@@ -1153,10 +1097,9 @@ func TestNativeHistogramCountAboveItsBucketsIsPassedThrough(t *testing.T) {
 	}
 }
 
-// The length prefix is the TARGET's claim, so readDelimited must size its
-// buffer from what ARRIVES, never from the claim: a target declaring the whole
-// maxProtoMessageBytes and then sending nothing (or a little) must cost at most
-// the bounded head, or it pins the full cap per concurrent scrape for free.
+// The length prefix is the TARGET's claim, so readDelimited must size its buffer from what
+// ARRIVES. Otherwise declaring maxProtoMessageBytes and sending nothing pins the full cap
+// per concurrent scrape.
 func TestReadDelimitedAllocatesOnlyWhatArrives(t *testing.T) {
 	t.Run("nothing arrives", func(t *testing.T) {
 		buf, err := readDelimited(strings.NewReader(""), nil, maxProtoMessageBytes)
@@ -1211,10 +1154,8 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// An over-cap length prefix is refused on the PREFIX alone, even when the
-// target goes on to deliver every byte it declared: the message is never read,
-// never decoded, and the refusal names the cap. (Delivering the body is what
-// separates this from a truncation, which also reads as reason=body.)
+// An over-cap length prefix is refused on the PREFIX alone. The body is delivered in full
+// to separate this from a truncation, which is also reason=body.
 func TestProtoOverCapLengthPrefixIsRefused(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: time.Hour, NativeHistograms: true,
 		Targets: staticTargets{}, Exporter: &captureExporter{}, StartTime: time.Now()})
@@ -1232,18 +1173,15 @@ func TestProtoOverCapLengthPrefixIsRefused(t *testing.T) {
 	if got := failureReason(err); got != reasonBody {
 		t.Fatalf("reason = %q, want %q", got, reasonBody)
 	}
-	// One bufio fill at most: the declared message itself was never pulled.
+	// At most one bufio fill: the declared message was never read.
 	if cr.n > 64<<10 {
 		t.Fatalf("read %d bytes of a body refused on its prefix, want <= %d (one buffered read)", cr.n, 64<<10)
 	}
 }
 
-// A native histogram has no `_bucket`/`_sum`/`_count` component series, so the
-// pipeline filter and a metricRelabelings `__name__` rule see its FAMILY name —
-// as Prometheus' own relabeling does. A component-name rule written for the
-// classic shape therefore does not reach it, and a family-name rule keeps or
-// drops the whole point. Pinned because the filter docs spoke only of
-// component names (`foo_bucket`), which on this front match nothing.
+// A native histogram has no `_bucket`/`_sum`/`_count` series, so the pipeline filter and a
+// metricRelabelings `__name__` rule see its FAMILY name, as in Prometheus. A component-name
+// rule does not reach it; a family-name rule keeps or drops the whole point.
 func TestNativeHistogramIsFilteredByItsFamilyName(t *testing.T) {
 	native := &dto.MetricFamily{
 		Name: new("rpc_latency_seconds"),

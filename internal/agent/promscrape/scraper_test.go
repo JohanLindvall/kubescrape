@@ -131,7 +131,6 @@ func TestScrapeChunking(t *testing.T) {
 		t.Fatalf("got %d points, want 25", exp.points())
 	}
 
-	// Resource attributes present on every batch.
 	for i, b := range exp.batches {
 		rm := b.ResourceMetrics().At(0)
 		a := rm.Resource().Attributes()
@@ -145,7 +144,6 @@ func TestScrapeChunking(t *testing.T) {
 			t.Errorf("batch %d: k8s.service.name = %q", i, v.Str())
 		}
 	}
-	// Counters became monotonic cumulative sums.
 	m := exp.batches[0].ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0)
 	if m.Type() != pmetric.MetricTypeSum || !m.Sum().IsMonotonic() {
 		t.Fatalf("metric type = %v", m.Type())
@@ -216,12 +214,9 @@ func (h *hangingExporter) ExportMetrics(ctx context.Context, _ pmetric.Metrics) 
 	return ctx.Err()
 }
 
-// The health export runs after wg.Wait on Run's own context, so it was the one
-// export of the cycle no scrape budget bounded: against a destination that
-// hangs, cycle() — and with it the node's whole scrape loop, since Run cannot
-// tick while it runs — waited out the exporter's retry budget (~48s at the
-// defaults) every cycle. It is bounded by the cycle's clamp now, and the
-// expiry is still warned about.
+// The health export runs after wg.Wait on Run's own context, so without a bound of its own
+// a hanging destination stalls the node's whole scrape loop for the exporter's retry
+// budget. The expiry is still warned about.
 func TestHealthExportIsBoundedByTheCycleBudget(t *testing.T) {
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "boom", http.StatusInternalServerError) // fails before any export
@@ -248,16 +243,14 @@ func TestHealthExportIsBoundedByTheCycleBudget(t *testing.T) {
 	if n := exp.unbounded.Load(); n != 0 {
 		t.Errorf("%d exports ran on a context with no deadline", n)
 	}
-	// cycle() joined every goroutine that logs before it returned.
+	// cycle() joined every goroutine that logs before it returned, so buf is safe to read.
 	if out := buf.String(); !strings.Contains(out, "exporting scrape health metrics") {
 		t.Errorf("the health export's own deadline expiring must still be warned about (only a shutdown is silent):\n%s", out)
 	}
 }
 
-// A failing health export is a persisting condition — the collector is down,
-// and otlpexport already narrates that with a transition, a re-warn and a
-// recovery — while exportHealth runs once per cycle on every node. Its own line
-// is throttled, or the outage is repeated at scrape cadence across the fleet.
+// exportHealth runs once per cycle on every node, and otlpexport already narrates a
+// collector outage, so its own line is throttled.
 func TestHealthExportFailureIsThrottled(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	var buf strings.Builder // slog's handler serialises its own writes
@@ -276,9 +269,8 @@ func TestHealthExportFailureIsThrottled(t *testing.T) {
 	}
 }
 
-// The partial-scrape salvage's export failure is throttled per target the same
-// way: an aborting target in front of a failing collector otherwise logged one
-// Warn per target per cycle on every node.
+// The partial-scrape salvage's export failure is throttled per target too, or an aborting
+// target in front of a failing collector logs one Warn per cycle.
 func TestPartialScrapeExportFailureIsThrottled(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		for i := range 100 {
@@ -397,9 +389,8 @@ rpc_count 2000
 	}
 }
 
-// A summary-typed sample without a quantile label must be counted as
-// malformed, not emitted as a gauge under the family name — the gauge would
-// claim the name and silently block the family's real Summary metric.
+// A summary-typed sample without a quantile label is counted malformed, not emitted as a
+// gauge: the gauge would claim the family's name and block its real Summary metric.
 func TestSummaryWithoutQuantileCountedMalformed(t *testing.T) {
 	body := `# TYPE rpc summary
 rpc 5
@@ -520,10 +511,8 @@ func TestScrapeExemplarsDisabled(t *testing.T) {
 	}
 }
 
-// The Accept header is the one part of a scrape a TARGET negotiates on, so the
-// exact bytes are wire-visible: the offers are composed from one const block
-// (a fallback spelled once, protoContentType shared with the response check),
-// and this pins that the composition renders what each mode always sent.
+// Targets negotiate on the Accept header, so its exact bytes are wire-visible. This pins
+// what the shared consts render in each mode.
 func TestScrapeTargetOffersTheAcceptHeaderOfItsMode(t *testing.T) {
 	var gotAccept atomic.Value
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -624,10 +613,9 @@ func TestScrapeHTTPError(t *testing.T) {
 	}
 }
 
-// TestTypeRedeclarationDoesNotCorruptLaterFamilies pins the flushFamily
-// delete-as-emitted fix: a family TYPE-redeclared histogram->summary put its
-// key into order twice, double-freeing an accumulator so two later label sets
-// shared one — a valid family's series were silently destroyed.
+// A family TYPE-redeclared histogram->summary has its key in order twice. flushFamily must
+// delete each accumulator as it emits it, or it frees one twice and two later label sets
+// share it.
 func TestTypeRedeclarationDoesNotCorruptLaterFamilies(t *testing.T) {
 	exposition := `# TYPE weird histogram
 weird_bucket{le="+Inf"} 1
@@ -709,16 +697,9 @@ func TestScrapeStatusSnapshot(t *testing.T) {
 	}
 }
 
-// The kubelet due times must survive a cycle whose target list could not be
-// fetched. They are not derived from that list — they ride in the same map for
-// convenience — and discarding them left every kubelet scrape permanently past
-// due while targetIntervals stayed frozen at whatever fine cadence a monitor
-// had requested. A metadata-service rollout then re-clocked /metrics/cadvisor
-// and /metrics to that cadence on every node in the cluster.
-//
-// All THREE kubelet scrapes are enabled here, /stats/summary included: it is
-// the most expensive of them on a dense node, and it is a per-pipeline flag
-// away from being the only one an agent runs.
+// The kubelet due times ride in the target schedule but do not derive from the target list,
+// so a failed fetch must keep them. Discarding them re-clocks every kubelet scrape to the
+// finest cadence any monitor asked for.
 func TestKubeletScheduleSurvivesTargetFetchFailure(t *testing.T) {
 	kubelet := serveBody(t, "# TYPE up gauge\nup 1\n")
 	s := New(Config{
@@ -739,13 +720,9 @@ func TestKubeletScheduleSurvivesTargetFetchFailure(t *testing.T) {
 	}
 }
 
-// The kubelet scrapes do not depend on the target list, so a slow or
-// blackholed metadata service must not hold them back. The fetch is bounded
-// only by the metadata client's own timeout (15s at the defaults), and spawning
-// the kubelet scrapes after it delayed every kubelet pipeline by that much each
-// cycle — /metrics included, which resolves nothing. The fetch here answers
-// only once the kubelet has been asked, so the test waits on no clock unless
-// the order is wrong.
+// The kubelet scrapes do not depend on the target list, so a slow metadata service must not
+// hold them back. The fetch here answers only once the kubelet has been asked, so the test
+// waits on the clock only if the order is wrong.
 func TestKubeletScrapesDoNotWaitForTheTargetFetch(t *testing.T) {
 	asked := make(chan struct{})
 	var once sync.Once
@@ -810,8 +787,7 @@ func (f *flakyTargets) NodeTargets(context.Context, string) ([]kubemeta.ScrapeTa
 	return f.list, nil
 }
 
-// expireSchedule makes every scheduled key due at the next cycle: the passage
-// of the interval, without sleeping through it.
+// expireSchedule makes every scheduled key due at the next cycle.
 func expireSchedule(s *Scraper) {
 	s.dueMu.Lock()
 	defer s.dueMu.Unlock()
@@ -832,11 +808,8 @@ func countingTarget(t *testing.T) (*httptest.Server, *atomic.Int64) {
 	return srv, &hits
 }
 
-// The metadata service is a singleton, so a node drain or a rollout fails
-// every agent's target fetch for as long as its replacement takes to become
-// ready. Scraping NOTHING for that long was a hole in every discovered
-// target's data while the targets themselves were healthy — and
-// /debug/targets kept showing them up, from the previous snapshot.
+// The metadata service is a singleton, so a rollout fails every agent's target fetch until
+// its replacement is ready. The last known targets are scraped meanwhile.
 func TestFailedTargetFetchScrapesTheLastKnownTargets(t *testing.T) {
 	srv, hits := countingTarget(t)
 	src := &flakyTargets{list: []kubemeta.ScrapeTarget{testTarget(srv.URL)}}
@@ -875,10 +848,8 @@ func TestFailedTargetFetchScrapesTheLastKnownTargets(t *testing.T) {
 	}
 }
 
-// The reuse is BOUNDED: a list is a snapshot of pod IPs, pod CIDRs are per
-// node, and an address freed by a pod deleted during the outage is likely to
-// be recycled on this very node — scraped under the dead pod's identity for as
-// long as the stale list is honoured.
+// The reuse is BOUNDED: an address freed by a deleted pod is likely to be recycled on this
+// very node, and would be scraped under the dead pod's identity.
 func TestStaleTargetListExpires(t *testing.T) {
 	srv, hits := countingTarget(t)
 	src := &flakyTargets{list: []kubemeta.ScrapeTarget{testTarget(srv.URL)}}
@@ -908,9 +879,8 @@ func TestStaleTargetListExpires(t *testing.T) {
 	}
 }
 
-// A failing fetch is a persisting condition, noticed every cycle on every node
-// at a tick that can be as short as 1s. It says so on the transition and then
-// at most once per window — the tailer's and the export reporter's shape.
+// A failing fetch is noticed every cycle on every node, so it is logged on the transition
+// and then at most once per window.
 func TestTargetFetchFailureIsNarratedNotRepeated(t *testing.T) {
 	var buf strings.Builder
 	s := debugScraper(Config{
@@ -932,9 +902,8 @@ func TestTargetFetchFailureIsNarratedNotRepeated(t *testing.T) {
 	}
 }
 
-// salvage cannot send on an expired context, so a body that stalls past the
-// scrape budget exports only the chunks already flushed — never the converted
-// remainder. Pinned so the documentation cannot claim otherwise again.
+// salvage cannot send on an expired context, so a body that stalls past the scrape budget
+// exports only the chunks already flushed, never the converted remainder.
 func TestReadTimeoutMidBodyExportsOnlyFlushedChunks(t *testing.T) {
 	release := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

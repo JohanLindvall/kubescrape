@@ -2,11 +2,9 @@
 
 package promscrape
 
-// The two bounded per-target caches evict silently by design: nothing is lost,
-// the entry is rebuilt. That is precisely why the eviction has to be SAID —
-// past the cap the symptom is a node paying a fresh TCP+TLS handshake, or a
-// fresh regex compilation, per target per cycle, with every counter in this
-// package flat.
+// The bounded per-target caches lose nothing on eviction, so past the cap the only symptoms
+// are a fresh TLS handshake or regex compilation per target per cycle. The eviction must
+// therefore be reported.
 
 import (
 	"context"
@@ -24,10 +22,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 )
 
-// lockProbeHandler renders through inner and, on every record, reports whether
-// the mutex a caller must NOT be holding was in fact free. TryLock is exact
-// here: the handler runs on the very goroutine that would be holding it, so a
-// failed TryLock means that goroutine still owns the lock.
+// lockProbeHandler reports, on every record, whether the mutex a caller must NOT be holding
+// was free. TryLock is exact here because the handler runs on the goroutine that would hold
+// it.
 type lockProbeHandler struct {
 	slog.Handler
 	mu   *sync.Mutex
@@ -43,10 +40,8 @@ func (h lockProbeHandler) Handle(ctx context.Context, r slog.Record) error {
 	return h.Handler.Handle(ctx, r)
 }
 
-// Reporting an eviction renders and writes a slog record and closes the
-// victim's idle connections — I/O, done while every scrape goroutine on the
-// node is waiting to look a client up. Both belong outside the critical
-// section.
+// Reporting an eviction writes a log record and closes idle connections: I/O that must not
+// run while every scrape goroutine waits on the lock.
 func TestTLSCacheEvictionIsReportedOutsideTheLock(t *testing.T) {
 	var buf strings.Builder
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: time.Second})
@@ -56,8 +51,8 @@ func TestTLSCacheEvictionIsReportedOutsideTheLock(t *testing.T) {
 		mu:      &s.tlsMu, held: &held,
 	})
 
-	// Fill the cache to its cap. TLSServerName alone needs a per-target client
-	// and needs no secret material, so each iteration mints a distinct key.
+	// TLSServerName alone needs a per-target client and no secret material, so each
+	// iteration mints a distinct key.
 	for i := 0; i <= maxTLSClients; i++ {
 		tgt := testTarget("https://x/metrics")
 		tgt.TLSServerName = fmt.Sprintf("host-%d.example", i)
@@ -79,9 +74,8 @@ func TestTLSCacheEvictionIsReportedOutsideTheLock(t *testing.T) {
 	}
 }
 
-// The compiled-relabel cache had the cap and the evict-one policy but no report
-// at all: a controller minting a templated regex per monitor makes every scrape
-// recompile its chain, and the fleet's only symptom is CPU.
+// A controller minting a templated regex per monitor makes every scrape recompile its
+// chain, and this report is the only symptom besides CPU.
 func TestRelabelCacheEvictionIsReported(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	var buf strings.Builder
@@ -95,8 +89,7 @@ func TestRelabelCacheEvictionIsReported(t *testing.T) {
 		Targets: staticTargets{tgt}, Exporter: exp, StartTime: time.Now(),
 	})
 	s.log = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	// Fill the cache to its cap with chains this target does not use, so its
-	// own insert is the one that has to evict.
+	// Fill the cache with chains this target does not use, so its own insert has to evict.
 	for i := range maxRelabelChains {
 		if _, _, err := s.relabels.session([]kubemeta.RelabelRule{
 			{Action: "drop", SourceLabels: []string{"__name__"}, Regex: fmt.Sprintf("filler_%d_.*", i)},
@@ -116,10 +109,8 @@ func TestRelabelCacheEvictionIsReported(t *testing.T) {
 	}
 }
 
-// The two caches thrash for different reasons and want different remedies. A
-// single keyless throttle would let whichever fired first silence the other for
-// the whole 30-minute window — and the report that never arrives is the one
-// nobody knows to look for.
+// The two caches thrash for different reasons with different remedies, so one shared
+// throttle would let the first silence the other for the whole window.
 func TestTheTwoCacheEvictionGatesAreIndependent(t *testing.T) {
 	var buf strings.Builder
 	s := New(Config{Node: "n1", Interval: time.Hour, Timeout: time.Second})
@@ -136,14 +127,9 @@ func TestTheTwoCacheEvictionGatesAreIndependent(t *testing.T) {
 	}
 }
 
-// The resolved-secret cache holds bearer tokens, CA bundles, client
-// certificates and client PRIVATE KEYS. Its TTL sweep used to sit INSIDE a
-// cache-miss insert, so it could not reach the entry that matters — the ref
-// that stopped being fetched, i.e. the monitor that was deleted or the pod that
-// moved off this node — and if EVERY ref went away the sweep stopped running at
-// all, leaving the whole map resident for the process lifetime. An entry nothing
-// asks for is never SERVED again, so this is hygiene: the material must not
-// outlive its use.
+// The resolved-secret cache holds bearer tokens and PRIVATE KEYS. Entries nothing asks for
+// must be released by the cycle's sweep: a sweep on insert never runs once every ref has
+// gone away.
 func TestResolvedSecretsAreReleasedWhenNothingFetchesThemAgain(t *testing.T) {
 	s := New(Config{
 		Node: "n1", Interval: time.Hour, Timeout: time.Second,
@@ -156,10 +142,8 @@ func TestResolvedSecretsAreReleasedWhenNothingFetchesThemAgain(t *testing.T) {
 	if len(s.authCache) != 1 {
 		t.Fatalf("cache holds %d entries, want 1", len(s.authCache))
 	}
-	// Age the entry past its usefulness. Nothing asks for this ref — or any
-	// other — ever again; only the cycle still runs. (The USE stamp is what
-	// releases it: a value still being asked for is retained past its
-	// freshness as authToken's fallback, one nothing asks for is not.)
+	// Nothing asks for this ref again; only the cycle runs. The USE stamp is what releases
+	// it: a value still being asked for is kept past its freshness as authToken's fallback.
 	ageAuthEntry(s, "ns/creds/tls.key", authIdleRelease, authIdleRelease)
 
 	s.cycle(context.Background())
@@ -168,9 +152,8 @@ func TestResolvedSecretsAreReleasedWhenNothingFetchesThemAgain(t *testing.T) {
 	}
 }
 
-// And the cache is BOUNDED, unlike its two siblings: expiry alone bounds
-// nothing under ref churn, since every entry minted inside one TTL window
-// survives the sweep.
+// Expiry alone does not bound the cache under ref churn: every entry minted inside one TTL
+// window survives the sweep.
 func TestResolvedSecretCacheIsBounded(t *testing.T) {
 	vals := map[string]string{}
 	for i := range maxAuthCacheEntries * 2 {
@@ -191,15 +174,10 @@ func TestResolvedSecretCacheIsBounded(t *testing.T) {
 	}
 }
 
-// The per-target TLS client cache had the size cap as its ONLY removal path, so
-// a cert-manager rotation (the key includes the resolved PEM, so every rotation
-// mints a new entry) left the PREVIOUS client's private key resident until 64
-// distinct materials had been seen. Idle retirement then ran only inside
-// clientFor's post-miss insert — the one path the ORDINARY rotation never takes
-// again: after v1 -> v2 every cycle hits v2, nothing new is inserted, and v1
-// stayed until some other distinct material arrived (typically the next
-// rotation, weeks later). The cycle sweeps now. Retirement is by LAST USE, so a
-// client scraped every cycle is never rebuilt on a timer.
+// The TLS client key includes the resolved PEM, so a rotation leaves a client holding the
+// PREVIOUS private key. The cycle must retire it: after a rotation nothing new is inserted,
+// so a sweep on insert would not run. Retirement is by LAST USE, so a client in use is
+// never rebuilt on a timer.
 func TestSupersededTLSClientsAreRetiredBeforeTheCap(t *testing.T) {
 	auth := &mapAuth{vals: map[string]string{"ns/tls/ca.crt": otherCAPEM}}
 	s := New(Config{
@@ -251,11 +229,9 @@ func TestSupersededTLSClientsAreRetiredBeforeTheCap(t *testing.T) {
 	}
 }
 
-// A resolved secret whose refresh fails WITHOUT a verdict — the metadata
-// service unreachable, or answering 502 because the API server is — keeps
-// serving the value it last resolved: the credential is still valid, and
-// failing every secret-ref target with reason=auth a minute into a control-plane
-// outage was the alternative. internal/bearer's rule for a file-backed token.
+// A refresh that fails WITHOUT a verdict (metadata service unreachable, or answering 502)
+// keeps serving the last resolved value: the credential is still valid, and refusing would
+// fail every secret-ref target during a control-plane outage.
 func TestAuthTokenServesLastGoodOnUpstreamFailure(t *testing.T) {
 	var buf strings.Builder
 	auth := &switchAuth{val: "tok-1"}
@@ -284,9 +260,8 @@ func TestAuthTokenServesLastGoodOnUpstreamFailure(t *testing.T) {
 	}
 }
 
-// A refresh the service ANSWERS with a refusal is a verdict: the secret was
-// deleted, the monitor stopped referencing it, this agent's token was refused.
-// Revocation must take effect at once, not after the grace.
+// A refusal the service ANSWERS is a verdict, so revocation takes effect at once and not
+// after the grace.
 func TestAuthTokenDropsOnDefinitiveRefusal(t *testing.T) {
 	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
 		auth := &switchAuth{val: "tok-1"}
@@ -308,12 +283,9 @@ func TestAuthTokenDropsOnDefinitiveRefusal(t *testing.T) {
 	}
 }
 
-// The fallback must survive BETWEEN two scrapes of a target on a one-minute
-// cadence — a monitor's `interval: 1m`, the commonest explicit one. Such a ref
-// is asked for again ~60s after its last use, a little late or early with the
-// tick, and the cycle's sweep runs before the scrape asks; an idle release of
-// exactly authCacheTTL raced that scrape and discarded the retained value about
-// half the time, so the grace silently did not apply to those targets.
+// The fallback must survive BETWEEN two scrapes on a one-minute interval. The sweep runs
+// before the scrape asks, so an idle release of exactly authCacheTTL would race it and
+// discard the retained value.
 func TestAuthFallbackSurvivesAOneMinuteCadence(t *testing.T) {
 	var buf strings.Builder
 	auth := &switchAuth{val: "tok-1"}
@@ -335,10 +307,9 @@ func TestAuthFallbackSurvivesAOneMinuteCadence(t *testing.T) {
 	}
 }
 
-// A refresh cut short by the SCRAPE's own context (shutdown, a spent budget)
-// fails the scrape rather than serving the retained value: the value could not
-// be used, and the stale-credential warning would blame the metadata service
-// for a cancellation.
+// A refresh cut short by the SCRAPE's own context fails the scrape rather than serving the
+// retained value: the value could not be used, and the stale-credential warning would blame
+// the metadata service for a cancellation.
 func TestAuthTokenDoesNotBridgeACancelledScrape(t *testing.T) {
 	var buf strings.Builder
 	auth := &switchAuth{val: "tok-1"}

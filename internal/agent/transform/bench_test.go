@@ -73,6 +73,9 @@ func BenchmarkTransformLogRecord(b *testing.B) {
 	b.Run("concat-body", func(b *testing.B) {
 		run(b, "logs: |\n  def transform(batch):\n      for r in batch:\n          r.body = \"[t] \" + r.body\n")
 	})
+	b.Run("slice-body", func(b *testing.B) {
+		run(b, "logs: |\n  def transform(batch):\n      for r in batch:\n          b = r.body\n          b[1:]\n")
+	})
 }
 
 // discardExp forwards nothing: the wrapper benchmarks below measure the seam,

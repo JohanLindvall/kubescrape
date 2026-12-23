@@ -3670,7 +3670,9 @@ traces: |
   `bytes`, and `print` and `fail`, which render their arguments exactly as
   `str()` does, plus `re.findall`/`re.replace`), and `*` and `+` — operators, with
   no builtin to shadow — are rewritten into guarded calls between parse and
-  resolve. `list`, `tuple`, `sorted`, `reversed`, `enumerate` and `zip` are
+  resolve. So are slices: one that copies (any list slice, and a string, bytes
+  or tuple slice with a step) is charged to the allocation budget. `list`,
+  `tuple`, `sorted`, `reversed`, `enumerate` and `zip` are
   refused before they allocate, `zip` at rows × columns; an iterable with no
   known length (`codepoints()`, `codepoint_ords()`, `bytes.elems()`) is read
   only up to the limit. Not bounded: methods such as `l.extend(…)`, and

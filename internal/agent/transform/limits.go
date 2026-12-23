@@ -31,17 +31,22 @@ package transform
 //     is the only layer that can bound a ONE-INSTRUCTION allocation, which is
 //     why the `*` and `+` operators are rewritten into calls to it (rewrite.go)
 //     — an operator has no hook, and a watchdog that can only interrupt
-//     BETWEEN steps never sees the 17 GB happen. Every guard here is
-//     PREDICTIVE for the same reason: a charge taken after the value exists
-//     can report the pathology but cannot prevent it, which is why every
-//     render — str()/repr(), log(), print(), fail() and an emit_metric label —
-//     is projected first (renderSize, checkRender) and re.replace/re.findall
+//     BETWEEN steps never sees the 17 GB happen. The guards are PREDICTIVE
+//     for the same reason: a charge taken after the value exists can report
+//     the pathology but cannot prevent it, which is why every render —
+//     str()/repr(), log(), print(), fail() and an emit_metric label — is
+//     projected first (renderSize, checkRender) and re.replace/re.findall
 //     project their result (builtins.go) instead of charging what they just
-//     built.
+//     built. Two exceptions: a slice, set(), dict() and bytes() are charged
+//     once built, since their result never has more elements than their
+//     operand; and a list, tuple or zip of an iterable without a length has
+//     nothing to project, so the walk stops one element past the limit
+//     (boundRows).
 //   - PER INVOCATION (budget.alloc): every guarded allocation is charged, so
 //     accumulating bounded values in a loop is bounded too.
 //   - WALL CLOCK (budget.start): checked between interpreter steps via
-//     OnMaxSteps and on entry to every builtin this package defines, because a
+//     OnMaxSteps and on entry to every builtin this package defines (but not a
+//     slice's guard, whose work the allocation budget bounds), because a
 //     script can spend minutes inside a handful of O(n) steps. The invocation
 //     runs on the exporting goroutine — on the tailer, the single sweep
 //     goroutine serving every log file on the node.
@@ -121,8 +126,8 @@ const (
 	// maxAllocBytes bounds what ONE invocation may build in total. Per-value
 	// caps cannot bound a loop that keeps appending bounded values: 500
 	// iterations of `l.append("x" * (16<<20))` is 8 GiB and costs ~2500 steps.
-	// Only the guarded amplifiers are charged (concat, repeat, the
-	// materialising builtins, a re.replace that matched) — never the batch
+	// Only the guarded amplifiers are charged (concat, repeat, a copying
+	// slice, the materialising builtins, a re.replace that matched) — never the batch
 	// itself. What that does NOT make it is independent of the batch: an
 	// invocation is one BATCH, so a script rewriting every record's body spends
 	// (rewrites per record) x (the batch's body bytes), and 128 MiB is eight
@@ -563,6 +568,36 @@ func iaddBuiltin() *starlark.Builtin {
 		}
 		return xl, nil
 	})
+}
+
+// sliceBuiltin charges the copy a slice made. It never reads the clock: the work
+// is proportional to the charge.
+func sliceBuiltin(name string, stepped bool) *starlark.Builtin {
+	return starlark.NewBuiltin(name, func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
+		if n := sliceBytes(args[0], stepped); n > 0 {
+			if err := budgetOf(th).spend(n); err != nil {
+				return nil, positioned(th, err)
+			}
+		}
+		return args[0], nil
+	})
+}
+
+// sliceBytes is what building the slice v copied: a list always, a string,
+// bytes or a tuple only when stepped, a range never. A written step of 1 is
+// charged as a copy although it shares.
+func sliceBytes(v starlark.Value, stepped bool) int64 {
+	if l, ok := v.(*starlark.List); ok {
+		return satMul(int64(l.Len()), bytesPerValue)
+	}
+	if !stepped {
+		return 0
+	}
+	if t, ok := v.(starlark.Tuple); ok {
+		return satMul(int64(len(t)), bytesPerValue)
+	}
+	n, _ := textLen(v)
+	return n
 }
 
 // extend appends y's elements to xl, reporting how many.

@@ -247,20 +247,38 @@ func newKafkaSource(cfg *Config) (source, error) {
 	} else {
 		opts = append(opts, kgo.ConsumeTopics(defaultTopicPattern), kgo.ConsumeRegex())
 	}
-	if k.Start == StartBeginning {
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
-	} else {
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
+	started := cfg.started
+	if started.IsZero() {
+		started = time.Now()
 	}
+	start := starter{log: log, start: startOffset(k.Start, started), mode: k.Start, started: started}
+	// The group is joined before NewClient has returned the client that the
+	// callback needs.
+	opened := make(chan *kgo.Client, 1)
+	opts = append(opts,
+		kgo.ConsumeStartOffset(start.start),
+		// For an offset that turns out not to be in the log: the log start if
+		// this consumer has read nothing yet, else a minute back, so that a
+		// truncated hub is not re-read whole.
+		kgo.ConsumeResetOffset(kgo.RewindOffset(time.Minute)),
+		kgo.AdjustFetchOffsetsFn(func(ctx context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+			select {
+			case cl := <-opened:
+				opened <- cl
+				return start.adjust(ctx, cl, offsets)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	)
 	if k.TLSConfig != nil {
 		opts = append(opts, kgo.DialTLSConfig(k.TLSConfig))
 	}
 	if k.Mechanism != nil {
 		opts = append(opts, kgo.SASL(k.Mechanism))
 	}
-	// kgo retries connection/TLS/SASL failures internally and forever, so
-	// without a logger a wrong credential is a consumer that blocks in silence
-	// (see kgolog.go).
+	// kgo retries connection/TLS/SASL failures internally, so without a logger
+	// most of them are a consumer that blocks in silence (see kgolog.go).
 	opts = append(opts, kgo.WithLogger(kgoLoggerFor(log)))
 	// The assignment callbacks feed kubescrape_azure_partitions_assigned and
 	// narrate each change at Info: a consumer that joined its group and owns
@@ -294,6 +312,7 @@ func newKafkaSource(cfg *Config) (source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("building the kafka client: %w", err)
 	}
+	opened <- cl
 	// One line per opened consumer: what it will talk to and how. The topic
 	// selection in particular is derived (an EntityPath, or the ^insights-.*
 	// pattern), so "which hubs am I actually consuming" is otherwise only
@@ -334,8 +353,7 @@ func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
 // So an error naming a TOPIC never fails the poll: it is scoped to that topic,
 // kgo retries it, and the rest of the namespace keeps streaming. Only a
 // condition no further fetch can clear does (see fatalFetchErr) — a closed
-// client, or the group/cluster authorization refusal kgo reports inside an
-// ErrGroupSession.
+// client, or a credential refused for the whole namespace.
 //
 // healthy is false whenever a fetch carried errors and NO records. By the
 // records alone such a fetch is indistinguishable from a clean empty poll, so
@@ -358,7 +376,11 @@ func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (m
 		// client, which is a transition an operator must see every time. A
 		// scoped one is a persisting state (see kafkaSource.fetchWarn).
 		isFatal := fatalFetchErr(fe)
-		if isFatal {
+		if loss, ok := errors.AsType[*kgo.ErrDataLoss](fe.Err); ok {
+			obs.AzureOffsetResets.Inc()
+			log.Warn("event hubs lost records that were already read; the position was reset, so a gap or duplicates are possible",
+				"topic", fe.Topic, "partition", fe.Partition, "consumedTo", loss.ConsumedTo, "resetTo", loss.ResetTo)
+		} else if isFatal {
 			log.Warn("event hubs fetch failed for the whole namespace; the consumer is closed and rebuilt with freshly read credentials",
 				"topic", fe.Topic, "partition", fe.Partition, "error", fe.Err)
 		} else if allow, saturated := warnAllow(warn, fe); allow {
@@ -406,10 +428,9 @@ func warnAllow(t *logdedupe.Table, fe kgo.FetchError) (allow, saturated bool) {
 // logged) and a CREDENTIAL refusal covering the whole namespace
 // (credentialRefusal).
 //
-// That second arm arrives in ONE shape: kgo reports every group-management
-// failure unscoped, as *kgo.ErrGroupSession wrapping the broker's error
-// (consumer_group.go's manageFailWait), and nothing else reaches PollFetches
-// unscoped. This function used to exempt ErrGroupSession wholesale and look
+// kgo reports every group-management failure unscoped, as *kgo.ErrGroupSession
+// wrapping the broker's error (consumer_group.go's manageFailWait), and a
+// persistent metadata failure unscoped as it is. This function used to exempt ErrGroupSession wholesale and look
 // for a RAW non-retriable kerr instead — a shape kgo never produces — so a
 // group authorization refusal was logged as "kgo retries it and the rest of the
 // namespace keeps streaming" while nothing streamed, and the rebuild with fresh
@@ -430,12 +451,9 @@ func fatalFetchErr(fe kgo.FetchError) bool {
 
 // credentialRefusal reports a broker error that refuses this client's
 // credential for the whole namespace: a group or cluster authorization failure,
-// or a rejected SASL session. The last is listed for completeness rather than
-// because it arrives here — kgo (checked on v1.22.0, the go.mod pin) retries a
-// failed SASL handshake once on a new connection and otherwise fails only the
-// request that dialled it, never a fetch: a kfake cluster refusing the
-// credential leaves PollFetches returning no error at all. It is visible only
-// through kgo's own log (kgolog.go).
+// or a rejected SASL session. kgo reports the last one only once its metadata
+// requests have kept failing for several seconds, unscoped and outside any
+// ErrGroupSession (TestRejectedCredentialFailsThePoll).
 func credentialRefusal(err error) bool {
 	return errors.Is(err, kerr.GroupAuthorizationFailed) ||
 		errors.Is(err, kerr.ClusterAuthorizationFailed) ||

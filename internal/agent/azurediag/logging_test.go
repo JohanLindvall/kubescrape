@@ -220,6 +220,22 @@ func TestKgoWarningsAreThrottledPerMessage(t *testing.T) {
 	}
 }
 
+// A message about one partition is one condition per partition: kgo reports a
+// consumer overtaken by retention this way, and nothing else names the hub.
+func TestKgoWarningsAreThrottledPerPartition(t *testing.T) {
+	log, dump := capturedLog()
+	kl := kgoLoggerFor(log)
+	for range 3 {
+		for partition := range int32(2) {
+			kl.Log(kgo.LogLevelWarn, "received OFFSET_OUT_OF_RANGE while consuming", "broker", "1",
+				"topic", "insights-logs-audit", "partition", partition)
+		}
+	}
+	if n := strings.Count(dump(), "OFFSET_OUT_OF_RANGE"); n != 2 {
+		t.Errorf("want one line per partition, got %d:\n%s", n, dump())
+	}
+}
+
 // The Debug arm is asked for — Level() only returns Debug when the slog level
 // does — and is read during an incident, where a gap is worse than volume.
 func TestKgoDebugArmIsNotThrottled(t *testing.T) {

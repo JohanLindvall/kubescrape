@@ -78,8 +78,12 @@ position with a detached context.
 `internal/agent/azurediag` consumes Event Hubs over Kafka/TLS with franz-go in
 the same singleton workload. Consumer groups provide coordination; do not
 add leader election. Commit an input only when both its log and metric outputs
-ACK. Retry transient failure in place; count and commit past malformed inputs
-or permanent rejection. Keep the source interface and real-group `kfake` tests.
+ACK. The exception is a partition without a usable commit: its exact starting
+offset is committed on assignment (`position.go`), and a valid commit is never
+moved. Keep the start position and the reset policy separate. The final commit
+runs on a detached context. Retry transient failure in place; count and commit
+past malformed inputs or permanent rejection. Keep the source interface and
+real-group `kfake` tests.
 
 Connection-string parsing is case-insensitive and splits each component at
 its first `=`. Keep the password string verbatim, including EntityPath.

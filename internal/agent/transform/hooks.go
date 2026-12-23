@@ -2,20 +2,16 @@
 
 package transform
 
-// The four hook points beyond the per-signal batch transforms, each an
-// optional section of the same hot-reloaded transforms file:
+// The hooks beyond the per-signal batch transforms, each an optional section of the
+// same transforms file:
 //
 //	ingest:  | def admit(resource): ...     -> False rejects the resource
 //	targets: | def target(t): ...           -> t.drop() / t.path = "/metrics2"
 //	sample:  | def decide(trace): ...       -> True/False/None (tail sampling)
 //	parse:   | def parse(line): ...         -> {"body": ..., "severity_text": ...}
 //
-// Each accessor below FAILS OPEN: a script error must degrade to "the hook
-// did nothing" — admitting the push, keeping the target, abstaining from the
-// decision, leaving the line unparsed — never to data loss, because the hook
-// runs on paths where an error cannot be retried into correctness the way a
-// batch transform's can. Errors are counted per hook in
-// kubescrape_transform_errors_total{signal} and logged throttled.
+// Each accessor FAILS OPEN: a script error must degrade to "the hook did nothing",
+// never to data loss, because an error here cannot be retried.
 
 import (
 	"context"
@@ -34,36 +30,26 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// hookWarnGates throttle the hooks' failure lines, one gate per hook (and per
-// message class where two alternate — see parseShape and sampleGone).
+// hookWarnGates throttle the hooks' failure lines. A hook with two message classes has
+// two gates, or the first class would suppress the second across the edit that causes
+// it.
 var hookWarnGates struct {
 	ingest, targets, sample, parse logdedupe.Throttle
-	// parseShape gates ParseLine's wrong-return-type warning separately from
-	// parse (the script-error gate), for the reason spelled out at its call
-	// site: the two classes alternate across the edit that causes them.
+	// parseShape gates ParseLine's wrong-return-type warning.
 	parseShape logdedupe.Throttle
-	// sampleGone gates SampleDecider's section-removed warning SEPARATELY
-	// from sample (the script-error gate): the two classes alternate across
-	// the very transitions the messages exist to report — an error-warned
-	// script edited away, a restored section erroring — and a shared window
-	// would let the earlier class suppress the state change's one actionable
-	// line for up to a minute, leaving only a log line about a script that no
-	// longer exists.
+	// sampleGone gates SampleDecider's section-removed warning.
 	sampleGone logdedupe.Throttle
 }
 
-// hookErr counts and (throttled) logs a hook's script error; every caller
-// then takes its fail-open path. The position reportScriptError logs matters
-// more here than anywhere: a hook fails open, so the ONLY symptom is that
-// nothing happened, and the bare Starlark message names no line in the file.
+// hookErr counts and (throttled) logs a hook's script error; the caller then fails
+// open.
 func hookErr(gate *logdedupe.Throttle, signal string, err error) {
 	reportScriptError(gate, signal, "transform hook failed (failing open)", err)
 }
 
-// roAttrsView is the read-only attribute view hooks hand to scripts whose
-// subject they must not mutate (a sampler's buffered spans are owned by the
-// buffer; a target's pod labels are the store's; an admitted resource is only
-// being JUDGED — see AdmitResource).
+// roAttrsView is the read-only attribute view for scripts whose subject they must not
+// mutate: a sampler's spans are owned by the buffer, and an admitted resource is only
+// being JUDGED.
 type roAttrsView struct{ m pcommon.Map }
 
 func (a roAttrsView) String() string        { return "attributes" }
@@ -78,19 +64,13 @@ func (a roAttrsView) Has(k starlark.Value) (bool, error) { return attrsView(a).H
 
 // --- ingest admission ---
 
-// AdmitResource runs the ingest hook's admit(resource) for one pushed
-// resource: false means the receiver removes the resource before enrichment
-// (the operator's per-sender policy — the honest mitigation for senders a
-// built-in bound can only slow down). No hook, a non-False return, or a
+// AdmitResource runs the ingest hook's admit(resource) for one pushed resource: false
+// means the receiver removes it before enrichment. No hook, a non-False return, or a
 // script error all admit.
 //
-// The resource is READ-ONLY to the script (roAttrsView; an assignment is a
-// script error, which admits). admit is a predicate, and a writable view broke
-// the fail-open contract every other hook keeps: a script that wrote and then
-// erred forwarded its write, where the targets hook restores the pre-script
-// target on error precisely because "the hook did nothing" excludes a
-// half-applied write. It would also have let a script put back, AFTER the
-// receipt-time strip, the identity keys that strip exists to remove.
+// The resource is READ-ONLY to the script: a script that wrote and then erred would
+// have its write forwarded, and a writable view could put back the identity keys the
+// receipt-time strip removes.
 func (w *Wrapper) AdmitResource(attrs pcommon.Map) bool {
 	p := w.program.Load()
 	if p == nil || p.ingest == nil {
@@ -106,42 +86,28 @@ func (w *Wrapper) AdmitResource(attrs pcommon.Map) bool {
 
 // --- scrape-target hook ---
 
-// TransformTargets runs target(t) over each fetched scrape target: t.drop()
-// removes it, t.path is writable (the URL re-renders). Errors keep the
-// target untouched.
+// TransformTargets runs target(t) over each fetched scrape target: t.drop() removes it,
+// t.path is writable (the URL re-renders). Errors keep the target untouched.
 //
-// The input slice is metaclient's CACHED value (shallow-copied out under the
-// treat-as-immutable contract, served again on every cache hit and 304
-// revalidation), so neither the slice nor its elements may be written:
-// compacting into ts[:0] shifted survivors over the cached backing array
-// (leaving a stale tail a later cycle scraped twice), and a path rewrite
-// through &ts[i] compounded across cycles. Each target is copied BY VALUE
-// before the script may touch it — sufficient because targetObj's only
-// writable surface is the top-level Path string (SetField), plus the URL
-// re-render here — and survivors go into a fresh slice. Once per scrape
-// cycle, not a hot path.
+// The input slice is metaclient's CACHED value, so neither it nor its elements may be
+// written: each target is copied BY VALUE, which suffices because Path and URL are the
+// only fields written, and survivors go into a fresh slice.
 func (w *Wrapper) TransformTargets(ts []kubemeta.ScrapeTarget) []kubemeta.ScrapeTarget {
 	p := w.program.Load()
 	if p == nil || p.targets == nil {
 		return ts
 	}
-	// A dropped target is INTENDED loss with no other symptom: it is simply
-	// never fetched, so there is no `up` series to fall to 0 and nothing in
-	// the scrape pipeline can report the absence — the same argument that gave
-	// script drop() its counter. The URL is what identifies it, and that is
-	// per target, so it goes at Debug behind ONE level check per cycle (the
-	// hook runs once per scrape cycle over every target on the node).
+	// A dropped target has no other symptom (there is no `up` series to fall to 0), so
+	// it is counted, and named at Debug.
 	debug := slog.Default().Enabled(context.Background(), slog.LevelDebug)
 	dropped := 0
 	out := make([]kubemeta.ScrapeTarget, 0, len(ts))
 	for i := range ts {
-		t := ts[i] // value copy: the script's writes must never reach the cached element
+		t := ts[i] // the script's writes must never reach the cached element
 		tgt := &targetObj{t: &t}
 		if _, err := p.targets.call(tgt); err != nil {
 			hookErr(&hookWarnGates.targets, "targets", err)
-			// ts[i], not t: the script may have written Path before erroring,
-			// and "untouched" excludes a half-applied write whose URL was
-			// never re-rendered.
+			// ts[i], not t: the script may have written Path before erring.
 			out = append(out, ts[i])
 			continue
 		}
@@ -223,7 +189,6 @@ func (o *targetObj) SetField(name string, v starlark.Value) error {
 	return nil
 }
 
-// stringMapView is a read-only dict view over a Go string map (pod labels).
 type stringMapView struct{ m map[string]string }
 
 func (s stringMapView) String() string        { return "labels" }
@@ -253,35 +218,21 @@ func (s stringMapView) Has(k starlark.Value) (bool, error) {
 
 // --- tail-sampling script policy ---
 
-// SampleDecider adapts the sample hook to tailsample's injected script
-// policy: decide(trace) -> True samples, False drops, None (or an error)
-// abstains to the next policy. nil when the section is absent at STARTUP —
-// the policy compiler then refuses `type: script`, at config time.
+// SampleDecider adapts the sample hook to tailsample's script policy: decide(trace) ->
+// True samples, False drops, None (or an error) abstains to the next policy. nil when
+// the section is absent at STARTUP, so the policy compiler refuses `type: script`.
 //
-// A hot reload can remove the section after that check, and it cannot be
-// refused at reload time: a sectionless file still compiles, so it commits
-// as an APPLIED reload (last-good retention covers compile failures only),
-// and this package cannot know whether tailsample is configured with a
-// `type: script` policy that depends on the hook — the UsesScript/HasSample
-// cross-check is the agent's, at startup, and never re-runs. The closure
-// then keeps failing open (abstain, the hooks' contract) but as loudly as
-// the error arm — every decision counted into
-// kubescrape_transform_errors_total{signal="sample"} plus a throttled warn —
-// because a silent abstain turns a load-bearing sampling policy off with
-// zero signal: traces fall through to the next policy or the default drop
-// while every reload metric reads green.
+// A hot reload can remove the section later, and nothing can refuse that: the file
+// still compiles, and this package does not know which policies are configured. The
+// closure then abstains, but counted and warned like a script error, because otherwise
+// a sampling policy turns off with no signal.
 func (w *Wrapper) SampleDecider() func(tailsample.Trace) (sample, abstain bool) {
 	if p := w.program.Load(); p == nil || p.sample == nil {
 		return nil
 	}
 	return func(t tailsample.Trace) (bool, bool) {
-		p := w.program.Load() // hot reload: resolve per decision
+		p := w.program.Load() // resolved per decision, because of hot reload
 		if p == nil || p.sample == nil {
-			// A reload removed the section out from under a live script
-			// policy (doc above). Abstaining is the contract; abstaining
-			// SILENTLY is the failure this arm prevents — a script ERROR on
-			// the same path is counted and warned, and the missing section
-			// must not be quieter than a bug in it.
 			obs.TransformErrors.WithLabelValues("sample").Inc()
 			if hookWarnGates.sampleGone.Allow(time.Minute) {
 				slog.Warn("transforms file no longer defines a sample: section; the type: script tail-sampling policy abstains on every decision (traces fall through to the next policy or the default drop) — restore the section or remove the type: script policy",
@@ -305,8 +256,7 @@ func (w *Wrapper) SampleDecider() func(tailsample.Trace) (sample, abstain bool) 
 	}
 }
 
-// traceView is a whole buffered trace, read-only: the buffer still owns the
-// spans, and the evaluator's contract is that policies never mutate them.
+// traceView is a whole buffered trace, read-only: the buffer still owns the spans.
 type traceView struct{ t tailsample.Trace }
 
 func (v *traceView) String() string        { return "trace" }
@@ -356,10 +306,8 @@ func (it *sampleSpanIter) Next(v *starlark.Value) bool {
 }
 func (it *sampleSpanIter) Done() {}
 
-// sampleSpanObj is one buffered span, READ-ONLY (unlike the traces batch
-// transform's spanObj): drop/route/mutation make no sense on a whole-trace
-// decision, and the buffer still owns the pdata. Read-only is not NARROWER:
-// every field a batch span can read, this one reads too (spanReadAttr).
+// sampleSpanObj is one buffered span, READ-ONLY because the buffer still owns the
+// pdata. It reads every field a batch span can (spanReadAttr).
 type sampleSpanObj struct{ s tailsample.Span }
 
 func (o *sampleSpanObj) String() string        { return "span" }
@@ -385,7 +333,6 @@ func (o *sampleSpanObj) Attr(name string) (starlark.Value, error) {
 
 // --- plain-source parse hook ---
 
-// Parsed is what parse(line) produced for one plain-file line.
 type Parsed struct {
 	Body         string
 	HasBody      bool
@@ -393,8 +340,8 @@ type Parsed struct {
 	TimeUnixNano int64
 }
 
-// ParseLine runs the parse hook on one plain-source line. ok=false — no
-// hook, a None return, or a script error — leaves the line untouched.
+// ParseLine runs the parse hook on one plain-source line. ok=false (no hook, a None
+// return, or a script error) leaves the line untouched.
 func (w *Wrapper) ParseLine(line string) (Parsed, bool) {
 	p := w.program.Load()
 	if p == nil || p.parse == nil {
@@ -407,15 +354,8 @@ func (w *Wrapper) ParseLine(line string) (Parsed, bool) {
 	}
 	d, ok := v.(*starlark.Dict)
 	if !ok {
-		// None is the documented "leave this line alone". ANYTHING ELSE is a
-		// script that believes it is parsing and is not: every line falls
-		// through unparsed, the source's records keep their raw bodies, and
-		// the only difference from a working hook is the absence of fields
-		// nobody is looking for yet. Counted and warned like a script error,
-		// which is what it is — under its OWN gate, because the two classes
-		// alternate across exactly the edit that causes them (a script that
-		// errors, is fixed into one that returns the wrong shape) and a shared
-		// window would let the first suppress the second's only line.
+		// None means "leave this line alone". Anything else is a script that believes
+		// it is parsing and is not, so count and warn.
 		if v != starlark.None {
 			obs.TransformErrors.WithLabelValues("parse").Inc()
 			if hookWarnGates.parseShape.Allow(time.Minute) {

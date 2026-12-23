@@ -4,33 +4,14 @@ package otlpingest
 
 // Empty-metric pruning at first receipt.
 //
-// A metric carrying zero data points is legal OTLP, and that is exactly what
-// makes it worth refusing here: nothing downstream rejects it. It rides every
-// hop of the chain — enrichment, the split regrouping, the transform scripts,
-// the router, the disk buffer, the wire — costing its name, description, unit
-// and framing bytes against the send cap that exists to keep real data under a
-// collector's receive limit, and delivering no measurement at the end of it.
-// A backend stores nothing. No counter anywhere moves. It is pure, invisible
-// waste, repeated on every push for as long as the sender keeps making it.
+// A metric with no data points is legal OTLP, so nothing downstream rejects or
+// counts it, yet it costs bytes on every hop. The removal is counted and warned
+// because nothing else would report the sender's instrumentation bug.
 //
-// kubescrape's OWN producers cannot emit one: every metric-building path in
-// this repo creates a metric's shell and appends its first data point in the
-// same function, so a shell cannot outlive its points (internal/pdatacheck is
-// the assertion that keeps that true as producers are added). The only door an
-// empty metric can come through is a sender's, which is why the prune lives
-// here — at the application-facing receipt seam, beside reserved-key stripping
-// and peer attribution, on the same both-transports path. The trace tier's
-// INTERNAL receiver is deliberately not on it: what arrives there is
-// kubescrape-to-kubescrape and was pruned when an application pushed it.
-//
-// It runs AFTER the ingest: admit hook (an operator's policy decides on the
-// payload the sender actually sent) and BEFORE the all-rejected check, so a
-// push consisting only of empty metrics is acked without a send rather than
-// forwarded as an empty envelope.
-//
-// The removal is COUNTED and warned rather than silent: a sender emitting
-// empty metrics has a bug in its instrumentation, and the whole reason this
-// prune is needed is that nothing else would ever tell anyone.
+// It runs after the ingest admit hook, which decides on what the sender sent, and
+// before the all-rejected check, so a push of only empty metrics is acked without
+// a send. The trace tier's internal receiver does not prune: its payloads were
+// pruned when an application pushed them.
 
 import (
 	"time"
@@ -41,22 +22,15 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/otlpsplit"
 )
 
-// emptyMetricWarnEvery is the re-warn cadence. The condition is a STATE — an
-// instrumentation bug ships the same empty metric on every push — and the
-// useful information is one line.
 const emptyMetricWarnEvery = time.Minute
 
-// dropEmptyMetrics removes every metric in md that carries no data points,
-// then the scopes and resources left with nothing in them, and returns the
-// number of METRICS removed. Scope and resource pruning is a consequence
-// rather than a second policy: an envelope with no metrics under it is the
-// same zero-information framing, including one that arrived that way.
+// dropEmptyMetrics removes every metric in md that carries no data points, then
+// the scopes and resources left (or received) with nothing in them, and returns
+// the number of metrics removed.
 func dropEmptyMetrics(md pmetric.Metrics) int {
 	dropped := 0
-	// The three predicates are built ONCE rather than per scope: this runs on
-	// every metrics push, and a closure minted per ScopeMetrics would make the
-	// prune's own cost scale with the payload's structure — which is the
-	// sender's choice, not ours.
+	// Built once: a closure per ScopeMetrics would allocate in proportion to the
+	// sender's structure.
 	dropMetric := func(m pmetric.Metric) bool {
 		if otlpsplit.DataPointCount(m) > 0 {
 			return false
@@ -79,8 +53,6 @@ func dropEmptyMetrics(md pmetric.Metrics) int {
 	return dropped
 }
 
-// pruneEmptyMetrics is dropEmptyMetrics plus its accounting: the receipt-seam
-// entry point both transports call.
 func (s *Server) pruneEmptyMetrics(md pmetric.Metrics) {
 	n := dropEmptyMetrics(md)
 	if n == 0 {

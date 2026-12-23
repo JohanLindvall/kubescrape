@@ -1,44 +1,24 @@
 // SPDX-License-Identifier: MIT
 
-// Package route fans exported payloads out to multiple destinations/tenants
-// by Kubernetes namespace: each route matches `k8s.namespace.name` globs and
-// forwards to its own OTLP client (different endpoint and/or extra headers,
-// e.g. X-Scope-OrgID); unmatched resources go to the default exporter.
+// Package route fans exported payloads out to multiple destinations/tenants by
+// Kubernetes namespace: each route matches `k8s.namespace.name` globs and forwards to
+// its own OTLP client; unmatched resources go to the default exporter. The first
+// matching route wins.
 //
-// It sits between the transforms and the default delivery chain
-// (producers → transform → router → {default buffered chain | route
-// clients}), splitting each payload per destination. First-matching route
-// wins. A payload whose every resource goes to ONE destination, and carries
-// no script marker, forwards untouched (no copy) — to the default chain, or
-// to that route; a split COPIES resources into per-destination payloads and
-// never mutates the caller's. Producers re-send the SAME object: the tailer's
-// exportWithRetry reaches the router below the transform layer
-// (transform.Wrapper.Inner) and retries its batch in place, the tail
-// sampler's drain re-offers a decided payload, and the spanmetrics tap
-// Consumes the forwarded payload after the export — so an in-place split
-// would lose a retried batch and blind the tap. The uncopied forward relies
-// on the same contract the default fast path always has: a destination only
-// READS what it is handed. Delivery is at-least-once per destination: a
-// failed destination fails the whole export, and the producer's retry
-// re-splits the (untouched) payload deterministically — destinations that
-// already succeeded receive duplicates, which OTLP consumers must tolerate
-// anyway.
+// It sits between the transforms and the delivery chain (producers → transform → router
+// → {default buffered chain | route clients}).
 //
-// With -buffer-dir the default destination "succeeds" by being ENQUEUED, which
-// it does while the collector is down, so during a route outage every retry of
-// a producer that re-offers its batch until it lands would spool ANOTHER copy
-// of the default share. Withholding the default share while a route fails is
-// safe only for such a producer — a single-shot one (promscrape) never re-sends
-// and would lose the default tenant's data to spare a duplicate — so it is
-// per-payload and opt-in, riding the context like otlpexport.Own: a payload
-// marked Reoffer(ctx) has its route shares sent FIRST, and a transient route
-// failure withholds its default share (reoffer.go, which also rosters who
-// marks). An unmarked payload keeps sending every share every attempt.
+// Never mutate the caller's payload: producers retry the SAME object, and the
+// spanmetrics tap reads it after the export. A payload that goes whole to one
+// destination, with no script marker, is forwarded uncopied, so a destination may only
+// READ what it is handed; a split COPIES resources.
 //
-// The DEFAULT destination keeps whatever durability the chain has (disk
-// buffer); per-route destinations are direct clients — a route outage
-// surfaces to the producer as back-pressure/retry, not spooling. Routes are
-// for tenancy/fan-out, not for doubling the durability machinery.
+// Delivery is at-least-once per destination: a failed destination fails the whole
+// export, and the retry sends duplicates to those that succeeded, unless the payload is
+// marked with Reoffer (reoffer.go).
+//
+// Route destinations are direct clients: a route outage is back-pressure to the
+// producer, not spooling.
 package route
 
 import (
@@ -63,66 +43,40 @@ type Config struct {
 	Routes []Route `json:"routes"`
 }
 
-// Route is one destination.
 type Route struct {
-	// Name labels the route in metrics/logs.
 	Name string `json:"name"`
 	// Namespaces are glob patterns matched against k8s.namespace.name
 	// (path.Match syntax: "team-a-*", "prod").
 	Namespaces []string `json:"namespaces"`
-	// Endpoint overrides the OTLP destination (empty = the default endpoint,
-	// useful for header-only tenant routing).
+	// Endpoint overrides the OTLP destination (empty = the default endpoint, for
+	// header-only tenant routing).
 	Endpoint string `json:"endpoint,omitempty"`
 	// Headers are extra headers for this route (e.g. X-Scope-OrgID).
 	Headers map[string]string `json:"headers,omitempty"`
 
-	// Credentials for this route's destination. They are not optional
-	// decoration for a route that names its OWN endpoint: such a route does
-	// NOT inherit the default chain's BearerTokenFile / CA / client
-	// certificate, because those authenticate this deployment to ITS
-	// collector and the route is a different destination — frequently a
-	// different tenant's, sometimes a different organization's. Inheriting them
-	// presented the default collector's credentials to whatever host the route
-	// named, which is a credential disclosure to a third party rather than a
-	// convenience.
+	// Credentials for this route's destination. A route naming its OWN endpoint does
+	// NOT inherit the default chain's credentials: that would disclose them to another
+	// host, often another tenant's.
 	//
-	// A route with no endpoint, or one repeating -otlp-endpoint, IS the
-	// default destination (reached with extra headers — the header-only
-	// tenancy case): it inherits everything, and any of these fields it sets
-	// wins over the inherited value, exactly as an export.<signal> override
-	// without an endpoint of its own. One derivation serves both
-	// (otlpexport.ExportConfig.RouteConfig).
+	// A route with no endpoint, or repeating -otlp-endpoint, IS the default
+	// destination: it inherits everything, and a field set here wins. See
+	// otlpexport.ExportConfig.RouteConfig.
 	BearerTokenFile string `json:"bearerTokenFile,omitempty"`
 	ClientCertFile  string `json:"clientCertFile,omitempty"`
 	ClientKeyFile   string `json:"clientKeyFile,omitempty"`
 	CAFile          string `json:"caFile,omitempty"`
-	// Insecure allows plaintext gRPC to this route (for HTTP the scheme in
-	// Endpoint decides). Unset (nil) INHERITS the merged flag base's
-	// -otlp-insecure — the ExportOverride pattern, and what every route
-	// written before this field existed relied on: a plain bool's zero value
-	// flipped those routes to TLS on upgrade, turning a working plaintext
-	// destination into an endless transient export failure with no startup
-	// signal. Plaintext-ness is transport to the named host, not a credential,
-	// so inheriting it is not the disclosure the fields above guard against.
+	// Insecure allows plaintext gRPC to this route (for HTTP the scheme in Endpoint
+	// decides). Nil INHERITS -otlp-insecure: it is transport, not a credential, and a
+	// plain bool would silently mean TLS.
 	Insecure *bool `json:"insecure,omitempty"`
-	// InsecureSkipVerify skips verifying the route destination's TLS
-	// certificate. Unlike Insecure it is NOT inherited when the route names its
-	// own endpoint: -otlp-tls-insecure-skip-verify is a trust decision about
-	// the deployment's OWN collector, and carrying it over sent this route's
-	// bearer token and client certificate to a peer whose certificate nobody
-	// checked — the carryover the export section's per-signal overrides drop
-	// for the same reason. Unset = verify on an own-endpoint route, and the
-	// inherited flag on a route that IS the default destination (no endpoint,
-	// or -otlp-endpoint repeated), where a value set here wins like the
-	// credentials above.
+	// InsecureSkipVerify skips verifying the destination's TLS certificate. Unlike
+	// Insecure it is NOT inherited by a route with its own endpoint: it is a trust
+	// decision about the deployment's own collector.
 	InsecureSkipVerify *bool `json:"insecureSkipVerify,omitempty"`
 }
 
-// ExportOverride is the route's destination fields in the shape otlpexport's
-// one destination derivation reads (ExportConfig.RouteConfig) — the same
-// shape an export.<signal> override has, so a route and a per-signal override
-// cannot derive a destination two different ways. A route has no protocol or
-// compression of its own; those stay the base's.
+// ExportOverride is the route's destination fields in the shape
+// otlpexport.ExportConfig.RouteConfig reads.
 func (rt Route) ExportOverride() otlpexport.ExportOverride {
 	return otlpexport.ExportOverride{
 		Endpoint:           rt.Endpoint,
@@ -136,14 +90,13 @@ func (rt Route) ExportOverride() otlpexport.ExportOverride {
 	}
 }
 
-// Exporter is a full destination (logs+metrics; traces optional via
-// TracesExporter).
+// Exporter is a full destination for logs and metrics; traces are optional
+// (TracesExporter).
 type Exporter interface {
 	ExportLogs(ctx context.Context, ld plog.Logs) error
 	ExportMetrics(ctx context.Context, md pmetric.Metrics) error
 }
 
-// TracesExporter ships traces.
 type TracesExporter interface {
 	ExportTraces(ctx context.Context, td ptrace.Traces) error
 }
@@ -155,50 +108,32 @@ type Destination struct {
 	Exporter   Exporter
 }
 
-// ScriptMarker is the reserved resource attribute a transform script's
-// route("name") verb stamps: the router honors it BEFORE the namespace
-// globs and strips it from the outgoing copy, so kubescrape plumbing never
-// reaches a collector. It exists as a sanctioned verb because scripts could
-// already steer routing by rewriting k8s.namespace.name — an accidental
-// contract worth replacing with an explicit one. A name matching no
-// configured route falls to the default chain, warned (throttled) rather
-// than dropped: a typo must degrade to the safe destination, not to loss.
+// ScriptMarker is the reserved resource attribute a transform script's route("name")
+// verb stamps. The router honors it BEFORE the namespace globs and strips it from the
+// outgoing copy. An unknown name falls to the default chain with a throttled warning,
+// never to loss.
 const ScriptMarker = "kubescrape.route"
 
 // Router splits payloads across destinations.
 type Router struct {
 	def   Exporter
 	dests []Destination
-	// unknownRouteGate throttles the typo'd-ScriptMarker warning: the script
-	// stamps every record of a busy stream, and the condition is a state.
+	// unknownRouteGate throttles the unknown-ScriptMarker warning, which would repeat
+	// per record.
 	unknownRouteGate logdedupe.Throttle
-	// log is the router's logger; nil means the process default (logger() in
-	// debug.go says why nothing wires one through New). It carries the Debug
-	// narration of the routing DECISION — the one thing this package could not
-	// answer during an incident.
+	// log is nil in production, meaning the process default (see logger()).
 	log *slog.Logger
-	// health[i] narrates dests[i]'s outcomes — one line when a destination
-	// starts refusing, one when it starts accepting again, with the class and a
-	// remediation hint (otlpexport.FailureReporter, the same report the default
-	// chain's client makes about the collector). A route destination is
-	// UNBUFFERED by design, so its failure is felt by the producer immediately
-	// and is worth saying out loud; it is also the destination an operator is
-	// least likely to be watching, since a tenant route is usually somebody
-	// else's collector. nil for a destination that narrates itself
-	// (otlpexport.HealthReporter) — see New.
+	// health[i] narrates dests[i]'s outcomes; nil for a destination that narrates
+	// itself (otlpexport.HealthReporter).
 	health []*otlpexport.FailureReporter
-	// nsMemo remembers namespace verdicts (nsmemo.go): dests never changes
-	// after New, so a verdict never goes stale.
+	// nsMemo remembers namespace verdicts (nsmemo.go). dests must not change after New,
+	// or they go stale.
 	nsMemo nsMemo
-	// counters[i][signal] are dests[i]'s outcome counters, bound once in New.
-	// WithLabelValues on a two-label vec builds its cache key and takes the
-	// vec's mutex on EVERY call, which made it the router's only per-export
-	// allocation on the uncopied forward — and a lock every concurrent export
-	// to any route shared.
+	// counters[i][signal] are dests[i]'s outcome counters, bound once: WithLabelValues
+	// allocates and takes the vec's mutex on every call.
 	counters [][numSignals]routeCounters
 }
 
-// routeCounters are one destination's two outcomes for one signal.
 type routeCounters struct{ routed, failed *metrics.RegCounter }
 
 // The signals a destination's counters are bound for, in signalIndex order.
@@ -224,37 +159,28 @@ func New(def Exporter, dests []Destination) *Router {
 	r.health = make([]*otlpexport.FailureReporter, len(dests))
 	r.counters = make([][numSignals]routeCounters, len(dests))
 	for i, d := range dests {
-		// Bound up front, so a configured route publishes 0 for each signal
-		// rather than being absent until its first part.
+		// Bound up front, so a configured route publishes 0 rather than being absent
+		// until its first part.
 		for s, sig := range signalNames {
 			r.counters[i][s] = routeCounters{
 				routed: obs.Routed.WithLabelValues(d.Name, sig),
 				failed: obs.RouteFailures.WithLabelValues(d.Name, sig),
 			}
 		}
-		// A destination that narrates ITSELF gets no second narrator. The
-		// production route destination is an *otlpexport.Client, which
-		// reports every wire send it makes; the agent builds it with
-		// otlpexport.WithReport so its lines name the route AND the endpoint.
-		// Narrating it here as well said every transition twice — two warns,
-		// two re-warns, two recoveries per outage, one of them under the
-		// client's default "the OTLP collector".
+		// A destination that narrates itself (an *otlpexport.Client) must not be
+		// narrated twice.
 		if hr, ok := d.Exporter.(otlpexport.HealthReporter); ok && hr.ReportsHealth() {
 			continue
 		}
-		// The route NAME, not an endpoint: a Destination holds a built
-		// Exporter and never its address. The startup summary's per-route
-		// lines are what map a name to an endpoint, once.
+		// The route NAME: a Destination does not know its endpoint, which the startup
+		// summary logs.
 		r.health[i] = otlpexport.NewFailureReporter(nil, "a routing destination", "route", d.Name)
 	}
 	return r
 }
 
 // noteDest counts and narrates one destination's result for one signal. Only a
-// DELIVERED part is counted as routed (the producer retries the whole payload,
-// so counting before the send would tally attempts); a refusal moves the
-// failure counter, which is the half that used to be missing entirely — a route
-// that never worked was indistinguishable from a route nothing matched.
+// DELIVERED part counts as routed; counting before the send would tally attempts.
 func (r *Router) noteDest(i int, signal string, err error) error {
 	c := r.counters[i][signalIndex(signal)]
 	if err == nil {
@@ -268,19 +194,12 @@ func (r *Router) noteDest(i int, signal string, err error) error {
 	return err
 }
 
-// match returns the destination index for a resource (-1 = default) and
-// whether a ScriptMarker was present. marked forces the SPLIT path even for
-// the default destination: the marker must be stripped before anything is
-// sent, and stripping may only happen on the split's copy — the caller's
-// payload is retried as-is by its producer.
+// match returns the destination index for a resource (-1 = default) and whether a
+// ScriptMarker was present. A marker forces the SPLIT path even for the default
+// destination, because it may only be stripped from a copy.
 //
-// The decision itself is decide's; match adds only the unknown-route REPORT,
-// which note gates. It exists because split matches one resource twice: its
-// scan stops where the run of one unmarked destination breaks and the grouping
-// pass then re-matches from there, so the resource at that boundary passes
-// through here twice for one payload. The throttled warning never showed it; a
-// counter does (kubescrape_routed_unknown_total read 2 for one mis-routed
-// payload). Only the grouping pass reports.
+// note gates the unknown-route report: split matches the resource at a run's boundary
+// twice, and only its grouping pass may count it.
 func (r *Router) match(res pcommon.Resource, note bool) (idx int, marked bool) {
 	v := r.decide(res.Attributes(), false)
 	if note && v.reason == reasonMarkerNamesNoRoute {
@@ -294,8 +213,7 @@ func (r *Router) match(res pcommon.Resource, note bool) (idx int, marked bool) {
 	return v.idx, v.marked
 }
 
-// The branches a routing decision can take, as the Debug line names them
-// (reasonOrder renders them in its own fixed order).
+// The branches a routing decision can take, as the Debug line names them.
 const (
 	reasonScriptMarker       = "scriptMarker"
 	reasonMarkerNamesNoRoute = "scriptMarkerNamesNoRoute"
@@ -304,11 +222,8 @@ const (
 	reasonNoGlobMatched      = "noGlobMatched"
 )
 
-// verdict is one resource's routing decision: where it goes (idx, -1 = the
-// default chain), whether a ScriptMarker forced the split path (marked), and
-// the branch that decided it (reason) with what that branch had to show for
-// itself. Every string is a view of a payload attribute or a constant, so
-// building one allocates nothing.
+// verdict is one resource's routing decision. Its strings are views of payload
+// attributes or constants, so building one allocates nothing.
 type verdict struct {
 	idx    int
 	marked bool
@@ -318,15 +233,11 @@ type verdict struct {
 	pat    string // the glob that matched; filled only when narrating
 }
 
-// decide is THE routing decision — match (the split) and explainExport (the
-// Debug narration) both call it, so the line's reasons and examples cannot
-// describe a different router from the one that split the payload.
+// decide is THE routing decision, shared by match and explainExport so the Debug line
+// cannot describe a different router.
 //
-// narrate asks for what only the narration needs, and changes no idx: the
-// glob that matched (the namespace memo remembers destinations, not patterns,
-// so a narrated decision reads the globs directly — which also means a
-// narration never teaches the memo anything), and the namespace of a resource
-// a destination-less Router has no reason to read.
+// narrate also fills in the glob that matched, which the namespace memo does not keep,
+// so it bypasses the memo. It changes no idx.
 func (r *Router) decide(attrs pcommon.Map, narrate bool) verdict {
 	if v, ok := attrs.Get(ScriptMarker); ok {
 		want := v.Str()
@@ -337,20 +248,15 @@ func (r *Router) decide(attrs pcommon.Map, narrate bool) verdict {
 		}
 		return verdict{idx: -1, marked: true, reason: reasonMarkerNamesNoRoute, want: want}
 	}
-	// No route to match is no reason to look: the destination-less Router
-	// (the self chain's preRoute, and the producers' Router with no routing:
-	// section) exists only to strip the marker above, and without this every
-	// resource of every export paid a second attribute scan for a namespace
-	// nothing could use. (No glob matched: there are none.)
+	// A Router with no destinations exists only to strip the marker above; skip the
+	// attribute scan.
 	if len(r.dests) == 0 && !narrate {
 		return verdict{idx: -1, reason: reasonNoGlobMatched}
 	}
 	ns, ok := attrs.Get(namespaceAttr)
 	if !ok {
-		// The commonest surprise, and the one a counter cannot distinguish: the
-		// self-metrics, node and cadvisor-rollup resources carry no namespace at
-		// all, so they can only ever be default — routing them needs a
-		// script marker, not another glob.
+		// Self-metrics, node and cadvisor-rollup resources carry no namespace, so only
+		// a script marker can route them.
 		return verdict{idx: -1, reason: reasonNoNamespace}
 	}
 	out := verdict{ns: ns.Str()}
@@ -366,12 +272,11 @@ func (r *Router) decide(attrs pcommon.Map, narrate bool) verdict {
 	return out
 }
 
-// ExportLogs splits by resource namespace and forwards each group.
 func (r *Router) ExportLogs(ctx context.Context, ld plog.Logs) error {
 	groups, whole := r.split("logs", ld.ResourceLogs().Len(), func(i int) pcommon.Resource {
 		return ld.ResourceLogs().At(i).Resource()
 	})
-	if groups == nil { // fast path: one destination, forwarded uncopied
+	if groups == nil { // one destination, forwarded uncopied
 		if whole >= 0 {
 			return r.noteDest(whole, "logs", r.dests[whole].Exporter.ExportLogs(ctx, ld))
 		}
@@ -381,13 +286,8 @@ func (r *Router) ExportLogs(ctx context.Context, ld plog.Logs) error {
 	for i := range parts {
 		parts[i] = plog.NewLogs()
 	}
-	// COPY into the destination parts; never mutate the caller's payload. A
-	// producer's retry re-runs the whole export on the SAME object (the
-	// tailer retries its batch in place, the tail sampler's drain re-offers
-	// its payload, the spanmetrics tap Consumes it after forwarding), so
-	// emptying the input would lose the retried batch and feed the tap zero
-	// spans. The split path pays a copy; the one-destination fast path above
-	// forwards uncopied.
+	// COPY, never move: the producer retries the SAME object, and the spanmetrics tap
+	// reads it after the forward.
 	rls := ld.ResourceLogs()
 	for i := 0; i < rls.Len(); i++ {
 		g := groups[i]
@@ -404,7 +304,6 @@ func (r *Router) ExportLogs(ctx context.Context, ld plog.Logs) error {
 		func(i int) error { return r.dests[i].Exporter.ExportLogs(ctx, parts[i+1]) })
 }
 
-// ExportMetrics splits by resource namespace and forwards each group.
 func (r *Router) ExportMetrics(ctx context.Context, md pmetric.Metrics) error {
 	groups, whole := r.split("metrics", md.ResourceMetrics().Len(), func(i int) pcommon.Resource {
 		return md.ResourceMetrics().At(i).Resource()
@@ -419,7 +318,6 @@ func (r *Router) ExportMetrics(ctx context.Context, md pmetric.Metrics) error {
 	for i := range parts {
 		parts[i] = pmetric.NewMetrics()
 	}
-	// COPY, never move — see ExportLogs.
 	rms := md.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {
 		g := groups[i]
@@ -436,9 +334,8 @@ func (r *Router) ExportMetrics(ctx context.Context, md pmetric.Metrics) error {
 		func(i int) error { return r.dests[i].Exporter.ExportMetrics(ctx, parts[i+1]) })
 }
 
-// ExportTraces splits by resource namespace and forwards each group. Route
-// destinations always support traces (they are otlpexport clients); the
-// default may not — its group then errors only if non-empty.
+// ExportTraces splits and forwards like ExportLogs. The default exporter may not
+// support traces; it then errors only if its share is non-empty.
 func (r *Router) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 	groups, whole := r.split("traces", td.ResourceSpans().Len(), func(i int) pcommon.Resource {
 		return td.ResourceSpans().At(i).Resource()
@@ -457,8 +354,6 @@ func (r *Router) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 	for i := range parts {
 		parts[i] = ptrace.NewTraces()
 	}
-	// COPY, never move — see ExportLogs (the spanmetrics tap Consumes this
-	// same payload after the forward and must still see every span).
 	rss := td.ResourceSpans()
 	for i := 0; i < rss.Len(); i++ {
 		g := groups[i]
@@ -480,19 +375,13 @@ func (r *Router) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 		func(i int) error { return r.exportRouteTraces(ctx, i, parts[i+1]) })
 }
 
-// sendSplit sends one split payload's non-empty shares and joins their
-// results: def sends the default share (nil when it is empty), hasRoute and
-// sendRoute route i's. Every route result goes through noteDest, which counts
-// the outcome (delivered vs refused) and narrates a change in that
-// destination's health.
+// sendSplit sends one split payload's non-empty shares and joins their results. def is
+// nil when the default share is empty.
 //
-// Unmarked, the default share goes first and every share goes on every
-// attempt. For a Reoffered payload the route shares go FIRST, and a TRANSIENT
-// failure among them withholds the default share: its producer will offer these
-// records again, so sending it now would only spool a second copy on the retry
-// (reoffer.go). The error returned then is the routes' — transient by
-// construction, so the producer retries rather than dropping the batch whose
-// default share has not gone anywhere yet.
+// For a Reoffered payload the route shares go FIRST, and a TRANSIENT failure among them
+// withholds the default share, since the retry would spool it a second time. The error
+// is then transient, so the producer retries rather than dropping a batch whose default
+// share has not gone anywhere.
 func (r *Router) sendSplit(ctx context.Context, signal string, def func() error,
 	hasRoute func(int) bool, sendRoute func(int) error) error {
 	reoffer := def != nil && Reoffered(ctx)
@@ -518,11 +407,8 @@ func (r *Router) sendSplit(ctx context.Context, signal string, def func() error,
 	return otlpexport.JoinErrs(errs)
 }
 
-// exportRouteTraces sends td to route i. A destination without the trace
-// capability is a wiring fault rather than a destination failure, and it
-// repeats on every export: the caller counts and narrates it through noteDest
-// like one, so "this route ships no traces" is visible in the same two places
-// as every other route failure — on the split path and the uncopied one alike.
+// exportRouteTraces sends td to route i. A destination without trace support fails like
+// any other, so noteDest reports it.
 func (r *Router) exportRouteTraces(ctx context.Context, i int, td ptrace.Traces) error {
 	d := r.dests[i]
 	te, ok := d.Exporter.(TracesExporter)
@@ -532,35 +418,20 @@ func (r *Router) exportRouteTraces(ctx context.Context, i int, td ptrace.Traces)
 	return te.ExportTraces(ctx, td)
 }
 
-// split computes the payload's routing. groups == nil means NO split: every
-// resource goes to one destination — whole, -1 being the default chain — and
-// none carries a script marker, so the caller forwards its payload untouched.
-// Otherwise groups[i] is resource i's destination and the caller copies each
-// resource into its destination's part (whole is then -1 and meaningless).
+// split computes the payload's routing. groups == nil means NO split: every resource
+// goes to one destination (whole, -1 = the default chain) and none carries a script
+// marker. Otherwise groups[i] is resource i's destination and whole is meaningless.
 //
-// The no-split answer must cost NOTHING to reach: it is the documented fast
-// path, and it is what the self-metrics, node and cadvisor-rollup shapes (no
-// k8s.namespace.name at all) take on every export — and, since a payload
-// routed whole to ONE route is the usual shape of a routed tenant's push, what
-// that takes too. Building the group slice first and discarding it allocated
-// proportionally to the resource count — 128 KB per export at the
-// 4,000-resource KSM/cadvisor shape, already half the cost of the copy the
-// fast path exists to avoid. So: extend the run of resources sharing one
-// unmarked destination with no allocation, and only where it breaks take a
-// second pass into a slice sized exactly once. The resources before the break
-// all share that destination, so re-matching them would be pure waste.
+// The no-split answer must not allocate: it is the usual case for every export. So
+// extend the run of resources sharing one unmarked destination first, and build the
+// slice only where it breaks.
 func (r *Router) split(signal string, n int, res func(int) pcommon.Resource) (groups []int, whole int) {
-	// ONE Enabled call per export decides whether the narration below is built;
-	// slog evaluates arguments eagerly, so an unguarded explainExport would walk
-	// every resource of every payload at Info. The fast path's promise above is
-	// kept: with Debug off this costs one interface call and nothing else.
+	// ONE Enabled call per export: explainExport walks every resource.
 	dbg := r.debugEnabled()
 	whole = -1
 	i := 0
 	for ; i < n; i++ {
 		idx, marked := r.match(res(i), false)
-		// A marker forces the split: it must be stripped before anything is
-		// sent, and only a COPY may be stripped.
 		if marked || (i > 0 && idx != whole) {
 			break
 		}
@@ -585,8 +456,7 @@ func (r *Router) split(signal string, n int, res func(int) pcommon.Resource) (gr
 	return groups, -1
 }
 
-// stripMarker removes the script-routing marker from a COPIED resource; it
-// must never reach a destination.
+// stripMarker removes the script-routing marker from a COPIED resource.
 func stripMarker(res pcommon.Resource) {
 	res.Attributes().Remove(ScriptMarker)
 }

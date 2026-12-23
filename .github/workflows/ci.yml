@@ -78,16 +78,21 @@ jobs:
       # TestDocumentedMetricsExist, TestFlagsDocIsCurrent and the chart goldens
       # all run in both `make test` steps above.
 
-      # The race detector over the WHOLE tree, with the shipped tags (`make
-      # race`). This used to name six packages and pass no tags, which skipped
-      # every package whose locking was most recently reworked — cumagg,
-      # servicegraph, spanmetrics and tailbuffer (chunked lock-releasing
-      # passes, whose stall tests only catch a race under -race), bearer
-      # (lock-dropped reads), otlpexport, the tailer and the server — and the
-      # tagged journald/azure/events code entirely. The allocation budgets skip
+  # Apart from `build`, whose slowest step it was: the two run side by side.
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
+      # The chart tests fail without helm when CI is set.
+      - run: hack/ensure-helm.sh
+      # The whole tree with the shipped tags. The allocation budgets skip
       # themselves under -race, so nothing needs excluding.
-      - name: go test -race
-        run: make race
+      - run: make race
 
   lint:
     runs-on: ubuntu-latest

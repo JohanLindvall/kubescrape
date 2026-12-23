@@ -135,6 +135,9 @@ their commit; count its loss once per stop, after the stall limit or when it is
 deleted or replaced. Plain files skip CRI parsing but share rotation and
 offset machinery; blank lines are discarded.
 
+After changing archive, replay or drain code, run more seeds than `make test` does:
+`go test ./internal/agent/tailer -run TestRandomArchiveOperations -archive-seeds=1000-50000`.
+
 `logscrub.defaultSet` is authoritative; its documented enumeration is in
 [AGENTS.md](../AGENTS.md). Scrub bodies before any lifting/enrichment/metrics
 can copy sensitive values. `private-key` always runs before the other

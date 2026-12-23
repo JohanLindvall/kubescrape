@@ -508,6 +508,8 @@ func (st *Store[S]) Run(ctx context.Context, exp Exporter, interval time.Duratio
 			err := st.Export(ctx, exp, res)
 			now := time.Now()
 			switch {
+			case err != nil && ctx.Err() != nil:
+				// Shutdown interrupted it; the final export carries its series.
 			case err != nil:
 				if _, loud := outage.Fail(now, exportWarnEvery); loud {
 					log.Warn("exporting cumulative metrics failed; the series are cumulative, so the next export carries them",

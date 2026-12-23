@@ -50,7 +50,7 @@ GOLANGCI_LINT_VERSION := v2.15.0
 # gets replaced.
 GOLANGCI_LINT         := hack/bin/golangci-lint
 
-.PHONY: all build test quick race vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check check-all cluster-up cluster-down e2e chaos clean
+.PHONY: all build test quick race flake bench-compare vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check check-all cluster-up cluster-down e2e chaos clean
 
 all: build
 
@@ -58,11 +58,11 @@ all: build
 # the helm the chart golden tests need, so it comes before test.
 #
 # It tests the DEFAULT tag set and compiles every variant's stubs. CI adds the
-# tag-less test run, `make race`, `make vulncheck` and both images; `make e2e`
-# needs docker/kind and is separate from both.
+# tag-less test run, `make race` and both images; `make e2e` needs docker/kind
+# and is separate from both.
 check: fmt-check vet lint helm-lint test verify-tags
 
-# `check` plus CI's race, tag-less and vulnerability runs, in parallel; the slow
+# `check` plus the race, tag-less and vulnerability runs, in parallel; the slow
 # half starts only once the fast half passes. It needs the network (vulncheck).
 check-all:
 	@./hack/check-all.sh
@@ -100,13 +100,34 @@ quick:
 race:
 	CGO_ENABLED=1 go test -race $(TAGFLAGS) $(TESTFLAGS) $(or $(strip $(PKG)),./...)
 
+# Hunts flaky tests: the packages' tests, compiled once and run repeatedly in
+# parallel processes for FLAKE_SECONDS per package. RUN picks tests by regexp,
+# RACE=1 adds the race detector.
+FLAKE_SECONDS ?= 60
+flake:
+	@test -n "$(PKG)" || { echo "usage: make flake PKG=./internal/store [RUN=TestName] [RACE=1] [FLAKE_SECONDS=60]"; exit 2; }
+	@FLAKE_SECONDS=$(FLAKE_SECONDS) ./hack/flake.sh '$(RUN)' $(if $(filter 1,$(RACE)),-race) $(TAGFLAGS) -- $(PKG)
+
+# Compares the benchmarks in PKG matching BENCH between the BASE ref and the
+# working tree, alternating between the two so machine drift hits both alike.
+BENCHSTAT_VERSION := v0.0.0-20261209194708-331cfee220ce
+BENCHSTAT         := hack/bin/benchstat
+BASE   ?= main
+BENCH  ?= .
+ROUNDS ?= 10
+bench-compare:
+	@test -n "$(PKG)" || { echo "usage: make bench-compare PKG=./internal/store [BASE=main] [BENCH=regexp] [ROUNDS=10]"; exit 2; }
+	@go version -m $(BENCHSTAT) 2>/dev/null | grep -qF $(BENCHSTAT_VERSION) || \
+		{ mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION); }
+	@ROUNDS=$(ROUNDS) ./hack/bench-compare.sh '$(BASE)' '$(BENCH)' $(TAGFLAGS) -- $(PKG)
+
 vet:
 	go vet $(TAGFLAGS) ./...
 
 # The reachable-advisory scan behind go.mod's toolchain floor (AGENTS.md), over
 # the TAGS set — the shipped pipelines' dependencies, not the stubs'. It needs
 # the network (it fetches govulncheck and the vulnerability database), so it is
-# a CI job and a pre-bump check rather than part of `make check`.
+# a daily workflow and a pre-bump check rather than part of `make check`.
 vulncheck:
 	./hack/vulncheck.sh $(TAGFLAGS)
 

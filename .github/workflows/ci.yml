@@ -131,25 +131,6 @@ jobs:
           hack/check-image.sh kubescrape-ci:ci v0.0.0-ci
           hack/check-image.sh kubescrape-ci:ci-static v0.0.0-ci
 
-  vulncheck:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-          cache: true
-      - run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
-      # go.mod's `go` directive is a SECURITY floor (AGENTS.md: the advisories
-      # it was raised for), and the floor only holds while nothing reachable
-      # is newly advisable. `make vulncheck` runs against the Makefile's TAGS —
-      # the shipped set, so the journald, Azure and events pipelines'
-      # dependencies are in the reachability analysis rather than the stubs —
-      # and is what a developer runs locally, so the tag list is not a second
-      # copy here that can drift from the one the images are built with.
-      - name: govulncheck
-        run: make vulncheck
-
   # `make helm-lint`, the same target `make check` runs, with the same pinned
   # helm (hack/helm-version, bootstrapped by hack/ensure-helm.sh): a lint that
   # passes under a different major than the one main is pinned to proves

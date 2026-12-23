@@ -390,3 +390,87 @@ func TestDockerfilesBuildWithGoModsVersion(t *testing.T) {
 		}
 	}
 }
+
+// TestFlakeNamesTheTestsThatFailed covers the three ways a run can name one: a
+// FAIL line, the running tests of a timeout, and a crash's goroutine trace.
+func TestFlakeNamesTheTestsThatFailed(t *testing.T) {
+	bash := lookPathOrSkip(t, "bash")
+	for _, tc := range []struct {
+		name, binary, want string
+	}{
+		{"passes", "exit 0", ""},
+		{"fails", `echo "--- FAIL: TestBroken (0.01s)"; echo "    a_test.go:1: detail"; exit 1`, "TestBroken"},
+		{"times out", `printf 'panic: test timed out after 5m0s\n\trunning tests:\n\t\tTestHung (5m0s)\n'; exit 2`, "TestHung"},
+		{"crashes", `echo "fatal error: concurrent map writes"; echo "example.com/p.TestCrash(0xc000)"; exit 2`, "TestCrash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			script := copyScript(t, "flake.sh", filepath.Join(root, "hack"))
+			stubDir := filepath.Join(root, "stubs")
+			mustMkdir(t, stubDir)
+			testBin := filepath.Join(root, "test-binary")
+			writeFile(t, testBin, "#!/bin/sh\n"+tc.binary+"\n", 0o755)
+			// go list ..., then go test -c -o <binary> <package>
+			writeFile(t, filepath.Join(stubDir, "go"), fmt.Sprintf(
+				"#!/bin/sh\n[ \"$1\" = list ] && { echo example.com/p %q; exit; }\ncp %q \"$4\"\n", root, testBin), 0o755)
+			cmd := exec.Command(bash, script, "", "--", "./p")
+			cmd.Env = []string{
+				"PATH=" + stubDir + string(os.PathListSeparator) + systemTools(t, root,
+					"dirname", "mktemp", "getconf", "rm", "sed", "grep", "tr", "sort", "uniq", "nice", "cp", "cat", "awk", "cut", "head", "sh"),
+				"TMPDIR=" + root, "FLAKE_SECONDS=0",
+			}
+			out, err := cmd.CombinedOutput()
+			if (err == nil) != (tc.want == "") {
+				t.Fatalf("err = %v, want failure %v:\n%s", err, tc.want != "", out)
+			}
+			if tc.want == "" {
+				return
+			}
+			// Every worker runs the binary once.
+			line := regexp.MustCompile(`(?m)^FAIL  example\.com/p ` + tc.want + `: failed (\d+) of (\d+) runs$`)
+			if m := line.FindSubmatch(out); m == nil || !bytes.Equal(m[1], m[2]) {
+				t.Errorf("no summary line names %s with its count:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+// TestBenchCompareRemovesItsWorktree: a comparison that fails after creating
+// BASE's worktree must not leave it registered in the developer's repository.
+func TestBenchCompareRemovesItsWorktree(t *testing.T) {
+	bash := lookPathOrSkip(t, "bash")
+	git := lookPathOrSkip(t, "git")
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	script := copyScript(t, "bench-compare.sh", filepath.Join(repo, "hack"))
+	stubDir := filepath.Join(root, "stubs")
+	mustMkdir(t, stubDir)
+	writeFile(t, filepath.Join(stubDir, "go"), "#!/bin/sh\nls -d \"$TMPDIR\"/kubescrape-bench.*/tree\necho broken-go >&2\nexit 1\n", 0o755)
+	env := append(withoutEnv(os.Environ(), "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "TMPDIR", "PATH"),
+		"PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"), "TMPDIR="+root)
+	gitOut := func(args ...string) string {
+		cmd := exec.Command(git, append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	gitOut("init", "--quiet")
+	gitOut("add", ".")
+	gitOut("commit", "--quiet", "-m", "base")
+
+	cmd := exec.Command(bash, script, "HEAD", ".", "--", "./p")
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "broken-go") {
+		t.Fatalf("err = %v, want go's failure:\n%s", err, out)
+	}
+	if list := gitOut("worktree", "list", "--porcelain"); strings.Count(list, "worktree ") != 1 {
+		t.Errorf("a worktree is left behind:\n%s", list)
+	}
+	if left, _ := filepath.Glob(filepath.Join(root, "kubescrape-bench.*")); len(left) != 0 {
+		t.Errorf("left behind: %q", left)
+	}
+}

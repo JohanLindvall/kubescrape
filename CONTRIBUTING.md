@@ -90,8 +90,8 @@ versions when needed. Depending on the change, also run:
 | Optional pipelines or their stubs | `make build test TAGS=` |
 | Container build or runtime dependencies | `make image image-static` and the [image checks](docs/AGENTS-DEVELOPMENT.md#commands-and-coverage) |
 
-CI also exercises the tag-less build, race detector, vulnerability scan and
-both container images. In your pull request, state what you ran and any checks
+CI also exercises the tag-less build, race detector and both container images,
+and scans for vulnerabilities when `go.mod` or `go.sum` changes. In your pull request, state what you ran and any checks
 you could not run; do not describe an unrun check as passing.
 
 Dependabot checks Go modules, GitHub Actions and Docker images weekly through

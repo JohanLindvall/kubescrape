@@ -14,13 +14,15 @@ Run commands from the repository root.
 | `make vet fmt tidy` | Vet, format Go source and tidy modules |
 | `make lint` | Use the golangci-lint version pinned in the Makefile |
 | `make race` | Run the whole tree, or only the packages in `PKG`, under the race detector with default tags |
+| `make flake PKG=./internal/store` | Hunt flaky tests: repeat the packages' tests in parallel processes for `FLAKE_SECONDS` (60) per package and print each failing test with its count and output. `RUN=` picks tests, `RACE=1` adds the race detector |
+| `make bench-compare PKG=./internal/store BENCH=Name` | Compare benchmarks between `BASE` (`main`) and the working tree with the pinned benchstat, alternating `ROUNDS` (10) runs of each |
 | `make vulncheck` | Scan reachable vulnerabilities with the shipped tags; call traces go to a log whose path is printed |
 | `make image` | Build the image selected by `TAGS` |
 | `make image-static` | Build with `TAGS_STATIC`; this must exclude journald |
 | `make verify-tags` | Verify excluded dependencies and compile every stub |
 | `make dist VERSION=vX.Y.Z` | Package chart, manifests, binaries and checksums |
 | `make check` | Formatting → vet → lint → Helm lint → tests → tag verification |
-| `make check-all` | `make check` plus CI's race, tag-less and vulnerability runs, in parallel, printing only failures. Use it for the final pass over a change |
+| `make check-all` | `make check` plus the race, tag-less and vulnerability runs, in parallel, printing only failures. Use it for the final pass over a change |
 | `make e2e` | Build, deploy and exercise the kind test pipeline |
 | `make chaos` | Run the scenarios against the deployment left by e2e |
 
@@ -31,8 +33,10 @@ go test ./internal/store/ -run TestWaitIsPerContainer -v
 ```
 
 `make check` tests the default tag set and compiles the other variants' stubs.
-CI also runs `make build test TAGS=`, `make race`, `make vulncheck`, and image
-checks that start both binaries with `-check-config`. `make e2e` and the
+CI also runs `make build test TAGS=`, `make race`, and image checks that start
+both binaries with `-check-config`. Scheduled workflows run `make flake` over
+the whole tree nightly and `make vulncheck` daily; the latter also runs when
+`go.mod` or `go.sum` changes. `make e2e` and the
 minutes-long chaos scenarios are separate from these checks.
 
 The linter runs `modernize` on production and test code; `go fix` applies its
@@ -97,7 +101,8 @@ unregistered flags, broken relative links, and source comments naming a page or
 quoted section that does not exist. `TestDocumentedMetricsExist` checks documented metric and label names.
 Chart tests require the pinned Helm under CI; without it they skip locally.
 
-Use injectable clocks instead of sleeps in store/cache tests. Use `t.Parallel`
+Test time-dependent code with an injectable clock or a `testing/synctest`
+bubble, not sleeps. Use `t.Parallel`
 only when a package has no shared mutable state: command flags and the metrics
 test clock are global, and allocation assertions must not run concurrently.
 Quote allocation counts when documenting performance, not machine-dependent

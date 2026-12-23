@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for flushing and export (flush.go): record building, enrichment,
-// grouping, log rules, log-metrics resolution and commit clamping.
 package tailer
 
 import (
@@ -53,7 +51,6 @@ func TestEnrichedRecords(t *testing.T) {
 		t.Error("trace id not set")
 	}
 
-	// The plain line keeps the CRI timestamp and default severity.
 	lr, ok = exp.record(1)
 	if !ok {
 		t.Fatal("record 1 missing")
@@ -78,8 +75,7 @@ func TestFileAttributes(t *testing.T) {
 	writeLog(t, dir, line0, `2026-07-05T10:00:01Z stdout F world`)
 	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 records")
 
-	// log.file.position is the record's start: record 0 begins at 0, record 1
-	// just after the first physical line (its bytes + newline).
+	// log.file.position is where the record's first physical line starts.
 	for i, want := range []int64{0, int64(len(line0) + 1)} {
 		lr, ok := exp.record(i)
 		if !ok {
@@ -109,9 +105,7 @@ func TestLogAttrsGrouping(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// Two lines for tenant A, one for tenant B, one non-structured — the
-	// tenant attribute is a resource attribute, so A and B must land in
-	// separate ResourceLogs.
+	// The tenant is a resource attribute, so A and B land in separate ResourceLogs.
 	writeLog(t, dir,
 		`2026-07-05T10:00:00Z stdout F {"tenant":"a","req":"r1"}`,
 		`2026-07-05T10:00:01Z stdout F {"tenant":"b","req":"r2"}`,
@@ -140,7 +134,6 @@ func TestLogAttrsGrouping(t *testing.T) {
 	if tenantCounts["a"] != 2 || tenantCounts["b"] != 1 || tenantCounts["<none>"] != 1 {
 		t.Errorf("tenant record counts = %+v", tenantCounts)
 	}
-	// The log-target attribute lands on the record.
 	lr, ok := exp.record(0)
 	if !ok {
 		t.Fatal("record 0 missing")
@@ -150,17 +143,13 @@ func TestLogAttrsGrouping(t *testing.T) {
 	}
 }
 
-// The tailer's logchain.Resolver must resolve metric values/labels and rule keys
-// against RECORD attributes (line-derived, via logattrs) first and RESOURCE
-// attributes (k8s metadata) second — the pooled resolver's per-record binding.
-// The metrics package tests these semantics with fake closures; this pins the
-// tailer's actual wiring.
+// The tailer's wiring of logchain.Resolver: metric values, labels and rule keys resolve
+// record attributes first, then resource attributes.
 func TestMetricResolverRecordAndResourceAttrs(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
 	tl := newTestTailer(dir, "", exp)
 
-	// Lift the JSON key "dur" onto the log RECORD as attribute "req.ms".
 	ex, err := logattrs.New(&logattrs.Config{Rules: []logattrs.Rule{
 		{Key: "dur", Attribute: "req.ms"},
 	}})
@@ -169,8 +158,7 @@ func TestMetricResolverRecordAndResourceAttrs(t *testing.T) {
 	}
 	tl.cfg.Chain.LogAttrs = ex
 
-	// Value from the RECORD attribute; label from a RESOURCE attribute
-	// (k8s.pod.name comes from fakeMeta's metadata).
+	// The value comes from a record attribute, the label from a resource attribute.
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "req_ms_total", Type: metrics.CounterType, Value: "req.ms",
 		Labels: []string{"pod=$k8s.pod.name"},
@@ -180,8 +168,7 @@ func TestMetricResolverRecordAndResourceAttrs(t *testing.T) {
 	}
 	tl.cfg.Chain.LogMetrics = set
 
-	// A drop rule keyed on the RECORD attribute (logchain.Resolver.RuleFn's
-	// attribute arm): lines with req.ms=13 are dropped from export.
+	// A drop rule keyed on the record attribute.
 	tl.cfg.Chain.Rules = mustLineFilter(t, []logline.LineRule{
 		{Action: "drop", Match: []string{"req.ms=13"}},
 	})
@@ -198,10 +185,9 @@ func TestMetricResolverRecordAndResourceAttrs(t *testing.T) {
 	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 kept records")
 	waitFor(t, func() bool { return obs.LogRulesDropped.Value()-dropped == 1 }, "1 rule-dropped record")
 
-	// Metrics saw all three lines (metrics run before rules): 40+13+2.
+	// Metrics run before the rules, so all three lines count: 40+13+2.
 	waitFor(t, func() bool { return countMetric(t, set, "req_ms_total") == 55 }, "metric sum 55")
 
-	// The label resolved from the file's RESOURCE attributes.
 	expm := &capMetricsExporter{}
 	if err := set.Export(t.Context(), expm, 0); err != nil {
 		t.Fatal(err)
@@ -211,8 +197,6 @@ func TestMetricResolverRecordAndResourceAttrs(t *testing.T) {
 	}
 }
 
-// hasLabel reports whether any exported data point of the named metric carries
-// the given label value.
 func (c *capMetricsExporter) hasLabel(name, key, val string) bool {
 	for _, md := range c.md {
 		rms := md.ResourceMetrics()
@@ -247,8 +231,8 @@ func mustLineFilter(t *testing.T, rules []logline.LineRule) *logline.LineFilter 
 	return f
 }
 
-// Rules drop matching records; offsets still advance so dropped lines are not
-// re-read after a restart, and log metrics still see every line.
+// Offsets advance past dropped lines, so a restart does not re-read them, and log metrics
+// still see every line.
 func TestRulesDrop(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -281,10 +265,8 @@ func TestRulesDrop(t *testing.T) {
 		t.Fatalf("kept records = %q", got)
 	}
 
-	// Metrics saw all four lines, not just the kept ones.
 	waitFor(t, func() bool { return countMetric(t, set, "lines_total") == 4 }, "metric count 4")
 
-	// The dropped lines' offsets committed: the file shows no lag.
 	tl2 := tl // status is published by the running tailer
 	waitFor(t, func() bool {
 		for _, fs := range tl2.Status() {
@@ -296,7 +278,7 @@ func TestRulesDrop(t *testing.T) {
 	}, "offsets committed past dropped lines")
 }
 
-// A batch where every record is dropped exports nothing but still commits.
+// A batch whose every record is dropped exports nothing but still commits.
 func TestRulesAllDropped(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -322,7 +304,6 @@ func TestRulesAllDropped(t *testing.T) {
 	}
 }
 
-// Sampling keeps a deterministic fraction of matching lines.
 func TestRulesSample(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -347,7 +328,6 @@ func TestRulesSample(t *testing.T) {
 	}
 }
 
-// countMetric renders the set and returns the total of a counter.
 func countMetric(t *testing.T, set *metrics.DynamicMetricSet, name string) float64 {
 	t.Helper()
 	exp := &capMetricsExporter{}
@@ -357,9 +337,7 @@ func countMetric(t *testing.T, set *metrics.DynamicMetricSet, name string) float
 	return exp.total(name)
 }
 
-// capMetricsExporter captures exported metrics for countMetric. Payloads are
-// deep-copied: Export reuses and clears its payload after each ExportMetrics
-// call (the real client has marshaled it by then).
+// capMetricsExporter deep-copies payloads: Export reuses its payload after each call.
 type capMetricsExporter struct{ md []pmetric.Metrics }
 
 func (c *capMetricsExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
@@ -392,9 +370,8 @@ func (c *capMetricsExporter) total(name string) float64 {
 	return sum
 }
 
-// A flush whose records carry line-derived RESOURCE attributes (several
-// ResourceLogs per file) and which FAILS: every group must rewind together and
-// be re-shipped — the grouping must not change the offset accounting.
+// One file's records span several ResourceLogs; on a failed flush they must rewind and
+// ship again together.
 func TestLogAttrsGroupsRewindOnFailedFlush(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -416,7 +393,7 @@ func TestLogAttrsGroupsRewindOnFailedFlush(t *testing.T) {
 	)
 	tl.scanDir(nil, false)
 
-	exp.fail = 3 // the first flush fails: all three groups must rewind
+	exp.fail = 3 // the first flush fails
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 
@@ -438,10 +415,8 @@ func TestLogAttrsGroupsRewindOnFailedFlush(t *testing.T) {
 	}
 }
 
-// A candidate naming a DEAD segment id (a truncated-away incarnation) must
-// resolve to nothing: neither the tail checkpoint nor any live segment may
-// move. The segment-qualified position IS the staleness check that the old
-// rotation-generation protocol provided.
+// A candidate naming a dead segment id must move neither the tail checkpoint nor a live
+// segment.
 func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -452,7 +427,7 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 	f.readPos = 42
 	tl.newPipeline(f) // issues tail id 1
 	deadSeg := f.tail
-	f.newTail() // the old incarnation's id is now dead
+	f.newTail() // the old id is now dead
 
 	inf := &batchInfo{
 		cands: map[*file]map[int]int64{f: {deadSeg: 100}},
@@ -466,26 +441,19 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 		t.Fatalf("dead-segment candidate materialized a segment: %v", f.segments)
 	}
 
-	// The old gen-checked pipelined model SKIPPED the rewind of a stale-gen
-	// file at apply time (a rotation might have reset its offsets in between).
-	// Synchronous flush removed that interleaving, so failBatch now rewinds
-	// EVERY batched file unconditionally — including one whose only candidate
-	// names a dead segment: rewind is idempotent (readPos back to committed)
-	// and cannot corrupt the already-restarted offsets.
-	f.readPos = 99 // pretend read-ahead past committed
+	// failBatch rewinds every batched file, including one whose only candidate is dead: a
+	// rewind is idempotent.
+	f.readPos = 99 // read ahead of committed
 	tl.failBatch(inf, errors.New("boom"))
 	if f.readPos != f.committed {
 		t.Fatalf("failBatch did not rewind the dead-segment file: readPos=%d committed=%d", f.readPos, f.committed)
 	}
 }
 
-// A record exported while ANOTHER stream's multi-line group is still buffered
-// has its commit withheld by the build-time watermark clamp. Once the group
-// resolves, the withheld high offset must be re-offered (file.exportedHighs) —
-// without it, committed freezes below readPos FOREVER: the high entry belongs
-// to an earlier batch no later maxOffsets ever sees, so a restart re-reads
-// the tail (duplicates), idle-close can never release the fd, and the lag
-// gauges show phantom backlog.
+// While another stream's group is buffered, the watermark clamp withholds a delivered
+// record's commit. It must be offered again once the group resolves (file.exportedHighs),
+// or committed stays below readPos for good: a phantom lag, a held fd and duplicates after
+// a restart.
 func TestWithheldCommitReleasedOnceGroupResolves(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -508,7 +476,7 @@ func TestWithheldCommitReleasedOnceGroupResolves(t *testing.T) {
 			t.Fatal(err)
 		}
 		if f != nil && f.committed == st.Size() {
-			return // everything read is either exported or accounted; no freeze
+			return // exported or accounted
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -517,8 +485,6 @@ func TestWithheldCommitReleasedOnceGroupResolves(t *testing.T) {
 		f.committed, f.readPos)
 }
 
-// The scrubber runs before anything copies from the body: the exported
-// record must carry the redacted form.
 func TestScrubRedactsExportedBodies(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -550,12 +516,8 @@ func TestScrubRedactsExportedBodies(t *testing.T) {
 	}
 }
 
-// A definitive rejection must not be retried forever. One sweep goroutine
-// serves every file on the node, so a batch the collector will never accept
-// (over a receiver's body limit, unimplemented, malformed) would otherwise pin
-// the file at its committed offset and stop ALL log shipping on that node —
-// until the file rotates away and the backlog is lost outright. The poisoned
-// batch is dropped, counted, and everything after it still ships.
+// A batch the collector will never accept must be dropped and counted: retrying it would
+// stop log shipping for the whole node, since one goroutine serves every file.
 func TestPermanentRejectionDropsAndKeepsShipping(t *testing.T) {
 	before := obs.LogPermanentDropped.Value()
 	beforeEntries := obs.LogEntries.Value()
@@ -575,16 +537,14 @@ func TestPermanentRejectionDropsAndKeepsShipping(t *testing.T) {
 		return slices.Contains(exp.get(), "after")
 	}, "later lines to ship after the drop")
 
-	// The dropped batch must not have been re-sent: its offsets advanced.
+	// Its offsets advanced, so it was not sent again.
 	for _, r := range exp.get() {
 		if r == "poison" {
 			t.Fatal("the permanently rejected record was re-exported; its offsets did not advance")
 		}
 	}
 
-	// The drop is counted as a DROP, not as an export and not as a rewind:
-	// "poison" never reached the collector and no file was rewound. Exactly
-	// one record shipped after it ("after"), which is what LogEntries counts.
+	// Only "after" was exported, so only it counts as an entry.
 	if got := obs.LogEntries.Value() - beforeEntries; got != 1 {
 		t.Errorf("kubescrape_log_entries_total moved by %v; want 1 — the dropped record was counted as exported", got)
 	}
@@ -593,17 +553,14 @@ func TestPermanentRejectionDropsAndKeepsShipping(t *testing.T) {
 	}
 }
 
-// A multi-line group can join across a replay that the per-sweep byte budget
-// interrupted, so the entry spans a segment whose remainder was never read.
-// Proposing that segment's recorded `to` committed and retired it — fd closed,
-// checkpoint entry gone — over lines nobody had fed: silent loss in the one
-// path that exists because nothing else can recover those bytes.
+// A group can join across a replay that the byte budget interrupted. Committing that
+// segment's `to` would retire it over lines nobody has fed.
 func TestTraversedSegmentsAreNotClaimedWhileUnfed(t *testing.T) {
 	sg := &segment{id: 1, committed: 100, to: 5000}
 	f := &file{ledger: ledger{segments: []*segment{sg}, tail: 2}}
 	e := entry{file: f, start: pos{seg: 1, off: 4000}, end: pos{seg: 2, off: 80}}
 
-	// Interrupted replay: segment 1 still owes [committed, to).
+	// Interrupted: segment 1 still owes [committed, to).
 	cands := map[*file]map[int]int64{}
 	proposeCandidates(cands, e)
 	if off, ok := cands[f][1]; ok {
@@ -613,8 +570,7 @@ func TestTraversedSegmentsAreNotClaimedWhileUnfed(t *testing.T) {
 		t.Errorf("the entry's own end must still commit, got %d", cands[f][2])
 	}
 
-	// Fed: every owed line is live, so the traversal genuinely covers the
-	// segment and its completion is proposed.
+	// Fed: every owed line is live, so the entry covers the segment.
 	sg.fed = true
 	cands = map[*file]map[int]int64{}
 	proposeCandidates(cands, e)
@@ -622,10 +578,8 @@ func TestTraversedSegmentsAreNotClaimedWhileUnfed(t *testing.T) {
 		t.Errorf("a fed traversed segment must be proposed complete, got %d", cands[f][1])
 	}
 
-	// The gate must be PER-SEGMENT: the file-level segmentsFed is false for
-	// the whole of a replay pass, and proposeCandidates is evaluated once at
-	// flush time — so gating on it dropped this claim permanently, leaving a
-	// segment nothing could ever retire.
+	// The gate is per segment: the file-level segmentsFed is false for the whole replay
+	// pass, and a claim dropped at flush time is never made again.
 	f.segmentsFed = false
 	cands = map[*file]map[int]int64{}
 	proposeCandidates(cands, e)
@@ -634,16 +588,9 @@ func TestTraversedSegmentsAreNotClaimedWhileUnfed(t *testing.T) {
 	}
 }
 
-// Withholding is per SEGMENT: the watermark clamp lowers or deletes each
-// segment's candidate independently. The memory of what was withheld must be
-// per segment too.
-//
-// Collapsing it to one max per file discarded an OLDER segment's
-// delivered-but-withheld high the moment a newer segment had one, because
-// pos.less orders by segment id first. That segment's `committed` then stuck
-// below its `to` for good, and retirement is the only thing that closes its fd
-// and drops its checkpoint Prefix entry — so a rotated inode was pinned and
-// re-persisted on every save, forever.
+// Withheld commits are remembered per segment. One maximum per file would forget an older
+// segment's delivered high, leaving that segment never retired: its fd and checkpoint
+// entry held for good.
 func TestWithheldCommitsAreRememberedPerSegment(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -653,14 +600,12 @@ func TestWithheldCommitsAreRememberedPerSegment(t *testing.T) {
 		source: &compiledSource{name: "containers", containerd: true}}
 	tl.newPipeline(f)
 	oldSeg := f.tail
-	// An older segment with an owed range, then a fresh tail.
 	f.segments = append(f.segments, &segment{id: oldSeg, committed: 10, to: 100, fed: true})
 	f.newTail()
 	newSeg := f.tail
 
-	// Both segments have delivered-but-withheld highs in the same batch: the
-	// clamp lowered the CANDIDATES (what commits now) below the unclamped
-	// highs (what was actually delivered).
+	// Both segments have highs that were delivered while the clamp held their candidates
+	// back.
 	inf := &batchInfo{
 		cands: map[*file]map[int]int64{f: {oldSeg: 10, newSeg: 0}},
 		highs: map[*file]map[int]int64{f: {oldSeg: 100, newSeg: 50}},
@@ -676,14 +621,9 @@ func TestWithheldCommitsAreRememberedPerSegment(t *testing.T) {
 	}
 }
 
-// A log-derived metric must land on the SAME OTLP resource as the records it
-// counts. When a line lifts a RESOURCE attribute the records go under a
-// resource carrying it, and the metric has to agree — every other producer in
-// this repo passes the group's resource; the tailer passed the file's, which
-// omits the lifted half.
-//
-// Two lines lifting DIFFERENT values must also produce two distinct bound
-// resources, or the second silently inherits the first's.
+// A log-derived metric lands on the same OTLP resource as the records it counts, lifted
+// resource attributes included. Lines lifting different values bind two distinct
+// resources.
 func TestLogMetricResourceCarriesLiftedResourceAttrs(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -718,8 +658,7 @@ func TestLogMetricResourceCarriesLiftedResourceAttrs(t *testing.T) {
 	if err := set.Export(t.Context(), expm, 0); err != nil {
 		t.Fatal(err)
 	}
-	// The metric's resources must carry the lifted attribute, and carry BOTH
-	// values — one bound resource per group, not one per file.
+	// One bound resource per group, not per file.
 	got := map[string]bool{}
 	for _, md := range expm.md {
 		rms := md.ResourceMetrics()
@@ -737,14 +676,9 @@ func TestLogMetricResourceCarriesLiftedResourceAttrs(t *testing.T) {
 	}
 }
 
-// The watermark clamp has three arms, and the one for a candidate in a segment
-// NEWER than the watermark's (`wm.seg < seg`) withholds the commit entirely:
-// the buffered bytes precede it in stream order but live in an OLDER
-// incarnation, so no offset in this segment is safe yet. Only the other two
-// arms were exercised. Without it the tail's checkpoint advances over a
-// carried multi-line group's still-unexported bytes, and a crash there ships
-// the record with its middle missing (the joined "frag-a"+"frag-b"+"frag-c"
-// arrives as "frag-a"+"frag-c") with every loss counter flat.
+// A candidate in a newer segment than the watermark's is withheld: the buffered bytes
+// precede it in stream order, and committing past them would lose the middle of the record
+// in a crash.
 func TestCandidateInANewerSegmentThanTheWatermarkIsWithheld(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -765,17 +699,16 @@ func TestCandidateInANewerSegmentThanTheWatermarkIsWithheld(t *testing.T) {
 	end1 := int64(len(l1) + 1)
 	tl.feedLine(ctx, f, l1, 0, end1, time.Now())
 
-	// A rename rotation with the run buffered: the pipeline is CARRIED, the
-	// old tail is recorded as a segment and a fresh tail id is issued.
+	// A rename rotation carries the pipeline, records the old tail as a segment and issues
+	// a fresh tail id.
 	tl.reopen(ctx, f, true, true)
 
-	// Segment 2 (the new inode): the run continues at offset 0 ...
+	// Segment 2: the run continues at offset 0.
 	l2 := timeNowCRI() + " stdout P frag-b"
 	end2 := int64(len(l2) + 1)
 	tl.feedLine(ctx, f, l2, 0, end2, time.Now())
-	// ... and the OTHER stream ships a complete line right after it, whose
-	// end is a commit candidate in the NEW segment while the watermark sits
-	// in the old one.
+	// The other stream's complete line is a commit candidate here, while the watermark is
+	// in the old segment.
 	l3 := timeNowCRI() + " stderr F done"
 	end3 := end2 + int64(len(l3)+1)
 	tl.feedLine(ctx, f, l3, end2, end3, time.Now())
@@ -793,19 +726,9 @@ func TestCandidateInANewerSegmentThanTheWatermarkIsWithheld(t *testing.T) {
 	}
 }
 
-// A REWIND must drop the file's withheld commit highs. `exportedHighs` names
-// entries that were DELIVERED but whose commit the watermark clamp held back,
-// and a later flush re-offers them once nothing is buffered — which is right
-// for as long as those bytes are still the bytes the file holds. A rewind is
-// the one restart path that reuses the TAIL ID (the file is unchanged, so no
-// newTail is issued, unlike every replacement path), and it puts readPos back
-// to `committed`; from there nothing detects an in-place truncate-and-rewrite
-// (logrotate copytruncate, or an app reopening with O_TRUNC): the pre-read
-// fingerprint re-verify is skipped at readPos 0 and neither truncation arm of
-// handleRotation can fire on a from-zero read. So a surviving high commits the
-// REPLACEMENT's checkpoint past bytes it never exported — measured at
-// committed=587 for a 112-byte replacement, 9 of 11 lines never exported and
-// the restart resuming mid-line into a torn body, with every loss counter flat.
+// A rewind keeps the tail id and restarts at `committed`, from where an in-place
+// truncate-and-rewrite goes undetected. So it must drop the withheld highs, or one of them
+// commits the replacement past bytes never exported.
 func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -821,8 +744,8 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 	tl.newPipeline(f)
 	tl.files[f.path] = f
 
-	// One stream holds an open CRI P run at offset 0, so the watermark pins
-	// every commit at 0 while the OTHER stream's entries are delivered.
+	// An open P run at offset 0 pins every commit at 0 while the other stream's entries
+	// are delivered.
 	hold := timeNowCRI() + " stdout P frag"
 	off := int64(len(hold) + 1)
 	tl.feedLine(ctx, f, hold, 0, off, time.Now())
@@ -842,8 +765,8 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 	}
 	tailBefore := f.tail
 
-	// A collector blip: the next batch fails all three attempts, so failBatch
-	// rewinds the file to its committed offset (0) and purges the pipeline.
+	// The next batch fails all three attempts, so the file rewinds to 0 and the pipeline
+	// is purged.
 	exp.fail = 3
 	blip := timeNowCRI() + " stderr F blip"
 	tl.feedLine(ctx, f, blip, off, off+int64(len(blip)+1), time.Now())
@@ -858,9 +781,8 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 			"checkpoint jump to %d", f.exportedHighs, high)
 	}
 
-	// The writer truncates the file in place and rewrites it far shorter. The
-	// rewind left readPos at 0, so nothing detected the swap: the replacement
-	// is read from zero and its one line is all that was ever exported.
+	// The file is truncated and rewritten shorter. readPos is 0, so nothing detects the
+	// swap.
 	repl := timeNowCRI() + " stderr F replacement"
 	replEnd := int64(len(repl) + 1)
 	tl.feedLine(ctx, f, repl, 0, replEnd, time.Now())

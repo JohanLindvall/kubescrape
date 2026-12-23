@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for reading and metadata resolution (read.go, resolve.go): readFile
-// truncation decisions, copytruncate guards and resolve backoff.
 package tailer
 
 import (
@@ -66,7 +64,7 @@ func TestTruncationRestartsAtZero(t *testing.T) {
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F one")
 	waitFor(t, func() bool { return len(exp.get()) == 1 }, "pre-truncation record")
 
-	// In-place truncation (copytruncate-style) with shorter new content.
+	// Truncated in place, with shorter new content.
 	path := filepath.Join(dir, logName)
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
@@ -78,13 +76,8 @@ func TestTruncationRestartsAtZero(t *testing.T) {
 	}
 }
 
-// TestCopyTruncateWithBufferedGroupCommitsNewOffsets is the regression test
-// for the truncation reopen path: entries flushed out of the old content's
-// pipeline carry old offsets, which must never drive the new inode's
-// checkpoint (the non-carry reopen bumps the generation exactly like the
-// carry path). Before the fix, the committed offset landed in the replaced
-// content's offset space and a restart skipped that many bytes of the new
-// content.
+// Entries flushed from the old content's pipeline carry old offsets, which must not drive
+// the new content's checkpoint: a restart would skip that many bytes.
 func TestCopyTruncateWithBufferedGroupCommitsNewOffsets(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -92,14 +85,12 @@ func TestCopyTruncateWithBufferedGroupCommitsNewOffsets(t *testing.T) {
 	tl.statusEvery = 20 * time.Millisecond
 	stop := startTailer(t, tl)
 
-	// A fat exported line, then an unterminated CRI P-fragment that stays
-	// buffered in the pipeline.
+	// An exported line, then a P fragment that stays buffered.
 	fat := strings.Repeat("x", 2048)
 	writeLog(t, dir, timeNowCRI()+" stdout F "+fat)
 	waitFor(t, func() bool { return len(exp.get()) >= 1 }, "fat line exported")
 	writeLog(t, dir, timeNowCRI()+" stdout P dangling-fragment")
-	// The fragment is buffered once it has been read (ReadPos advanced) but
-	// not committed (the watermark holds the checkpoint at the fat line).
+	// The fragment has been read, and the watermark holds the checkpoint before it.
 	waitFor(t, func() bool {
 		for _, fs := range tl.Status() {
 			if fs.ReadPos > fs.Committed && fs.Committed > 0 {
@@ -109,7 +100,6 @@ func TestCopyTruncateWithBufferedGroupCommitsNewOffsets(t *testing.T) {
 		return false
 	}, "fragment buffered")
 
-	// copytruncate: replace the content with something short.
 	if err := os.Truncate(filepath.Join(dir, logName), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +108,6 @@ func TestCopyTruncateWithBufferedGroupCommitsNewOffsets(t *testing.T) {
 		return slices.Contains(exp.get(), "after-truncate")
 	}, "post-truncate line exported")
 
-	// The committed offset must stay within the new content's size.
 	size, err := os.Stat(filepath.Join(dir, logName))
 	if err != nil {
 		t.Fatal(err)
@@ -134,36 +123,9 @@ func TestCopyTruncateWithBufferedGroupCommitsNewOffsets(t *testing.T) {
 	stop()
 }
 
-// TestCopyTruncateRefillPastOffsetKeepsPrefix: readFile's identity re-check
-// (tailer.go:1365-1366, 1380) only hashes the file head when the sweep read ZERO
-// new bytes:
-//
-//	read == 0 && !st.ModTime().Equal(f.lastMod) && !f.fp.matches(f.f)
-//
-// A copytruncate (logrotate's copytruncate, or any writer that truncates and
-// keeps writing) whose writer refills the file PAST our read offset before the
-// next sweep therefore yields bytes (read > 0) and is never identified as a
-// rewrite: the sweep reads from the stale offset into the middle of the NEW
-// content. Everything the new content holds below the old offset is skipped
-// forever, and the first line read is a mid-line fragment.
-//
-// state: committed = readPos = 108 (3 old lines shipped)
-//
-//	-> writer truncates to 0 and writes 10 new lines (370 bytes)
-//	-> sweep: inode unchanged, size 370 >= readPos 108, read yields 262 bytes
-//	-> new-01..new-02 (and half of new-03) are never read: DATA LOST.
-//
-// Fix: hoist the identity check ahead of the read — stat first, and whenever the
-// mtime changed since the last sweep verify f.fp before consuming bytes at the
-// stale offset (the fingerprint hash is 1 KiB per changed file per sweep), or
-// track the expected size and re-verify whenever size < readPos OR the head hash
-// moved. The current post-read check can only ever catch a rewrite that lands at
-// a size <= the old offset.
-//
-// Severity: MEDIUM-HIGH — silent, unbounded loss; needs copytruncate rotation
-// (not what kubelet does, but standard for logrotate-managed plain sources,
-// which the tailer explicitly supports) and a writer that outruns one poll
-// interval.
+// If the writer refills a truncated file past our offset before the next sweep, the size
+// gives nothing away. Identity must be checked before reading, or the read resumes
+// mid-line and the new content below the old offset is lost.
 func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -179,15 +141,13 @@ func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 	)
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
-	tl.flush(ctx) // the three old lines are shipped and committed
+	tl.flush(ctx) // the three old lines are committed
 
 	f := tl.files[path]
 	if f.committed == 0 {
 		t.Fatal("setup: nothing committed")
 	}
 
-	// copytruncate: the content is copied away, the file truncated in place, and
-	// the writer immediately refills it past our committed offset.
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
 	}
@@ -218,8 +178,7 @@ func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 	}
 }
 
-// A checkpoint whose offset is past the (truncated) file's size must restart at
-// zero, not skip the new content.
+// A stored offset past the file's size restarts at zero.
 func TestCheckpointBeyondTruncatedSizeRereads(t *testing.T) {
 	dir := t.TempDir()
 	cp := filepath.Join(t.TempDir(), "checkpoint")
@@ -239,8 +198,7 @@ func TestCheckpointBeyondTruncatedSizeRereads(t *testing.T) {
 	tl.flush(ctx)
 	tl.saveCheckpoints()
 
-	// The file is truncated in place and refilled with SHORTER content while the
-	// tailer is down; the checkpoint offset now exceeds its size.
+	// Truncated and refilled with less while the tailer is down.
 	if err := os.Truncate(filepath.Join(dir, logName), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -257,8 +215,7 @@ func TestCheckpointBeyondTruncatedSizeRereads(t *testing.T) {
 	}
 }
 
-// flakyMeta fails the first `fails` Container calls, then delegates to
-// fakeMeta. calls counts every invocation (backoff assertions).
+// flakyMeta fails the first `fails` Container calls and counts them all.
 type flakyMeta struct {
 	fails    int
 	calls    int
@@ -276,9 +233,8 @@ func (m *flakyMeta) Container(ctx context.Context, id string, wait time.Duration
 	return fakeMeta{}.Container(ctx, id, wait)
 }
 
-// Nothing is read until it can be attributed: a file whose metadata lookup
-// fails is skipped (data waits on disk), retries are gated by a backoff, and
-// once resolution succeeds everything exports from offset zero.
+// Nothing is read until it can be attributed: the data waits on disk, retries back off,
+// and after resolving everything exports from offset zero.
 func TestMetadataFailureBackoffThenRecovery(t *testing.T) {
 	for _, notFound := range []bool{false, true} {
 		name := "generic-error"
@@ -310,14 +266,12 @@ func TestMetadataFailureBackoffThenRecovery(t *testing.T) {
 				t.Fatalf("calls = %d, want 1", meta.calls)
 			}
 
-			// Inside the backoff window: no further metadata call.
+			// Inside the backoff window there is no further call.
 			tl.sweep(ctx, true)
 			if meta.calls != 1 {
 				t.Fatalf("backoff not honored: calls = %d, want 1", meta.calls)
 			}
 
-			// Backoff elapses; resolution succeeds; the waiting data exports
-			// from offset 0.
 			f.nextMetaTry = time.Time{}
 			tl.sweep(ctx, true)
 			tl.flush(ctx)
@@ -328,8 +282,7 @@ func TestMetadataFailureBackoffThenRecovery(t *testing.T) {
 	}
 }
 
-// A discovered file whose metadata never resolves and which is then deleted
-// must settle out of the tracking map without export, wedge, or panic.
+// A file that never resolves and is then deleted must leave the tracking map.
 func TestUnresolvedGoneFileSettles(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -347,7 +300,7 @@ func TestUnresolvedGoneFileSettles(t *testing.T) {
 		t.Fatal(err)
 	}
 	tl.scanDir(nil, false) // marks gone
-	tl.sweep(ctx, true)    // drains (no-op: unresolved) and releases
+	tl.sweep(ctx, true)    // unresolved, so nothing to drain; releases
 	if _, tracked := tl.files[path]; tracked {
 		t.Fatal("unresolved gone file still tracked")
 	}
@@ -359,9 +312,8 @@ func TestUnresolvedGoneFileSettles(t *testing.T) {
 	}
 }
 
-// A checkpoint whose offset lies beyond the current file size — but whose head
-// fingerprint still matches (the file shrank while the agent was down, head
-// intact) — must restart at zero, not Seek past EOF and read nothing forever.
+// The file shrank while the agent was down with its head intact, so the fingerprint
+// matches. It must restart at zero, not seek past EOF and read nothing.
 func TestCheckpointBeyondSizeWithMatchingHeadRestarts(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -371,7 +323,7 @@ func TestCheckpointBeyondSizeWithMatchingHeadRestarts(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = mustOpenPositions(t, ckpt)
-	tl.cfg.FingerprintBytes = 8 // head-only fingerprint survives the shrink
+	tl.cfg.FingerprintBytes = 8 // the head-only fingerprint survives the shrink
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir,
@@ -383,7 +335,7 @@ func TestCheckpointBeyondSizeWithMatchingHeadRestarts(t *testing.T) {
 	tl.flush(ctx)
 	tl.saveCheckpoints()
 
-	// Shrink below the committed offset, head bytes preserved.
+	// Below the committed offset, head intact.
 	if err := os.Truncate(path, 16); err != nil {
 		t.Fatal(err)
 	}
@@ -404,10 +356,8 @@ func TestCheckpointBeyondSizeWithMatchingHeadRestarts(t *testing.T) {
 	}
 }
 
-// A file whose metadata never resolves must not monopolise the sweep. Each
-// lookup can block server-side for the whole -metadata-wait, and they all run
-// on the single goroutine that serves every file on the node, so the retry
-// interval has to grow past the cost of the sweep it is spacing out.
+// Each lookup can block for -metadata-wait on the goroutine that serves every file, so the
+// retry interval must grow past the cost of a sweep.
 func TestMetadataBackoffGrows(t *testing.T) {
 	var d time.Duration
 	seen := []time.Duration{}
@@ -428,10 +378,8 @@ func TestMetadataBackoffGrows(t *testing.T) {
 	}
 }
 
-// countingMeta fails every lookup until succeed is set, counting the calls and
-// optionally taking `delay` per call — the lookup blocks server-side for the
-// whole -metadata-wait, which is what the backoff and the sweep budget both
-// exist to bound.
+// countingMeta counts lookups and fails them until succeed is set. `delay` stands in for a
+// lookup blocking server-side for -metadata-wait.
 type countingMeta struct {
 	calls   int
 	delay   time.Duration
@@ -453,7 +401,7 @@ func (m *countingMeta) Container(_ context.Context, id string, _ time.Duration) 
 	}, nil
 }
 
-// trackedFile discovers one CRI log file and returns its (unresolved) record.
+// trackedFile discovers one CRI log file, still unresolved.
 func trackedFile(t *testing.T, tl *Tailer, dir string) *file {
 	t.Helper()
 	writeLines(t, filepath.Join(dir, logName), "2026-07-05T10:00:00Z stdout F hello")
@@ -468,12 +416,9 @@ func trackedFile(t *testing.T, tl *Tailer, dir string) *file {
 	return f
 }
 
-// nextMetaBackoff computing a delay is worth nothing unless resolveMetadata
-// HONOURS it. Every lookup can block server-side for the whole -metadata-wait
-// and they all run on the single sweep goroutine that serves every file on the
-// node, so retrying an unresolvable file on every sweep is what lets a handful
-// of them monopolise the tailer: nothing is read, no rotation is noticed, and a
-// file rotating twice inside that window loses the middle incarnation.
+// resolveMetadata must honour the backoff: a few unresolvable files retried every sweep
+// would keep every other file from being read, and a double rotation in that time loses
+// the middle incarnation.
 func TestResolveMetadataAppliesAndResetsTheBackoff(t *testing.T) {
 	dir := t.TempDir()
 	meta := &countingMeta{}
@@ -482,7 +427,7 @@ func TestResolveMetadataAppliesAndResetsTheBackoff(t *testing.T) {
 	ctx := context.Background()
 	f := trackedFile(t, tl, dir)
 
-	// First attempt: the lookup runs and arms the backoff.
+	// The first attempt looks up and arms the backoff.
 	before := time.Now()
 	if tl.resolveMetadata(ctx, f) {
 		t.Fatal("resolve reported success with a failing metadata source")
@@ -493,12 +438,11 @@ func TestResolveMetadataAppliesAndResetsTheBackoff(t *testing.T) {
 	if f.metaBackoff != minMetaBackoff {
 		t.Errorf("metaBackoff = %v after one failure, want %v", f.metaBackoff, minMetaBackoff)
 	}
-	// The retry is jittered over [d, 1.25d) so a metadata-service rollout does
-	// not put every file on the node — and every node in the fleet — on the
-	// same schedule.
+	// Jittered over [d, 1.25d), so a metadata-service rollout does not synchronize every
+	// file and node.
 	assertRetryWindow(t, before, f.nextMetaTry, minMetaBackoff)
 
-	// Second attempt inside the window: no lookup at all.
+	// Inside the window there is no lookup.
 	if tl.resolveMetadata(ctx, f) {
 		t.Fatal("resolve reported success")
 	}
@@ -506,7 +450,7 @@ func TestResolveMetadataAppliesAndResetsTheBackoff(t *testing.T) {
 		t.Fatalf("lookups = %d; a retry inside the backoff window must not touch the metadata service — that is the whole point of computing a delay", meta.calls)
 	}
 
-	// Once the window elapses the lookup runs again and the backoff DOUBLES.
+	// After the window it looks up again and the backoff doubles.
 	f.nextMetaTry = time.Now().Add(-time.Millisecond)
 	before = time.Now()
 	if tl.resolveMetadata(ctx, f) {
@@ -520,8 +464,7 @@ func TestResolveMetadataAppliesAndResetsTheBackoff(t *testing.T) {
 	}
 	assertRetryWindow(t, before, f.nextMetaTry, 2*minMetaBackoff)
 
-	// A success RESETS it: a container that was merely racing the API server
-	// must not carry a minute-long penalty into its next rotation.
+	// A success resets it, so a slow start does not penalise the next rotation.
 	meta.succeed = true
 	f.nextMetaTry = time.Now().Add(-time.Millisecond)
 	if !tl.resolveMetadata(ctx, f) {
@@ -535,8 +478,8 @@ func TestResolveMetadataAppliesAndResetsTheBackoff(t *testing.T) {
 	}
 }
 
-// assertRetryWindow checks that next lands in [base+d, base+1.25d), the range
-// jitterMetaBackoff spreads a retry over.
+// assertRetryWindow checks that next is in [base+d, base+1.25d), jitterMetaBackoff's
+// range.
 func assertRetryWindow(t *testing.T, base, next time.Time, d time.Duration) {
 	t.Helper()
 	lo, hi := base.Add(d), base.Add(d+d/4)
@@ -544,19 +487,15 @@ func assertRetryWindow(t *testing.T, base, next time.Time, d time.Duration) {
 		t.Errorf("next retry at +%v, before the backoff of %v: the file is retried early and the backoff bounds nothing",
 			next.Sub(base), d)
 	}
-	// The upper bound is the jitter cap plus whatever the call itself took.
+	// The jitter cap plus what the call itself took.
 	if next.After(hi.Add(time.Second)) {
 		t.Errorf("next retry at +%v, past the jitter cap of %v: the retry is delayed well beyond what was computed",
 			next.Sub(base), d+d/4)
 	}
 }
 
-// The sweep's resolve budget is a SEPARATE bound from the per-file backoff: on
-// a node where many files are newly discovered at once (a rollout), every one
-// of them is due a lookup, each can block for -metadata-wait, and they all run
-// on the goroutine that also does every file's reading. Without a ceiling on
-// the sweep's total resolve time a burst of unresolvable files decides how
-// often every OTHER file on the node is read.
+// Separate from the per-file backoff: in a rollout many new files are each due a blocking
+// lookup, so the sweep's total resolve time is bounded too.
 func TestSweepResolveBudgetBoundsLookups(t *testing.T) {
 	const files = 6
 	setup := func(budget time.Duration) (*Tailer, *countingMeta) {
@@ -576,9 +515,8 @@ func TestSweepResolveBudgetBoundsLookups(t *testing.T) {
 		return tl, meta
 	}
 
-	// A budget shorter than a single lookup: the sweep stops resolving after
-	// the first one and gets on with the rest of its work. The unreached files
-	// are retried next sweep — nothing is lost, the data waits on disk.
+	// The budget is shorter than one lookup, so the sweep stops after the first. The rest
+	// are retried next sweep; their data waits on disk.
 	tl, meta := setup(5 * time.Millisecond)
 	tl.sweep(context.Background(), true)
 	if meta.calls >= files {
@@ -589,9 +527,8 @@ func TestSweepResolveBudgetBoundsLookups(t *testing.T) {
 		t.Error("the sweep issued no lookup at all: the budget must allow progress, or no file ever resolves")
 	}
 
-	// ...and with a budget that comfortably covers them, every file IS
-	// attempted in one sweep — so the bound above is the budget, not the
-	// per-file backoff.
+	// With a sufficient budget every file is tried, so the bound above is the budget and
+	// not the backoff.
 	tl, meta = setup(10 * time.Second)
 	tl.sweep(context.Background(), true)
 	if meta.calls != files {
@@ -599,16 +536,9 @@ func TestSweepResolveBudgetBoundsLookups(t *testing.T) {
 	}
 }
 
-// resolvePlain must not LATCH a nil NodeInfo: it runs once per file and the
-// built resource is the file's identity for life, so resolving before a
-// CONFIGURED node-info provider's first successful fetch permanently stripped
-// the node attributes from every record the file exports. With the provider
-// returning nil the file now stays unresolved (nothing is read before it can
-// be attributed — the containerd path's rule) and the next sweep retries; the
-// shipped agent's provider (selfmeta.Poll with a non-nil Initial) never
-// returns nil, so this defers only for wirings whose provider genuinely
-// resolves later. A nil Config.NodeInfo (node metadata not wanted at all)
-// still resolves immediately.
+// A plain file resolves once, so with a node-info provider configured but returning nil it
+// must wait: resolving would leave its records without node attributes. A nil
+// Config.NodeInfo resolves at once.
 func TestPlainResolveDefersUntilNodeInfoAvailable(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -635,7 +565,7 @@ func TestPlainResolveDefersUntilNodeInfoAvailable(t *testing.T) {
 		t.Fatal("setup: file not tracked")
 	}
 
-	// Provider configured but unresolved: resolution defers, nothing is read.
+	// Not resolved yet, so nothing is read.
 	for range 3 {
 		tl.sweep(ctx, true)
 		tl.flush(ctx)
@@ -647,7 +577,6 @@ func TestPlainResolveDefersUntilNodeInfoAvailable(t *testing.T) {
 		t.Fatalf("records exported before attribution: %v", got)
 	}
 
-	// The provider yields: the file resolves and its records carry node attrs.
 	node.Store(&attrs.NodeInfo{Name: "node1"})
 	driveUntil(t, ctx, tl, func() bool { return slices.Contains(exp.get(), "plain-one") },
 		"plain line delivered once node info resolved")
@@ -658,16 +587,9 @@ func TestPlainResolveDefersUntilNodeInfoAvailable(t *testing.T) {
 	}
 }
 
-// ensureOpen's in-place-truncation arm — the file shrank below `committed`
-// while we held no fd (a restart before the first open, an -logs-idle-close
-// release, or a rewind whose Seek failed and dropped the handle) — restarts the
-// file at zero, so it is a NEW INCARNATION and must be treated as one. It used
-// to reuse the tail id, keep f.exportedHighs live against it and carry the old
-// pipeline, which is the window read.go's sibling `replaced` arm clears
-// explicitly ("a withheld exportedHigh from that incarnation was later
-// re-offered and applied here"); and it did all that in silence, with
-// kubescrape_log_rotations_total and every log line flat, so an operator saw a
-// file restart from zero with nothing anywhere saying why.
+// A file that shrank below `committed` while no fd was held restarts at zero as a new
+// incarnation: a fresh tail id and no withheld highs, or old offsets would be applied to
+// it. The restart must be counted and logged.
 func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, logName)
@@ -685,7 +607,7 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	tl.newPipeline(f)
 	tl.files[path] = f
 
-	// Adopt the file's identity, then release the fd the way idle-close does.
+	// Adopt the identity, then release the fd as idle-close does.
 	if err := tl.ensureOpen(f); err != nil {
 		t.Fatal(err)
 	}
@@ -695,8 +617,8 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	f.exportedHighs = map[int]int64{f.tail: 401}
 	tailBefore := f.tail
 
-	// The writer truncates in place, below our committed offset, keeping the
-	// head — so the identity still matches and only the size says what happened.
+	// Below the committed offset with the head intact, so only the size shows the
+	// truncation.
 	if err := os.Truncate(path, 16); err != nil {
 		t.Fatal(err)
 	}
@@ -724,9 +646,9 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	}
 }
 
-// rewriteOnFailure lets `ok` exports through, then fails the next `fail` —
-// rewriting the tailed file IN PLACE (same inode) on the first failing call, so
-// the rewrite lands inside the very export whose failure then rewinds the file.
+// rewriteOnFailure lets `ok` exports through and fails the next `fail`, rewriting the
+// tailed file in place on the first failure: inside the export whose failure rewinds the
+// file.
 type rewriteOnFailure struct {
 	fakeExporter
 	ok, fail int
@@ -749,14 +671,10 @@ func (r *rewriteOnFailure) ExportLogs(ctx context.Context, ld plog.Logs) error {
 	return r.fakeExporter.ExportLogs(ctx, ld)
 }
 
-// A mid-read flush failure rewinds readPos to `committed` BEFORE readFile's
-// post-read rotation check runs. An in-place rewrite that landed inside that
-// failing export, sized between `committed` and how far the pass had read, was
-// then invisible: the truncated arm compared against the rewound readPos, the
-// copytruncate arm needs a zero-byte read, and stamping lastMod consumed the
-// mtime change the next sweep's fingerprint re-verify is gated on. The tailer
-// resumed at `committed` mid-way into the replacement — its prefix lost with no
-// counter moving, and a torn record exported because the line lengths differ.
+// A flush failing mid-read rewinds readPos before the rotation check runs. A rewrite
+// during that export, sized between `committed` and how far the pass read, must still be
+// detected: resuming at `committed` would lose the replacement's prefix and export a torn
+// line.
 func TestMidReadRewindDoesNotHideAnInPlaceRewrite(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -766,7 +684,7 @@ func TestMidReadRewindDoesNotHideAnInPlaceRewrite(t *testing.T) {
 	var replBody strings.Builder
 	for i := range orig {
 		orig[i] = fmt.Sprintf("2026-07-05T10:00:0%dZ stdout F orig-%d", i, i)
-		// Shorter lines, so a resume at the old `committed` lands mid-line.
+		// Shorter lines, so resuming at the old `committed` lands mid-line.
 		repl[i] = fmt.Sprintf("2026-07-05T10:00:0%dZ stdout F r-%d", i, i)
 		replBody.WriteString(repl[i] + "\n")
 	}
@@ -781,8 +699,7 @@ func TestMidReadRewindDoesNotHideAnInPlaceRewrite(t *testing.T) {
 	writeLines(t, path, orig...)
 	tl.scanDir(nil, false)
 
-	// Precondition: the replacement is shorter than what the pass read and
-	// longer than what committed — the window neither old guard could see.
+	// Precondition: shorter than what the pass read, longer than what it committed.
 	committed := int64(3 * (len(orig[0]) + 1))
 	if n := int64(replBody.Len()); n < committed || n >= int64(6*(len(orig[0])+1)) {
 		t.Fatalf("setup: replacement size %d outside [%d, %d)", n, committed, 6*(len(orig[0])+1))
@@ -810,11 +727,9 @@ func TestMidReadRewindDoesNotHideAnInPlaceRewrite(t *testing.T) {
 	}
 }
 
-// Every truncation arm must open the truncated file's new content at once, as
-// the rename arm does. reopen clears f.f/f.inode/f.fp, and identityChanged needs
-// a recorded inode: a RENAME rotation landing before the next readFile found
-// nothing to drain and recorded no segment, so everything the truncated inode
-// held since — B1 and B2 here — was lost with no counter and no log line.
+// A truncation must reopen the file at once. With no recorded inode, a rename before the
+// next read would find nothing to drain, and what the truncated inode held since would be
+// lost uncounted.
 func TestTruncationArmReopensImmediately(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -828,8 +743,7 @@ func TestTruncationArmReopensImmediately(t *testing.T) {
 	tl.scanDir(nil, false)
 	driveUntil(t, ctx, tl, func() bool { return len(exp.get()) == 2 }, "A1 and A2 exported")
 
-	// Truncated in place and rewritten SHORTER than what was read: the
-	// truncated arm fires on this sweep.
+	// Shorter than what was read, so the truncated arm fires.
 	if err := os.WriteFile(path, []byte("2026-07-05T10:00:02Z stdout F B1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -837,7 +751,7 @@ func TestTruncationArmReopensImmediately(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 
-	// Before the next sweep reads it: B2 lands, then the file is rename-rotated.
+	// B2 lands and the file is renamed before the next sweep.
 	writeLines(t, path, "2026-07-05T10:00:03Z stdout F B2")
 	if err := os.Rename(path, path+".1"); err != nil {
 		t.Fatal(err)
@@ -854,8 +768,8 @@ func TestTruncationArmReopensImmediately(t *testing.T) {
 	}
 }
 
-// breakReads makes every read of f's descriptor fail: a write-only handle on the
-// same inode stands in for an EIO on a failing disk.
+// breakReads swaps in a write-only handle on the same inode, so every read fails like an
+// EIO.
 func breakReads(t *testing.T, f *file) (repair func()) {
 	t.Helper()
 	wo, err := os.OpenFile(f.path, os.O_WRONLY, 0)
@@ -871,8 +785,8 @@ func breakReads(t *testing.T, f *file) (repair func()) {
 	}
 }
 
-// An unreadable file must not hide the healthy one that has replaced it. The old
-// one's unread rest is lost, and says so once.
+// An unreadable file must not hide its healthy replacement. Its unread rest is lost, and
+// counted once.
 func TestReadErrorDoesNotHideARotation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -914,8 +828,8 @@ func TestReadErrorDoesNotHideARotation(t *testing.T) {
 	}
 }
 
-// The path can be absent for a while during a rotation. That is not an in-place
-// rewrite, which would drop the unreadable rest without a count.
+// An absent path is a rotation in progress, not an in-place rewrite, which would drop the
+// unreadable rest uncounted.
 func TestReadErrorWhileThePathIsAbsentIsNotARewrite(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

@@ -10,20 +10,12 @@ import (
 	"testing"
 )
 
-// The positions store is written from the tailer's SINGLE sweep goroutine, the
-// one that serves every log file on the node, and it is written from seven call
-// sites — including one per discovery pass and one per rotation sweep. Every
-// millisecond a save spends is a millisecond in which no log file on the node
-// is read, so the cost of a save is a whole-node stall and belongs in a
-// benchmark rather than in a comment.
+// Saves run on the tailer's one sweep goroutine, so a save stalls log reading for the
+// whole node.
 //
-// Run without -race: the allocation figures are what these report. The wall
-// clock is dominated by two fsyncs (the file, then the directory) and is a
-// property of the filesystem under /tmp, not of this code — quote the
-// allocation counts, and quote timings as "~".
+// Run without -race and quote allocation counts: two fsyncs dominate the wall clock.
 
-// benchLogs builds a plausible per-file position map: containerd log paths are
-// long, and a file mid-rotation carries a Pending segment.
+// containerd paths are long, and a file mid-rotation carries a Pending segment.
 func benchLogs(n int) map[string]LogPos {
 	m := make(map[string]LogPos, n)
 	for i := range n {
@@ -52,10 +44,7 @@ func benchStore(b *testing.B, n int) (*Store, map[string]LogPos, string) {
 	return s, m, key
 }
 
-// BenchmarkSetLogs is one save of a CHANGED document — one file's offset
-// advanced, which is what every sweep on a live node produces. It is the whole
-// cost the sweep goroutine pays: copy, marshal, temp file, fsync, rename,
-// directory fsync.
+// BenchmarkSetLogs saves a changed document: one file's offset advanced.
 func BenchmarkSetLogs(b *testing.B) {
 	for _, n := range []int{100, 1000, 3000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -74,10 +63,8 @@ func BenchmarkSetLogs(b *testing.B) {
 	}
 }
 
-// BenchmarkSetLogsOwned is the same changed save through the ownership
-// transfer the tailer uses. Both arms build the caller's map first, because
-// saveCheckpoints does: the difference between them is exactly the defensive
-// copy SetLogs makes of a map its caller drops on return.
+// BenchmarkSetLogsOwned is the same save through the tailer's ownership transfer. Both
+// build the caller's map, so the difference is the copy SetLogs makes.
 func BenchmarkSetLogsOwned(b *testing.B) {
 	for _, n := range []int{100, 1000, 3000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -96,10 +83,8 @@ func BenchmarkSetLogsOwned(b *testing.B) {
 	}
 }
 
-// BenchmarkSetLogsUnchanged is the same call when nothing about the document
-// changed since the last save: the tailer's 10-second cadence on a quiet node,
-// and every repeat save inside one sweep. The write is skipped, so what is left
-// is the marshal and the hash — no fsync, no rename.
+// BenchmarkSetLogsUnchanged saves an unchanged document: the write is skipped, leaving the
+// marshal and the hash.
 func BenchmarkSetLogsUnchanged(b *testing.B) {
 	for _, n := range []int{100, 3000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -117,10 +102,8 @@ func BenchmarkSetLogsUnchanged(b *testing.B) {
 	}
 }
 
-// BenchmarkMarshal isolates the encode from the I/O, so a change to either can
-// be attributed: logs-changed is what every tailer save pays (the log section
-// re-marshalled), cursor-only what a journald commit pays (the cached section
-// reused — see Store.encode).
+// BenchmarkMarshal isolates the encode from the I/O: logs-changed is a tailer save,
+// cursor-only a journald commit reusing the cached log section.
 func BenchmarkMarshal(b *testing.B) {
 	for _, n := range []int{100, 3000} {
 		for _, logsChanged := range []bool{true, false} {
@@ -146,9 +129,7 @@ func BenchmarkMarshal(b *testing.B) {
 	}
 }
 
-// BenchmarkSetJournalCursor is one journald cursor commit — once per settled
-// batch, every -journald-flush-interval — beside a tailer's worth of log
-// positions: a changed cursor, so the save writes.
+// BenchmarkSetJournalCursor commits a changed cursor beside a tailer's log positions.
 func BenchmarkSetJournalCursor(b *testing.B) {
 	for _, n := range []int{100, 3000} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -168,8 +149,6 @@ func BenchmarkSetJournalCursor(b *testing.B) {
 	}
 }
 
-// BenchmarkLogs is the load side: the tailer reads it once per save while the
-// last listing has failed, and once at startup.
 func BenchmarkLogs(b *testing.B) {
 	s, m, _ := benchStore(b, 3000)
 	if err := s.SetLogs(m); err != nil {

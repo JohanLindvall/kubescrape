@@ -11,7 +11,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/route"
 )
 
-// reofferProbe records whether each export arrived marked route.Reoffer.
 type reofferProbe struct{ marked []bool }
 
 func (p *reofferProbe) ExportLogs(ctx context.Context, _ plog.Logs) error {
@@ -19,10 +18,9 @@ func (p *reofferProbe) ExportLogs(ctx context.Context, _ plog.Logs) error {
 	return nil
 }
 
-// Every tailer export is marked route.Reoffer: a failed flush rewinds its files
-// and the next sweep re-sends the same records, which is the promise that lets
-// a router splitting the batch hold its default share back while a tenant
-// route is down, instead of spooling one copy of it per attempt.
+// A failed flush re-sends the same records on the next sweep, and route.Reoffer says so: a
+// router can then hold its default share back while a tenant route is down, instead of
+// spooling a copy per attempt.
 func TestFlushExportsAreMarkedReoffered(t *testing.T) {
 	tl, f := benchTailer(t, Config{Multiline: true})
 	probe := &reofferProbe{}

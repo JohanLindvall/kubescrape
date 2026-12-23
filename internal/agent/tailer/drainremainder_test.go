@@ -2,9 +2,7 @@
 
 package tailer
 
-// Regressions for the drain's circuit breaker and the torn-final-line report:
-// what happens to bytes the drain did not reach, and which loss counter is
-// allowed to speak for them.
+// What happens to bytes a capped drain did not reach, and which loss counter covers them.
 
 import (
 	"context"
@@ -19,9 +17,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// capTailer drives synchronously with a small per-sweep read budget and a tiny
-// drain cap, so a rotation leaves an un-drained remainder without writing a
-// gigabyte.
+// capTailer has a small read budget and a tiny drain cap, so a rotation leaves an
+// undrained remainder without a huge file.
 func capTailer(dir string, exp *fakeExporter, sweepBytes int, drainCap int64) *Tailer {
 	tl := New(Config{
 		Dir:              dir,
@@ -38,19 +35,14 @@ func capTailer(dir string, exp *fakeExporter, sweepBytes int, drainCap int64) *T
 	return tl
 }
 
-// TestDrainCapReplaysTheRemainderInsteadOfAbandoningIt pins that the per-drain
-// circuit breaker is a bound on ONE drain call, not a licence to discard the
-// rest of a rotated-away inode. It used to return the same `true` as EOF, so
-// handleRotation completed the rotation as if the inode were exhausted and
-// everything past the cap became unreachable — with every loss counter flat.
+// The drain cap bounds one drain call. Reporting it as EOF would complete the rotation and
+// lose everything past the cap uncounted.
 func TestDrainCapReplaysTheRemainderInsteadOfAbandoningIt(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
-	// 4 KiB read budget, 8 KiB drain cap. drainReader reads in 64 KiB chunks
-	// and checks the cap between them, so the drain covers one chunk and stops
-	// — the file has to be comfortably larger than that for a genuine remainder
-	// to be left owed.
+	// drainReader reads 64 KiB chunks and checks the cap between them, so the file must be
+	// well over one chunk to leave a remainder.
 	tl := capTailer(dir, exp, 4096, 8192)
 	tl.scanDir(tl.loadCheckpoints(), true)
 
@@ -65,7 +57,7 @@ func TestDrainCapReplaysTheRemainderInsteadOfAbandoningIt(t *testing.T) {
 	tl.scanDir(nil, false)
 
 	prefixLost, tornBefore := obs.LogPrefixLost.Value(), obs.LogTornFinalLines.Value()
-	tl.sweep(ctx, true) // reads the first MaxBytesPerSweep only
+	tl.sweep(ctx, true) // reads MaxBytesPerSweep only
 	tl.flush(ctx)
 
 	rotateAway(t, dir, 1)
@@ -96,10 +88,8 @@ func TestDrainCapReplaysTheRemainderInsteadOfAbandoningIt(t *testing.T) {
 		t.Fatalf("%d of %d lines never exported (first missing %v); prefix_lost moved by %v",
 			len(missing), lines, missing[:min(5, len(missing))], obs.LogPrefixLost.Value()-prefixLost)
 	}
-	// Nothing was given up on, so no loss counter may have moved: the remainder
-	// was replayed, not written off. The torn-final-line counter is part of
-	// that — the drain stops mid-line at the cap, and reopen must not report
-	// the fragment lost when the segment replay is about to re-read it.
+	// The remainder was replayed, so nothing is lost. That includes the torn-final-line
+	// counter: the segment replay re-reads the fragment at the cap.
 	if got := obs.LogPrefixLost.Value() - prefixLost; got != 0 {
 		t.Fatalf("kubescrape_log_prefix_lost_total moved by %v for a remainder that was fully delivered", got)
 	}
@@ -108,16 +98,14 @@ func TestDrainCapReplaysTheRemainderInsteadOfAbandoningIt(t *testing.T) {
 	}
 }
 
-// TestGoneFileDrainCapDoesNotSettleWithBytesUnread is the same rule on the
-// vanished-file path: settling releases the fd, which is the ONLY handle to an
-// unlinked inode, so a cycle whose drain stopped at the cap must not stamp
-// goneEnd from the boundary it reached.
+// Settling releases the fd, the only handle to an unlinked inode, so a drain that stopped
+// at the cap must not stamp goneEnd.
 func TestGoneFileDrainCapDoesNotSettleWithBytesUnread(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := capTailer(dir, exp, 4096, 8192)
-	tl.goneGrace = 0 // the drain cap is under test, not the grace before it
+	tl.goneGrace = 0 // test the cap, not the grace before it
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	const lines = 2000
@@ -133,8 +121,7 @@ func TestGoneFileDrainCapDoesNotSettleWithBytesUnread(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 
-	// Unlink the path while the fd is held: everything left is reachable only
-	// through that fd.
+	// What is left is reachable only through the held fd.
 	if err := os.Remove(filepath.Join(dir, logName)); err != nil {
 		t.Fatal(err)
 	}
@@ -155,12 +142,8 @@ func TestGoneFileDrainCapDoesNotSettleWithBytesUnread(t *testing.T) {
 	}
 }
 
-// TestOversizedLineRemainderIsNotCountedAsATornFinalLine pins that ONE physical
-// line moves ONE loss counter. An oversized line's prefix is discarded and
-// counted by obs.LogOversizedDropped; the residual fragment left in pending is
-// the TAIL of that same line, not an unterminated final line a rotation
-// destroyed — reporting it as one double-counts the drop and hands the operator
-// a WARN naming a few KiB for a drop of megabytes.
+// One line moves one loss counter: the fragment left of an oversized line is the tail of a
+// line already counted by obs.LogOversizedDropped, not a torn final line.
 func TestOversizedLineRemainderIsNotCountedAsATornFinalLine(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -169,9 +152,8 @@ func TestOversizedLineRemainderIsNotCountedAsATornFinalLine(t *testing.T) {
 	tl.cfg.MaxEntryBytes = 1024
 	tl.scanDir(tl.loadCheckpoints(), true)
 
-	// One unterminated line far past MaxEntryBytes+oversizeSlack, with no
-	// newline anywhere: consume discards its prefix and leaves the remainder in
-	// pending with f.discarding set.
+	// No newline: consume discards the prefix and leaves the rest pending with
+	// f.discarding set.
 	path := filepath.Join(dir, logName)
 	if err := os.WriteFile(path, []byte(strings.Repeat("z", 200_000)), 0o644); err != nil {
 		t.Fatal(err)
@@ -201,13 +183,9 @@ func TestOversizedLineRemainderIsNotCountedAsATornFinalLine(t *testing.T) {
 	}
 }
 
-// A rename rotation whose drain stops at the per-drain CAP records the old
-// inode as an open-ended segment and forces the replay flag false — which must
-// not re-feed an OLDER segment whose lines are still live in the unflushed
-// batch. The cap purges nothing (unlike a flush failure, which rewinds first),
-// yet the older segment's fed state was dropped with the pipeline reset and its
-// rotation-recorded fedTo is 0, so feedSegments replayed it from `committed`
-// and every one of its lines was delivered twice with no export failing.
+// A rotation whose drain stops at the cap purges nothing, so an older segment whose lines
+// are still in the unflushed batch must not be replayed: every line would be delivered
+// twice.
 func TestDrainCapAbortDoesNotReplayAnOlderFedSegment(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -220,8 +198,8 @@ func TestDrainCapAbortDoesNotReplayAnOlderFedSegment(t *testing.T) {
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true) // A0..A2 fed; nothing flushes (the test flushes)
 
-	// First rotation: fully drained, so A's lines become a FED segment whose
-	// entries sit in the unflushed batch.
+	// The first rotation is fully drained: A becomes a fed segment whose entries sit in
+	// the batch.
 	rotateAway(t, dir, 1)
 	const lines = 2000
 	body := strings.Repeat("x", 80)
@@ -237,8 +215,7 @@ func TestDrainCapAbortDoesNotReplayAnOlderFedSegment(t *testing.T) {
 		t.Fatalf("setup: want one fed segment after the first rotation, got %d (fed=%v)", len(f.segments), f.segmentsFed)
 	}
 
-	// Second rotation: B is far larger than the drain cap, so the drain stops
-	// there and reopen takes its aborted arm.
+	// B is far larger than the drain cap, so reopen takes its aborted arm.
 	rotateAway(t, dir, 2)
 	writeLog(t, dir, ts+" stdout F after-rotation")
 	tl.sweep(ctx, true)

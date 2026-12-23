@@ -9,9 +9,8 @@ import (
 	"github.com/JohanLindvall/logfmt"
 )
 
-// go-logfmt unescapes QUOTED values only. Applying it to everything mangled
-// the shapes go-kit/logrus/slog emit unquoted — Windows paths, regexes — and
-// for the recognised letters injected control characters into attributes.
+// Unescaping an unquoted value would mangle Windows paths and regexes and inject control
+// characters.
 func TestDecodeLogfmtValueOnlyUnescapesQuoted(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -44,10 +43,8 @@ func TestDecodeLogfmtValueOnlyUnescapesQuoted(t *testing.T) {
 	}
 }
 
-// LogfmtValueView is the decision both line-field scanners share: the SAME
-// value DecodeLogfmtValue returns, served as a view into the line whenever
-// there is nothing to decode — unquoted values included, backslashes and all —
-// and decoded into new memory only for a quoted value carrying an escape.
+// LogfmtValueView returns what DecodeLogfmtValue does, copying only for a quoted value
+// that carries an escape.
 func TestLogfmtValueViewDecodesLikeDecodeLogfmtValueAndAliasesTheRest(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

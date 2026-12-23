@@ -2,18 +2,10 @@
 
 package tailer
 
-// The positions save is the tailer's one unbounded-cost operation on the SINGLE
-// sweep goroutine that serves every log file on the node: it marshals the whole
-// document and fsyncs twice (the file, then the directory), which measures
-// ~11 ms at 100 tracked files and ~15 ms at 3000 on ext4/nvme — of which ~11 ms
-// is the two fsyncs. scanDir calls it once per fsnotify event, so a rolling
-// update was one whole-node log-shipping stall per new container log file.
-//
-// discoverySaveWindow coalesces THAT burst and nothing else. These tests pin
-// both halves of the bargain: the ordinary discovery is still immediate, the
-// coalesced one is still bounded, and — the invariant that outranks all of it —
-// the ROTATION saves are untouched, because a missing hop is the one case a
-// restart cannot reconstruct.
+// A positions save marshals the whole document and fsyncs twice on the one goroutine that
+// reads every log file, so discoverySaveWindow coalesces a burst of discovery saves. An
+// ordinary discovery still saves at once, a deferral is bounded, and rotation saves never
+// wait: a restart cannot reconstruct a missing hop.
 
 import (
 	"context"
@@ -26,9 +18,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// storedPending reads the positions file from scratch — never through the
-// in-process store, whose in-memory doc says nothing about what a crash would
-// leave behind.
+// storedPending reads the file from scratch: the in-process store does not show what a
+// crash would leave.
 func storedPending(t *testing.T, posPath, logPath string) int {
 	t.Helper()
 	s, err := positions.Open(posPath)
@@ -48,16 +39,9 @@ func storedHas(t *testing.T, posPath, logPath string) bool {
 	return ok
 }
 
-// TestARotationHopIsPersistedInsideTheDiscoveryCoalescingWindow is the crash-
-// window test. Coalescing the discovery saves creates a window in which a save
-// "just happened", and the tempting next step is to route the rotation saves
-// through the same gate. That must never happen: initFile can reconstruct ONE
-// unsaved hop from a stale checkpoint (the path names a different incarnation
-// than the stored identity, so it synthesizes an open-ended segment), but
-// nothing on disk names the INTERMEDIATE inode of a second hop, so a crash
-// loses that incarnation's tail outright. The discovery window is measured in
-// milliseconds and a rotation is minutes of log volume apart, but the property
-// must be enforced rather than argued.
+// Rotation saves must not go through the discovery window. initFile can reconstruct one
+// unsaved hop, but nothing on disk names the intermediate inode of a second, so a crash
+// would lose its tail.
 func TestARotationHopIsPersistedInsideTheDiscoveryCoalescingWindow(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -68,7 +52,7 @@ func TestARotationHopIsPersistedInsideTheDiscoveryCoalescingWindow(t *testing.T)
 	tl.cfg.Positions = mustOpenPositions(t, posPath)
 	tl.scanDir(tl.loadCheckpoints(), true) // empty dir: what follows is NEW
 	writeLog(t, dir, timeNowCRI()+" stdout F one")
-	tl.scanDir(nil, false) // a discovery save: we are now INSIDE the window
+	tl.scanDir(nil, false) // a discovery save, which opens the window
 	tl.sweep(ctx, true)
 	f, ok := tl.files[path]
 	if !ok {
@@ -79,8 +63,7 @@ func TestARotationHopIsPersistedInsideTheDiscoveryCoalescingWindow(t *testing.T)
 			time.Since(tl.lastCheckpoint))
 	}
 
-	// First hop: recoverable from the stale checkpoint, so it need not be
-	// written synchronously (the sweep's closing save covers it).
+	// The first hop is recoverable and may wait for the sweep's closing save.
 	rotateAway(t, dir, 1)
 	writeLog(t, dir, timeNowCRI()+" stdout F two")
 	tl.reopen(ctx, f, true, true)
@@ -90,9 +73,7 @@ func TestARotationHopIsPersistedInsideTheDiscoveryCoalescingWindow(t *testing.T)
 		t.Fatal("setup: the sweep did not persist the first hop")
 	}
 
-	// Second hop of the SAME file with no sweep between them, and with the
-	// discovery save still fresh. This one has no route back and must be on
-	// disk the moment it is recorded — no housekeeping, no window, no sweep.
+	// The second hop must be on disk as soon as it is recorded.
 	tl.reopen(ctx, f, true, true)
 	tl.ingestChunk(ctx, f, []byte(timeNowCRI()+" stdout F three\n"), true)
 	tl.reopen(ctx, f, true, true)
@@ -106,9 +87,7 @@ func TestARotationHopIsPersistedInsideTheDiscoveryCoalescingWindow(t *testing.T)
 	}
 }
 
-// TestAnOrdinaryDiscoveryIsStillPersistedImmediately: the window must not cost
-// anything in the case that is not a burst. A discovery whose previous save is
-// older than the window writes synchronously, exactly as it always did.
+// Outside a burst a discovery saves synchronously.
 func TestAnOrdinaryDiscoveryIsStillPersistedImmediately(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, logName)
@@ -117,9 +96,7 @@ func TestAnOrdinaryDiscoveryIsStillPersistedImmediately(t *testing.T) {
 	tl := driveTailer(dir, &fakeExporter{})
 	tl.cfg.Positions = mustOpenPositions(t, posPath)
 	tl.scanDir(tl.loadCheckpoints(), true)
-	// lastCheckpoint is the zero time after an empty startup scan, so the very
-	// first discovery is unambiguously outside the window; stamp it anyway, so
-	// this test says what it means rather than relying on that.
+	// Outside the window, whatever the startup scan left here.
 	tl.lastCheckpoint = time.Now().Add(-discoverySaveWindow)
 
 	writeLog(t, dir, timeNowCRI()+" stdout F one")
@@ -133,11 +110,8 @@ func TestAnOrdinaryDiscoveryIsStillPersistedImmediately(t *testing.T) {
 	}
 }
 
-// TestADiscoveryBurstCoalescesAndIsFlushedByHousekeeping: inside the window the
-// save is deferred (that is the whole point), and housekeeping — which runs
-// after every sweep, and a discovery always schedules one — is what bounds the
-// deferral. The exposure is the window plus one housekeeping pass, never the
-// 10-second cadence.
+// Inside the window the save is deferred, and the housekeeping that follows every sweep
+// bounds the deferral.
 func TestADiscoveryBurstCoalescesAndIsFlushedByHousekeeping(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -148,12 +122,12 @@ func TestADiscoveryBurstCoalescesAndIsFlushedByHousekeeping(t *testing.T) {
 	tl.cfg.Positions = mustOpenPositions(t, posPath)
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir, timeNowCRI()+" stdout F one")
-	tl.scanDir(nil, false) // first discovery: immediate, stamps lastCheckpoint
+	tl.scanDir(nil, false) // saves at once and stamps lastCheckpoint
 	if !storedHas(t, posPath, filepath.Join(dir, logName)) {
 		t.Fatal("setup: the first discovery was not persisted")
 	}
 
-	// A second file appears while the first save is still fresh — the burst.
+	// A second file while the first save is fresh.
 	writeLines(t, second, timeNowCRI()+" stdout F two")
 	tl.scanDir(nil, false)
 	if _, ok := tl.files[second]; !ok {
@@ -167,16 +141,13 @@ func TestADiscoveryBurstCoalescesAndIsFlushedByHousekeeping(t *testing.T) {
 		t.Fatal("a deferred discovery did not arm the flush flag, so nothing will ever write it")
 	}
 
-	// Housekeeping before the window has elapsed must not write either: the
-	// coalescing is what caps the I/O while the churn lasts.
+	// Housekeeping must not write before the window has elapsed either.
 	tl.housekeeping(ctx)
 	if storedHas(t, posPath, second) {
 		t.Fatal("housekeeping flushed a deferred discovery before its window elapsed")
 	}
 
-	// Once the window has elapsed, the next housekeeping writes it. Rewinding
-	// the stamp is the same trick the store's own tests use for time: the
-	// alternative is a real 250 ms sleep in a test that proves nothing more.
+	// Once it has, the next housekeeping writes.
 	tl.lastCheckpoint = time.Now().Add(-discoverySaveWindow)
 	tl.housekeeping(ctx)
 	if !storedHas(t, posPath, second) {
@@ -201,13 +172,9 @@ func storedPaths(t *testing.T, posPath string) []string {
 	return out
 }
 
-// TestAFailingStoreDoesNotRetryTheDeferredDiscoveryEveryWindow. A deferred
-// discovery stays armed until a save succeeds, so under a persisting failure —
-// a read-only mount, a full disk, the two ways this actually fails — a
-// window-driven retry would be four failed saves a second from every node,
-// inflating kubescrape_positions_save_errors_total far past the rate of the
-// thing it measures. It falls back to the 10-second cadence, which is what a
-// failed discovery save did before the window existed.
+// A deferred discovery stays armed until a save succeeds. While the store fails it must
+// retry at the 10-second cadence, not every window, which would inflate
+// kubescrape_positions_save_errors_total.
 func TestAFailingStoreDoesNotRetryTheDeferredDiscoveryEveryWindow(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: permissions cannot make a write fail")
@@ -244,7 +211,7 @@ func TestAFailingStoreDoesNotRetryTheDeferredDiscoveryEveryWindow(t *testing.T) 
 			"orders of magnitude above the condition", got)
 	}
 
-	// Recovery: the 10-second cadence writes it, and the flag clears with it.
+	// Recovery: the next cadence save writes it.
 	if err := os.Chmod(posDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -257,9 +224,8 @@ func TestAFailingStoreDoesNotRetryTheDeferredDiscoveryEveryWindow(t *testing.T) 
 	}
 }
 
-// TestShutdownAlwaysSavesADeferredDiscovery: the coalescing must not survive
-// the process. Run's ctx.Done branch saves unconditionally, so a deferral can
-// never turn a graceful stop into a lost entry.
+// Run's shutdown save is unconditional, so a deferral cannot lose an entry on a graceful
+// stop.
 func TestShutdownAlwaysSavesADeferredDiscovery(t *testing.T) {
 	dir := t.TempDir()
 	posPath := filepath.Join(t.TempDir(), "pos.json")
@@ -270,13 +236,13 @@ func TestShutdownAlwaysSavesADeferredDiscovery(t *testing.T) {
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir, timeNowCRI()+" stdout F one")
 
-	// Force the deferral: pretend a save happened this instant.
+	// Pretend a save just happened, to force the deferral.
 	tl.lastCheckpoint = time.Now()
 	tl.scanDir(nil, false)
 	if storedHas(t, posPath, path) {
 		t.Fatal("setup: the discovery was not deferred")
 	}
-	// The unconditional save the shutdown branch performs.
+	// The save the shutdown branch performs.
 	tl.saveCheckpoints()
 	if !storedHas(t, posPath, path) {
 		t.Fatal("the final save skipped a deferred discovery; a graceful stop must persist everything " +

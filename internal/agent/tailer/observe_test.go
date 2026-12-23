@@ -42,8 +42,8 @@ func (c *metricSum) sum(name string) float64 {
 						continue
 					}
 					dps := m.Sum().DataPoints()
-					// The last point: a counter's first export is preceded by
-					// synthetic zero points that give rate() a baseline.
+					// The last point: a counter's first export starts with synthetic zero
+					// points that give rate() a baseline.
 					if dps.Len() > 0 {
 						total += dps.At(dps.Len() - 1).DoubleValue()
 					}
@@ -54,8 +54,8 @@ func (c *metricSum) sum(name string) float64 {
 	return total
 }
 
-// countingTailer is driveTailer plus a log-derived counter over every line and
-// a drop rule, so one flush exercises both observation halves of the chain.
+// countingTailer adds a log-derived counter over every line and a drop rule, so one flush
+// exercises both halves of the chain's observation.
 func countingTailer(t *testing.T, dir string, exp *fakeExporter) (*Tailer, *metrics.DynamicMetricSet) {
 	t.Helper()
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
@@ -76,19 +76,9 @@ func countingTailer(t *testing.T, dir string, exp *fakeExporter) (*Tailer, *metr
 	return tl, set
 }
 
-// A failed export REWINDS the file and the next sweep re-reads the same bytes.
-// That is the durability design and it is right — but rebuilding a record also
-// re-ran the per-record chain, so every log-derived metric and every
-// kubescrape_log_rules_dropped_total increment was multiplied by the number of
-// rewinds a collector outage spanned. Measured with the shape below: 10
-// observations for 5 lines and 4 drops for 2 dropped lines, after a single
-// rewind — and the multiplier grows with the length of the outage, so the
-// series lies worst exactly while an operator reads it to diagnose that outage.
-//
-// Delivery stays at-least-once (the records really are re-sent). Observation is
-// once per RECORD — not per delivery, which is the weaker claim: a record
-// withheld by a commit clamp and then rewound is delivered twice and observed
-// once, and that is the direction to be wrong in.
+// A failed export rewinds the file and the records are built again. Log metrics and
+// rule-drop counts must not be multiplied by the rewinds of an outage. Delivery is at
+// least once, observation once per record.
 func TestTailerObservesOncePerRecordAcrossARewind(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -128,38 +118,27 @@ func TestTailerObservesOncePerRecordAcrossARewind(t *testing.T) {
 	}
 }
 
-// THE regression this whole mechanism must never cause, and the defect the
-// first attempt at it shipped: suppressing the observation of a record that
-// never went through the chain. Silent loss is strictly worse than the
-// over-count above — an inflated counter during an outage is visibly weird, a
-// missing one is indistinguishable from no traffic.
+// Suppressing the observation of a record that never went through the chain is worse than
+// counting twice: it is silent.
 //
-// consume SKIPS lines without feeding them (a rate-DROPPED line, a blank one,
-// an oversized line's discard window), and a skipped line sits BELOW the
-// position the admitted lines around it reach. The rate limiter is the case
-// that makes it observable: its verdict is a function of the token bucket, not
-// of the bytes, so the pass after a rewind legitimately ADMITS a line the pass
-// before dropped. A per-BYTE-RANGE frontier covers that line and shipped it
-// with its observation suppressed — measured on exactly this sequence:
-// log_lines_total = 2 for 3 delivered records. Per-ENTRY identities give 3.
-// (With no suppression at all it is 5, which is the honest over-count.)
+// The rate limiter's verdict depends on the token bucket, so the pass after a rewind can
+// admit a line that the first one dropped, below positions already reached. Observation is
+// therefore remembered per entry, not up to a byte position.
 //
-// The bucket is driven by hand rather than by sleeping: allowLine refills by
-// elapsed time, and RateLimit is set low enough that the refill over a whole
-// test run is a rounding error, so f.tokens is the only thing deciding.
+// The test sets f.tokens by hand; RateLimit is too low for a refill to matter.
 func TestRateDroppedLineAdmittedLaterIsStillObserved(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl, set := countingTailer(t, dir, exp)
-	tl.cfg.RateLimit = 0.001 // refill over the whole test is ~0 tokens
+	tl.cfg.RateLimit = 0.001 // no refill to speak of during the test
 	tl.cfg.RateBurst = 3
 	tl.cfg.RateDrop = true
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir, timeNowCRI()+" stdout F keep one")
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // the bucket initialises to the burst, so line 1 is admitted
+	tl.sweep(ctx, true) // the bucket starts at the burst, so line 1 is admitted
 
 	f := tl.files[filepath.Join(dir, logName)]
 	if f == nil {
@@ -170,11 +149,11 @@ func TestRateDroppedLineAdmittedLaterIsStillObserved(t *testing.T) {
 
 	f.tokens = 0
 	writeLog(t, dir, timeNowCRI()+" stdout F keep two")
-	tl.sweep(ctx, true) // line 2: no token, so it is DROPPED and never fed
+	tl.sweep(ctx, true) // no token: line 2 is dropped and never fed
 
 	f.tokens = 1
 	writeLog(t, dir, timeNowCRI()+" stdout F keep three")
-	tl.sweep(ctx, true) // line 3: admitted, so its end is ABOVE the dropped line's
+	tl.sweep(ctx, true) // line 3 is admitted, past the dropped line
 
 	if got := obs.LogRateLimited.WithLabelValues("drop").Value() - rateDropped; got != 1 {
 		t.Fatalf("precondition: want exactly one rate-dropped line, got %v", got)
@@ -191,9 +170,8 @@ func TestRateDroppedLineAdmittedLaterIsStillObserved(t *testing.T) {
 		t.Fatalf("precondition: want a rewind to offset 0, committed = %d", f.committed)
 	}
 
-	// The re-read finds the bucket refilled, so the line the first pass dropped
-	// is admitted this time — at a position the first pass's batch already
-	// reached past.
+	// The bucket is refilled, so the re-read admits the dropped line, at a position the
+	// first pass had already passed.
 	exp.mu.Lock()
 	exp.fail = 0
 	exp.mu.Unlock()
@@ -219,19 +197,16 @@ func TestRateDroppedLineAdmittedLaterIsStillObserved(t *testing.T) {
 		t.Errorf("kubescrape_log_rules_dropped_total delta = %v, want 0 (no line matches "+
 			"the drop rule here)", got)
 	}
-	// Everything committed, so nothing can be re-read and nothing needs
-	// remembering: the set must not grow with the file.
+	// Everything is committed and cannot be re-read, so nothing is remembered: the set
+	// must not grow with the file.
 	if len(f.observed) != 0 {
 		t.Errorf("%d observed identities retained after a full commit, want 0", len(f.observed))
 	}
 }
 
-// The identity is the entry, and an entry is its byte range AND the body those
-// bytes produced. The range alone is nearly enough — within one segment id a
-// given offset always holds the same bytes — but not quite: over the SAME
-// range, admitting or dropping an interior line changes which logical lines a
-// multi-line group joined, so the same range can produce two different records
-// on two passes. Suppressing the second would lose an observation.
+// An entry's identity is its byte range and its body: admitting or dropping an interior
+// line gives a group a different body over the same range, and suppressing that second
+// record would lose an observation.
 func TestObservedIdentityIsPerEntryNotPerRange(t *testing.T) {
 	f := &file{}
 	f.tail = 1
@@ -245,44 +220,35 @@ func TestObservedIdentityIsPerEntryNotPerRange(t *testing.T) {
 		t.Fatal("the very entry that was observed is not recognised — an identity that " +
 			"does not round-trip suppresses nothing at all")
 	}
-	// Same file, same segment, same byte range — a re-read that joined one more
-	// line into the group.
+	// The same range, with one more line joined into the group.
 	regrouped := at("panic: boom\nmain.main()\ngoroutine 1 [running]:", 0, 60)
 	if f.alreadyObserved(regrouped) {
 		t.Error("a DIFFERENT record over the same byte range was taken for the observed " +
 			"one: its log metrics and its rules-drop would be lost")
 	}
-	// Same body, same offsets, different incarnation (a truncation issues a
-	// fresh tail id) — the bytes are new even though the numbers repeat.
+	// A truncation issues a fresh tail id: the bytes are new although the offsets repeat.
 	next := first
 	next.start.seg, next.end.seg = 2, 2
 	if f.alreadyObserved(next) {
 		t.Error("a later incarnation's entry was taken for the observed one")
 	}
-	// And the neighbours: one byte off in either direction is a different entry.
+	// One byte off in either direction is a different entry.
 	if f.alreadyObserved(at(first.body, 0, 61)) || f.alreadyObserved(at(first.body, 1, 60)) {
 		t.Error("an entry over a different range was taken for the observed one")
 	}
 }
 
-// The same regression seen end to end, through the one production sequence
-// that puts LIVE identities up against reused offsets: an export has to FAIL
-// first (otherwise everything commits and nothing is retained — the earlier
-// version of this test skipped the failure and so could not fail for the
-// property it names), and then the file is TRUNCATED while the rewind has it
-// back at offset zero. The replacement lines are written to the SAME byte
-// ranges, in the SAME segment — the rewind already put the read position at 0,
-// so nothing about the file's identity has to change and no fresh tail id is
-// issued. The body is the only witness that these are different records.
+// End to end: a failed export keeps identities alive, and a truncation while the file is
+// rewound to zero then reuses their byte ranges in the same segment. Only the body shows
+// that the records are different.
 func TestTruncatedFileIsObservedAgainAtTheSameOffsets(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{fail: 4} // exhaust the retry budget: the file rewinds
 	tl, set := countingTailer(t, dir, exp)
 
-	// A FIXED-WIDTH timestamp, unlike timeNowCRI's RFC3339Nano (which trims
-	// trailing zeros): the replacement lines have to land on byte-for-byte the
-	// same ranges for this to test anything.
+	// Fixed width, unlike timeNowCRI, so the replacement lines land on exactly the same
+	// ranges.
 	ts := func() string { return time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z07:00") }
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir,
@@ -324,8 +290,7 @@ func TestTruncatedFileIsObservedAgainAtTheSameOffsets(t *testing.T) {
 	if err := set.Export(ctx, mexp, 0); err != nil {
 		t.Fatal(err)
 	}
-	// 2 pre-truncation lines (observed, then rewound and lost with the
-	// truncation) + 2 post-truncation ones.
+	// Two lines before the truncation, observed and then lost with it, and two after.
 	if got := mexp.sum("log_lines_total"); got != 4 {
 		t.Errorf("log_lines_total = %v, want 4: the replacement lines occupy the ranges "+
 			"the rewound entries were observed under, and only their content says they "+
@@ -342,32 +307,21 @@ func fileSize(t *testing.T, path string) int64 {
 	return st.Size()
 }
 
-// enrichedTotal is sum(kubescrape_log_enriched_total). The sum is the number
-// that matters: the series exists to decompose kubescrape_log_entries_total by
-// the parse format that matched, so its total is a RECORD count and the two
-// agree exactly whenever nothing is failing.
+// enrichedTotal sums kubescrape_log_enriched_total over the formats. In a healthy agent it
+// equals kubescrape_log_entries_total.
 func enrichedTotal() float64 {
 	total := 0.0
 	for _, format := range []string{
 		enrich.FormatJSON, enrich.FormatLogfmt, enrich.FormatPattern,
-		"none", // logenrich's label for a line enrich made nothing of
+		"none", // the label for a line enrich made nothing of
 	} {
 		total += obs.LogEnriched.WithLabelValues(format).Value()
 	}
 	return total
 }
 
-// The enrichment counters across the same rewind, measured the way an operator
-// reads them: against kubescrape_log_entries_total, which counts DELIVERED
-// records and therefore does not move for a re-read.
-//
-// Enrichment runs inside the chain but tallies a package away in logenrich, so
-// it sat below the Observed gate and multiplied by the number of attempts an
-// outage spanned. On a live three-node cluster whose collector was scaled to
-// zero for three minutes: kubescrape_log_enriched_total 32,245 and
-// kubescrape_log_enrich_time_rejected_total 31,324 against
-// kubescrape_log_entries_total 277 — a ratio of 116x on a pair of series whose
-// healthy readings were 211 and 211.
+// Enrichment is counted in logenrich, below the chain, and must still count once per
+// record: its total is read against kubescrape_log_entries_total, which counts deliveries.
 func TestEnrichmentCountsOncePerRecordAcrossARewind(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -376,9 +330,8 @@ func TestEnrichmentCountsOncePerRecordAcrossARewind(t *testing.T) {
 	tl.cfg.Chain.Enrich = true
 
 	tl.scanDir(tl.loadCheckpoints(), true)
-	// A ZONE-LESS timestamp in each body, beneath the CRI header's zoned one:
-	// enrich parses it, the producer's accurate stamp wins, and that refusal is
-	// what kubescrape_log_enrich_time_rejected_total counts — once per record.
+	// Each body's zone-less timestamp loses to the CRI header's, which
+	// kubescrape_log_enrich_time_rejected_total counts once per record.
 	writeLog(t, dir,
 		timeNowCRI()+" stdout F 2026-01-02 03:04:05 INFO one",
 		timeNowCRI()+" stdout F 2026-01-02 03:04:06 INFO two",
@@ -415,12 +368,8 @@ func TestEnrichmentCountsOncePerRecordAcrossARewind(t *testing.T) {
 	}
 }
 
-// Scrubbing across the same rewind. Redaction has to precede GROUPING, so it
-// runs in logchain.Chain.Line, before the record — and so before the Input
-// that carries Observed — exists, and kubescrape_log_scrubbed_total was the one
-// record-unit counter left ungated: 6 for 3 delivered records across one
-// rewind. The tailer knows the entry was observed before it calls Line, so the
-// flag goes there too; the redaction itself is identical on both passes.
+// Scrubbing runs in Chain.Line, before the Input that carries Observed exists, so Line
+// needs the flag too. The redaction is the same on both passes.
 func TestScrubCountsOncePerRecordAcrossARewind(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

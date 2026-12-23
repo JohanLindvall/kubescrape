@@ -8,21 +8,18 @@ import (
 	"testing"
 )
 
-// The orphan sweep must key off the literal basename prefix, not a glob built
-// from the path: a positions path containing glob metacharacters ([ * ?) must
-// not make the sweep match — and remove — unrelated files.
+// The sweep matches a literal basename prefix: a glob built from a path containing [ * ?
+// could remove unrelated files.
 func TestOrphanSweepIgnoresGlobMetacharacters(t *testing.T) {
 	dir := t.TempDir()
-	// Basename carries a character class "[a]".
 	path := filepath.Join(dir, "pos[a].json")
 
-	// A real orphan of THIS store (the "<base>.tmp-*" shape save leaves behind).
+	// An orphan of this store.
 	ours := filepath.Join(dir, "pos[a].json.tmp-abc123")
 	if err := os.WriteFile(ours, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// A bystander a naive glob would remove once "[a]" is read as a class
-	// matching the literal 'a': "posa.json.tmp-...".
+	// A glob would read "[a]" as a class and match this one.
 	bystander := filepath.Join(dir, "posa.json.tmp-xyz")
 	if err := os.WriteFile(bystander, []byte("keep me"), 0o600); err != nil {
 		t.Fatal(err)

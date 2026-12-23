@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for the per-file pipeline (pipeline.go): CRI parsing, multiline
-// joining, oversize/truncation handling and rate limiting.
 package tailer
 
 import (
@@ -42,7 +40,7 @@ func TestMultiline(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// A Go panic followed by a normal line: the trace joins into one entry.
+	// The trace joins into one entry.
 	writeLog(t, dir,
 		"2026-07-05T10:00:00Z stderr F panic: boom",
 		"2026-07-05T10:00:00Z stderr F ",
@@ -75,7 +73,7 @@ func TestNonCRILinePassthrough(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// A line that is not CRI-formatted is forwarded as-is rather than lost.
+	// A line that is not CRI-formatted is forwarded as it is.
 	writeLog(t, dir, "plain text, no CRI prefix")
 	waitFor(t, func() bool { return len(exp.get()) == 1 }, "passthrough record")
 	if exp.get()[0] != "plain text, no CRI prefix" {
@@ -83,11 +81,9 @@ func TestNonCRILinePassthrough(t *testing.T) {
 	}
 }
 
-// TestClosedRunEmissionOffsets pins the closed-run ledger accounting: an
-// F-closed multi-fragment run emits within the F line's own AddParsed
-// (multiline >= v0.0.11 FinalMatcher), so the entry's range must be the run's
-// own [runStart, F-line end) — and a P fragment fed AFTERWARDS starts a fresh
-// run that keeps watermark coverage of its own bytes.
+// A run closed by an F line is emitted while that line is fed, with the run's own range
+// [runStart, F-line end). A P fragment fed afterwards starts a run that the watermark
+// covers.
 func TestClosedRunEmissionOffsets(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -114,8 +110,7 @@ func TestClosedRunEmissionOffsets(t *testing.T) {
 	}
 	endF := int64(len(l1) + len(l2) + 2)
 
-	// The F line flushed its run within its own feed: exactly one entry,
-	// bounded by the run's own lines.
+	// One entry, bounded by the run's own lines.
 	if len(tl.batch) != 1 {
 		t.Fatalf("batch entries: %d", len(tl.batch))
 	}
@@ -126,18 +121,16 @@ func TestClosedRunEmissionOffsets(t *testing.T) {
 	if e.start.off != 0 || e.end.off != endF {
 		t.Fatalf("entry range [%d,%d), want [0,%d)", e.start.off, e.end.off, endF)
 	}
-	// The dangling fragment must still clamp the watermark.
+	// The dangling fragment still holds the watermark.
 	wm, ok := f.watermark()
 	if !ok || wm.off != endF {
 		t.Fatalf("watermark = %+v,%v, want off %d,true (fragment lost coverage)", wm, ok, endF)
 	}
 }
 
-// The multiline package's default matcher prefilters its start-state regexes
-// with literals derived from the patterns (>10x per-line CPU; see
-// BenchmarkIngestLine). If a future pattern change makes the literal set
-// unprovable the matcher silently falls back to full regex evaluation —
-// still correct, but the per-line budget regresses. This is the alarm.
+// The multiline matcher gates its start-state regexes on literals derived from the
+// patterns. If a pattern change makes them underivable it falls back to full regex
+// evaluation: correct, but over the per-line CPU budget.
 func TestPrefilterEnabled(t *testing.T) {
 	lits := patterns.MustCompile(patterns.All...).StartLiterals()
 	if len(lits) == 0 {
@@ -146,8 +139,7 @@ func TestPrefilterEnabled(t *testing.T) {
 	t.Logf("start literals: %q", lits)
 }
 
-// Pause mode: an exhausted file stops being read but nothing is lost — the
-// backlog drains as tokens refill.
+// Pause mode loses nothing: the backlog drains as tokens refill.
 func TestRateLimitPause(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -159,14 +151,13 @@ func TestRateLimitPause(t *testing.T) {
 
 	rateLines(t, dir, 0, 60)
 
-	// Shortly after the burst is consumed only a fraction may have passed
-	// (burst 10 + <=400ms of refill ≈ 26 max, with margin).
+	// The burst of 10 plus the refill so far, with margin.
 	time.Sleep(300 * time.Millisecond)
 	if n := len(exp.get()); n >= 60 {
 		t.Fatalf("rate limit had no effect: %d records immediately", n)
 	}
 
-	// Everything arrives eventually, in order (pause loses nothing).
+	// Everything arrives, in order.
 	waitFor(t, func() bool { return len(exp.get()) == 60 }, "all 60 records")
 	got := exp.get()
 	for i, body := range got {
@@ -189,15 +180,14 @@ func TestRateLimitDrop(t *testing.T) {
 
 	rateLines(t, dir, 0, 200)
 
-	// The file must drain promptly (drop mode never pauses); with burst 10 and
-	// ~20/s refill only a fraction of the 200 survives.
+	// Drop mode never pauses, so the file drains promptly and only a fraction survives.
 	waitFor(t, func() bool { return len(exp.get()) >= 5 }, "some records")
 	time.Sleep(500 * time.Millisecond)
 	n := len(exp.get())
 	if n >= 200 {
 		t.Fatalf("drop mode exported all %d records", n)
 	}
-	// Survivors keep their original relative order.
+	// Survivors keep their order.
 	got := exp.get()
 	last := -1
 	for _, body := range got {
@@ -212,9 +202,8 @@ func TestRateLimitDrop(t *testing.T) {
 	}
 }
 
-// Pause-mode rate limiting leaves complete read lines in pending. An in-place
-// truncation must not discard them (reopen salvages pending before the reset):
-// pause mode's contract is "no loss".
+// A paused file holds complete lines in pending. A truncation in place must not discard
+// them: pause mode promises no loss.
 func TestPausePendingSurvivesTruncation(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -230,7 +219,7 @@ func TestPausePendingSurvivesTruncation(t *testing.T) {
 		"2026-07-05T10:00:02Z stdout F line-3",
 	)
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // burst covers line-1; line-2/3 pause in pending
+	tl.sweep(ctx, true) // the burst covers line-1; the rest pause
 	path := filepath.Join(dir, logName)
 	f := tl.files[path]
 	if f == nil || !f.limited || len(f.pending) == 0 {
@@ -238,7 +227,7 @@ func TestPausePendingSurvivesTruncation(t *testing.T) {
 			f != nil && f.limited, len(f.pending))
 	}
 
-	// Copytruncate lands while paused: content replaced, smaller.
+	// A copytruncate while paused, with shorter content.
 	if err := os.WriteFile(path, []byte("2026-07-05T10:00:03Z stdout F fresh\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -249,16 +238,15 @@ func TestPausePendingSurvivesTruncation(t *testing.T) {
 	}, "pause-retained lines survive the truncation")
 }
 
-// Rate-limit PAUSE mode across a rename rotation: the paused backlog of the
-// rotated-away inode must still be drained (the drain bypasses the limiter),
-// with nothing lost.
+// The rotated-away inode's paused backlog must still drain; the drain bypasses the
+// limiter.
 func TestRateLimitPauseAcrossRotation(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.RateLimit = 5 // lines/s
-	tl.cfg.RateBurst = 2 // only 2 lines pass before the file pauses
+	tl.cfg.RateBurst = 2 // two lines pass before the pause
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	var lines []string
@@ -268,18 +256,17 @@ func TestRateLimitPauseAcrossRotation(t *testing.T) {
 	writeLog(t, dir, lines...)
 	tl.scanDir(nil, false)
 
-	tl.sweep(ctx, true) // consumes the burst, then pauses (f.limited)
+	tl.sweep(ctx, true) // uses up the burst, then pauses
 	tl.flush(ctx)
 	if f := tl.files[filepath.Join(dir, logName)]; !f.limited {
 		t.Fatalf("setup: file not paused by the rate limit (tokens=%v)", f.tokens)
 	}
 
-	// Rotate while paused: the backlog lives only in the rotated-away inode.
+	// The backlog is now only in the rotated-away inode.
 	rotateAway(t, dir, 1)
 	writeLog(t, dir, "2026-07-05T10:00:01Z stdout F after-rotation")
 
-	// Sweep until the (rate-limited) new inode's line gets through too; the
-	// bucket refills at 5/s, so a few hundred ms of sweeps suffice.
+	// The new inode is rate-limited too; the bucket refills at 5/s.
 	for i := 0; i < 30 && !slices.Contains(exp.get(), "after-rotation"); i++ {
 		tl.sweep(ctx, true)
 		tl.flush(ctx)
@@ -298,10 +285,8 @@ func TestRateLimitPauseAcrossRotation(t *testing.T) {
 	}
 }
 
-// A line longer than MaxEntryBytes+4096 with no newline is discarded, and the
-// discard must keep the offset invariant lineStart+len(pending) == readPos —
-// otherwise every subsequent offset (checkpoint, log.file.position) is
-// silently corrupt.
+// Discarding an oversized line must keep lineStart+len(pending) == readPos, or every later
+// checkpoint and log.file.position is wrong.
 func TestOversizedUnterminatedLineKeepsOffsetsExact(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -311,21 +296,20 @@ func TestOversizedUnterminatedLineKeepsOffsetsExact(t *testing.T) {
 	tl.cfg.FileAttributes = true
 
 	tl.scanDir(tl.loadCheckpoints(), true)
-	// 6000 bytes, no newline yet: exceeds MaxEntryBytes+4096, discarded unseen.
+	// 6000 bytes with no newline exceed MaxEntryBytes+4096.
 	path := filepath.Join(dir, logName)
 	if err := os.WriteFile(path, []byte(strings.Repeat("y", 6000)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // oversized pending discarded, discard window open
+	tl.sweep(ctx, true) // discarded, with the discard window open
 	tl.flush(ctx)
 	if got := exp.get(); len(got) != 0 {
 		t.Fatalf("discarded blob exported: %v", got)
 	}
 
-	// The line's eventual terminator closes the discard window WITHOUT
-	// exporting the mid-line suffix; the next real line's position must be
-	// the true byte offset.
+	// The terminator closes the window without exporting the rest of the line, and the
+	// next line's position is its true offset.
 	fh, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		t.Fatal(err)
@@ -357,18 +341,14 @@ func TestOversizedUnterminatedLineKeepsOffsetsExact(t *testing.T) {
 	if !ok {
 		t.Fatal("tail record not found")
 	}
-	// log.file.position carries the record's START offset: the true byte
-	// position of the tail line right after the discarded oversized line
-	// (6000 blob bytes + 25 suffix bytes incl. its newline).
+	// 6000 bytes, then a 25-byte suffix with its newline.
 	if pos, ok := rec.Attributes().Get("log.file.position"); !ok || pos.Int() != 6025 {
 		t.Fatalf("log.file.position = %v, want 6025", pos.Int())
 	}
 }
 
-// consume advances f.pending by RE-SLICING, so its spare capacity drains to
-// zero and the next chunk's append allocates a fresh >= 64 KiB array — garbage
-// proportional to the log volume read. One buffer per file: the only per-chunk
-// allocations left are consume's per-line string(line).
+// consume advances f.pending by re-slicing, which uses up its capacity. Without reusing
+// the base array every chunk would allocate 64 KiB or more.
 func TestPendingBufferIsReusedAcrossChunks(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -391,11 +371,7 @@ func TestPendingBufferIsReusedAcrossChunks(t *testing.T) {
 	}
 }
 
-// The segment replay's pass-local carry had the same re-slicing trap as the
-// live carry above: `carry = carry[i+1:]` drains its spare capacity, so nearly
-// every read chunk's append reallocated a chunk-sized array and a replay pass
-// allocated ~2.2x the bytes it replayed. One array per PASS: the only per-read
-// allocations left are the per-line string(line)s.
+// The replay's carry is re-sliced the same way, so it must reuse one array per pass.
 func TestSegmentReplayCarryBufferIsReused(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -428,28 +404,22 @@ func TestSegmentReplayCarryBufferIsReused(t *testing.T) {
 		}
 		tl.batch = tl.batch[:0]
 	})
-	// Measured lines+2 with the carry reused and lines+17 without (one array
-	// per read); +4 leaves slack well under one per read.
+	// One string(line) per line and two more; the slack is well under one per read.
 	if lines := perChunk * chunks; allocs > float64(lines+4) {
 		t.Fatalf("a replay pass of %d lines in %d reads allocated %v times: the carry buffer is "+
 			"being reallocated per read (want about one string(line) per line)", lines, chunks, allocs)
 	}
 }
 
-// BenchmarkIngestLine REPORTS the per-line budget; a benchmark cannot fail a
-// build, so this is what holds it. The line path (CRI parse, offset ledger,
-// both multiline stages, batch append) is walked once per log line on every
-// node in the fleet: a per-line closure, a fmt call, a map operation on a
-// non-string key or a re-sliced scratch buffer all cost an allocation here and
-// nothing else would notice. The only allocation the path is allowed is the
-// batch slice growing, which amortizes to well under one per line.
+// Holds what BenchmarkIngestLine reports. Only the batch slice may allocate, which
+// amortizes to well under one per line.
 func TestIngestLineAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
 	}
 	tl, f := benchTailer(t, Config{Multiline: true})
 	lines := benchLines(1024)
-	feedAll(tl, f, lines) // grow the batch and warm every intern cache
+	feedAll(tl, f, lines) // grow the batch and warm the caches
 	tl.batch = tl.batch[:0]
 
 	i := 0
@@ -466,16 +436,11 @@ func TestIngestLineAllocationBudget(t *testing.T) {
 	}
 }
 
-// The flush path is the production shape: pipeline + record building + enrich +
-// export. It is NOT allocation-free — every record is a pdata log record — but
-// its budget is a small constant per line, not a function of the line's
-// content. A regression here is a per-line map or closure in the flush loop.
-// Every flushShape BenchmarkIngestFlush reports is held to its ceiling here.
+// Holds every shape BenchmarkIngestFlush reports to its ceiling: each record costs a small
+// constant, whatever the line holds.
 //
-// saturated-observed is the enrich shape with the file's observed set sitting
-// at maxObservedEntries — what a multi-line group held open across the batch
-// produces — because alreadyObserved documents the per-line allocation count
-// as UNCHANGED at the cap (the added cost there is CPU only).
+// saturated-observed is the enrich shape with the observed set at maxObservedEntries, as
+// when a multi-line group stays open across the batch: the cap must add no allocation.
 func TestIngestFlushAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -513,9 +478,8 @@ func TestIngestFlushAllocationBudget(t *testing.T) {
 		enrich := shapes[slices.IndexFunc(shapes, func(s flushShape) bool { return s.name == "enrich" })]
 		tl, f := benchTailer(t, enrich.cfg)
 		warm(tl, f, enrich.lines)
-		// Identities reReadable keeps (tail segment, far above any committed
-		// offset) and no real entry can hit, so the set stays at the cap and
-		// every lookup takes the hashed path.
+		// Identities no real entry can hit and that reReadable keeps, so the set stays at
+		// the cap and every lookup is hashed.
 		f.observed = make(map[obsKey]struct{}, maxObservedEntries)
 		for i := range maxObservedEntries {
 			f.observed[obsKey{startSeg: f.tail, endSeg: f.tail, start: 1 << 50, end: 1<<50 + int64(i), body: uint64(i)}] = struct{}{}
@@ -531,9 +495,8 @@ func TestIngestFlushAllocationBudget(t *testing.T) {
 	})
 }
 
-// liftLines are JSON lines every one of which lifts a RESOURCE and a SCOPE
-// attribute under liftExtractor, over a handful of distinct values so the grouper's
-// maps are warm, as they are on a real node.
+// liftLines each lift a resource and a scope attribute, over a few distinct values so the
+// grouper's maps stay warm.
 func liftLines(n int) []string {
 	base := time.Date(2026, 7, 11, 10, 0, 0, 0, time.UTC)
 	out := make([]string, n)
@@ -557,14 +520,13 @@ func liftExtractor(tb testing.TB) *logattrs.Extractor {
 	return ex
 }
 
-// One over-long line must not pin a huge carry buffer on the file for good: a
-// node tracks thousands of files. It is released once the file drains.
+// A node tracks thousands of files, so one long line's buffer must be released once the
+// file drains.
 func TestOversizedPendingBufferIsReleasedWhenIdle(t *testing.T) {
 	ctx := context.Background()
 	tl, f := benchTailer(t, Config{MaxEntryBytes: 1 << 20})
 
-	// A line just under the discard bound, delivered whole: the buffer has to
-	// grow past maxIdlePendingBytes to hold it.
+	// Just under the discard bound, so the buffer grows past maxIdlePendingBytes.
 	big := make([]byte, tl.cfg.MaxEntryBytes)
 	for i := range big {
 		big[i] = 'y'
@@ -574,7 +536,7 @@ func TestOversizedPendingBufferIsReleasedWhenIdle(t *testing.T) {
 		t.Fatalf("carry buffer of %d bytes kept after the oversized line drained", cap(f.pendingBase))
 	}
 
-	// Still usable, and the ordinary steady-state buffer is NOT thrown away.
+	// Still usable, and a steady-state buffer is kept.
 	chunk, _ := benchChunk()
 	tl.ingestChunk(ctx, f, chunk, false)
 	if cap(f.pendingBase) == 0 || cap(f.pendingBase) > maxIdlePendingBytes {
@@ -586,11 +548,9 @@ func TestOversizedPendingBufferIsReleasedWhenIdle(t *testing.T) {
 	}
 }
 
-// In DROP mode a refusal is per discarded LINE, so its counter is resolved
-// once (rateLimitedCounter) rather than through the vec's mutex and map probe
-// per line — and bound at construction only when rate limiting is configured,
-// for the configured action: binding publishes the series, so a tailer without
-// rate limiting must bind nothing.
+// Drops count per line, so the counter is resolved once, not through the vec per line.
+// Binding publishes the series, so it is bound only for a configured rate limit and its
+// action.
 func TestRateLimitCounterIsBoundForTheConfiguredActionOnly(t *testing.T) {
 	base := Config{Metadata: fakeMeta{}, Exporter: nullExporter{}}
 	if New(base).rateLimited != nil {
@@ -605,36 +565,32 @@ func TestRateLimitCounterIsBoundForTheConfiguredActionOnly(t *testing.T) {
 	}
 }
 
-// The newline TERMINATING an oversized discarded line is not a line: in DROP
-// mode the rate limiter used to consume it (dropping "a line" that was never
-// one) while leaving f.discarding set, so the discard window stayed open over
-// the next GOOD line and swallowed it. Pause mode was unaffected — it returns
-// with the fragment still pending and re-evaluates it once tokens refill.
+// The newline ending an oversized discarded line is not a line. If the limiter consumed
+// it, the discard window would stay open and swallow the next good line.
 func TestOversizedLineTailNotSwallowedInRateDropMode(t *testing.T) {
 	ctx := context.Background()
 	tl, f := benchTailer(t, Config{
 		MaxEntryBytes: 1024,
-		RateLimit:     1, // 1/s: the bucket does not refill within the test
+		RateLimit:     1, // no refill within the test
 		RateBurst:     1,
 		RateDrop:      true,
 	})
 
-	// An oversized unterminated line: its prefix is discarded, opening the
-	// discard window.
+	// The discarded prefix opens the window.
 	tl.ingestChunk(ctx, f, []byte(strings.Repeat("y", tl.cfg.MaxEntryBytes+4097)), false)
 	if !f.discarding {
 		t.Fatal("precondition: oversized prefix was not discarded")
 	}
 
-	// Empty the bucket, then deliver the discarded line's terminating fragment:
-	// it must close the window without consulting the limiter.
+	// With the bucket empty, the terminating fragment must close the window without
+	// consulting the limiter.
 	f.tokens, f.lastRefill = 0, time.Now()
 	tl.ingestChunk(ctx, f, []byte("suffix-of-oversized-line\n"), false)
 	if f.discarding {
 		t.Fatal("the oversized line's terminator did not close the discard window")
 	}
 
-	// One token back: the next good line must be exported, not swallowed.
+	// The next good line must be exported.
 	f.tokens, f.lastRefill = 1, time.Now()
 	tl.ingestChunk(ctx, f, []byte(timeNowCRI()+" stdout F survivor\n"), false)
 
@@ -646,7 +602,6 @@ func TestOversizedLineTailNotSwallowedInRateDropMode(t *testing.T) {
 	}
 }
 
-// An entry truncated by the multiline byte cap carries log.truncated.
 func TestTruncatedEntryCarriesAttribute(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -654,14 +609,13 @@ func TestTruncatedEntryCarriesAttribute(t *testing.T) {
 	tl := driveMultilineTailer(dir, exp)
 
 	tl.scanDir(tl.loadCheckpoints(), true)
-	// A joined Go panic exceeding the 64-byte cap: the stage truncates the
-	// group and flags the entry.
+	// The joined panic exceeds the 64-byte cap, so the group is truncated and flagged.
 	start, rest := panicLines()
 	writeLog(t, dir, append(start, rest...)...)
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
 	time.Sleep(80 * time.Millisecond) // age the buffered group out
-	tl.sweep(ctx, true)               // FlushBefore emits it (capped -> Truncated)
+	tl.sweep(ctx, true)               // FlushBefore emits it, truncated
 	tl.flush(ctx)
 
 	got := exp.get()
@@ -686,14 +640,10 @@ func TestTruncatedEntryCarriesAttribute(t *testing.T) {
 	}
 }
 
-// A never-F-closed P-run is flushed line by line, and hasRun is spent by the
-// first of those emissions — the rest must resolve their start from the
-// position captured at FEED time (the stage payload). Deriving it from the
-// CURRENT tail id at flush time stamped fragments carried across a rename
-// rotation into the NEW segment: the watermark then sat in a segment newer
-// than the old segment's commit candidates, flush's clamp read them as
-// unconstrained, and the segment retired with its lines still buffered —
-// lost on the next rewind or crash, with no counter moving.
+// An unclosed run is flushed line by line, and each line's start is the position captured
+// when it was fed. Taken from the tail id at flush time, fragments carried across a
+// rotation would move to the new segment and the old one would retire with its lines still
+// buffered.
 func TestFlushedPRunKeepsFeedTimeSegment(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -720,15 +670,14 @@ func TestFlushedPRunKeepsFeedTimeSegment(t *testing.T) {
 	}
 	oldSeg := f.curSeg()
 
-	// A rename rotation with the run still buffered: the pipeline is carried,
-	// the old tail closes into a segment, and a fresh tail id is issued.
+	// A rename rotation with the run buffered carries the pipeline, records the old tail
+	// as a segment and issues a fresh tail id.
 	tl.reopen(ctx, f, true, true)
 	if len(f.segments) != 1 || f.segments[0].id != oldSeg {
 		t.Fatalf("segments = %+v, want the old tail recorded as %d", f.segments, oldSeg)
 	}
 
-	// Flush the carried run: every emitted fragment's positions must stay in
-	// the OLD segment, where its bytes were fed.
+	// The fragments' positions must stay in the old segment.
 	if err := f.criStage.FlushBefore(ctx, time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
@@ -743,11 +692,9 @@ func TestFlushedPRunKeepsFeedTimeSegment(t *testing.T) {
 	}
 }
 
-// With Multiline OFF the CRI stage still buffers P-runs, so the age-out
-// clocks must be stamped for it too. Unstamped, sweep fell back to the
-// wall-clock cutoff, and during any backlog catch-up (lag beyond
-// MultilineTimeout) a P-run buffered across a MaxBytesPerSweep boundary was
-// torn into per-fragment records.
+// The CRI stage buffers runs even with multiline off, so its age-out clocks must be
+// stamped too. On the wall clock, a run split across sweeps during a backlog would be torn
+// into fragments.
 func TestBackloggedPRunSurvivesSweepBoundaryWithMultilineOff(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -765,18 +712,18 @@ func TestBackloggedPRunSurvivesSweepBoundaryWithMultilineOff(t *testing.T) {
 	tl.retryBackoff = time.Millisecond
 	tl.scanDir(tl.loadCheckpoints(), true)
 
-	// A backlog: the lines' own timestamps are far behind the wall clock.
+	// The lines' own timestamps are far behind the wall clock.
 	l1 := "2026-07-05T10:00:00Z stdout P frag-a"
 	l2 := "2026-07-05T10:00:01Z stdout F frag-b"
 	writeLog(t, dir, l1, l2)
 	tl.scanDir(nil, false)
 
 	tl.cfg.MaxBytesPerSweep = len(l1) + 1
-	tl.sweep(ctx, true) // reads only the P fragment; this sweep's age-out must not tear its run
+	tl.sweep(ctx, true) // reads only the P fragment; the age-out must not tear its run
 	tl.cfg.MaxBytesPerSweep = 1 << 20
-	tl.sweep(ctx, true) // the F line closes and joins the run
+	tl.sweep(ctx, true) // the F line closes the run
 
-	// Idle past the timeout: the wall-clock fallback flushes the closed run.
+	// Past the timeout the wall-clock fallback flushes it.
 	time.Sleep(350 * time.Millisecond)
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
@@ -790,16 +737,9 @@ func TestBackloggedPRunSurvivesSweepBoundaryWithMultilineOff(t *testing.T) {
 	}
 }
 
-// A capped trace ending on non-accepting continuation lines once left their
-// FIFO items orphaned: the caps dropped the lines from retention with no
-// emission to pop them, and the watermark reported the file buffered forever
-// — a gone file never settled (drainGone re-ran every sweep, with the fd, the
-// files-map entry and the checkpoint pinned for the process life). multiline
-// >= v0.0.11 charges cap-dropped lines to the last emitted entry's Lines
-// (sum(Lines) equals the lines consumed, pinned upstream by
-// FuzzCappedConservation), so every pushed FIFO item is popped exactly and
-// the file settles — the property this test pins now that the orphan
-// reconciliation machinery is deleted.
+// The multiline library charges lines dropped by its caps to the last emitted entry's
+// Lines, so every FIFO item is popped. Otherwise the watermark would report the file
+// buffered forever and a gone file would never settle.
 func TestGoneFileSettlesDespiteCapDroppedTrailingLines(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -808,10 +748,8 @@ func TestGoneFileSettlesDespiteCapDroppedTrailingLines(t *testing.T) {
 	tl.scanDir(tl.loadCheckpoints(), true)
 	path := filepath.Join(dir, logName)
 
-	// A rust panic over the 64-byte cap whose last line lands in a
-	// NON-ACCEPTING state ("stack backtrace:" with no frames after it): the
-	// line is consumed and dropped by the byte cap, but still charged to the
-	// group's eventual entry.
+	// Over the 64-byte cap, and the last line lands in a non-accepting state: it is
+	// consumed and dropped but still charged to the group's entry.
 	ts := timeNowCRI()
 	writeLog(t, dir,
 		ts+" stderr F thread 'main' panicked at src/main.rs:5:5:",
@@ -831,11 +769,8 @@ func TestGoneFileSettlesDespiteCapDroppedTrailingLines(t *testing.T) {
 	}, "gone file settled and released")
 }
 
-// A never-completing group — an exception header followed by endless
-// frame-shaped continuation lines with no quiet gap — must not grow the
-// offset FIFO without bound while pinning `committed` at the group's start:
-// past maxGroupBuffered consumed lines boundGroup force-flushes the (already
-// truncated) group so memory stays bounded and the checkpoint advances.
+// A header followed by endless continuation lines must not grow the offset FIFO without
+// bound or pin `committed`: past maxGroupBuffered lines boundGroup flushes the group.
 func TestNeverCompletingGroupIsBounded(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -866,26 +801,22 @@ func TestNeverCompletingGroupIsBounded(t *testing.T) {
 	}
 }
 
-// The STAGE-1 sibling of the test above: a run of P fragments whose F never
-// arrives (a workload writing one endless logical line). Nothing reaches the
-// stage-2 FIFO, so boundGroup cannot see it, and every fragment refreshes the
-// age-out stamps, so FlushBefore never fires — the watermark then pinned at
-// runStart forever: checkpoint frozen (a crash re-ingests the whole window),
-// idle-close blocked, one unretirable segment per carried rotation. Past
-// double MaxEntryBytes of consumed run bytes the crossing fragment is
-// rewritten as the F line that closes the run, and the checkpoint advances.
+// The stage-1 counterpart: P fragments whose F never arrives. boundGroup does not see
+// them, and each one refreshes the age-out, so the watermark would stay at runStart. Past
+// double MaxEntryBytes the crossing fragment is rewritten as the F line that closes the
+// run.
 func TestEndlessFragmentRunDoesNotWedgeTheCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := newTestTailer(dir, "", exp)
-	tl.cfg.MaxEntryBytes = 256 // force-close a run past 512 consumed bytes
+	tl.cfg.MaxEntryBytes = 256 // closes a run past 512 consumed bytes
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	ts := timeNowCRI()
 	frag := strings.Repeat("x", 40)
 	lines := make([]string, 0, 64)
-	for range 64 { // ~5 KiB of fragments, no F anywhere
+	for range 64 { // about 5 KiB of fragments
 		lines = append(lines, ts+" stdout P "+frag)
 	}
 	writeLog(t, dir, lines...)
@@ -905,13 +836,8 @@ func TestEndlessFragmentRunDoesNotWedgeTheCheckpoint(t *testing.T) {
 	}
 }
 
-// The trace stage's emission callback maps an entry back to the per-stream
-// FIFO by Entry.Lines, and `min(e.Lines, len(items))` is what keeps a Lines
-// count larger than the FIFO from indexing out of range. Its trigger is
-// unmodelled — the library's contract (sum(Lines) == lines consumed) says it
-// cannot happen — but the defence is real: without it the panic lands on the
-// single sweep goroutine, taking log collection down for the WHOLE NODE, and
-// this repo carries no recover() by design. So it is exercised directly.
+// The library's contract says Lines never exceeds the FIFO, so the clamp is exercised
+// directly: without it the panic would end log collection for the whole node.
 func TestTraceEmitSurvivesAnEntryClaimingMoreLinesThanTheFifoHolds(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -946,10 +872,7 @@ func TestTraceEmitSurvivesAnEntryClaimingMoreLinesThanTheFifoHolds(t *testing.T)
 	}
 }
 
-// slowExporter blocks each export for a fixed delay and records when its FIRST
-// one returned: it stands in for a collector whose retries take seconds, which
-// is the one thing that can make the per-chunk clock reading consume hoists
-// genuinely stale.
+// slowExporter delays each export and records when the first one returned.
 type slowExporter struct {
 	delay     time.Duration
 	firstDone time.Time
@@ -965,28 +888,20 @@ func (s *slowExporter) ExportLogs(context.Context, plog.Logs) error {
 	return nil
 }
 
-// consume reads the wall clock ONCE per chunk instead of once per line (the
-// clock read was 4-10% of BenchmarkIngestChunk's CPU PROFILE, mean ~6% over
-// four profiles, on the highest-frequency path in the product — see the
-// consume comment for why that is a profile share and not a benchstat delta).
-// That is only safe because a flush inside the loop — which
-// blocks for as long as the export's retries take — re-stamps it: without the
-// re-stamp, every line fed after a slow export carries a reading from BEFORE
-// it, sweep reads `now.Sub(f.lastFed) >= MultilineTimeout` as "this file is
-// idle" and ages groups out on the WALL clock, which is precisely what tears
-// buffered runs during a catch-up (see the age-out comment in sweep).
+// consume reads the clock once per chunk, so a flush inside the loop must stamp it again.
+// A reading from before a slow export makes the file look idle, and the sweep would age
+// its groups out on the wall clock, tearing runs during a catch-up.
 //
-// The assertion is on the ORDER of two recorded instants, never on a duration,
-// so a loaded machine cannot make it flaky.
+// The order of two instants is asserted, not a duration, so a loaded machine cannot make
+// this flaky.
 func TestLastFedIsRestampedAfterAMidChunkFlush(t *testing.T) {
 	ctx := context.Background()
 	tl, f := benchTailer(t, Config{Multiline: true, BatchSize: 4})
 	exp := &slowExporter{delay: 10 * time.Millisecond}
 	tl.cfg.Exporter = exp
 
-	// One chunk holding many complete lines: BatchSize 4 makes the loop flush
-	// repeatedly while the chunk is still being consumed, so most lines are
-	// fed AFTER an export has already blocked.
+	// BatchSize 4 flushes repeatedly within the chunk, so most lines are fed after an
+	// export has blocked.
 	lines := benchLines(64)
 	var chunk []byte
 	for _, l := range lines {
@@ -1007,12 +922,8 @@ func TestLastFedIsRestampedAfterAMidChunkFlush(t *testing.T) {
 	}
 }
 
-// A BLANK physical line is not a line: it produces no record, so it must not
-// spend a rate-limit token, must not defer the whole file's reading behind a
-// pause, and must not be counted into kubescrape_log_rate_limited_total
-// {action="drop"}, whose help says "lines discarded". The limiter used to be
-// consulted first, exactly the ordering the sibling oversize-discard tail was
-// deliberately moved ahead of it to avoid.
+// A blank line produces no record, so it must not spend a token, pause the file or count
+// as a discarded line.
 func TestABlankLineSpendsNoRateLimitToken(t *testing.T) {
 	ctx := context.Background()
 	for _, drop := range []bool{false, true} {
@@ -1023,14 +934,14 @@ func TestABlankLineSpendsNoRateLimitToken(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			tl, f := benchTailer(t, Config{
 				MaxEntryBytes: 1024,
-				RateLimit:     1, // 1/s: the bucket does not refill within the test
+				RateLimit:     1, // no refill within the test
 				RateBurst:     1,
 				RateDrop:      drop,
 			})
 			dropped := obs.LogRateLimited.WithLabelValues("drop").Value()
 			paused := obs.LogRateLimited.WithLabelValues("pause").Value()
 
-			// ONE token, and a blank line ahead of a real one in the same chunk.
+			// One token, and a blank line ahead of a real one.
 			f.tokens, f.lastRefill = 1, time.Now()
 			tl.ingestChunk(ctx, f, []byte("\n"+timeNowCRI()+" stdout F survivor\n"), false)
 
@@ -1053,17 +964,12 @@ func TestABlankLineSpendsNoRateLimitToken(t *testing.T) {
 	}
 }
 
-// The rate bucket is refilled from the CALLER's clock reading — the one
-// time.Now() consume takes per 64 KiB chunk — not from one of allowLine's own
-// per physical line. consume hoisted that call out of its loop because it was a
-// mid-single-digit percent of BenchmarkIngestChunk's cumulative profile at 6000
-// lines/s/node; taking one inside allowLine put it straight back for every
-// deployment running -logs-rate-limit.
+// allowLine refills from the caller's per-chunk clock reading: reading the clock per line
+// is a measurable cost on this path.
 func TestTheRateBucketIsMeteredByTheCallersChunkClock(t *testing.T) {
 	tl, f := benchTailer(t, Config{MaxEntryBytes: 1024, RateLimit: 1e6, RateBurst: 2})
 
-	// Deliberately not time.Now(): only a reading the caller supplied can end
-	// up on f.lastRefill.
+	// Not time.Now(), so only the caller's reading can end up in f.lastRefill.
 	now := time.Now().Add(-time.Hour)
 	f.tokens, f.lastRefill = 0, now.Add(-time.Second)
 
@@ -1074,8 +980,7 @@ func TestTheRateBucketIsMeteredByTheCallersChunkClock(t *testing.T) {
 		t.Fatalf("lastRefill = %v, want the caller's chunk clock %v: allowLine is reading time.Now() per "+
 			"physical line again", f.lastRefill, now)
 	}
-	// Two more calls at the SAME reading: the second spends the burst's last
-	// token and the third finds an empty bucket, because no time has passed.
+	// At the same reading, the second call spends the last token and the third is refused.
 	if !tl.allowLine(f, now) {
 		t.Fatal("the second line was refused although the burst held two tokens")
 	}
@@ -1085,13 +990,8 @@ func TestTheRateBucketIsMeteredByTheCallersChunkClock(t *testing.T) {
 	}
 }
 
-// traceEmitFunc's n == 0 arm discards a fully assembled entry: nothing is
-// emitted, nothing is popped, and the bytes' lastEnd has already advanced so
-// the watermark stops holding them back. It is unreachable while multiline
-// keeps its sum(Lines) == lines-consumed contract (pinned upstream by
-// FuzzCappedConservation) — which is exactly why it is driven directly here:
-// it was the one give-up path in this package with no counter and no log line,
-// so a library regression would have been pure silent loss.
+// An entry that maps to no fed line is discarded. The multiline library's contract makes
+// that unreachable, so it is driven directly: if it ever happens it must be counted.
 func TestAnUnmappableEntryIsCountedRatherThanSilentlyDropped(t *testing.T) {
 	ctx := context.Background()
 	tl, f := benchTailer(t, Config{MaxEntryBytes: 1024, Multiline: true})

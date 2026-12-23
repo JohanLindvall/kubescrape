@@ -26,7 +26,6 @@ func TestLogsAndCursorPersistTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopening sees both sections: neither writer clobbered the other.
 	s2, _ := Open(path)
 	logs := s2.Logs()
 	if len(logs) != 1 || logs["/var/log/a.log"].Offset != 100 || logs["/var/log/a.log"].Inode != 7 {
@@ -36,7 +35,6 @@ func TestLogsAndCursorPersistTogether(t *testing.T) {
 		t.Errorf("cursor = %q", s2.JournalCursor())
 	}
 
-	// Updating logs preserves the cursor and vice versa.
 	if err := s2.SetLogs(map[string]LogPos{"/var/log/b.log": {Offset: 5}}); err != nil {
 		t.Fatal(err)
 	}
@@ -49,13 +47,9 @@ func TestLogsAndCursorPersistTogether(t *testing.T) {
 	}
 }
 
-// TestConcurrentSectionsDoNotClobber drives the package's stated contract: the
-// tailer and journald save their own sections from different goroutines while
-// readers take copies, and neither producer's last write is lost. What ENFORCES
-// the contract is the -race pass, which catches save's state — the document,
-// the cached log section, the written-identity skip — being touched outside the
-// mutex; the end-state check is best-effort (a lost update can still land in an
-// order that reads back correctly).
+// The tailer and journald save their own sections from different goroutines while readers
+// take copies. The -race run is what catches state touched outside the mutex; the
+// end-state check is best-effort.
 func TestConcurrentSectionsDoNotClobber(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "positions.json")
 	s, err := Open(path)
@@ -122,10 +116,8 @@ func TestLogsReturnsCopy(t *testing.T) {
 	}
 }
 
-// The documented copies are deep through Pending in BOTH directions: the
-// caller keeps mutating its map and slices on its own goroutine after
-// SetLogs, and mutates what Logs returns — a shared slice header would put
-// those writes outside the store's mutex.
+// Copies are deep through Pending in both directions: callers mutate their map and slices,
+// and what Logs returns, outside the store's mutex.
 func TestPendingIsDeepCopied(t *testing.T) {
 	s, _ := Open(filepath.Join(t.TempDir(), "p.json"))
 
@@ -134,8 +126,8 @@ func TestPendingIsDeepCopied(t *testing.T) {
 	if err := s.SetLogs(in); err != nil {
 		t.Fatal(err)
 	}
-	pending[0].To = 999           // the caller's slice stays the caller's
-	in["f"] = LogPos{Offset: 777} // and so does its map
+	pending[0].To = 999
+	in["f"] = LogPos{Offset: 777}
 	got := s.Logs()["f"]
 	if got.Offset != 1 || len(got.Pending) != 1 || got.Pending[0].To != 10 {
 		t.Fatalf("SetLogs retained the caller's memory: %+v", got)
@@ -149,13 +141,11 @@ func TestPendingIsDeepCopied(t *testing.T) {
 }
 
 func TestOpenMissingAndCorrupt(t *testing.T) {
-	// Missing file: starts empty, usable.
 	s, _ := Open(filepath.Join(t.TempDir(), "absent.json"))
 	if len(s.Logs()) != 0 || s.JournalCursor() != "" {
 		t.Error("missing file not empty")
 	}
 
-	// Corrupt file: tolerated but counted, overwritten on next save.
 	dir := t.TempDir()
 	path := filepath.Join(dir, "corrupt.json")
 	_ = os.WriteFile(path, []byte("{not json"), 0o644)
@@ -175,13 +165,10 @@ func TestOpenMissingAndCorrupt(t *testing.T) {
 	}
 }
 
-// A TYPE error (unlike a syntax error) keeps decoding past the offending
-// value, so the well-formed entries survive alongside corrupt=true — the
-// warn text and Corrupt's contract describe a partial store, not an empty
-// one.
+// A type error, unlike a syntax error, keeps decoding, so the well-formed entries survive:
+// Corrupt can mean a partial store.
 func TestCorruptTypeErrorKeepsValidEntries(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "p.json")
-	// journalCursor is mistyped; the logs section is well-formed.
 	_ = os.WriteFile(path, []byte(`{"logs":{"/a.log":{"offset":42,"inode":9}},"journalCursor":7}`), 0o644)
 	before := obs.PositionsCorrupt.Value()
 	s, err := Open(path)
@@ -199,10 +186,8 @@ func TestCorruptTypeErrorKeepsValidEntries(t *testing.T) {
 	}
 }
 
-// An absent FILE is a first run; an absent (or non-directory) PARENT means
-// every future save must fail — a mistyped -positions-file runs with no
-// persistence at all, and callers only Warn on failed saves. Open refuses it
-// so startup, where the error is fatal, is what reports it.
+// With a missing or non-directory parent every save fails, and callers only warn. Open
+// refuses it so that startup reports a mistyped -positions-file.
 func TestOpenRefusesBadParentDir(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-such-dir", "p.json")
 	_, err := Open(missing)
@@ -215,8 +200,7 @@ func TestOpenRefusesBadParentDir(t *testing.T) {
 		}
 	}
 
-	// A parent that exists but is a regular file must be refused too (the
-	// ENOTDIR from ReadFile takes the any-other-read-error return).
+	// A regular file as the parent.
 	occupied := filepath.Join(t.TempDir(), "occupied")
 	if err := os.WriteFile(occupied, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
@@ -226,9 +210,8 @@ func TestOpenRefusesBadParentDir(t *testing.T) {
 	}
 }
 
-// A failed save is counted (kubescrape_positions_save_errors_total): callers
-// only Warn and carry on, so the counter is the one signal that offsets are
-// silently not being persisted.
+// Callers only warn about a failed save, so the counter is the signal that offsets are not
+// being persisted.
 func TestSaveFailuresAreCounted(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "sub")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -240,7 +223,7 @@ func TestSaveFailuresAreCounted(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The directory vanishes underneath the store: CreateTemp must fail.
+	// CreateTemp must fail.
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +235,6 @@ func TestSaveFailuresAreCounted(t *testing.T) {
 		t.Errorf("PositionsSaveErrors = %v, want %v", got, before+1)
 	}
 
-	// A successful save does not bump it.
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -264,11 +246,8 @@ func TestSaveFailuresAreCounted(t *testing.T) {
 	}
 }
 
-// A hard kill between CreateTemp and Rename leaves a "<base>.tmp-*" file
-// nothing will ever rename or reuse; Open sweeps exactly that shape. Deleting
-// a live concurrent writer's in-flight temp is safe — its rename simply
-// fails, a save the design already treats as losable — but files of any other
-// name must survive.
+// A kill between CreateTemp and Rename leaves a "<base>.tmp-*" file nothing reuses.
+// Removing a live writer's temp only fails that save; other names must survive.
 func TestOpenSweepsOrphanedTemps(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "p.json")
@@ -302,15 +281,9 @@ func TestOpenSweepsOrphanedTemps(t *testing.T) {
 	}
 }
 
-// TestOpenReportsWhereItResumes pins the two startup lines an operator reads on
-// a first live run. The FIRST-RUN line matters because of what silently follows
-// from it: with no stored positions -logs-unknown-files=auto resolves to "end",
-// so every log file already on the node is skipped to its end and its current
-// contents are never exported — which is the intended behaviour and also the
-// most common "the agent is collecting nothing" report. The RESUME line matters
-// because a restart that silently began from zero (a wiped volume, a
-// -positions-file pointing somewhere new) looks exactly like a healthy one
-// until the duplicates arrive downstream.
+// The first-run line matters because -logs-unknown-files=auto then skips every existing
+// log to its end. The resume line shows a restart that silently began from zero, which
+// otherwise looks healthy until duplicates arrive downstream.
 func TestOpenReportsWhereItResumes(t *testing.T) {
 	var buf bytes.Buffer
 	prev := slog.Default()
@@ -337,14 +310,14 @@ func TestOpenReportsWhereItResumes(t *testing.T) {
 	if !strings.Contains(out, "positions loaded") || !strings.Contains(out, "entries=1") {
 		t.Fatalf("the resume line did not report what was restored; got:\n%s", out)
 	}
-	// The cursor is opaque and the paths are unbounded: neither belongs on a
-	// startup line, so only their presence and count are reported.
+	// The paths are unbounded and the cursor opaque, so only their count and presence are
+	// logged.
 	if strings.Contains(out, "/var/log/containers/a.log") {
 		t.Fatalf("the resume line listed stored paths; it must report counts only. got:\n%s", out)
 	}
 }
 
-// The start time is the journald position only until there is a cursor.
+// The start time counts only until there is a cursor.
 func TestJournalStartRoundTripsUntilACursorReplacesIt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "positions.json")
 	reopen := func() *Store {

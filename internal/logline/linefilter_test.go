@@ -41,7 +41,6 @@ func TestLineFilter(t *testing.T) {
 		t.Error("non-matching line-field must keep")
 	}
 
-	// Nil filter keeps everything.
 	var nilf *LineFilter
 	if !nilf.Keep(nil, "x") {
 		t.Error("nil filter must keep")
@@ -65,18 +64,13 @@ func TestLineFilterSample(t *testing.T) {
 	if kept != 25 {
 		t.Errorf("kept = %d, want 25 (deterministic 1-in-4)", kept)
 	}
-	// Non-matching lines are untouched by the sampling rule.
 	if !f.Keep(nil, "quiet line") {
 		t.Error("non-matching line must keep")
 	}
 }
 
-// sample is a FRACTION, and it is kept exactly. It used to be "every
-// round(1/sample)-th line", so every non-reciprocal was silently rounded: over
-// 10k lines 0.7, 0.75 and 0.9 kept 100%, 0.6 and 0.66 kept 50% and 0.4 kept
-// 33%, while the documentation said "keep this fraction". A reciprocal keeps
-// the very lines it always did — the first, then every Nth — so an existing
-// config does not churn.
+// sample is an exact fraction, not rounded to every Nth line. A reciprocal keeps the first
+// line and then every Nth.
 func TestLineFilterSampleKeepsExactlyTheFraction(t *testing.T) {
 	t.Parallel()
 	const lines = 10_000
@@ -103,8 +97,7 @@ func TestLineFilterSampleKeepsExactlyTheFraction(t *testing.T) {
 		if want := int(math.Round(sample * lines)); n != want {
 			t.Errorf("sample %v kept %d of %d lines, want %d", sample, n, lines, want)
 		}
-		// Spread evenly, not bunched: every window of 100 lines holds the
-		// fraction to within one line.
+		// Spread evenly: every window of 100 lines holds the fraction to within one line.
 		for start := 0; start+100 <= lines; start += 100 {
 			w := 0
 			for _, k := range kept[start : start+100] {
@@ -117,7 +110,7 @@ func TestLineFilterSampleKeepsExactlyTheFraction(t *testing.T) {
 			}
 		}
 	}
-	// The reciprocals keep exactly what the old rule kept.
+	// Reciprocals keep the first line, then every Nth.
 	for _, every := range []int{2, 4, 5, 10, 100} {
 		kept := run(t, 1/float64(every))
 		for i, k := range kept {
@@ -147,10 +140,8 @@ func TestLineFilterValidation(t *testing.T) {
 	}
 }
 
-// The synthetic severity resolves ONLY through the caller's attribute lookup.
-// It is not a line field, so a record with no severity — the plain-source and
-// ingest case, where logchain.RecordSeverity returns "" — must not have a
-// tenant's own `__severity__` in its body answer an operator's rule.
+// The severity resolves only through the caller's lookup: a `__severity__` in a tenant's
+// line must not answer an operator's rule.
 func TestSeverityIsNeverResolvedFromTheLine(t *testing.T) {
 	t.Parallel()
 	f, err := NewLineFilter([]LineRule{
@@ -159,8 +150,7 @@ func TestSeverityIsNeverResolvedFromTheLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// No severity on the record at all: the line must not supply one, in
-	// either format the field scan understands.
+	// No severity on the record, and the line must not supply one.
 	for _, line := range []string{
 		`{"` + SeverityKey + `":"debug","msg":"hi"}`,
 		SeverityKey + `=debug msg=hi`,
@@ -169,7 +159,6 @@ func TestSeverityIsNeverResolvedFromTheLine(t *testing.T) {
 			t.Errorf("line %q must keep: the body cannot forge a severity", line)
 		}
 	}
-	// A real severity still drops.
 	sev := func(k string) string {
 		if k == SeverityKey {
 			return "debug"
@@ -179,7 +168,7 @@ func TestSeverityIsNeverResolvedFromTheLine(t *testing.T) {
 	if f.Keep(sev, `{"msg":"hi"}`) {
 		t.Error("a record whose severity IS debug must drop")
 	}
-	// ...and a real non-matching severity is not overridden by the body.
+	// A non-matching severity is not overridden by the body.
 	info := func(k string) string {
 		if k == SeverityKey {
 			return "info"
@@ -189,8 +178,7 @@ func TestSeverityIsNeverResolvedFromTheLine(t *testing.T) {
 	if !f.Keep(info, `{"`+SeverityKey+`":"debug","msg":"hi"}`) {
 		t.Error("the record's own severity must win over the body")
 	}
-	// A rule set selecting only on the severity reads no line field, so the
-	// line is never parsed as JSON/logfmt at all.
+	// A rule set selecting only on the severity never parses the line.
 	if !f.keys.Empty() {
 		t.Errorf("KeyIndex = %v, want empty: %s is not a line field", f.keys.keys, SeverityKey)
 	}

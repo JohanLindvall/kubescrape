@@ -11,11 +11,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 )
 
-// A save while the listing FAILED must not destroy the offsets of files it
-// could not see. Rebuilding the map from t.files means a not-yet-mounted log
-// dir, a transient EIO or a mistyped include glob would wipe every persisted
-// offset — after which the next start skips those files to their end as
-// "history" and their unshipped window is gone.
+// After a failed listing (an unmounted log dir, EIO), a save must keep the offsets of
+// files it could not see: the next start would skip them to their end as history.
 func TestFailedListingDoesNotWipeCheckpoints(t *testing.T) {
 	posPath := filepath.Join(t.TempDir(), "pos.json")
 	pos := mustOpenPositions(t, posPath)
@@ -37,7 +34,7 @@ func TestFailedListingDoesNotWipeCheckpoints(t *testing.T) {
 		t.Fatalf("checkpoints after a failed-listing save = %d, want 2 preserved", got)
 	}
 
-	// A SUCCESSFUL listing that genuinely sees no files still prunes.
+	// A successful listing that sees no files still prunes.
 	tl.lastListingOK = true
 	tl.saveCheckpoints()
 	if got := len(pos.Logs()); got != 0 {
@@ -45,9 +42,8 @@ func TestFailedListingDoesNotWipeCheckpoints(t *testing.T) {
 	}
 }
 
-// A corrupt positions file decodes to NOTHING, so the store looks exactly like
-// a first run — and -logs-unknown-files=auto would skip every existing file to
-// its end, losing the whole unshipped window. It must re-read instead.
+// A corrupt positions file decodes to nothing, like a first run. Existing files must be
+// read again: "auto" would skip them to their end and lose the unshipped part.
 func TestCorruptPositionsPrefersReReadOverSkip(t *testing.T) {
 	posPath := filepath.Join(t.TempDir(), "pos.json")
 	if err := os.WriteFile(posPath, []byte(`{"logs":{"a":{"offset":`), 0o600); err != nil {
@@ -83,12 +79,9 @@ func TestCorruptPositionsPrefersReReadOverSkip(t *testing.T) {
 	}
 }
 
-// A STARTUP listing that fails discovers nothing, and the 2s dirTicker then
-// finds every file on a later pass. Those files must still resume at their
-// stored offsets: seeding the checkpoints on the initial scan alone made a
-// transient glob failure (an unreadable or not-yet-mounted include base) start
-// every file on the node at byte 0 — a node-wide re-ingest that also threw away
-// the Pending prefixes of unfinished rotated segments, with no counter moving.
+// If the startup listing fails, files found by a later pass must still resume at their
+// stored offsets: otherwise the whole node is read again and the Pending segments are
+// lost.
 func TestFailedStartupListingStillResumesFromCheckpoints(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "containers")
@@ -112,10 +105,8 @@ func TestFailedStartupListingStillResumesFromCheckpoints(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Make the include base unreadable so the first glob fails the way a
-	// transient EACCES/EIO on a log directory does (doublestar with
-	// WithFailOnIOErrors). The file itself is untouched, so the checkpoint's
-	// identity still matches when the listing recovers.
+	// The first glob fails with EACCES. The file is untouched, so its identity still
+	// matches once the listing recovers.
 	unreadable(t, dir)
 
 	tl := New(Config{
@@ -131,7 +122,7 @@ func TestFailedStartupListingStillResumesFromCheckpoints(t *testing.T) {
 	}
 
 	readable(t, dir)
-	tl.scanDir(nil, false) // the dirTicker pass that finally sees the file
+	tl.scanDir(nil, false) // the pass that finally sees the file
 
 	f := tl.files[path]
 	if f == nil {
@@ -145,12 +136,8 @@ func TestFailedStartupListingStillResumesFromCheckpoints(t *testing.T) {
 	}
 }
 
-// The startup half of the same fix: -logs-unknown-files governs the files
-// present when the agent starts, and a failed first listing does not end
-// startup. A file with no stored position discovered on the retry is still part
-// of that startup set ("end" skips it as history), while one appearing after a
-// listing has SUCCEEDED was created under our eyes and is read whole whatever
-// the setting says.
+// -logs-unknown-files governs the files present at startup, which lasts until a listing
+// succeeds. A file appearing after that is read whole.
 func TestUnknownFilesPolicySurvivesAFailedStartupListing(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "containers")
@@ -185,8 +172,7 @@ func TestUnknownFilesPolicySurvivesAFailedStartupListing(t *testing.T) {
 		t.Fatalf("committed = %d, want %d: the startup file skipped by -logs-unknown-files=end was re-read instead", f.committed, st.Size())
 	}
 
-	// Now the listing has succeeded: a file created afterwards is new, and
-	// "end" must not skip a container's first lines.
+	// Created after a successful listing, so "end" must not skip its first lines.
 	fresh := filepath.Join(dir, "pod2_ns1_app-fedcba9876543210.log")
 	writeLines(t, fresh, timeNowCRI()+" stdout F first line")
 	tl.scanDir(nil, false)
@@ -197,8 +183,7 @@ func TestUnknownFilesPolicySurvivesAFailedStartupListing(t *testing.T) {
 	}
 }
 
-// twoSourceTailer builds a tailer over two plain sources, one per directory,
-// with -logs-unknown-files=end (the policy that makes a startup file history).
+// twoSourceTailer has two plain sources, one per directory, and -logs-unknown-files=end.
 func twoSourceTailer(t *testing.T, pos *positions.Store, healthy, broken string) *Tailer {
 	t.Helper()
 	return New(Config{
@@ -216,11 +201,8 @@ func twoSourceTailer(t *testing.T, pos *positions.Store, healthy, broken string)
 	})
 }
 
-// Startup is per SOURCE. A source whose glob keeps failing must not hold every
-// OTHER source in startup: a file created under a healthy source after its
-// listing succeeded was created under our eyes, so -logs-unknown-files=end must
-// not skip it as pre-existing history (which would lose the container's first
-// lines outright, silently, for as long as the sibling glob stays broken).
+// Startup is per source: one whose glob keeps failing must not hold the others in it, or
+// "end" would skip the first lines of files created under them.
 func TestHealthySourceLeavesStartupWhileSiblingGlobFails(t *testing.T) {
 	base := t.TempDir()
 	healthy := filepath.Join(base, "healthy")
@@ -238,10 +220,10 @@ func TestHealthySourceLeavesStartupWhileSiblingGlobFails(t *testing.T) {
 		t.Fatal("setup: the broken source's glob was expected to fail")
 	}
 
-	// Created after the healthy source's listing succeeded: genuinely new.
+	// Created after the healthy source's listing succeeded.
 	fresh := filepath.Join(healthy, "app.log")
 	writeLines(t, fresh, "first line")
-	tl.scanDir(nil, false) // the dirTicker pass, broken source still failing
+	tl.scanDir(nil, false) // the broken source still fails
 	if tl.lastListingOK {
 		t.Fatal("setup: the broken source's glob recovered unexpectedly")
 	}
@@ -255,11 +237,8 @@ func TestHealthySourceLeavesStartupWhileSiblingGlobFails(t *testing.T) {
 	}
 }
 
-// The other direction, and the guard on the obvious wrong fix (ending startup
-// as soon as ANY source lists): the source that could not list is still in its
-// own startup when it recovers, so the files it then discovers are the startup
-// set arriving late — a stored offset resumes there, and a checkpoint-less one
-// obeys -logs-unknown-files.
+// A source that could not list is still in its own startup when it recovers: stored
+// offsets resume, and files without one obey -logs-unknown-files.
 func TestFailedSourceKeepsItsOwnStartupPolicy(t *testing.T) {
 	base := t.TempDir()
 	healthy := filepath.Join(base, "healthy")
@@ -269,7 +248,7 @@ func TestFailedSourceKeepsItsOwnStartupPolicy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Two files under the broken source: one with a stored offset, one without.
+	// One with a stored offset, one without.
 	resumed := filepath.Join(broken, "resumed.log")
 	history := filepath.Join(broken, "history.log")
 	writeLines(t, resumed, "shipped", "unshipped")
@@ -303,11 +282,11 @@ func TestFailedSourceKeepsItsOwnStartupPolicy(t *testing.T) {
 	if len(tl.files) != 0 {
 		t.Fatalf("setup: %d files tracked while the only populated source could not list", len(tl.files))
 	}
-	// The healthy source lists fine from the first scan and leaves startup.
+	// The healthy source leaves startup.
 	tl.scanDir(nil, false)
 
 	readable(t, broken)
-	tl.scanDir(nil, false) // the pass that finally sees the broken source's files
+	tl.scanDir(nil, false) // the pass that sees the broken source's files
 
 	if f := tl.files[resumed]; f == nil {
 		t.Fatal("checkpointed file not discovered by the recovered listing")
@@ -321,10 +300,8 @@ func TestFailedSourceKeepsItsOwnStartupPolicy(t *testing.T) {
 	}
 }
 
-// unreadable makes dir's listing fail with EACCES, which is what doublestar's
-// WithFailOnIOErrors reports as a failed glob. (A merely ABSENT base directory
-// is not an I/O error and lists as empty; only a real read failure — the
-// unreadable mount, the transient EIO — reproduces the bug.)
+// unreadable makes dir's listing fail with EACCES. An absent directory would not do: it
+// lists as empty.
 func unreadable(t *testing.T, dir string) {
 	t.Helper()
 	if os.Geteuid() == 0 {

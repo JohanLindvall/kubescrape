@@ -4,21 +4,13 @@ package logscrub
 
 import "testing"
 
-// The scrubber runs on every exported record of every log producer, on the
-// tailer's SINGLE sweep goroutine, and the no-match path is the one that runs
-// on essentially all of them. BenchmarkScrubNoMatch (logscrub_test.go) measures
-// it on an 88-byte plain line; these add the shapes a real node actually
-// carries, because the prefilters' cost is a function of the LINE, not of the
-// pattern set:
+// The scrubber runs on every exported record, almost always without a match, and its cost
+// depends on the line. Besides BenchmarkScrubNoMatch's plain line these cover:
 //
-//   - a structured JSON application line, 4x longer, which is what the
-//     per-byte scans (containsFold's fold scan and secretKVCandidate's
-//     dispatch pass) actually pay for;
-//   - a line containing '@', which is not exotic — every image reference
-//     (`image@sha256:…`), every email and every `user@host` carries one, and
-//     it is the one default prefilter that admits on a single byte, so these
-//     lines pay a full url-userinfo regex pass and find nothing;
-//   - a line that is redacted, so the replacement path has a number too.
+//   - a structured JSON line, for the per-byte prefilter scans;
+//   - a line containing '@' (image references, emails), which passes the url-userinfo
+//     prefilter and pays for the regex;
+//   - a line that is redacted, for the replacement path.
 const (
 	plainNoMatch = `2026-07-24T10:00:00Z INFO handled request path=/api/v1/resource status=200 duration=12ms`
 

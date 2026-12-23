@@ -2,10 +2,8 @@
 
 package tailer
 
-// Tests for the tailer's OBSERVABILITY contracts: the paths that decide not to
-// collect a file, or to stop collecting one, must be visible in the two things
-// an operator has during an incident — a metric for the rate and a log line for
-// the context a metric cannot carry.
+// A decision not to collect a file, or to stop collecting one, must show as a metric for
+// the rate and a log line for the context.
 
 import (
 	"bytes"
@@ -27,8 +25,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// capture collects the log lines a test provokes. slog handlers are called
-// from the sweep goroutine, so the buffer is mutex-guarded.
+// capture collects log lines; the sweep goroutine writes them, hence the mutex.
 type capture struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -46,20 +43,14 @@ func (c *capture) String() string {
 	return c.buf.String()
 }
 
-// logTo wires a level-filtered text logger into the tailer and returns the
-// capture buffer.
 func logTo(tl *Tailer, level slog.Level) *capture {
 	c := &capture{}
 	tl.log = slog.New(slog.NewTextHandler(c, &slog.HandlerOptions{Level: level}))
 	return c
 }
 
-// TestSkippedFileIsCountedOncePerFileAndNamedAtDebug pins the discovery-skip
-// contract. Every one of these decisions is re-taken on EVERY discovery pass,
-// so the counter has to move once per FILE — a counter that moved per pass
-// would read as a fleet-wide storm on a node that is merely doing what it was
-// configured to do — and the path has to appear at Debug, because "why is this
-// pod's log missing?" is not answerable from a count.
+// The skip decision is taken again on every discovery pass, so it must count once per
+// file. The path appears at Debug, since a count cannot say which pod's log is missing.
 func TestSkippedFileIsCountedOncePerFileAndNamedAtDebug(t *testing.T) {
 	dir := t.TempDir()
 	writeLog(t, dir, "2026-07-05T10:00:00.000000000Z stdout F hello")
@@ -73,7 +64,7 @@ func TestSkippedFileIsCountedOncePerFileAndNamedAtDebug(t *testing.T) {
 	if got := obs.LogFilesSkipped.WithLabelValues(skipExcludedNS).Value() - before; got != 1 {
 		t.Fatalf("after one scan, %s counted %v, want 1", skipExcludedNS, got)
 	}
-	// The line names the file, which is the whole point of having it.
+	// The line names the file.
 	out := logs.String()
 	if !strings.Contains(out, "log file not tracked") ||
 		!strings.Contains(out, logName) ||
@@ -81,9 +72,7 @@ func TestSkippedFileIsCountedOncePerFileAndNamedAtDebug(t *testing.T) {
 		t.Fatalf("skip was not named at Debug; got:\n%s", out)
 	}
 
-	// A second (and third) pass over the same, still-skipped file must not
-	// count again: the diff against the previous pass is what turns a state
-	// into an event.
+	// Later passes over the same file must not count again.
 	tl.scanDir(nil, false)
 	tl.scanDir(nil, false)
 	if got := obs.LogFilesSkipped.WithLabelValues(skipExcludedNS).Value() - before; got != 1 {
@@ -91,10 +80,8 @@ func TestSkippedFileIsCountedOncePerFileAndNamedAtDebug(t *testing.T) {
 	}
 }
 
-// TestSkippedFileIsNotReportedWhenAnotherSourceClaimsIt is the exemption that
-// keeps the namespaces ALLOWLIST quiet: "prod through source A, the rest
-// through source B" is routing, not a skip, and reporting it would put a Debug
-// line and a counter bump on every correctly-routed file.
+// A miss on a namespaces allowlist is routing to a later source, not a skip, so it is not
+// reported.
 func TestSkippedFileIsNotReportedWhenAnotherSourceClaimsIt(t *testing.T) {
 	dir := t.TempDir()
 	writeLog(t, dir, "2026-07-05T10:00:00.000000000Z stdout F hello")
@@ -121,9 +108,8 @@ func TestSkippedFileIsNotReportedWhenAnotherSourceClaimsIt(t *testing.T) {
 	}
 }
 
-// TestNonRegularFileIsReportedAsSkipped covers the "should not happen" branch
-// that does happen: a FIFO in a log directory is never opened (the open would
-// block the single sweep goroutine node-wide), and until now nothing said so.
+// A FIFO in a log directory is never opened, because the open would block the one sweep
+// goroutine. The skip must be reported.
 func TestNonRegularFileIsReportedAsSkipped(t *testing.T) {
 	dir := t.TempDir()
 	fifo := filepath.Join(dir, logName)
@@ -142,10 +128,8 @@ func TestNonRegularFileIsReportedAsSkipped(t *testing.T) {
 	}
 }
 
-// TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld pins the tailer's one
-// silent failure mode: a tracked file that cannot be attributed is never read,
-// so it moves no byte counter, loses nothing and — before this — showed up
-// nowhere. The warning is age-gated because every file is unresolved for its
+// A file that cannot be attributed is never read and moves no loss counter, so only this
+// gauge and warning show it. The warning is age-gated: every file is unresolved for its
 // first sweep.
 func TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld(t *testing.T) {
 	dir := t.TempDir()
@@ -160,7 +144,7 @@ func TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld(t *testing.T) {
 	}
 	f.resolved = false
 
-	// Freshly discovered: gauged, but not yet worth waking anyone.
+	// Gauged, but too new to warn about.
 	tl.publishStatus()
 	if got := obs.LogFilesUnresolved.Value(); got != 1 {
 		t.Fatalf("kubescrape_log_files_unresolved = %v, want 1", got)
@@ -169,7 +153,7 @@ func TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld(t *testing.T) {
 		t.Fatalf("a file unresolved for an instant must not warn; got:\n%s", logs.String())
 	}
 
-	// Old enough that this is no longer a container racing the API server.
+	// No longer a container racing the API server.
 	f.discovered = time.Now().Add(-2 * unresolvedWarnAfter)
 	tl.publishStatus()
 	out := logs.String()
@@ -177,8 +161,7 @@ func TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld(t *testing.T) {
 		t.Fatalf("an old unresolved file did not warn with its path; got:\n%s", out)
 	}
 
-	// Once it resolves the gauge returns to zero, so a nonzero value always
-	// means the condition is CURRENT rather than "happened once".
+	// Back to zero, so a nonzero gauge is always current.
 	f.resolved = true
 	tl.publishStatus()
 	if got := obs.LogFilesUnresolved.Value(); got != 0 {
@@ -186,11 +169,8 @@ func TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld(t *testing.T) {
 	}
 }
 
-// TestExportFailureLogsTheTransitionAndTheRecovery pins the shape a persisting
-// condition takes in this repo (cmd/kubescrape/apiserver.go's model): the first
-// failure always logs, the repeats are throttled behind the counter, and the
-// recovery says so — otherwise an outage ends in silence that reads exactly
-// like the process having stopped exporting.
+// The first failure logs, repeats are throttled, and the recovery logs: otherwise the end
+// of an outage looks like the process having stopped exporting.
 func TestExportFailureLogsTheTransitionAndTheRecovery(t *testing.T) {
 	tl := newTestTailer(t.TempDir(), "", &fakeExporter{})
 	logs := logTo(tl, slog.LevelInfo)
@@ -200,8 +180,7 @@ func TestExportFailureLogsTheTransitionAndTheRecovery(t *testing.T) {
 	if n := strings.Count(logs.String(), "exporting logs failed, rewinding"); n != 1 {
 		t.Fatalf("first failure logged %d times, want 1", n)
 	}
-	// The repeats are throttled: the window has just opened, so nothing more
-	// may be emitted until it lapses.
+	// Repeats are throttled.
 	for range 5 {
 		tl.failBatch(inf, os.ErrDeadlineExceeded)
 	}
@@ -220,18 +199,16 @@ func TestExportFailureLogsTheTransitionAndTheRecovery(t *testing.T) {
 	if n := tl.exportOutage.Failures(); n != 0 {
 		t.Fatalf("exportOutage.Failures() = %d after recovery, want 0", n)
 	}
-	// A second successful batch must not log again — Info stays quiet in the
-	// steady state.
+	// Steady state logs nothing.
 	tl.commitBatch(inf)
 	if n := strings.Count(logs.String(), "log export recovered"); n != 1 {
 		t.Fatalf("recovery logged %d times, want 1", n)
 	}
 }
 
-// TestRotationArmIsNamedAtDebug: kubescrape_log_rotations_total counts all
-// three arms together, and which one was taken is exactly what decides whether
-// the old incarnation's remainder is recoverable (a rename preserves it as a
-// segment; an in-place truncation destroys it unmeasurably).
+// kubescrape_log_rotations_total counts all three arms together, and the arm decides what
+// is recoverable: a rename keeps the old remainder as a segment, an in-place truncation
+// destroys it.
 func TestRotationArmIsNamedAtDebug(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, logName)
@@ -246,7 +223,7 @@ func TestRotationArmIsNamedAtDebug(t *testing.T) {
 	if err := tl.readFile(ctx, f); err != nil {
 		t.Fatalf("readFile: %v", err)
 	}
-	// Truncate in place: the size falls below our read position.
+	// The size falls below the read position.
 	if err := os.WriteFile(path, []byte(""), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -259,13 +236,9 @@ func TestRotationArmIsNamedAtDebug(t *testing.T) {
 	}
 }
 
-// TestPreReadCopytruncateIsNamedAtDebug: readFile's pre-read fingerprint
-// re-verify catches the copytruncate the post-read arms cannot — a replacement
-// LONGER than the read offset, whose bytes come back from the stale offset — and
-// it is the same event as handleRotation's copytruncate arm, so it is named the
-// same way. It used to reopen with no reason line at all, which left a lossy
-// in-place rewrite indistinguishable from a clean rename in the one place an
-// operator can tell them apart.
+// The pre-read fingerprint check catches a replacement longer than the read offset. It
+// must be named like handleRotation's copytruncate arm, or a lossy rewrite looks like a
+// clean rename.
 func TestPreReadCopytruncateIsNamedAtDebug(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, logName)
@@ -283,11 +256,11 @@ func TestPreReadCopytruncateIsNamedAtDebug(t *testing.T) {
 	if f.readPos == 0 {
 		t.Fatal("test setup: the re-verify only runs past offset 0")
 	}
-	// Rewritten IN PLACE (same inode) with a different and LONGER head.
+	// Same inode, a different and longer head.
 	if err := os.WriteFile(path, []byte("2026-07-05T10:00:01.000000000Z stdout F a-much-longer-replacement-line\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	f.lastMod = time.Time{} // the mtime moved, even on a coarse-mtime filesystem
+	f.lastMod = time.Time{} // moves the mtime even on a coarse-mtime filesystem
 	if err := tl.readFile(ctx, f); err != nil {
 		t.Fatalf("readFile after the rewrite: %v", err)
 	}
@@ -297,22 +270,16 @@ func TestPreReadCopytruncateIsNamedAtDebug(t *testing.T) {
 	}
 }
 
-// TestRotationUnderAnUnfinishedReplayIsNamedAtDebug: while a segment replay is
-// unfinished readFile does not read the live tail, but it still detects a
-// rotation of it (the held fd must not go stale) — and it does so through
-// handleRotation with draining refused, so the arm is named like every other
-// rotation. The gate used to carry its own copy of the classifier, without the
-// reason lines, so a rename there moved kubescrape_log_rotations_total with
-// nothing saying which kind of rotation it was.
+// During an unfinished segment replay readFile does not read the live tail but still
+// detects its rotation, and must name the arm.
 func TestRotationUnderAnUnfinishedReplayIsNamedAtDebug(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
 	path := filepath.Join(dir, logName)
 
-	// Equal-length lines and a one-line budget: every sweep replays exactly one
-	// line of the checkpointed segment, so the replay stays unfinished across
-	// both sweeps below.
+	// Equal-length lines and a one-line budget: each sweep replays one line, so the replay
+	// stays unfinished across both sweeps below.
 	const ts = "2026-07-05T10:00:00.000000000Z"
 	var seg []string
 	for i := range 5 {
@@ -347,7 +314,7 @@ func TestRotationUnderAnUnfinishedReplayIsNamedAtDebug(t *testing.T) {
 			f.f != nil, f.segmentsFed, len(f.segments))
 	}
 
-	// Rename-rotate the live tail while the replay is still owed.
+	// Rename the live tail while the replay is owed.
 	if err := os.Rename(path, path+".2"); err != nil {
 		t.Fatal(err)
 	}
@@ -359,15 +326,9 @@ func TestRotationUnderAnUnfinishedReplayIsNamedAtDebug(t *testing.T) {
 	}
 }
 
-// TestResolveBudgetExhaustionIsCountedAndWarned pins the tailer's counterpart
-// of promscrape's ScrapeMetaBudgetExhausted. A metadata lookup BLOCKS
-// server-side and every file on the node is resolved by the one sweep
-// goroutine, so past the shared budget files are not even ASKED about — no
-// request is issued, so kubescrape_metadata_requests_total cannot move, and the
-// files stay tracked, unresolved and unread with nothing to show for it.
-//
-// Counted once per SWEEP (not once per unreached file) so a rate is comparable
-// with the sweep cadence.
+// Metadata lookups block the one sweep goroutine, so they share a budget per sweep. Files
+// past it are not asked about: no request counter moves and they stay unread, so this must
+// be reported. It counts per sweep, not per file.
 func TestResolveBudgetExhaustionIsCountedAndWarned(t *testing.T) {
 	dir := t.TempDir()
 	for _, n := range []string{
@@ -378,7 +339,7 @@ func TestResolveBudgetExhaustionIsCountedAndWarned(t *testing.T) {
 		writeLines(t, filepath.Join(dir, n), "2026-07-05T10:00:00.000000000Z stdout F hello")
 	}
 	tl := newTestTailer(dir, "", &fakeExporter{})
-	// Every resolution fails slowly, and the budget is spent by the first one.
+	// The first resolution fails slowly and spends the budget.
 	tl.cfg.Metadata = slowFailingMeta{delay: 20 * time.Millisecond}
 	tl.resolveBudget = time.Millisecond
 	logs := logTo(tl, slog.LevelInfo)
@@ -394,25 +355,20 @@ func TestResolveBudgetExhaustionIsCountedAndWarned(t *testing.T) {
 	if !strings.Contains(out, "metadata-resolution budget ran out") {
 		t.Fatalf("budget exhaustion was not warned; got:\n%s", out)
 	}
-	// The line has to say HOW MANY files were left unread — one file's error
-	// cannot convey the scale, and the scale is the thing that distinguishes
-	// "a pod is starting" from "the metadata service is gone".
+	// The number of files is what tells a starting pod from a metadata service that is
+	// gone.
 	if !strings.Contains(out, "files=") {
 		t.Fatalf("the warning did not carry the number of unreached files; got:\n%s", out)
 	}
-	// The two conditions CO-OCCUR — a hanging metadata service makes lookups
-	// fail and spends the budget in the same sweep — and they say different
-	// things. They therefore hold separate throttles: sharing one would let
-	// whichever fired first silence the other for its whole window, on exactly
-	// the outage both exist to describe.
+	// A hanging metadata service triggers both warnings in one sweep, so they need
+	// separate throttles: sharing one would silence the other.
 	if !strings.Contains(out, "fetching container metadata failed") {
 		t.Fatalf("the budget warning suppressed the lookup warning; they must not share a throttle. got:\n%s", out)
 	}
 }
 
-// slowFailingMeta makes every lookup cost real time and then fail, which is the
-// shape a hanging metadata service has (a refused one fails instantly and the
-// sweep simply gets faster — see the metabudget discussion in promscrape).
+// slowFailingMeta fails after a delay, like a hanging metadata service. A refused
+// connection would fail at once and spend no budget.
 type slowFailingMeta struct{ delay time.Duration }
 
 func (m slowFailingMeta) Container(ctx context.Context, id string, wait time.Duration) (*kubemeta.ContainerMetadata, error) {
@@ -423,12 +379,8 @@ func (m slowFailingMeta) Container(ctx context.Context, id string, wait time.Dur
 	return nil, errors.New("metadata service unreachable")
 }
 
-// TestSkipsSurviveAFailedListing: a failed glob proves nothing about the paths
-// it did not list, and FORGETTING a skipped path is what makes it count again.
-// A directory that flaps between readable and not would otherwise report every
-// file it holds on every recovery, which breaks the "once per file" claim
-// kubescrape_log_files_skipped_total's help text makes — and does it on a node
-// that is already having a bad time.
+// A failed glob proves nothing about paths it did not list. Forgetting them would count
+// every file again each time a flapping directory recovers.
 func TestSkipsSurviveAFailedListing(t *testing.T) {
 	dir := t.TempDir()
 	writeLog(t, dir, "2026-07-05T10:00:00.000000000Z stdout F hello")
@@ -439,10 +391,9 @@ func TestSkipsSurviveAFailedListing(t *testing.T) {
 	before := obs.LogFilesSkipped.WithLabelValues(skipExcludedNS).Value()
 	tl.scanDir(nil, true)
 
-	// A pass in which the listing proved nothing: the remembered verdict must
-	// carry forward untouched.
+	// The listing failed, so the remembered verdict carries over.
 	tl.reportSkips(map[string]string{}, nil, false)
-	// ...and the pass after it, with the listing back, must not re-count.
+	// With the listing back it must not count again.
 	tl.scanDir(nil, false)
 
 	if got := obs.LogFilesSkipped.WithLabelValues(skipExcludedNS).Value() - before; got != 1 {
@@ -450,25 +401,20 @@ func TestSkipsSurviveAFailedListing(t *testing.T) {
 	}
 }
 
-// TestUnstattableFileIsWarnedNotOnlyCounted is the one discovery skip that is a
-// FAILURE rather than a selection, and so the one that must be visible without
-// -log-level=debug. An EACCES here is the classic first-live-run defect (the
-// log hostPath mounted with the wrong ownership), and the counter alone cannot
-// say which file or which errno — an unreadable mount and a failing disk are
-// the same number and different jobs.
+// An unstattable file is a failure, not a selection, so it warns without -log-level=debug.
+// The warning carries the file and errno, which tell a wrongly owned mount from a failing
+// disk.
 func TestUnstattableFileIsWarnedNotOnlyCounted(t *testing.T) {
 	dir := t.TempDir()
-	// A self-referential symlink: readdir LISTS the name (glob never stats), and
-	// os.Stat then fails ELOOP. That is the shape being reported — the glob
-	// produced a path this pass cannot turn into a file — and unlike an EACCES
-	// it reproduces for any uid, root included.
+	// The glob lists a self-referential symlink and stat fails with ELOOP. Unlike EACCES,
+	// that also works as root.
 	loop := filepath.Join(dir, logName)
 	if err := os.Symlink(loop, loop); err != nil {
 		t.Skipf("cannot create a symlink here: %v", err)
 	}
 
 	tl := newTestTailer(dir, "", &fakeExporter{})
-	// Info, deliberately: the whole point is that this one does not need Debug.
+	// Info: this must not need Debug.
 	logs := logTo(tl, slog.LevelInfo)
 
 	before := obs.LogFilesSkipped.WithLabelValues(skipStatError).Value()
@@ -483,23 +429,14 @@ func TestUnstattableFileIsWarnedNotOnlyCounted(t *testing.T) {
 		!strings.Contains(out, "files=1") {
 		t.Fatalf("an unstattable log file was not warned about at Info; got:\n%s", out)
 	}
-	// The errno has to survive into the line: an unreadable mount and a failing
-	// disk are the same counter and different jobs.
 	if !strings.Contains(out, "error=") {
 		t.Fatalf("the warning must carry the errno; got:\n%s", out)
 	}
 }
 
-// TestVanishedFileIsCountedButNotWarned is the bound that keeps the warning
-// above from becoming the flood the Debug default was avoiding: an ENOENT
-// between the readdir and the stat is a rename rotation caught mid-scan, which
-// is benign and constant on a busy node. It still COUNTS — the metric's help
-// enumerates stat_error as any unstattable path — but it must not warn.
-//
-// The ENOENT is recognised from the TYPED error, recorded through skipErr the
-// way claimPath records it, not from its text: this used to match the string
-// "no such file or directory", so an ENOENT spelled any other way (the second
-// case, fs.ErrNotExist wrapped) warned about a benign race.
+// An ENOENT between the listing and the stat is a rotation caught mid-scan: common and
+// benign, so it counts without a warning. It is recognised by its type, however it is
+// wrapped.
 func TestVanishedFileIsCountedButNotWarned(t *testing.T) {
 	for name, err := range map[string]error{
 		"stat ENOENT":            &fs.PathError{Op: "stat", Path: "/var/log/containers/gone.log", Err: syscall.ENOENT},
@@ -523,10 +460,8 @@ func TestVanishedFileIsCountedButNotWarned(t *testing.T) {
 	}
 }
 
-// TestUnstattableFilesWarnOnceForTheWholeMountIsThrottled: a wrongly-mounted log
-// directory fails every file in it at once, for one reason, with one remedy. The
-// line therefore names one example plus how many others shared the pass, and the
-// keyless throttle keeps a persisting state off the two-second sweep.
+// A wrongly mounted directory fails every file at once, so the warning names one example
+// and the number of others, and is throttled.
 func TestUnstattableFilesWarnOnceForTheWholeMountIsThrottled(t *testing.T) {
 	tl := newTestTailer(t.TempDir(), "", &fakeExporter{})
 	logs := logTo(tl, slog.LevelInfo)
@@ -543,8 +478,7 @@ func TestUnstattableFilesWarnOnceForTheWholeMountIsThrottled(t *testing.T) {
 		t.Fatalf("the aggregate line must say how many files share the condition; got:\n%s", logs.String())
 	}
 
-	// A second pass with a NEW unstattable file is inside the throttle window,
-	// so it stays silent: the condition is a state, not an event.
+	// Inside the throttle window even a new file stays silent.
 	var sets2 scanSets
 	sets2.skipErr("/d.log", skipStatError, &fs.PathError{Op: "stat", Path: "/d.log", Err: syscall.EACCES})
 	tl.reportSkips(sets2.skipped, sets2.detail, true)
@@ -553,19 +487,9 @@ func TestUnstattableFilesWarnOnceForTheWholeMountIsThrottled(t *testing.T) {
 	}
 }
 
-// TestRotationClassificationReadsTheFingerprintOnce pins the cost of the
-// rotation report. The copytruncate arm's guard preads -logs-fingerprint-bytes
-// off the file head and FNV-hashes them; handleRotation runs once per tracked
-// file per sweep — the 500ms poll plus every fsnotify event — so classifying
-// twice (once to log the arm, once to act on it) doubled that read on every
-// file on the node, and slog's eager argument evaluation means an Enabled
-// guard around a separate reporting switch would not have removed it.
-//
-// The reads are COUNTED through fingerprintReadHook. This used to be inferred
-// from allocations (a fingerprint read allocated its buffer, so the whole
-// classification had to cost no more than one fp.matches); computeFingerprint
-// now hashes through a stack buffer and allocates nothing, which would have made
-// that proxy vacuous — zero is never more than 1.5x zero.
+// The copytruncate guard reads and hashes the file head, and handleRotation runs per file
+// per sweep, so one classification must read it once. The reads are counted through
+// fingerprintReadHook: they allocate nothing, so allocations cannot show them.
 func TestRotationClassificationReadsTheFingerprintOnce(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, logName)
@@ -583,9 +507,8 @@ func TestRotationClassificationReadsTheFingerprintOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The shape that reaches the copytruncate guard and finds nothing wrong:
-	// same inode, no new bytes (read == 0), an mtime that moved since our last
-	// read, and a head that still matches. handleRotation is then inert.
+	// Same inode, no new bytes, a moved mtime and a matching head: the guard runs and
+	// finds nothing wrong.
 	f.lastMod = time.Time{}
 	if !f.fp.matches(f.f) {
 		t.Fatal("test setup: the head fingerprint should still match")
@@ -604,14 +527,8 @@ func TestRotationClassificationReadsTheFingerprintOnce(t *testing.T) {
 	}
 }
 
-// TestFailedPositionsSaveIsThrottledAndItsRecoveryLogged pins the shape of the
-// checkpoint-write complaint. saveCheckpoints runs on a 10s cadence and the
-// two conditions that actually fail it — a read-only mount, a full disk — do
-// not change between attempts, so an unthrottled Warn is six identical lines a
-// minute from every node in the fleet describing one unchanging fact; the rate
-// belongs to kubescrape_positions_save_errors_total. The first failure must
-// still log immediately (an operator learns of the outage when it starts), and
-// the recovery must log once, or the throttled stream has no end marker.
+// Saves repeat every 10s, and a read-only mount or full disk stays that way between them.
+// The first failure logs at once, repeats are throttled and the recovery logs once.
 func TestFailedPositionsSaveIsThrottledAndItsRecoveryLogged(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("running as root: permissions cannot make a write fail")
@@ -621,8 +538,7 @@ func TestFailedPositionsSaveIsThrottledAndItsRecoveryLogged(t *testing.T) {
 	tl := newTestTailer(dir, filepath.Join(posDir, "positions.json"), &fakeExporter{})
 	logs := logTo(tl, slog.LevelDebug)
 
-	// A read-only directory fails the store's temp-file write, which is the
-	// read-only-mount case exactly.
+	// A read-only directory fails the temp-file write.
 	if err := os.Chmod(posDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
@@ -640,22 +556,13 @@ func TestFailedPositionsSaveIsThrottledAndItsRecoveryLogged(t *testing.T) {
 	if !strings.Contains(logs.String(), "positions file write recovered") {
 		t.Fatalf("the recovery was not logged, so the throttled warnings have no end marker; got:\n%s", logs.String())
 	}
-	// And a later outage warns again — IMMEDIATELY, although it opens well
-	// inside the minute the first outage's Warn claimed: the first failure of
-	// every run announces itself. A bare throttle (this test used to reset it
-	// by hand here) kept a second outage silent until the window lapsed,
-	// directly under a "recovered" line that then read as a condition that
-	// stayed better.
+	// A later outage warns at once, even inside the first one's throttle window: otherwise
+	// "recovered" would be the last word.
 	if err := os.Chmod(posDir, 0o500); err != nil {
 		t.Fatal(err)
 	}
-	// The document must differ from the one the recovery wrote, or the store
-	// skips the write (positions.Store.save) and there is no I/O to fail. That
-	// is the intended semantics, not a hole: an unchanged document is already
-	// durable at that path, so nothing is being lost and there is nothing to
-	// complain about. A node with any log traffic at all changes an offset
-	// every sweep, so the read-only mount surfaces on the next save that has
-	// something to say.
+	// The document must differ from the one the recovery wrote, or the store skips the
+	// write and nothing fails.
 	tl.checkpoints = map[string]checkpoint{"/var/log/containers/late_ns_c-0.log": {Offset: 42, Inode: 9}}
 	tl.saveCheckpoints()
 	if n := strings.Count(logs.String(), `msg="writing positions file"`); n != 2 {
@@ -663,12 +570,8 @@ func TestFailedPositionsSaveIsThrottledAndItsRecoveryLogged(t *testing.T) {
 	}
 }
 
-// TestUnchangedPositionsDocumentIsNotRewritten pins the other half of that
-// semantics, because it is what makes the tailer's save cheap: one save
-// marshals the whole document and fsyncs twice, and re-writing bytes that are
-// already durable at that path buys nothing. It runs on the single sweep
-// goroutine, so the 10-second cadence on a quiet node — and every repeat save
-// inside one sweep — used to be a whole-node stall for no change at all.
+// A save fsyncs twice on the one sweep goroutine, so an unchanged document must not be
+// written again.
 func TestUnchangedPositionsDocumentIsNotRewritten(t *testing.T) {
 	dir := t.TempDir()
 	posDir := t.TempDir()
@@ -681,8 +584,7 @@ func TestUnchangedPositionsDocumentIsNotRewritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A rename replaces the inode, so an unchanged inode is proof no write
-	// happened — a timestamp would be too coarse to see.
+	// A rename replaces the inode, so the same inode proves that no write happened.
 	for range 5 {
 		tl.saveCheckpoints()
 	}
@@ -695,7 +597,7 @@ func TestUnchangedPositionsDocumentIsNotRewritten(t *testing.T) {
 			inodeOf(st), inodeOf(st2))
 	}
 
-	// A changed document still writes.
+	// A changed document is written.
 	tl.checkpoints["/var/log/containers/b_ns_c-0.log"] = checkpoint{Offset: 20, Inode: 2}
 
 	tl.saveCheckpoints()

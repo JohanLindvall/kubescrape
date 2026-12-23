@@ -17,8 +17,8 @@ const (
 	cutTestTimeout = 50 * time.Millisecond
 )
 
-// newCutTailer is a synchronously driven tailer that has done its initial
-// scan, so a log written afterwards is read from its beginning.
+// newCutTailer has done its initial scan, so a log written afterwards is read from its
+// beginning.
 func newCutTailer(dir string, exp *fakeExporter, multiline bool) *Tailer {
 	tl := driveTailer(dir, exp)
 	if multiline {

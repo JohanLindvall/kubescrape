@@ -28,14 +28,12 @@ type testProducer struct {
 	ld    plog.Logs
 	sl    plog.ScopeLogs
 	built bool
-	// severity is stamped onto the record, standing in for whatever the real
-	// producers put there (journald's PRIORITY, the events reader's Type).
+	// severity stands in for a producer's own (journald's PRIORITY, an event's Type).
 	severity string
 	body     string
-	// ts stands in for the producer's own timestamp (the CRI/journal ingest
-	// time), which is what a zone-less timestamp parsed off the line loses to.
-	ts pcommon.Timestamp
-	// stamped counts Stamp calls, to pin that a record is stamped exactly once.
+	// ts stands in for the producer's timestamp, which a zone-less one on the line loses
+	// to.
+	ts      pcommon.Timestamp
 	stamped int
 }
 
@@ -85,10 +83,8 @@ func dropFilter(t *testing.T, rules []logline.LineRule) *logline.LineFilter {
 	return f
 }
 
-// A dropped record must not appear in the payload AND must never have caused a
-// group to be created: the tailer's grouper builds a ResourceLogs on demand, so
-// consulting Dest for a record the rules reject would emit a record-less
-// resource for every all-dropped file.
+// A record the rules reject must not consult Dest: the tailer builds a ResourceLogs on
+// demand, so an all-dropped file would export a record-less resource.
 func TestDroppedRecordNeverTouchesDest(t *testing.T) {
 	c := NewChain[string](Config{
 		Rules: dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"__severity__=debug"}}}),
@@ -109,8 +105,7 @@ func TestDroppedRecordNeverTouchesDest(t *testing.T) {
 		t.Errorf("Stamp called %d times, want exactly 1 (a dropped record is still built, in the scratch)", p.stamped)
 	}
 
-	// A kept record lands, and the scratch is clean for it — a scratch left
-	// holding the dropped record would move BOTH across.
+	// The scratch must be clean: a leftover dropped record would move across too.
 	p.severity, p.body = "ERROR", "an error line"
 	if kept := c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k"}); !kept {
 		t.Fatal("Emit dropped a record the rules keep")
@@ -123,9 +118,8 @@ func TestDroppedRecordNeverTouchesDest(t *testing.T) {
 	}
 }
 
-// Log metrics observe EVERY record, including one the rules then drop: a metric
-// counting errors must not fall to zero because someone stopped SHIPPING the
-// error lines. All four producers had this ordering and it is now in one place.
+// Log metrics observe every record, including ones the rules drop: an error count must not
+// fall to zero because the error lines stopped shipping.
 func TestMetricsObserveDroppedRecords(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "lines_total", Type: metrics.CounterType, Value: "1",
@@ -151,26 +145,21 @@ func TestMetricsObserveDroppedRecords(t *testing.T) {
 	}
 }
 
-// Rules run AFTER enrichment, so __severity__ selects on the severity ENRICH
-// derived from the line rather than whatever the producer stamped. The tailer,
-// journald, the events reader and the Azure reader all relied on this order and
-// each implemented it separately.
+// Rules run after enrichment, so __severity__ selects on the enriched severity.
 func TestRulesSeeTheEnrichedSeverity(t *testing.T) {
 	c := NewChain[string](Config{
 		Enrich: true,
 		Rules:  dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"__severity__=error"}}}),
 	}, false)
 	p := newTestProducer()
-	// The producer stamps nothing; the LINE says it is an error.
 	p.body = `{"level":"error","msg":"boom"}`
 	if c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k"}) {
 		t.Fatal("a line whose ENRICHED severity is error was kept: the rules ran before enrichment")
 	}
 }
 
-// Per-record rules (the tailer's pod annotations) run BEFORE the global chain:
-// a pod drop is final, a pod keep still passes the global rules. This existed
-// only in the tailer's copy of the loop.
+// Pod rules run before the global chain: a pod drop is final, a pod keep still has to pass
+// the global rules.
 func TestPodRulesRunBeforeTheGlobalChain(t *testing.T) {
 	global := dropFilter(t, []logline.LineRule{{Action: "drop", MatchRegexp: []string{"__line__=noisy"}}})
 	podDrop := dropFilter(t, []logline.LineRule{{Action: "drop", MatchRegexp: []string{"__line__=secret"}}})
@@ -183,7 +172,6 @@ func TestPodRulesRunBeforeTheGlobalChain(t *testing.T) {
 	if c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k", PodRules: podDrop}) {
 		t.Error("a pod drop was not final")
 	}
-	// A pod KEEP still has to pass the global chain.
 	p.body = "a secret noisy line"
 	if c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k", PodRules: podKeep}) {
 		t.Error("a pod keep bypassed the global rules")
@@ -194,8 +182,7 @@ func TestPodRulesRunBeforeTheGlobalChain(t *testing.T) {
 	}
 }
 
-// With NO rules configured anywhere, a record is built straight into the
-// producer's destination — no scratch, no move.
+// Without rules a record is built straight into the destination: no scratch, no move.
 func TestWithoutRulesRecordsAreBuiltInPlace(t *testing.T) {
 	c := NewChain[string](Config{}, false)
 	p := newTestProducer()
@@ -208,13 +195,8 @@ func TestWithoutRulesRecordsAreBuiltInPlace(t *testing.T) {
 	}
 }
 
-// A line-lifted RESOURCE attribute ranks between the record's attributes and
-// the resource's for rule keys. The tailer resolves against the FILE's base
-// resource while the lifted attributes are still a pending slice, so without
-// this the same logAttributes + logs.rules config selected differently
-// depending on which pipeline carried the line — the reason SetLifted exists,
-// and the reason it must be in the shared chain rather than one producer's copy
-// of the loop.
+// The tailer resolves against the file's base resource while lifted attributes are still
+// pending. Without SetLifted one config would select differently per pipeline.
 func TestLiftedResourceAttributesAreVisibleToRules(t *testing.T) {
 	c := NewChain[string](Config{
 		Rules: dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"tenant=internal"}}}),
@@ -231,10 +213,8 @@ func TestLiftedResourceAttributesAreVisibleToRules(t *testing.T) {
 	}
 }
 
-// Prune removes the groups an all-dropped batch leaves behind. Producers that
-// must build their group before the record (their metric and rule resolution
-// reads the group's own resource) rely on it; the payload must never carry a
-// record-less ResourceLogs.
+// Producers that must build their group before the record rely on Prune to remove the
+// groups an all-dropped batch leaves empty.
 func TestPruneRemovesEmptyGroups(t *testing.T) {
 	ld := plog.NewLogs()
 	empty := ld.ResourceLogs().AppendEmpty()
@@ -251,25 +231,13 @@ func TestPruneRemovesEmptyGroups(t *testing.T) {
 	}
 }
 
-// The enrichment counters are per-RECORD outcomes, so Input.Observed has to
-// reach them too — they live a package away in logenrich, below the gate that
-// already covers LogMetrics.Add and LogRulesDropped, and the chain is the only
-// place that knows a pass is a re-read.
-//
-// It matters because sum(kubescrape_log_enriched_total) is read as
-// kubescrape_log_entries_total decomposed by parse format: the two agree to the
-// record whenever nothing is failing, and a rewind counts passes in the
-// numerator against deliveries in the denominator. Measured on a live cluster
-// whose collector was scaled to zero for three minutes: 32,245 enrichments and
-// 31,324 timestamp refusals for 277 delivered records.
-//
-// What must NOT change is the record: suppression is counting-only, so the
-// re-read is enriched exactly as the first pass was.
+// Enrichment counters are per record, like kubescrape_log_entries_total, so a rewind's
+// re-read must not count again. Only the counting is suppressed: the re-read is enriched
+// exactly as the first pass was.
 func TestEnrichmentCountersSkipAnObservedRecord(t *testing.T) {
 	c := NewChain[string](Config{Enrich: true}, false)
 	p := newTestProducer()
-	// A zone-less timestamp on the line, and a producer timestamp for it to
-	// lose to — which is the refusal LogEnrichTimeRejected counts.
+	// A zone-less timestamp that loses to the producer's: LogEnrichTimeRejected counts it.
 	ingest := time.Date(2026, 1, 2, 8, 4, 5, 0, time.UTC)
 	p.body = "2026-01-02 03:04:05 INFO handled request"
 	p.ts = pcommon.NewTimestampFromTime(ingest)
@@ -296,8 +264,6 @@ func TestEnrichmentCountersSkipAnObservedRecord(t *testing.T) {
 		t.Errorf("kubescrape_log_enrich_time_rejected_total moved by %v for one record read twice, want 1", got)
 	}
 
-	// Both records exist and both were enriched: the producer's timestamp
-	// survived the zone-less parse, and the line's level reached the severity.
 	if p.records() != 2 {
 		t.Fatalf("payload carries %d records, want 2", p.records())
 	}
@@ -322,13 +288,8 @@ func (c *captureMetrics) ExportMetrics(_ context.Context, md pmetric.Metrics) er
 	return nil
 }
 
-// The perRecordRules argument is a PROMISE — "no record in this batch carries
-// its own rules" — kept by an ordering argument a package away (the tailer's
-// anyPodRules pass). Emit upgrades rather than panicking when it is broken,
-// which is right, and until now was also silent: the chain would keep working,
-// paying an allocation per flush, with nothing anywhere saying the pre-pass had
-// drifted from what the producer hands over. A branch nobody can observe
-// taking is a fix that regresses unnoticed.
+// perRecordRules=false promises that no record carries its own rules. Emit copes when a
+// producer breaks that, at an allocation per flush, so it must log the drift.
 func TestBrokenPerRecordRulesPromiseIsReported(t *testing.T) {
 	var logged bytes.Buffer
 	old := slog.Default()
@@ -336,8 +297,6 @@ func TestBrokenPerRecordRulesPromiseIsReported(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(old) })
 	promiseWarn = logdedupe.Throttle{}
 
-	// perRecordRules=false, and no global rules — yet a record arrives with
-	// its own. That is exactly the drift.
 	c := NewChain[string](Config{}, false)
 	p := newTestProducer()
 	p.body = "a line"
@@ -352,7 +311,7 @@ func TestBrokenPerRecordRulesPromiseIsReported(t *testing.T) {
 		t.Fatalf("the broken promise was not reported:\n%s", out)
 	}
 
-	// Throttled: "once per flush" is every ten seconds on every node.
+	// Throttled: an agent flushes every few seconds.
 	before := strings.Count(logged.String(), "no record would carry its own rules")
 	for range 5 {
 		c2 := NewChain[string](Config{}, false)

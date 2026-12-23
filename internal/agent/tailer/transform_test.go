@@ -2,12 +2,9 @@
 
 package tailer
 
-// The tailer's transform seam (Config.Transform): the script runs ONCE per
-// just-built batch, in place, BEFORE the retry loop — the retries re-send the
-// already-transformed payload through the chain below the transform layer.
-// An all-dropped-by-transform batch commits its offsets without a send; a
-// script error behaves like a failed export (rewind, and the re-read next
-// sweep re-runs whatever program is active by then — hot reloads included).
+// The script runs once per built batch, before the retry loop, so retries re-send the
+// transformed payload. A batch it empties commits without a send. A script error counts as
+// a failed export: rewind, and the re-read runs whatever program is active by then.
 
 import (
 	"context"
@@ -28,14 +25,11 @@ func mustTransform(t *testing.T, cfg string) *transform.Wrapper {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The wrapper's downstream is irrelevant here: the tailer uses only
-	// TransformLogs and exports through its own (inner) exporter.
+	// The tailer uses only TransformLogs and exports through its own exporter.
 	return transform.Wrap(nil, nil, prog)
 }
 
-// A batch whose export fails N times and then succeeds runs the script
-// EXACTLY ONCE, and what the collector finally receives is the transformed
-// payload (a single prefix — a per-attempt re-run would stack them).
+// A re-run per attempt would stack the prefix.
 func TestTransformRunsOncePerBatchAcrossRetries(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -68,8 +62,6 @@ func TestTransformRunsOncePerBatchAcrossRetries(t *testing.T) {
 	}
 }
 
-// A transform that drops everything acks the batch: offsets commit, nothing
-// is ever sent.
 func TestTransformDropsAllCommitsWithoutSend(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -100,9 +92,7 @@ func TestTransformDropsAllCommitsWithoutSend(t *testing.T) {
 	}
 }
 
-// A script error fails the batch like a failed export: files rewind (nothing
-// was sent), and the re-read next sweep runs whatever program is active by
-// then — here a hot-reload fix, exactly the recovery an operator performs.
+// The re-read after a script error picks up a hot-reloaded fix.
 func TestTransformErrorRewindsAndRerunsReloadedScript(t *testing.T) {
 	failuresBefore := obs.LogExportFailures.Value()
 	dir := t.TempDir()
@@ -129,7 +119,6 @@ func TestTransformErrorRewindsAndRerunsReloadedScript(t *testing.T) {
 		t.Fatalf("kubescrape_log_export_failures_total moved by %v; a transform error is a failed export", got)
 	}
 
-	// The fix arrives by hot reload; the rewound bytes re-read and re-run it.
 	good, err := transform.Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.body = \"[fixed] \" + r.body\n"))
 	if err != nil {
 		t.Fatal(err)
@@ -150,13 +139,9 @@ func TestTransformErrorRewindsAndRerunsReloadedScript(t *testing.T) {
 	}
 }
 
-// The script's drops are counted once the batch's records SETTLE, not when the
-// batch is transformed: a failed flush rewinds the files, the next sweep
-// rebuilds the batch from the same bytes, and the script drops the same
-// records again — so counting at transform time made one intended drop read as
-// one per failed flush of the outage (measured: 3 for 1 across two failed
-// flushes). The permanent-rejection arm settles its records too: they are
-// never re-read, so their drops are counted there or nowhere.
+// Drops count when the batch settles. Counted at transform time, a drop would count again
+// for each failed flush, since the rewind re-runs the script. A permanent rejection
+// settles too: its records are never re-read.
 func TestTransformDropsAreCountedOncePerSettledBatch(t *testing.T) {
 	const script = "logs: |\n  def transform(batch):\n      for r in batch:\n          if r.body == \"drop\":\n              r.drop()\n"
 	dropped := obs.TransformDropped.WithLabelValues("logs")
@@ -190,7 +175,7 @@ func TestTransformDropsAreCountedOncePerSettledBatch(t *testing.T) {
 
 	t.Run("delivered after two failed flushes", func(t *testing.T) {
 		before := dropped.Value()
-		exp := &fakeExporter{fail: 6} // exportWithRetry's 3 attempts per flush: two failed flushes, then delivery
+		exp := &fakeExporter{fail: 6} // two failed flushes of 3 attempts each, then delivery
 		run(t, exp)
 		if got := exp.get(); len(got) != 1 || got[0] != "keep" {
 			t.Fatalf("delivered %q, want [keep]", got)

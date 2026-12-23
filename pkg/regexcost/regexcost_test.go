@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func parse(t *testing.T, pat string) *syntax.Regexp {
@@ -128,6 +130,60 @@ func TestParseCostReadsRangeBounds(t *testing.T) {
 		if got := ParseCost(tc.pat) - len(tc.pat); got != tc.extra {
 			t.Errorf("%q: ParseCost beyond the text = %d, want %d", tc.pat, got, tc.extra)
 		}
+	}
+}
+
+func TestParseCostFromSkipsRangesEndingBelowTheBound(t *testing.T) {
+	for _, tc := range []struct {
+		pat   string
+		extra int
+	}{
+		{`(?i)[a-z][\101-\132][\x41-\x5A]`, 0},
+		{`(?i)[A-\200]`, 0o200 - 'A' + 1},
+		{`(?i)[a-z\pL]`, unicodeClassCharge},
+	} {
+		if got := ParseCostFrom(tc.pat, utf8.RuneSelf) - len(tc.pat); got != tc.extra {
+			t.Errorf("%q: cost beyond the text = %d, want %d", tc.pat, got, tc.extra)
+		}
+	}
+}
+
+// unicodeClassCharge must cover the ranges the parser appends for any \p name
+// it accepts — the table plus its fold table — or a class of many of them is
+// under-charged.
+func TestUnicodeClassChargeCoversEveryTable(t *testing.T) {
+	ranges := func(tab *unicode.RangeTable) int {
+		if tab == nil {
+			return 0
+		}
+		// appendTable adds a stride-1 range whole and every rune of a wider
+		// stride on its own.
+		n := 0
+		add := func(lo, hi, stride uint32) {
+			if stride == 1 {
+				n++
+			} else {
+				n += int((hi-lo)/stride) + 1
+			}
+		}
+		for _, r := range tab.R16 {
+			add(uint32(r.Lo), uint32(r.Hi), uint32(r.Stride))
+		}
+		for _, r := range tab.R32 {
+			add(r.Lo, r.Hi, r.Stride)
+		}
+		return n
+	}
+	check := func(kind, name string, tab, fold *unicode.RangeTable) {
+		if n := ranges(tab) + ranges(fold); n > unicodeClassCharge {
+			t.Errorf("%s %s appends %d ranges, over unicodeClassCharge %d", kind, name, n, unicodeClassCharge)
+		}
+	}
+	for name, tab := range unicode.Categories {
+		check("category", name, tab, unicode.FoldCategory[name])
+	}
+	for name, tab := range unicode.Scripts {
+		check("script", name, tab, unicode.FoldScript[name])
 	}
 }
 

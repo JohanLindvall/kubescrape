@@ -178,7 +178,7 @@ func TestFindRotatedWithoutWatcherResolvesTargetDir(t *testing.T) {
 	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
-	got, err := tl.findRotated(f, &segment{inode: inodeOfPath(t, rotated)})
+	got, err := tl.findRotated(f, &segment{inode: f.inode, fp: f.fp})
 	if err != nil {
 		t.Fatalf("a rotated segment still on disk was not found (%v): no watcher, so no target dir was ever cached", err)
 	}

@@ -422,6 +422,9 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 // matching os.ErrNotExist means the file is absent; any other means the lookup
 // itself failed, which says nothing about the file.
 func (t *Tailer) findRotated(f *file, p *segment) (*os.File, error) {
+	if p.fp.Len == 0 && f.inodeReused(p) {
+		return nil, os.ErrNotExist
+	}
 	dir := f.targetDir
 	if dir == "" {
 		target, err := filepath.EvalSymlinks(f.path)
@@ -448,6 +451,15 @@ func (t *Tailer) findRotated(f *file, p *segment) (*os.File, error) {
 		return nil, failed
 	}
 	return nil, os.ErrNotExist
+}
+
+// inodeReused reports whether a later incarnation of the file has p's inode, so
+// that p's own file must be gone. An unrelated file that took the inode is not
+// noticed: without a fingerprint it is replayed as p.
+func (f *file) inodeReused(p *segment) bool {
+	return p.inode == f.inode || slices.ContainsFunc(f.segments, func(sg *segment) bool {
+		return sg.id > p.id && sg.inode == p.inode
+	})
 }
 
 // openIfMatch opens path if it holds the segment's incarnation; nil without an

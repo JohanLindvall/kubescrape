@@ -110,6 +110,52 @@ func TestPrunedRotationBeforeFirstOpenIsCountedOnce(t *testing.T) {
 	wantLoss(t, delta, 1, 0, 1)
 }
 
+// An unopened file is known by its inode alone. Once a later incarnation has
+// that inode too, the earlier one is gone and must not be replayed from it.
+func TestRotationBeforeFirstOpenWhoseInodeWasReusedIsLost(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		reusedByLive bool
+	}{
+		{"by the live file", true},
+		{"by a rotated file", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			tl := blockedTailer(dir, exp)
+			delta := lossDelta()
+
+			writeLog(t, dir, timeNowCRI()+" stdout F first")
+			pass(ctx, tl, 1)
+			rotateAway(t, dir, 1)
+			writeLog(t, dir, timeNowCRI()+" stdout F second")
+			pass(ctx, tl, 1)
+			rotateAway(t, dir, 2)
+			writeLog(t, dir, timeNowCRI()+" stdout F third-a", timeNowCRI()+" stdout F third-b")
+			pass(ctx, tl, 1)
+			if err := os.Remove(filepath.Join(dir, logName+".1")); err != nil {
+				t.Fatal(err)
+			}
+			// Whether the file system reuses the freed inode is its own choice,
+			// so the reuse is recorded here.
+			f := tl.files[filepath.Join(dir, logName)]
+			f.segments[0].inode = f.segments[1].inode
+			if tc.reusedByLive {
+				f.segments[0].inode = f.inode
+			}
+
+			unblock(tl, fakeMeta{})
+			pass(ctx, tl, 4)
+			if got, want := exp.get(), []string{"second", "third-a", "third-b"}; !slices.Equal(got, want) {
+				t.Fatalf("exported %v, want %v", got, want)
+			}
+			wantLoss(t, delta, 1, 0, 2)
+		})
+	}
+}
+
 func TestRotationOfAnUnopenedFileDuringARestartIsRecovered(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

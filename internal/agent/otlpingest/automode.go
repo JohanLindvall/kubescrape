@@ -99,12 +99,21 @@ func (e *Enricher) anyPointHasID(rm pmetric.ResourceMetrics) bool {
 // anyForeignDataPointID reports whether any data point in rm, one of the push's
 // rms, carries an ID attribute naming a DIFFERENT object than resID (one pass,
 // first hit wins).
+//
+// A point repeating rm's own container id is the sender's, whether or not that
+// id resolves and whatever pod uid sits beside it: splitting it would replace the
+// sender's service.name. Datapoint mode differs deliberately and attributes such
+// a point to whatever its ids resolve to.
 func (e *Enricher) anyForeignDataPointID(ctx context.Context, cache *reqCache, rms pmetric.ResourceMetricsSlice, rm pmetric.ResourceMetrics, resID string) bool {
+	ownContainer := e.containerID(rm.Resource().Attributes())
 	sms := rm.ScopeMetrics()
 	for i := 0; i < sms.Len(); i++ {
 		ms := sms.At(i).Metrics()
 		for j := 0; j < ms.Len(); j++ {
 			for a := range dataPointAttrs(ms.At(j)) {
+				if ownContainer != "" && e.containerID(a) == ownContainer {
+					continue
+				}
 				if !cache.sendersResolved && e.hasBothIDs(a) {
 					e.resolveSenders(ctx, cache, rms)
 				}

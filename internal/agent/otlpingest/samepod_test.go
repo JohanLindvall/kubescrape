@@ -33,21 +33,8 @@ func samePodDifferentContainer() map[string]string {
 	return map[string]string{"container.id": "cid-a", "service.name": "sender-chosen"}
 }
 
-// The same-object predicate used to exist twice and DISAGREE: the auto-mode
-// decision (foreignID) matched on pod UID alone, while the split path's
-// sameObject requires pod UID AND k8s.container.name. For container A's ID on
-// the resource and container B's ID on the data points (same pod), auto mode
-// said "not foreign", took the resource branch, and stamped container A's
-// identity (k8s.container.name=app-a) on container B's points — while explicit
-// datapoint mode treated them as different objects and attributed the points
-// to app-b. The identical payload, attributed differently by mode: the exact
-// bug class resolvableToken's comment records as fixed for the token-choice
-// half.
-//
-// Pinned here: BOTH modes now attribute the point to container B. Auto mode
-// demotes this payload to the split path — two distinct containers of one pod
-// are two objects, so a resource-level enrichment cannot be right for the
-// point's container.
+// Two containers of one pod are two objects in both modes: a point naming
+// container B under container A's resource must be attributed to B.
 func TestAutoModeMatchesDatapointModeForSamePodDifferentContainer(t *testing.T) {
 	for _, mode := range []MetricsMode{MetricsAuto, MetricsDatapoint} {
 		t.Run(string(mode), func(t *testing.T) {

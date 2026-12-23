@@ -253,9 +253,8 @@ func (e *Enricher) enrichMetricResources(ctx context.Context, cache *reqCache, m
 // enrichAttrs resolves the id on a resource's attributes a and merges the k8s
 // attributes it maps to per mergeAttrs: the resolved-identity keys overwrite
 // the sender's claim, every other attribute the sender set is kept. The token
-// comes from resolvableToken — the one chooser the auto-mode decision and the
-// split path use too, so one payload is attributed by the same id whatever the
-// mode — and a resource carrying no id falls back to the connection's peer.
+// comes from resolvableToken, the chooser every mode shares, and a resource
+// carrying no id falls back to the connection's peer.
 //
 // The outcome is counted exactly ONCE per call, i.e. per RESOURCE:
 // kubescrape_ingest_resources_total counts resources, so a resource carrying
@@ -302,6 +301,13 @@ func (e *Enricher) hasID(a pcommon.Map) bool {
 	return ok
 }
 
+// containerID returns the container id a carries, without its runtime prefix, or
+// "" when it carries none.
+func (e *Enricher) containerID(a pcommon.Map) string {
+	v, _ := valueUnder(a, e.containerIDKeys)
+	return kubemeta.NormalizeContainerID(v)
+}
+
 // hasBothIDs reports whether a carries an id of each kind.
 func (e *Enricher) hasBothIDs(a pcommon.Map) bool {
 	_, cOK := valueUnder(a, e.containerIDKeys)
@@ -319,22 +325,13 @@ func (e *Enricher) hasBothIDs(a pcommon.Map) bool {
 // veto a pod uid the sender also supplied. The lookup only runs when BOTH kinds
 // are present, so the common single-id case costs nothing extra.
 //
-// It is the ONE token chooser: resource enrichment (enrichAttrs), the auto-mode
-// decision and the split path, each for its per-point and resource-level ids,
-// all call it, because each used to choose its own way and the same payload was
-// attributed differently by mode. One of those splits was the LOOKUP: resource enrichment asked the waited attribution
-// lookup whether the container id resolved while the split path asked a
-// wait-free probe, so with -ingest-metadata-wait set, a container id the kubelet
-// had not yet posted named the container in resource/auto mode and only the pod
-// in datapoint mode (TestTokenChoiceIsModeIndependent). The question is now
-// always attrsFor's: memoised per request, clamped by the per-push wait budget,
-// and the very lookup the chosen container token is then attributed with, so it
-// costs nothing extra when the container id resolves.
+// It is the one token chooser, for resources and points in every mode; auto mode
+// alone first exempts points repeating their sender's container id
+// (anyForeignDataPointID). It asks attrsFor, not the wait-free probe: that is the
+// lookup the chosen token is attributed with, so the choice cannot differ from
+// the attribution and costs nothing extra when the container id resolves.
 //
-// It runs per DATA POINT in the auto-mode decision and on the split path, so its
-// tokens come from the request's interner (reqCache.token) rather than a
-// concatenation, and the pod-uid token is not built at all when the container id
-// resolves.
+// It runs per DATA POINT, so its tokens are interned (reqCache.token).
 func (e *Enricher) resolvableToken(ctx context.Context, cache *reqCache, a pcommon.Map) string {
 	cVal, cOK := valueUnder(a, e.containerIDKeys)
 	uVal, uOK := valueUnder(a, e.podUIDKeys)
@@ -614,15 +611,8 @@ func (e *Enricher) warnPeerRejected(ip string, pod *kubemeta.Pod) {
 // auto-mode foreign-point decision (foreignID) and the split path's
 // merge-vs-overwrite choice (metricGrouper.resource).
 //
-// It existed TWICE and the copies DISAGREED: the auto-mode one matched on pod
-// UID alone, the split path's required pod UID AND an equal
-// k8s.container.name. So for container A's ID on the resource and container
-// B's ID on the data points — two containers of ONE pod, a pod-internal
-// exporter describing its co-container — auto mode said "not foreign", took
-// the resource branch, and stamped container A's identity on container B's
-// points, while explicit datapoint mode split them correctly. The identical
-// payload, attributed differently by mode: the exact bug class
-// resolvableToken's comment records as fixed for the token-choice half.
+// Sharing it keeps the modes from disagreeing about one pod's co-containers: a
+// point naming container B under container A's resource is foreign in both.
 //
 // The rules, and why each is what it is:
 //

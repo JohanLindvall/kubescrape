@@ -1360,3 +1360,35 @@ func TestAutoModeKeepsSelfLabelledSenderOnResourcePath(t *testing.T) {
 		t.Errorf("k8s.pod.name = %q; want web-1 — the resource path still enriches", v.Str())
 	}
 }
+
+// A point repeating its sender's own container id is the sender's even when that
+// id does not resolve and the pod uid beside it does. Auto mode only: datapoint
+// mode always relabels a point by the object its ids resolve to.
+func TestAutoModeKeepsASenderWhoseOwnContainerIDDoesNotResolve(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        MetricsMode
+		keys        []string
+		resKey      string
+		pointKey    string
+		pointID     string
+		wantService string
+	}{
+		{"same key", MetricsAuto, nil, "container.id", "container.id", "dead", "mine"},
+		{"another default key", MetricsAuto, nil, "container.id", "k8s.container.id", "dead", "mine"},
+		{"configured keys", MetricsAuto, []string{"my.cid", "my.other.cid"}, "my.cid", "my.other.cid", "dead", "mine"},
+		{"runtime prefix", MetricsAuto, nil, "container.id", "container.id", "containerd://dead", "mine"},
+		{"a different dead id", MetricsAuto, nil, "container.id", "container.id", "dead2", "web-2"},
+		{"datapoint mode", MetricsDatapoint, nil, "container.id", "container.id", "dead", "web-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := gaugeWith(map[string]string{tc.resKey: "dead", "service.name": "mine"},
+				map[string]string{tc.pointKey: tc.pointID, "k8s.pod.uid": "pod-uid-2"})
+			e := NewEnricher(Config{Meta: newMeta(), MetricsMode: tc.mode, ContainerIDKeys: tc.keys})
+
+			if got := resAttrsOf(e.EnrichMetrics(context.Background(), md))["service.name"]; got != tc.wantService {
+				t.Errorf("service.name = %v, want %s", got, tc.wantService)
+			}
+		})
+	}
+}

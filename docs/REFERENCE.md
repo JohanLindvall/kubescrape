@@ -1324,7 +1324,10 @@ Metrics resolve per `-ingest-metrics-mode`: `resource` (the ID is a resource
 attribute), `datapoint` (the ID is a per-point label; points are split into
 one resource per object, as a kube-state-metrics-style stream needs), or
 `auto` (resource unless a data point names an object other than its
-resource's — or an ID-less resource has points that name any — else split). A split
+resource's — or an ID-less resource has points that name any — else split; a
+point repeating its resource's own container ID never names another object here,
+even when that ID does not resolve, whereas `datapoint` then goes by the point's
+pod UID). A split
 resource describes an object *other* than the sender, so there the resolved
 identity **replaces** the attributes copied from the sender's resource — the
 sender is authoritative about itself, not about the objects it reports on. With

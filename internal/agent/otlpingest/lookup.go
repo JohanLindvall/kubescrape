@@ -61,8 +61,9 @@ type reqCache struct {
 	counted map[string]struct{}
 	// lookups counts the live metadata lookups issued — probes and attribution
 	// builds alike — bounded by maxLookupsPerRequest; probeLookups counts the
-	// probe half alone, bounded by maxProbeLookupsPerRequest so a walk of
-	// unresolvable point ids can never spend the attribution's share.
+	// probe half alone, bounded by maxProbeLookupsPerRequest so that probes
+	// cannot spend the attribution's share. Points carrying both id kinds do
+	// spend that share; resolveSenders attributes the resources first.
 	lookups      int
 	probeLookups int
 	// waitSpent is the server-side wait time this request's attribution
@@ -164,14 +165,11 @@ const maxLookupsPerRequest = 2 * maxSplitGroups
 // maxProbeLookupsPerRequest is the share of maxLookupsPerRequest the
 // resolvability PROBES may spend; the remainder is reserved for ATTRIBUTION.
 //
-// The two halves are not interchangeable. A probe answers "is this id worth
-// splitting on", and an unresolvable one is deliberately not evidence of
-// anything — so the auto-mode decision walks EVERY distinct data-point id
-// before the resource's own attribution is even attempted. Sharing one
-// allowance let a push of invented point ids exhaust it during that walk and
-// leave the sender itself unattributed: a resolvable resource-level
-// container.id resolving to nothing, exported wholly unenriched and counted
-// unresolved, indistinguishable from an id the cluster never had.
+// Without the reserve, a push of invented point ids could exhaust the allowance
+// during the auto-mode walk and leave its senders unattributed. The reserve only
+// covers points carrying one id kind: choosing between two kinds is an
+// attribution lookup (resolvableToken), so before the first such point
+// resolveSenders attributes every resource of the push.
 const maxProbeLookupsPerRequest = maxLookupsPerRequest - maxSplitGroups
 
 // lookupWaitBudgetFactor sizes the per-request WAIT-TIME budget for

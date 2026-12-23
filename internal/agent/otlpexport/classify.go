@@ -7,6 +7,7 @@ package otlpexport
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
@@ -102,6 +103,65 @@ const grpcHTTP404Prefix = "unexpected HTTP status code received from server: 404
 func grpcHTTP404(err error) bool {
 	var st interface{ GRPCStatus() *status.Status }
 	return errors.As(err, &st) && strings.HasPrefix(st.GRPCStatus().Message(), grpcHTTP404Prefix)
+}
+
+// JoinErrs combines the per-destination results of one fanned-out export, for
+// the router and the trace tier alike; nil results are ignored.
+//
+// The result is permanent only when EVERY failure is. A single failure is
+// returned as it is. IsPermanent reads the first matching leaf of a joined
+// error, so with errors.Join one destination's 400 would make its sender drop
+// what a retry delivers to the others.
+func JoinErrs(errs []error) error {
+	var failed []error
+	for _, err := range errs {
+		if err != nil {
+			failed = append(failed, err)
+		}
+	}
+	switch len(failed) {
+	case 0:
+		return nil
+	case 1:
+		return failed[0]
+	}
+	for _, err := range failed {
+		if !IsPermanent(err) {
+			return &partialFailure{errs: failed}
+		}
+	}
+	return &allPermanent{errs: failed}
+}
+
+// allPermanent keeps Unwrap so that IsPermanent reads the verdict its leaves
+// share.
+type allPermanent struct{ errs []error }
+
+func (e *allPermanent) Error() string   { return flattenErrs("all", e.errs) }
+func (e *allPermanent) Unwrap() []error { return e.errs }
+
+// partialFailure has no Unwrap, so that no classifier can read one
+// destination's permanent rejection as a verdict on the payload.
+type partialFailure struct{ errs []error }
+
+func (e *partialFailure) Error() string {
+	return flattenErrs(strconv.Itoa(len(e.errs))+" of the payload's", e.errs)
+}
+
+// flattenErrs renders a multi-destination failure on one line: the text reaches
+// http.Error and status.Error, where a newline is malformed or unreadable.
+func flattenErrs(count string, errs []error) string {
+	var sb strings.Builder
+	sb.WriteString("export failed for ")
+	sb.WriteString(count)
+	sb.WriteString(" destinations: ")
+	for i, err := range errs {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		sb.WriteString(strings.ReplaceAll(err.Error(), "\n", " "))
+	}
+	return sb.String()
 }
 
 // Class is how an export failure is classified for the payload's sake:

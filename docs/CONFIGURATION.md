@@ -2639,8 +2639,8 @@ which every SDK's container detector does.
 ### The internal hop cannot shed
 
 The shard that received a push holds the **only** copy of those spans, so the
-hop is synchronous and failable: a failed send fails the application's push and
-the sender's retry is the recovery. There is no queue and no durability here —
+hop is synchronous and failable: a transiently failed send fails the
+application's push and the sender's retry is the recovery. There is no queue and no durability here —
 `-buffer-dir` is deliberately not in this path, because a replayed hop would
 double-count the owner's cumulative edge and RED counters. A push's shares go to
 their owners **concurrently**, so a push costs its slowest hop rather than the
@@ -2653,13 +2653,22 @@ already accepted receive their share again — and they have already exported
 **and counted** it (an owner's taps count after its own successful export, which
 guards against the owner's failure, not a sibling's), so a re-delivered share is
 counted twice. What keeps an outage of one shard from doing that on every retry
-is ordering: a shard whose last hop failed is sent its share **first**, and a
-failure there refuses the push before any healthy owner has been handed
+is ordering: a shard whose last hop failed transiently is sent its share
+**first**, and another transient failure there refuses the push before any healthy owner has been handed
 anything. The re-count is confined to the push that first discovers a failure
 and to several shards being down at once. While a shard is down, every push
 carrying one of its traces fails — including the traces in that push that
 healthy shards own — until it returns; its arc is not handed to anyone else.
-Failures count into `kubescrape_service_graph_sends_failed_total` (one per
+
+A shard that **permanently** refuses its share (it answered, but rejects the
+payload) costs only that share. The other shards and the entry shard still take
+theirs, and the application is then answered with a permanent error, so its SDK
+reports the loss instead of resending spans that were accepted. If anything else
+in the same push fails transiently, the whole push is retryable instead. The
+refusing shard is not treated as down, and its warning, unlike an outage's,
+does not say that the sender retries.
+
+Failures of either kind count into `kubescrape_service_graph_sends_failed_total` (one per
 refusing owner per push)
 and move in step with the senders' own error rate; the split itself is visible in
 `kubescrape_service_graph_spans_forwarded_total` (handed to another shard) and

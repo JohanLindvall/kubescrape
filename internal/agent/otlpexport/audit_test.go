@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -96,6 +97,46 @@ func TestIsPermanentClassification(t *testing.T) {
 	for _, tc := range cases {
 		if got := IsPermanent(tc.err); got != tc.want {
 			t.Errorf("%s: IsPermanent = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestJoinErrsClassification(t *testing.T) {
+	bad, grpcBad := &HTTPStatusError{Code: 400, Body: "bad\npayload"}, status.Error(codes.InvalidArgument, "malformed")
+	down, grpcDown := errors.New("connection refused"), status.Error(codes.Unavailable, "down")
+	for _, tc := range []struct {
+		name string
+		errs []error
+		want string
+	}{
+		{"none", nil, "ok"},
+		{"all delivered", []error{nil, nil}, "ok"},
+		{"one permanent beside a success", []error{nil, bad}, "permanent"},
+		{"one transient beside a success", []error{down, nil}, "transient"},
+		{"all permanent", []error{bad, grpcBad}, "permanent"},
+		{"all transient", []error{down, grpcDown}, "transient"},
+		{"permanent then transient", []error{bad, down}, "transient"},
+		{"transient then permanent", []error{grpcDown, grpcBad}, "transient"},
+		{"mixed failure nested beside a permanent one", []error{JoinErrs([]error{bad, down}), grpcBad}, "transient"},
+	} {
+		err := JoinErrs(tc.errs)
+		if got := Class(err); got != tc.want {
+			t.Errorf("%s: Class(%v) = %q, want %q", tc.name, err, got, tc.want)
+		}
+	}
+
+	if got := JoinErrs([]error{nil, bad}); got != error(bad) {
+		t.Errorf("a lone failure came back as %v, want it unchanged", got)
+	}
+	for _, errs := range [][]error{{bad, grpcBad}, {bad, down}} {
+		msg := JoinErrs(errs).Error()
+		if strings.Contains(msg, "\n") {
+			t.Errorf("the message spans lines, and it reaches an HTTP body and a gRPC status: %q", msg)
+		}
+		for _, err := range errs {
+			if !strings.Contains(msg, strings.ReplaceAll(err.Error(), "\n", " ")) {
+				t.Errorf("the message %q does not name %v", msg, err)
+			}
 		}
 	}
 }

@@ -172,51 +172,6 @@ func TestMixedFailureIsNotPermanent(t *testing.T) {
 	}
 }
 
-// Opacity is the absence of Unwrap, not the destruction of the leaves. The
-// mixed-failure error used to keep only errors.Join's rendered string, which
-// bought the same opacity and threw away everything a caller could log or act
-// on. Both properties are asserted here because they pull in opposite
-// directions and it is easy to "fix" one by breaking the other.
-func TestPartialFailureKeepsItsLeavesButNotItsUnwrap(t *testing.T) {
-	t.Parallel()
-	def := &capDest{err: errors.New("connection refused")} // transient
-	bad := &capDest{err: &otlpexport.HTTPStatusError{Code: 400}}
-	r := New(def, []Destination{{Name: "team-a", Namespaces: []string{"team-a-*"}, Exporter: bad}})
-
-	err := r.ExportLogs(context.Background(), nsLogs("default", "team-a-web"))
-	pf, ok := err.(*partialFailure)
-	if !ok {
-		t.Fatalf("a mixed failure is %T, want *partialFailure", err)
-	}
-
-	// No classifier may reach the 400 through it.
-	var hse *otlpexport.HTTPStatusError
-	if errors.As(err, &hse) {
-		t.Error("errors.As reached a leaf: one destination's 400 is again the payload's verdict")
-	}
-	if errors.Is(err, def.err) {
-		t.Error("errors.Is reached a leaf")
-	}
-	if u := errors.Unwrap(err); u != nil {
-		t.Errorf("partialFailure implements Unwrap (%v); that is what makes it transparent to classifiers", u)
-	}
-
-	// But the leaves are still there for logging.
-	leaves := pf.Errors()
-	if len(leaves) != 2 {
-		t.Fatalf("Errors() = %d leaves, want 2", len(leaves))
-	}
-	if !errors.As(leaves[0], &hse) && !errors.As(leaves[1], &hse) {
-		t.Error("neither leaf carries the typed HTTPStatusError; the structure was destroyed after all")
-	}
-
-	// Errors() must not alias the internal slice.
-	leaves[0] = nil
-	if pf.Errors()[0] == nil {
-		t.Error("Errors() aliases the internal slice; a caller can blank the leaves")
-	}
-}
-
 // The message reaches http.Error and status.Error verbatim. errors.Join
 // separates with newlines, which is a malformed HTTP header value and an
 // unreadable gRPC status message.
@@ -248,26 +203,5 @@ func TestPartialFailureFlattensNestedNewlines(t *testing.T) {
 	err := r.ExportLogs(context.Background(), nsLogs("default", "team-a-web"))
 	if msg := err.Error(); strings.ContainsAny(msg, "\n\r") {
 		t.Errorf("a newline inside one destination's error survived: %q", msg)
-	}
-}
-
-// The all-permanent multi-destination error must (a) still classify permanent
-// via its leaves — IsPermanent traverses Unwrap — and (b) render on ONE line,
-// since the string reaches http.Error/status.Error where a newline is a
-// malformed body or an unreadable gRPC status (it used to be errors.Join,
-// which separates with newlines).
-func TestAllPermanentFlattensAndStaysPermanent(t *testing.T) {
-	err := &allPermanent{errs: []error{
-		&otlpexport.HTTPStatusError{Code: 400, Body: "bad payload"},
-		&otlpexport.HTTPStatusError{Code: 413, Body: "too big"},
-	}}
-	if !otlpexport.IsPermanent(err) {
-		t.Fatal("every leaf is permanent; IsPermanent must read that through Unwrap")
-	}
-	if strings.ContainsAny(err.Error(), "\n") {
-		t.Fatalf("all-permanent error message contains a newline: %q", err.Error())
-	}
-	if _, ok := errors.AsType[*otlpexport.HTTPStatusError](err); !ok {
-		t.Fatal("errors.As must still reach an HTTPStatusError leaf")
 	}
 }

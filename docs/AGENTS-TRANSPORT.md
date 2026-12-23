@@ -87,8 +87,10 @@ A destination failure fails the export so its owner retries deterministically.
 Producers that re-offer records use `route.Reoffer(ctx)`: send route shares
 first and withhold the default buffered share on transient route failure.
 Single-shot producers still try every share. The roster is `route/reoffer.go`.
-Mixed failures return an opaque `partialFailure` with an Errors accessor and
-flattened text; do not implement Unwrap, which would misclassify the aggregate.
+Combine destination results with `otlpexport.JoinErrs`, which the trace tier
+shares: only an all-permanent result is permanent. A mixed one is an opaque
+`partialFailure` with flattened text; do not implement Unwrap, which would
+misclassify the aggregate.
 
 Starlark transforms run once per batch above buffering, so queued bytes are
 final. A runtime error fails export; an empty result ACKs without a send.

@@ -45,6 +45,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
 	"github.com/JohanLindvall/kubescrape/internal/agent/spanmetrics"
@@ -424,7 +425,8 @@ func refuseForwarded(r *servicegraph.Resharder, td ptrace.Traces) error {
 // enrichment because the payload that crosses to a sibling must be the finished
 // one — the sibling has no way to attribute it. And the owner chain happens
 // after both because it is the thing that must run exactly once per span, on one
-// shard.
+// shard. It runs even when another shard permanently refused its share: that
+// sender is told not to retry, so nothing else would deliver the local spans.
 type sgEntry struct {
 	resharder *servicegraph.Resharder // nil on a single-shard tier
 	owner     servicegraph.TracesExporter
@@ -441,13 +443,10 @@ func (e *sgEntry) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 		return err
 	}
 	local, err := e.resharder.Reshard(ctx, td) // nil-receiver safe: everything stays local
-	if err != nil {
+	if local.SpanCount() == 0 {
 		return err
 	}
-	if local.SpanCount() == 0 {
-		return nil
-	}
-	return e.owner.ExportTraces(ctx, local)
+	return otlpexport.JoinErrs([]error{err, e.owner.ExportTraces(ctx, local)})
 }
 
 // peerIsOurOwnWorkload vetoes a peer-IP attribution that resolved to a pod of

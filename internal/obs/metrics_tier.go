@@ -116,8 +116,9 @@ type ServiceGraphStat struct {
 //
 // A failed hop is NOT silent, unlike the best-effort side channel this replaced:
 // the entry shard holds the only copy of a pushed span, so it refuses the
-// application's push and the sender retries. SendsFailed therefore moves in step
-// with the senders' own error rate.
+// application's push, and the sender retries unless every failure was a shard's
+// permanent refusal. SendsFailed therefore moves in step with the senders' own
+// error rate.
 func RegisterServiceGraphResharder(stats func() ServiceGraphReshardStat) {
 	Registry.CounterFunc("kubescrape_service_graph_spans_forwarded_total",
 		"Spans this shard handed to ANOTHER shard because that shard owns their trace, and which it accepted. Roughly (N-1)/N of everything pushed to this pod on an N-shard tier: the remainder is kubescrape_service_graph_spans_local_total. This is the tier's internal bandwidth.",
@@ -129,7 +130,7 @@ func RegisterServiceGraphResharder(stats func() ServiceGraphReshardStat) {
 		"Pushed spans with no trace id. They cannot be hashed onto the ring, so they are kept locally and exported from here; they can never pair into an edge. A moving rate means an SDK is emitting malformed spans.",
 		func() float64 { return float64(stats().SpansUnkeyed) })
 	Registry.CounterFunc("kubescrape_service_graph_sends_failed_total",
-		"Failed internal hops (one per owning shard per batch). Every one of them FAILS the application's push — the entry shard holds the only copy of those spans — so this moves together with the senders' export errors, and a rate that tracks one shard means that shard is down or its token is wrong.",
+		"Failed internal hops (one per owning shard per batch). Every one of them FAILS the application's push — the entry shard holds the only copy of those spans — so this moves together with the senders' export errors. A transient failure fails the whole push for the sender to retry; a rate that tracks one shard means that shard is down or its token is wrong. A shard's permanent refusal of its payload loses only that share: the rest of the push is delivered and the sender is told not to retry, unless something else in the push failed transiently. The warning that names the shard says which it was.",
 		func() float64 { return float64(stats().SendsFailed) })
 	Registry.CounterFunc("kubescrape_service_graph_loops_blocked_total",
 		"Spans in application pushes refused for carrying the internal forwarded marker: an internal hop addressed to the tier's APPLICATION port instead of its authenticated receiver, which without the refusal would re-enrich and re-shard every span on every hop until the network is the incident. Always zero in a correct deployment; anything else is a config error to fix now.",

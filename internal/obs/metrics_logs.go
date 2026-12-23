@@ -89,10 +89,12 @@ var (
 		"Log content given up on as unrecoverable: a rotated-away segment that could not be re-read "+
 			"(the file was deleted or compressed before its lines were exported, and no open fd survived "+
 			"a restart) or that turned out SHORTER than its checkpointed range (its missing tail), a "+
-			"segment or vanished file whose reads kept erring without progress past the stall budget, the "+
-			"checkpointed segments of a file deleted before its metadata resolved (their lines can no "+
-			"longer be attributed), a compressed archive rewritten or replaced — in-process or across a "+
-			"restart — before its old stream fully shipped, or a log file found rewritten in place (same "+
+			"segment whose file could not be looked up or read, or a vanished file whose reads kept erring, "+
+			"without progress past the stall budget, the "+
+			"rotated-away segments of a file deleted before its metadata resolved (their lines can no "+
+			"longer be attributed), a file whose metadata resolved but which was deleted before it was first "+
+			"opened (counted even if it was empty, which nothing can tell any more), a compressed archive rewritten or replaced — before its first open, "+
+			"in-process or across a restart — before its old stream fully shipped, or a log file found rewritten in place (same "+
 			"inode, different head) when it was reopened after a restart, before its checkpointed remainder "+
 			"was read. One count per given-up segment/file/archive, whatever its size; these lines are lost.")
 	LogEnriched = Registry.CounterVec("kubescrape_log_enriched_total",

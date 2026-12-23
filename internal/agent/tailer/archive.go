@@ -65,7 +65,7 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 		// remainder may still arrive, even after the path is gone.
 		grown := f.incomplete.active && t.archiveChanged(f)
 		if f.f != nil && f.archiveEOF && !grown {
-			replaced := t.archivePathTaken(f)
+			_, replaced := f.replacedAtPath()
 			if f.incomplete.active {
 				if replaced {
 					t.loseIncomplete(f, "replaced")
@@ -268,12 +268,6 @@ func (t *Tailer) archiveChanged(f *file) bool {
 		(inodeOf(st) != f.inode || st.Size() != f.archiveSize || !st.ModTime().Equal(f.archiveMod))
 }
 
-// archivePathTaken reports whether the path names another file than the one held.
-func (t *Tailer) archivePathTaken(f *file) bool {
-	st, err := os.Stat(f.path)
-	return err == nil && inodeOf(st) != f.inode
-}
-
 // gzipAt opens a gzip reader over fh positioned past the first `skip`
 // decompressed bytes (gzip is not seekable, so positioning is decode-and-
 // discard). A header error is wrapped with the path; a mid-stream discard
@@ -355,6 +349,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	}
 	f.f = fh
 	f.gz = gz
+	f.opened = true
 	f.inode = inode
 	f.restartAt(f.committed)
 	f.archiveEOF = false // a retained EOF mark must not outlive a fresh open
@@ -441,7 +436,7 @@ func (t *Tailer) drainArchive(ctx context.Context, f *file) bool {
 		// and every path that clears archiveEOF clears archiveDone with it
 		// save a fresh open, which runs with archiveDone already false. The
 		// old `|| committed >= readPos && archiveDone` was unreachable.
-		if f.archiveEOF && !(f.incomplete.active && t.archiveChanged(f)) {
+		if f.archiveEOF && (!f.incomplete.active || !t.archiveChanged(f)) {
 			if f.incomplete.active {
 				t.loseIncomplete(f, "deleted")
 			}

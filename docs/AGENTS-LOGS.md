@@ -35,7 +35,8 @@ Enrichment does not modify the body.
 
 The tailer has one sweep goroutine; exports and retries are synchronous.
 Metadata resolves before consuming container data, with bounded, jittered
-backoff. Count unresolved loss and exhausted metadata budgets separately.
+backoff. Count unresolved loss and exhausted metadata budgets separately. A
+resolved file deleted before its first open counts as a lost prefix.
 fsnotify drives discovery with polling fallback; retain the resolved target
 directory even if adding a watch fails.
 
@@ -65,7 +66,8 @@ store causes replay. Persist discoveries and segment records promptly.
 - File identity is inode plus head fingerprint. Verify before reads after
   modification, extend fingerprints only while their existing prefix matches,
   and treat truncation/rewrite as a new incarnation.
-- Rename rotation drains the old file and immediately opens its replacement.
+- Rename rotation drains the old file and immediately opens its replacement,
+  also when the old file can no longer be read.
   Keep the multiline pipeline across observed renames. Truncation resets it.
   Apply the gone-file grace before finalizing a deletion; final shutdown skips
   that wait. Only observed rotations can be joined.
@@ -77,6 +79,10 @@ store causes replay. Persist discoveries and segment records promptly.
   drain complete while work remains. Live-tail reads wait while replay is owed.
 - Checkpoint incomplete segments and discard progress. Reconstruct them on
   restart through inode/fingerprint matching; count and retire missing prefixes.
+  Until a file is first opened, discovery compares the inode at its path with the
+  recorded one and records each replaced plain file as such a segment; a replaced
+  archive is counted lost, and an excluded file is neither.
+  A lookup that fails does not prove a prefix missing: keep the segment and retry.
   Bound retained descriptors and stall retries. Discarding pipeline rebuilds
   clear their feed/discard state; a completed rename does not.
 - Idle descriptors close only when fed data has committed. A reopened file

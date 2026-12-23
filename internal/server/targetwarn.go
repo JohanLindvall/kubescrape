@@ -89,8 +89,8 @@ const (
 
 // reportRelabelCapped records a monitor endpoint whose metricRelabelings were
 // only partly folded into the target already holding its URL: the merged chain
-// hit scrape.MaxRelabelChainRules/MaxRelabelChainBytes and the rest of the
-// chain filters nothing.
+// hit scrape.MaxRelabelChainRules, MaxRelabelChainBytes or MaxRelabelChainCost
+// and the rest of the chain filters nothing.
 //
 // It needs a line as well as the counter for the same reason the per-pod
 // ceiling does: the refusal is invisible in the data. A drop rule that was not
@@ -105,10 +105,10 @@ func (s *Server) reportRelabelCapped(kind, monitor, url string) {
 	}
 	s.log().Warn("monitor metricRelabelings only partly applied: the merged chain for this scrape URL is at the per-target ceiling",
 		"kind", kind, "monitor", monitor, "url", url,
-		"rules", scrape.MaxRelabelChainRules, "bytes", scrape.MaxRelabelChainBytes,
+		"rules", scrape.MaxRelabelChainRules, "bytes", scrape.MaxRelabelChainBytes, "costUnits", scrape.MaxRelabelChainCost,
 		"note", "every monitor resolving to one URL on one pod is served as ONE scrape, so their chains "+
 			"concatenate; the rules that fit are applied and the rest filter nothing. Either the chain is "+
-			"enormous or several monitors target this URL — GET /v1/explain/<ns>/<pod> says which. Further "+
+			"enormous, its regexes are expensive, or several monitors target this URL — GET /v1/explain/<ns>/<pod> says which. Further "+
 			"warnings for this monitor are suppressed for "+relabelCappedWarnEvery.String())
 }
 

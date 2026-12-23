@@ -34,7 +34,7 @@ func TestMergeBareEndpointIsANoOp(t *testing.T) {
 		MetricRelabelings: []kubemeta.RelabelRule{dropRule},
 	})
 	want := held
-	if rep := MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{Port: "metrics"}); rep.AuthConflict {
+	if rep := MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{Port: "metrics"}, 0); rep.AuthConflict {
 		t.Error("a bare endpoint reported an auth conflict")
 	}
 	if held.Monitors != nil {
@@ -53,7 +53,7 @@ func TestMergeConcatenatesRelabelingsAfterWinners(t *testing.T) {
 	})
 	if rep := MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{
 		MetricRelabelings: []kubemeta.RelabelRule{keepRule},
-	}); rep.AuthConflict {
+	}, 0); rep.AuthConflict {
 		t.Error("relabelings reported as an auth conflict")
 	}
 	if len(held.MetricRelabelings) != 2 ||
@@ -75,7 +75,7 @@ func TestMergeSkipsIdenticalRelabelChain(t *testing.T) {
 	})
 	_ = MergeMonitorEndpoint(&held, "ns/a", &servicemonitors.Endpoint{
 		MetricRelabelings: []kubemeta.RelabelRule{dropRule, keepRule},
-	})
+	}, 0)
 	if len(held.MetricRelabelings) != 2 {
 		t.Errorf("identical chain was appended: %+v", held.MetricRelabelings)
 	}
@@ -109,7 +109,7 @@ func TestMergeCadence(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			held := mergeHeld("ns/a", servicemonitors.Endpoint{Interval: tc.heldIv, ScrapeTimeout: tc.heldTo})
-			_ = MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{Interval: tc.epIv, ScrapeTimeout: tc.epTo})
+			_ = MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{Interval: tc.epIv, ScrapeTimeout: tc.epTo}, 0)
 			if held.Interval != tc.wantIv || held.ScrapeTimeout != tc.wantTo {
 				t.Errorf("cadence = %q/%q, want %q/%q", held.Interval, held.ScrapeTimeout, tc.wantIv, tc.wantTo)
 			}
@@ -131,7 +131,7 @@ func TestMergeAdoptsOneSidedAuthWhole(t *testing.T) {
 		AuthSecret:    "ns/tok/token",
 		TLSCA:         "ns/ca/ca.crt",
 		TLSServerName: "svc.internal",
-	}}); rep.AuthConflict {
+	}}, 0); rep.AuthConflict {
 		t.Error("one-sided auth reported as a conflict")
 	}
 	if held.AuthSecret != "ns/tok/token" || held.TLSCA != "ns/ca/ca.crt" || held.TLSServerName != "svc.internal" {
@@ -147,14 +147,14 @@ func TestMergeAdoptsOneSidedAuthWhole(t *testing.T) {
 // declaration.
 func TestMergeAuthIdenticalKeepsConflictingReports(t *testing.T) {
 	held := mergeHeld("ns/a", *bearerEndpoint("ns/tok/token"))
-	if rep := MergeMonitorEndpoint(&held, "ns/b", bearerEndpoint("ns/tok/token")); rep.AuthConflict {
+	if rep := MergeMonitorEndpoint(&held, "ns/b", bearerEndpoint("ns/tok/token"), 0); rep.AuthConflict {
 		t.Error("identical auth reported as a conflict")
 	}
 	if held.Monitors != nil {
 		t.Errorf("identical auth listed a contributor: %v", held.Monitors)
 	}
 
-	if rep := MergeMonitorEndpoint(&held, "ns/c", bearerEndpoint("ns/other/token")); !rep.AuthConflict {
+	if rep := MergeMonitorEndpoint(&held, "ns/c", bearerEndpoint("ns/other/token"), 0); !rep.AuthConflict {
 		t.Error("differing auth not reported as a conflict")
 	}
 	if held.AuthSecret != "ns/tok/token" {
@@ -164,7 +164,7 @@ func TestMergeAuthIdenticalKeepsConflictingReports(t *testing.T) {
 	// decision, and a monitor that verifies must conflict with one that does
 	// not.
 	held2 := mergeHeld("ns/a", servicemonitors.Endpoint{ScrapeAuth: kubemeta.ScrapeAuth{InsecureSkipVerify: true}})
-	if rep := MergeMonitorEndpoint(&held2, "ns/b", bearerEndpoint("ns/tok/token")); !rep.AuthConflict {
+	if rep := MergeMonitorEndpoint(&held2, "ns/b", bearerEndpoint("ns/tok/token"), 0); !rep.AuthConflict {
 		t.Error("skip-verify vs bearer not reported as a conflict")
 	}
 	if !held2.InsecureSkipVerify || held2.AuthSecret != "" {
@@ -181,7 +181,7 @@ func TestMergeConflictStillMergesTheRest(t *testing.T) {
 		ScrapeAuth:        kubemeta.ScrapeAuth{AuthSecret: "ns/other/token"},
 		MetricRelabelings: []kubemeta.RelabelRule{dropRule},
 		Interval:          "10s",
-	}); !rep.AuthConflict {
+	}, 0); !rep.AuthConflict {
 		t.Error("differing auth not reported")
 	}
 	if held.AuthSecret != "ns/tok/token" {
@@ -217,7 +217,7 @@ func TestMergeDoesNotAliasTheEndpointsRules(t *testing.T) {
 	}
 	_ = MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{
 		MetricRelabelings: []kubemeta.RelabelRule{keepRule},
-	})
+	}, 0)
 	if len(epA.MetricRelabelings) != 1 || epA.MetricRelabelings[0].Regex != dropRule.Regex {
 		t.Errorf("the indexed endpoint's rules were mutated: %+v", epA.MetricRelabelings)
 	}
@@ -246,7 +246,7 @@ func TestMergeSameMonitorSecondEndpointIsNotAContributor(t *testing.T) {
 			held := mergeHeld("ns/pm", servicemonitors.Endpoint{
 				MetricRelabelings: []kubemeta.RelabelRule{dropRule},
 			})
-			_ = MergeMonitorEndpoint(&held, "ns/pm", &tc.ep)
+			_ = MergeMonitorEndpoint(&held, "ns/pm", &tc.ep, 0)
 			if held.Monitors != nil {
 				t.Errorf("a single monitor's second endpoint produced monitors = %v, want absent", held.Monitors)
 			}
@@ -256,10 +256,10 @@ func TestMergeSameMonitorSecondEndpointIsNotAContributor(t *testing.T) {
 	// A genuinely second monitor arriving AFTER the holder's own extra endpoint
 	// still lists both — the holder first.
 	held := mergeHeld("ns/pm", servicemonitors.Endpoint{})
-	_ = MergeMonitorEndpoint(&held, "ns/pm", &servicemonitors.Endpoint{Interval: "15s"})
+	_ = MergeMonitorEndpoint(&held, "ns/pm", &servicemonitors.Endpoint{Interval: "15s"}, 0)
 	_ = MergeMonitorEndpoint(&held, "ns/other", &servicemonitors.Endpoint{
 		MetricRelabelings: []kubemeta.RelabelRule{keepRule},
-	})
+	}, 0)
 	if want := []string{"ns/pm", "ns/other"}; !slices.Equal(held.Monitors, want) {
 		t.Errorf("monitors = %v, want %v", held.Monitors, want)
 	}
@@ -304,5 +304,20 @@ func TestPromDurationComparison(t *testing.T) {
 		if !wok || got != want {
 			t.Errorf("promDuration(%q) = %v, want %v (%q)", tc.in, got, want, tc.want)
 		}
+	}
+}
+
+// The merge sums the costs the parser recorded; it never measures a regex.
+func TestMergeSumsCarriedRelabelCosts(t *testing.T) {
+	held := mergeHeld("ns/a", servicemonitors.Endpoint{})
+	ep := &servicemonitors.Endpoint{
+		MetricRelabelings: []kubemeta.RelabelRule{dropRule, keepRule, dropRule},
+		// Unlike what these regexes really cost.
+		RelabelCosts: []int{16000, 6768, 1},
+	}
+	rep := MergeMonitorEndpoint(&held, "ns/b", ep, 10000)
+	if len(held.MetricRelabelings) != 2 || rep.RelabelCost != 22768 || !rep.RelabelCapped {
+		t.Errorf("kept %d rules costing %d, capped=%v; want the two that reach the 32768 budget exactly",
+			len(held.MetricRelabelings), rep.RelabelCost, rep.RelabelCapped)
 	}
 }

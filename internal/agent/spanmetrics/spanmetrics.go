@@ -1,33 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-// Package spanmetrics derives RED (Request/Error/Duration) metrics from ingested
-// OTLP trace spans, following the OpenTelemetry spanmetrics conventions: a
-// monotonic `calls` counter, a `size` counter (span bytes), and a `duration`
-// histogram (seconds, with trace-id exemplars), dimensioned by service.name /
-// span.name / span.kind / status.code plus configurable extra attributes.
+// Package spanmetrics derives RED metrics from ingested OTLP spans, following the
+// OpenTelemetry spanmetrics conventions: a `calls` counter, a `size` counter
+// (span bytes) and a `duration` histogram (seconds, with exemplars), by
+// service.name, span.name, span.kind, status.code and configured attributes.
 //
-// It runs as a TracesExporter tap in the -service-graph trace tier's owner
-// chain (cmd/kubescrape-agent's buildOwnerChain: below the pairing tap, above
-// the samplers) — spans are aggregated as a side effect and still forwarded —
-// and the metrics are exported over OTLP on an interval like every other agent
-// metric. The tap sits on the shard that OWNS a span's trace, after the
-// internal re-shard hop, so each span is counted ONCE however many hops it
-// took; and each span is aggregated independently, so the cumulative counters
-// sum across SHARDS. Being above the samplers it sees 100% of spans: the RED
-// metrics describe the traffic, not the sampled subset. (Service-graph edge
-// metrics are agent/servicegraph's, in the same owner chain: an edge needs a
-// request's client and server spans in ONE process, which is what routing by
-// trace id buys and what a per-span aggregate does not need.)
+// It is a tap in the trace tier's owner chain (cmd/kubescrape-agent's
+// buildOwnerChain). It must sit after the re-shard hop, so each span is counted
+// once and the counters sum across shards, and above the samplers, so the metrics
+// describe all traffic.
 //
-// The generator is a self-contained cumulative aggregator (not the shared
-// metrics.Registry): exemplars are a histogram-data-point feature the Registry
-// cannot express, and owning the aggregation also gives the size counter and
-// units a single coherent home. The state machine underneath — admission under
-// a cardinality cap, the observed/rendered/delivered gate, stale eviction and
-// the export loop — is agent/cumagg, shared with agent/servicegraph, which
-// needs exactly the same decisions and once made two of them differently. What
-// stays here is what is this aggregator's own: the metric names, the dimension
-// set and the per-span aggregate.
+// It does not use metrics.Registry, which cannot express exemplars. The series
+// store, eviction and export loop are agent/cumagg, shared with
+// agent/servicegraph.
 package spanmetrics
 
 import (
@@ -49,8 +34,7 @@ import (
 
 const scopeName = "github.com/JohanLindvall/kubescrape/agent/spanmetrics"
 
-// Built-in dimension label names (OTel-style dotted keys; the exporter renders
-// them to Prometheus as service_name, span_name, …).
+// Built-in dimension label names.
 const (
 	dimService = "service.name"
 	dimSpan    = "span.name"
@@ -58,18 +42,12 @@ const (
 	dimStatus  = "status.code"
 )
 
-// builtinDims are the fixed dimension label names, in the order observe/dims emit
-// them (extra configured dimensions follow).
+// builtinDims must match the order observe and dims emit them in.
 var builtinDims = []string{dimService, dimSpan, dimKind, dimStatus}
 
-// builtins is the collision guard for configured dimensions; see cumagg.Builtins
-// for what a colliding name does and why the check runs at construction here.
-//
-// It holds one name the aggregator does not write itself: `le`, the bucket
-// label the OTLP -> Prometheus mapping generates for the duration histogram. A
-// dimension of that name lands on the histogram's points and collides with it
-// downstream — the same refusal internal/metrics makes for a log-derived
-// histogram's labels.
+// builtins is the collision guard for configured dimensions (cumagg.Builtins).
+// It includes `le`, which the OTLP to Prometheus mapping adds to the duration
+// histogram's points.
 var builtins = cumagg.NewBuiltins(append(slices.Clone(builtinDims), "le")...)
 
 // defaultBuckets are the classic spanmetrics latency boundaries in SECONDS.
@@ -78,32 +56,22 @@ var defaultBuckets = []float64{0.002, 0.004, 0.006, 0.008, 0.01, 0.05, 0.1, 0.2,
 const (
 	defaultNamePrefix     = "traces.span.metrics"
 	defaultMaxCardinality = 20000
-	// defaultStaleAfter drops a series whose dimensions have not been seen for
-	// this long. Long enough that a slow-but-live endpoint keeps reporting,
-	// short enough that a burst of one-off span names releases its cardinality
-	// slots within one alerting window.
+	// defaultStaleAfter must outlast the gaps of a slow but live endpoint, yet
+	// free the slots of one-off span names within about one alerting window.
 	defaultStaleAfter = 15 * time.Minute
 )
 
-// keyScratchBytes sizes observe's per-call stack buffer for the series key. A
-// key that outgrows it is re-allocated on the heap for EVERY span, not once, so
-// it must hold the key the built-ins alone can produce at the truncation limit:
-// a service name and a span name of cumagg.MaxLabelBytes each (some database
-// instrumentations name a span after its statement text, so a span name AT the
-// cut is ordinary), each behind a two-byte length prefix, plus the two enum
-// spellings. It was 256, which one such name overran. The rest is headroom for
-// short configured dimensions. A configured dimension carrying a long value
-// can still overrun it — a per-span allocation that only a deployment which
-// configured dimensions can incur, where the built-ins alone never do.
-// builtinKeyMax is the floor, enforced at compile time below.
+// keyScratchBytes sizes observe's stack buffer for the series key. A longer key
+// is allocated on the heap for every span, so it must hold the built-ins at their
+// truncation limit (builtinKeyMax: length prefixes plus values). The rest is
+// headroom for short configured dimensions; long ones can still spill.
 const (
 	keyScratchBytes = 640
 	builtinKeyMax   = 2*(2+cumagg.MaxLabelBytes) +
 		(1 + len("SPAN_KIND_UNSPECIFIED")) + (1 + len("STATUS_CODE_UNSET"))
 )
 
-// A keyScratchBytes below builtinKeyMax fails to compile (a negative array
-// length).
+// Fails to compile when keyScratchBytes is below builtinKeyMax.
 var _ [keyScratchBytes - builtinKeyMax]struct{}
 
 // Exporter sends one OTLP metrics payload; satisfied by otlpexport.Client.
@@ -121,82 +89,50 @@ type Config struct {
 	// as labels, beyond the four built-ins. A missing attribute yields "".
 	Dimensions []string `json:"dimensions,omitempty"`
 	// MaxCardinality caps the number of distinct dimension tuples (default
-	// 20000, 0 = default). A span whose tuple is NEW over the cap is not
-	// aggregated, and is counted (kubescrape_span_metrics_dropped_total); it
-	// is still forwarded, and existing tuples keep reporting, because these
-	// are cumulative series.
+	// 20000, 0 = default). A span with a new tuple over the cap is counted as
+	// dropped and still forwarded; existing tuples keep reporting.
 	MaxCardinality int `json:"maxCardinality,omitempty"`
-	// Exemplars attaches a trace/span-id exemplar (one per latency bucket, the
-	// latest wins, reset after each DELIVERED export — a failed send keeps them
-	// for the retry) to the duration histogram. nil defaults to true. Only a
-	// span ExemplarKeep admits anchors one.
+	// Exemplars attaches a trace/span-id exemplar to the duration histogram: the
+	// latest per bucket, reset after each delivered export. nil means true. Only
+	// a span ExemplarKeep admits anchors one.
 	Exemplars *bool `json:"exemplars,omitempty"`
-	// StaleAfter evicts a series whose dimensions have not been observed for
-	// this long (a Go duration such as "15m"; empty = 15m, "0" disables
-	// eviction and keeps every series for the process' life). A negative value
-	// is refused — see cumagg.ParseStaleAfter.
-	//
-	// A STRING, not a time.Duration, for the same reason as traceSampling's
-	// keepSlowerThan: the config is decoded through sigs.k8s.io/yaml ->
-	// encoding/json, which only accepts a raw nanosecond integer for a
-	// time.Duration, so the documented "15m" spelling would fail to decode.
+	// StaleAfter evicts a series not observed for this long (a Go duration;
+	// empty = 15m, "0" disables eviction, negative is refused). A string because
+	// the config decoder cannot parse "15m" into a time.Duration.
 	StaleAfter string `json:"staleAfter,omitempty"`
 
-	// ExemplarKeep, when set, is asked whether a span will be EXPORTED before
-	// it may become an exemplar, and a span it refuses records none (it is
-	// still counted: the RED metrics are the whole traffic). An exemplar is a
-	// link — a trace id a UI looks up — and this generator sits ABOVE the trace
-	// tier's samplers precisely so it sees 100% of spans, so without the
-	// predicate a traceSampling probability of p left about 1-p of the
-	// duration histogram's exemplars naming a trace that was never shipped: a
-	// dead link on the panel an operator clicks through from.
+	// ExemplarKeep, when set, reports whether a span will be exported. A refused
+	// span is counted but anchors no exemplar, since its trace link would be
+	// dead. The tier wires tracesample.Sampler.SpanKept; the rate cap and the
+	// tail sampler's later verdict are not predictable here, so those can still
+	// leave dead links.
 	//
-	// The tier wires the head sampler's own per-span decision
-	// (tracesample.Sampler.SpanKept: the probability plus the keepErrors /
-	// keepSlowerThan guard rails, so an error or slow fragment that ships still
-	// anchors one; the rate cap is not predictable per span and is left out).
-	// The TAIL sampler's verdict cannot be predicted at all — it is taken
-	// seconds later over the whole trace — so under tailSampling an exemplar
-	// can still name a trace it dropped.
-	//
-	// It runs once per span, before the series lock is taken; it must be safe
-	// for concurrent use and must not allocate (TestConsumeAllocationBudget).
-	// json:"-" — wiring, not config, like Logger below.
+	// It runs per span outside the series lock: it must be safe for concurrent
+	// use and must not allocate. Wiring, not config.
 	ExemplarKeep func(ptrace.Span) bool `json:"-"`
 
-	// Logger reports what New decides for itself: a fallback taken (and, at
-	// Debug, a dimension dropped — the Warn for that is DimensionWarnings').
-	// json:"-" — it is wiring, not config (the same shape as
-	// tailsample.Config.Script), and nil means slog.Default(), which both
-	// binaries install as the logfmt handler before anything runs.
+	// Logger is wiring, not config; nil means slog.Default().
 	Logger *slog.Logger `json:"-"`
 }
 
-// staleAfterField is StaleAfter's config path, for the refusal and the fallback
-// warning alike.
+// staleAfterField is StaleAfter's config path, for messages.
 const staleAfterField = "traceMetrics.staleAfter"
 
-// staleAfter parses StaleAfter (empty = the default, "0" disables eviction, a
-// negative value is an error).
 func (c Config) staleAfter() (time.Duration, error) {
 	return cumagg.ParseStaleAfter(staleAfterField, c.StaleAfter, defaultStaleAfter)
 }
 
 // DimensionWarnings is one sentence per configured dimension New will drop
-// (empty, a built-in, a repeat), and nothing for a clean list. Pure, so
-// cmd/kubescrape-agent's configWarnings can say it from -check-config and a
-// real start alike; New itself only logs the drops at Debug, or a start would
-// print each line twice.
+// (empty, a built-in, a repeat). configWarnings in cmd/kubescrape-agent emits
+// these; New logs drops only at Debug, or a start would print each twice.
 func (c Config) DimensionWarnings() []string {
 	return builtins.DimensionWarnings(dimensionsField, c.Dimensions)
 }
 
-// dimensionsField is Dimensions' config path, for the warning and New's trace.
+// dimensionsField is Dimensions' config path, for messages.
 const dimensionsField = "traceMetrics.dimensions"
 
-// Validate reports a malformed config so a bad value can fail startup with a
-// clear message (New itself falls back to the default, never refusing to
-// aggregate).
+// Validate reports a malformed config. New itself falls back to defaults.
 func (c Config) Validate() error {
 	if _, err := c.staleAfter(); err != nil {
 		return err
@@ -204,39 +140,31 @@ func (c Config) Validate() error {
 	if c.MaxCardinality < 0 {
 		return errors.New("maxCardinality must not be negative")
 	}
-	// Shared with servicegraph's identical histogramBuckets check —
-	// cumagg.ValidateBuckets carries the why (non-increasing ExplicitBounds
-	// violate the OTLP spec, and boundsOrDefault sorts but never
-	// de-duplicates).
 	return cumagg.ValidateBuckets("buckets", c.Buckets)
 }
 
 // Generator aggregates spans into calls/size/duration metrics. Safe for
 // concurrent Consume from the ingest goroutines.
 type Generator struct {
-	prefix    string
-	names     []string // full dimension label names (built-ins + extras), in order
-	extra     []string
-	bounds    []float64 // histogram bucket bounds, ascending, seconds
-	exemplars bool
-	// exemplarKeep is Config.ExemplarKeep: nil keeps every exemplar.
+	prefix       string
+	names        []string // full dimension label names (built-ins + extras), in order
+	extra        []string
+	bounds       []float64 // histogram bucket bounds, ascending, seconds
+	exemplars    bool
 	exemplarKeep func(ptrace.Span) bool
 	now          func() time.Time
 
 	store *cumagg.Store[*spanSeries]
 
-	// renderMu serializes renders so the snapshot scratch can be REUSED across
-	// them. Lock order is renderMu BEFORE the store's mutex; nothing ever takes
-	// renderMu while holding the store lock.
+	// renderMu serializes renders so snaps can be reused. Lock order: renderMu
+	// before the store's mutex, never the reverse.
 	renderMu sync.Mutex
-	// snaps is the render scratch: the series' values copied out under the
-	// store lock in chunks, then read lock-free (cumagg.Snapshotter).
-	snaps cumagg.Snapshotter[*spanSeries, spanSnapshot]
+	snaps    cumagg.Snapshotter[*spanSeries, spanSnapshot]
 }
 
-// spanSnapshot is one series' state as of the instant the render read it. dims
-// is ALIASED (built once at admission, never mutated); the histogram is a COPY,
-// because Consume writes it under the mutex the build runs without.
+// spanSnapshot is one series' state at render time. dims is aliased (never
+// mutated after admission); the histogram must be a copy, because Consume writes
+// it under the mutex the build runs without.
 type spanSnapshot struct {
 	dims  []string
 	calls uint64
@@ -246,9 +174,6 @@ type spanSnapshot struct {
 }
 
 type spanSeries struct {
-	// Meta is the shared bookkeeping: creation time (the cumulative start
-	// timestamp), last observation and the observed/rendered/delivered state
-	// eviction is gated on.
 	cumagg.Meta
 	dims  []string // dimension values, aligned with Generator.names
 	calls uint64
@@ -259,8 +184,8 @@ type spanSeries struct {
 // resetExemplars is the store's after-delivery hook (a failed send keeps them).
 func (s *spanSeries) resetExemplars() { s.dur.ClearExemplars() }
 
-// clock reads the injectable now through the Generator, so a test that replaces
-// g.now after New is also replacing the clock the store exports on.
+// clock reads g.now on each call, so a test replacing it also replaces the
+// store's clock.
 func (g *Generator) clock() time.Time { return g.now() }
 
 // New builds a generator from cfg.
@@ -281,15 +206,9 @@ func New(cfg Config) *Generator {
 	if log == nil {
 		log = slog.Default()
 	}
-	// Drop configured dimensions that are empty, repeat a built-in or repeat
-	// each other. This is the ONE place this generator's label names are
-	// decided, which is why the guard runs here; cumagg.Builtins holds the rule,
-	// the bug it prevents, and why a drop is only a Debug line here (the
-	// operator's WARNING is Config.DimensionWarnings', emitted by configWarnings
-	// on -check-config and every start alike).
+	// Dropped dimensions are only a Debug line here; see DimensionWarnings.
 	names := append([]string(nil), builtinDims...)
 	names = append(names, builtins.Configure(dimensionsField, cfg.Dimensions, log)...)
-	// A bad value falls back to the default, and says so (cumagg.ResolveStaleAfter).
 	stale := cumagg.ResolveStaleAfter(staleAfterField, cfg.StaleAfter, defaultStaleAfter, log)
 	g := &Generator{
 		prefix:       prefix,
@@ -331,21 +250,11 @@ func boundsOrDefault(b []float64) []float64 {
 	return out
 }
 
-// Consume aggregates every span in td (called on the ingest goroutines, so it is
-// safe for concurrent use). It never mutates td.
-//
-// The series mutex is taken PER SPAN, and a chunked hold (fold 64 spans per
-// acquisition) was tried and backed out: the uncontended lock/unlock pair is
-// about a seventh of what folding a span costs, but neither the serial nor the
-// parallel benchmark could resolve a difference (interleaved n=8 and n=12, every
-// row "~", geomean -0.1% and -2.0% against a ±30-46% spread). A longer hold also
-// works against the reason the render is chunked — the batch size is the
-// SENDER's choice — so it bought contested noise at the price of a real
-// invariant.
+// Consume aggregates every span in td and never mutates it. Safe for concurrent
+// use. The series mutex is taken per span: a hold per batch would let the sender
+// choose how long the lock is held, and measured no faster.
 func (g *Generator) Consume(td ptrace.Traces) {
-	// One clock read per BATCH, not per span: last-seen only feeds staleness
-	// eviction (minutes), and the hot path must stay allocation- and
-	// syscall-free per span.
+	// One clock read per batch: it only feeds staleness eviction.
 	now := g.now()
 	rss := td.ResourceSpans()
 	for i := 0; i < rss.Len(); i++ {
@@ -363,16 +272,9 @@ func (g *Generator) Consume(td ptrace.Traces) {
 }
 
 func (g *Generator) observe(span ptrace.Span, resAttrs pcommon.Map, svc string, now time.Time) {
-	// Build the map key on the stack (it does not escape → the lookup inside
-	// AdmitLocked allocates nothing for a warm series). A key longer than
-	// keyScratchBytes spills to the heap on EVERY call, not once — the scratch
-	// is per call — so the size is chosen to hold the built-ins at their
-	// truncation limit; see keyScratchBytes.
-	//
-	// Every part is cut at exactly the length dims() cuts the values it RENDERS
-	// to (cumagg.Retain, which differs only in cloning what it keeps); see
-	// cumagg.Trunc for why keying on the untruncated value is a duplicate
-	// series. Kind and status are closed enum spellings, truncated nowhere.
+	// The key is built on the stack, so a warm lookup allocates nothing. Every
+	// part must be cut exactly where dims() cuts the rendered value, or two keys
+	// yield one label set (a duplicate series; see cumagg.Trunc).
 	var keyScratch [keyScratchBytes]byte
 	key := keyScratch[:0]
 	key = cumagg.AppendKeyPart(key, cumagg.Trunc(svc))
@@ -380,12 +282,9 @@ func (g *Generator) observe(span ptrace.Span, resAttrs pcommon.Map, svc string, 
 	key = cumagg.AppendKeyPart(key, kindStr(span.Kind()))
 	key = cumagg.AppendKeyPart(key, statusStr(span.Status().Code()))
 	for _, k := range g.extra {
-		// Appended from the attribute VALUE, not from its rendered string: an
-		// Int dimension (http.response.status_code) is formatted straight into
-		// the stack key, where rendering it to a string first cost an allocation
-		// per span. cumagg.AppendValueKeyPart is byte-identical to appending the
-		// rendered string (cumagg.DimStr, which dims() writes), and both resolve
-		// through cumagg.DimValue, so the key still agrees with the label.
+		// Appended from the value: rendering an Int to a string first would
+		// allocate per span. Must stay byte-identical to cumagg.DimStr, which
+		// dims() renders.
 		if v, ok := cumagg.DimValue(span.Attributes(), resAttrs, k); ok {
 			key = cumagg.AppendValueKeyPart(key, v)
 		} else {
@@ -395,7 +294,6 @@ func (g *Generator) observe(span ptrace.Span, resAttrs pcommon.Map, svc string, 
 	d := cumagg.SpanSeconds(span)
 	sz := spanSize(span)
 	idx := cumagg.BucketIndex(g.bounds, d)
-	// Decided before the lock: the predicate reads only the span.
 	ex := g.exemplars && (g.exemplarKeep == nil || g.exemplarKeep(span))
 
 	g.store.Lock()
@@ -409,8 +307,6 @@ func (g *Generator) observe(span ptrace.Span, resAttrs pcommon.Map, svc string, 
 	}
 	s.calls++
 	s.size += sz
-	// The first observation allocates the buckets, which is this admission
-	// path, never the warm one.
 	nb := len(g.bounds) + 1
 	s.dur.Observe(idx, nb, d)
 	if ex {
@@ -420,9 +316,8 @@ func (g *Generator) observe(span ptrace.Span, resAttrs pcommon.Map, svc string, 
 	g.store.Unlock()
 }
 
-// dims materializes the dimension values for a new series (cold path). Values
-// are retained for the series' life, so they are cloned where they were cut
-// (cumagg.Retain) rather than left pointing into the sender's payload.
+// dims materializes a new series' dimension values. cumagg.Retain clones what it
+// cuts, so a series does not pin the sender's payload.
 func (g *Generator) dims(span ptrace.Span, resAttrs pcommon.Map, svc string) []string {
 	vals := make([]string, 0, len(g.names))
 	vals = append(vals, cumagg.Retain(svc), cumagg.Retain(span.Name()),
@@ -433,16 +328,10 @@ func (g *Generator) dims(span ptrace.Span, resAttrs pcommon.Map, svc string) []s
 	return vals
 }
 
-// kindNames and statusNames are the span.kind and status.code label VALUES: the
-// OTLP proto enum spellings, exactly as the OpenTelemetry Collector's
-// spanmetrics connector writes them (traceutil.SpanKindStr / StatusCodeStr) and
-// as Grafana Tempo's metrics-generator does. pdata's own String() methods spell
-// them "Server" and "Error", which is what this package used to render — and a
-// Jaeger SPM view, a connector-shaped dashboard or an alert copied from either
-// then matched nothing, on the one pair of labels those consumers all select
-// by. Indexed by the enum's value, so the spelling costs a bounds check and a
-// load on the per-span path, and a value outside the enum renders "" (the
-// connector's answer too) rather than a number nobody queries for.
+// kindNames and statusNames are the span.kind and status.code label values: the
+// OTLP enum spellings the Collector's spanmetrics connector and Tempo write.
+// pdata's String() spells them differently, and dashboards and alerts selecting
+// on these labels would match nothing. A value outside the enum renders "".
 var (
 	kindNames = [...]string{
 		ptrace.SpanKindUnspecified: "SPAN_KIND_UNSPECIFIED",
@@ -459,8 +348,7 @@ var (
 	}
 )
 
-// kindStr is the span.kind label value; see kindNames. observe's key and dims'
-// label read it through this one function, so the two cannot disagree.
+// kindStr is the span.kind label value.
 func kindStr(k ptrace.SpanKind) string {
 	if uint32(k) < uint32(len(kindNames)) {
 		return kindNames[k]
@@ -468,7 +356,7 @@ func kindStr(k ptrace.SpanKind) string {
 	return ""
 }
 
-// statusStr is the status.code label value; see kindNames.
+// statusStr is the status.code label value.
 func statusStr(c ptrace.StatusCode) string {
 	if uint32(c) < uint32(len(statusNames)) {
 		return statusNames[c]
@@ -483,27 +371,15 @@ func (g *Generator) Run(ctx context.Context, exp Exporter, interval time.Duratio
 }
 
 // Export renders the current cumulative aggregate under res and sends it once.
-// Exemplars are cleared only after a SUCCESSFUL send (recent-evidence semantics
-// per delivered export): a failed send keeps them for the next attempt instead
-// of wiping them unseen.
+// Exemplars are cleared only after a successful send.
 func (g *Generator) Export(ctx context.Context, exp Exporter, res pcommon.Resource) error {
 	return g.store.Export(ctx, exp, res)
 }
 
-// renderRED writes the three RED metrics for every live series. It is the
-// store's Render callback.
-//
-// It snapshots the series' values under the store lock in CHUNKS and builds the
-// pdata payload LOCK-FREE, exactly as agent/servicegraph does — because the
-// span-metrics tap calls Consume with the ingest RPC waiting on it (Tap forwards
-// then Consumes, and Consume takes this same lock per span), so holding the lock
-// across the whole cardinality-cap build stalls every trace-push on the tier
-// for the render's duration (measured ~89 ms at the 20k cap). Chunking bounds
-// one stall to one chunk-sized copy rather than the whole build.
-// TestRenderDoesNotStallConsume holds that end to end — at the 20k cap, a
-// concurrent Consume must not block for more than half the render (with a 2 ms
-// floor for a GC pause) — and the chunking itself is cumagg.Snapshotter's,
-// pinned there.
+// renderRED writes the three RED metrics for every live series (the store's
+// Render callback). It copies series under the store lock in chunks and builds
+// the payload without it: Consume takes that lock per span with an ingest RPC
+// waiting, so holding it for the whole build would stall every trace push.
 func (g *Generator) renderRED(sm pmetric.ScopeMetrics, now time.Time) {
 	g.renderMu.Lock()
 	defer g.renderMu.Unlock()
@@ -519,10 +395,8 @@ func (g *Generator) renderRED(sm pmetric.ScopeMetrics, now time.Time) {
 	dur := cumagg.HistMetric(sm, g.prefix+".duration", "Span duration in seconds, by dimensions.")
 	for i := range snap {
 		s := &snap[i]
-		// Clamped: a series admitted between Export's clock read and the
-		// snapshot's lock hold carries a Start past ts, and stamping it
-		// unclamped is an inverted cumulative interval on its first export
-		// (cumagg.ClampStart has the full race).
+		// A series admitted after Export's clock read starts past ts; unclamped,
+		// its first interval would be inverted.
 		start := cumagg.ClampStart(pcommon.NewTimestampFromTime(s.start), ts)
 		cp := calls.AppendEmpty()
 		putDims(cp.Attributes(), g.names, s.dims)
@@ -542,24 +416,20 @@ func (g *Generator) renderRED(sm pmetric.ScopeMetrics, now time.Time) {
 	}
 }
 
-// copySpanSeries is the snapshot's per-series copy (cumagg.Snapshotter's
-// CopyLocked): under the store lock, the series already marked rendered.
+// copySpanSeries runs under the store lock.
 func copySpanSeries(e *spanSnapshot, s *spanSeries) {
-	e.dims = s.dims // aliased: built once at admission, never mutated
+	e.dims = s.dims // aliased
 	e.calls, e.size, e.start = s.calls, s.size, s.Start
 	e.dur.CopyFrom(&s.dur)
 }
 
-// Tap returns a TracesExporter that forwards each batch to inner FIRST and runs
-// it through Consume only once that succeeded (see tap.ExportTraces for why the
-// order matters). The generator observes ENRICHED spans because the tier's
-// entry shard enriches in place before the batch reaches the owner chain.
+// Tap returns a TracesExporter that forwards each batch to inner and then runs it
+// through Consume. It must see enriched spans.
 func (g *Generator) Tap(inner TracesExporter) TracesExporter {
 	return &tap{gen: g, inner: inner}
 }
 
-// TracesExporter forwards traces onward (structurally identical to the ingest
-// server's own interface, so a tap satisfies it too).
+// TracesExporter forwards traces onward.
 type TracesExporter interface {
 	ExportTraces(ctx context.Context, td ptrace.Traces) error
 }
@@ -570,11 +440,9 @@ type tap struct {
 }
 
 func (t *tap) ExportTraces(ctx context.Context, td ptrace.Traces) error {
-	// Forward FIRST, aggregate only on success: a transient failure surfaces to
-	// the sender as retryable, and the re-pushed batch would otherwise aggregate
-	// twice — permanently inflating the cumulative counters across every outage
-	// or back-pressure window. (A retry after a lost ack still double-counts;
-	// that is the unavoidable at-least-once residue.)
+	// Aggregate only after a successful forward: the sender re-pushes a failed
+	// batch, which would otherwise count twice in cumulative counters. (A retry
+	// after a lost ack still double-counts.)
 	if err := t.inner.ExportTraces(ctx, td); err != nil {
 		return err
 	}
@@ -584,9 +452,7 @@ func (t *tap) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 
 // --- span sizing ---
 
-// spanSize approximates the span's OTLP encoded byte size (name + ids +
-// attributes + events + links) — a cheap, allocation-free size signal for the
-// size counter, not the exact proto size.
+// spanSize approximates the span's OTLP encoded size without allocating.
 func spanSize(span ptrace.Span) int64 {
 	n := int64(len(span.Name()) + 24) // name + trace id (16) + span id (8)
 	n += attrsSize(span.Attributes())
@@ -611,16 +477,9 @@ func attrsSize(m pcommon.Map) int64 {
 	return n
 }
 
-// valueSize estimates an attribute value's byte size without allocating (AsString
-// would format non-string values onto the heap).
-//
-// A slice or a map is sized by its CONTENTS. It used to be charged a flat 8
-// bytes like a scalar, which undercounted exactly the largest attributes a span
-// carries — semconv's captured headers (http.request.header.<name>) are
-// string[] — so a 1 KiB header value added 8 bytes to a counter that says it
-// totals span bytes. The recursion is bounded: the depth of a pushed value is
-// capped at the receive seam (otlpingest's nesting guard, on the application
-// ports and the internal hop alike), and it allocates nothing.
+// valueSize estimates an attribute value's size without allocating (AsString
+// would). Slices and maps are sized by their contents. The recursion is bounded
+// by otlpingest's nesting guard at the receive seam.
 func valueSize(v pcommon.Value) int {
 	switch v.Type() {
 	case pcommon.ValueTypeStr:
@@ -644,10 +503,7 @@ func valueSize(v pcommon.Value) int {
 }
 
 func putDims(a pcommon.Map, names, dims []string) {
-	// Pre-sized: appending grows the map 1 -> 2 -> 4 -> ..., and this runs three
-	// times per series per export — measured at 120,000 allocations and 7.7 MB
-	// of garbage per export at the 20,000-series default without it.
-	// servicegraph's putLabels does the same.
+	// Without this the map regrows for every point of every export.
 	a.EnsureCapacity(min(len(names), len(dims)))
 	for i, name := range names {
 		if i < len(dims) {

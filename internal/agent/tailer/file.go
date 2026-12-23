@@ -373,8 +373,8 @@ func (f *file) restartAt(off int64) {
 // incarnation's EOF and describes nothing about this one.
 //
 // Every door where the path turns out to name different content goes through
-// here — reopen, ensureOpen's replaced/truncated arm, readArchive's in-place
-// rewrite — for restartAt's reason one level up: these resets were written
+// here — reopen, ensureOpen's replaced/truncated arm, restartArchive
+// — for restartAt's reason one level up: these resets were written
 // inline at each door, and the archive restart once drifted from reopen by
 // omitting two of them. What it deliberately leaves to the caller:
 //

@@ -24,41 +24,7 @@ import (
 // is done (committed == readPos means a restart discards everything).
 func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 	if t.archiveReplaced(f) {
-		// Content replaced under us: the old bytes are gone from the inode, so
-		// (exactly as with a plain-file truncation) nothing about them is
-		// recoverable and joining across the boundary is meaningless. Discard
-		// the pipeline and restart the file from zero.
-		obs.LogRotations.Inc()
-		// The restart abandons whatever of the old stream had not been read
-		// (and, after a rewind, what had been read and re-owed): decompressed
-		// offsets mean nothing in the new content, and the inode no longer
-		// holds the bytes. archiveEOF is the in-process witness that there was
-		// nothing left — only a rewind clears it, and a stream read to EOF has
-		// every byte fed, in the batch and on its way out. Reaching here
-		// WITHOUT it is a real loss and must be counted like the sibling arm in
-		// openArchive: LogRotations moves for every ordinary rotation of every
-		// file on the node, so on its own it left an operator no way to learn
-		// the lines had existed.
-		if !f.archiveEOF {
-			obs.LogPrefixLost.Inc()
-			t.log.Warn("archive rewritten in place with its content not fully shipped; the old stream's remainder is lost",
-				"path", f.path, "committed", f.committed, "read", f.readPos)
-		}
-		// As in reopen: pause-retained complete pending lines were read from
-		// the OLD stream and are deliverable; feed them before the pipeline is
-		// discarded.
-		if len(f.pending) > 0 {
-			t.consume(ctx, f, true)
-		}
-		t.stopPipeline(ctx, f)
-		t.closeArchive(f)
-		// A new incarnation, whose fresh tail id makes batched entries with
-		// OLD-stream positions resolve to nothing at commit: the replaced
-		// content is gone and, with no segment recorded for it, its id is dead.
-		f.beginIncarnation(0)
-		f.inode, f.fp = 0, fingerprint{}
-		f.archiveDone, f.archiveEOF = false, false
-		t.newPipeline(f)
+		t.restartArchive(ctx, f, "rewritten in place")
 	}
 	// A paused (rate-limited) file first retries its retained pending bytes —
 	// and must do so BEFORE the archiveDone short-circuit below: an archive
@@ -120,7 +86,7 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 			// append or touch must not trigger a full duplicate re-ingest.
 			f.archiveDone = false
 		}
-		if err := t.openArchive(f); err != nil {
+		if err := t.openArchive(ctx, f); err != nil {
 			return err
 		}
 	}
@@ -158,6 +124,35 @@ func (t *Tailer) readArchive(ctx context.Context, f *file) error {
 		}
 	}
 	return nil // hit the sweep budget; continue next sweep with f.gz retained
+}
+
+// restartArchive starts f over on the content that replaced its old stream.
+// Decompressed offsets mean nothing in the new content, so nothing of the old
+// stream may survive: a leftover fed boundary or withheld high would be
+// compared against positions of the new one.
+//
+// The unread or re-owed remainder is lost unless archiveEOF still stands: only
+// a rewind or a restart of the agent leaves a stream without it.
+func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
+	obs.LogRotations.Inc()
+	if !f.archiveEOF {
+		obs.LogPrefixLost.Inc()
+		t.log.Warn("archive "+how+" with its content not fully shipped; the old stream's remainder is lost",
+			"path", f.path, "committed", f.committed, "read", f.readPos)
+	}
+	// Complete lines a rate-limit pause retained are still deliverable.
+	if len(f.pending) > 0 {
+		t.consume(ctx, f, true)
+	}
+	t.stopPipeline(ctx, f)
+	t.closeArchive(f)
+	f.exportedHighs = nil
+	f.beginIncarnation(0)
+	// Cleared even though openArchive adopts a new identity: it returns before
+	// that for a non-gzip replacement, and the next one must not count again.
+	f.inode, f.fp = 0, fingerprint{}
+	f.archiveDone, f.archiveEOF = false, false
+	t.newPipeline(f)
 }
 
 // finishArchive settles an archive whose decompressed stream just hit EOF:
@@ -214,7 +209,7 @@ func isGzipHeaderErr(err error) bool {
 
 // openArchive opens the gzip file and positions it at the committed offset by
 // discarding that many decompressed bytes.
-func (t *Tailer) openArchive(f *file) error {
+func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	// A retained fd (uncommitted data, reader closed at EOF or by rewind) IS the
 	// archive — reuse it rather than re-opening by path: the file may already be
 	// unlinked, and that fd is then the only handle to the inode. gzip is not
@@ -246,44 +241,7 @@ func (t *Tailer) openArchive(f *file) error {
 	inode := inodeOf(st)
 	// A replaced file (different inode or head fingerprint) restarts at zero.
 	if f.identityChanged(inode, fh) {
-		// A rotation handled, like its readArchive sibling (archiveReplaced)
-		// and every plain-file arm: kubescrape_log_rotations_total says
-		// "rotations and truncations handled", and this door is one.
-		obs.LogRotations.Inc()
-		// The reset below abandons the old stream's [committed, end)
-		// remainder — its offsets are decompressed positions that mean
-		// nothing in the replacement — so it is a loss unless everything had
-		// shipped. In-process that is knowable: a consumed archive still
-		// carries archiveEOF (only a rewind, which retains the fd and routes
-		// the reopen through the reuse branch above, clears it before this
-		// open), so reaching here with it set means every fed byte committed.
-		// Across a restart it is not knowable — exactly like the plain path's
-		// rotation-while-down synthesis, whose findRotated miss counts
-		// obs.LogPrefixLost without knowing whether the vanished remainder
-		// was empty. Count it the same way; first discovery (no recorded
-		// identity) never takes this arm.
-		if !f.archiveEOF {
-			obs.LogPrefixLost.Inc()
-			t.log.Warn("archive replaced with its content not fully shipped; the old stream's remainder is lost",
-				"path", f.path, "committed", f.committed)
-		}
-		f.committed = 0
-		// Withheld highs name decompressed positions in the stream that is
-		// gone. This arm reuses the tail id (there is nothing to record a
-		// segment for — the old stream's offsets mean nothing in the
-		// replacement — and, unlike the doors beginIncarnation serves, nothing
-		// can still be live under the old id), so a surviving high would
-		// commit the NEW archive past bytes it never exported, exactly as it
-		// did on the rewind path. The fd-release gate (committed >= fedEnd,
-		// nothing pending) means the map is empty by the time an archive can
-		// reach here at all; the clear is what keeps that an invariant rather
-		// than a coincidence.
-		f.exportedHighs = nil
-		// The old identity is spent with the reset. Kept, it re-fired this
-		// arm — and the count — on the NEXT replacement whenever this open
-		// fails below (the non-gzip quarantine returns before the new
-		// identity is adopted).
-		f.inode, f.fp = 0, fingerprint{}
+		t.restartArchive(ctx, f, "replaced")
 	}
 	gz, err := gzipAt(fh, f.path, f.committed)
 	if err != nil {
@@ -381,7 +339,7 @@ func (t *Tailer) drainArchive(ctx context.Context, f *file) bool {
 		if f.archiveEOF {
 			return true // everything fed; only its flush is pending
 		}
-		if err := t.openArchive(f); err != nil {
+		if err := t.openArchive(ctx, f); err != nil {
 			// A failed reopen is a drain that ended in an error without
 			// reading anything: a corrupt committed prefix fails the CopyN
 			// discard identically every sweep, which is the same

@@ -1004,3 +1004,62 @@ func TestArchiveRewrittenInPlaceCountsTheLostRemainder(t *testing.T) {
 			got, "old-two", "old-three")
 	}
 }
+
+// A consumed archive replaced by one that yields no line and then deleted owes
+// nothing, so it settles without reporting a loss.
+func TestArchiveReplacedByOneWithoutLinesSettlesWhenDeleted(t *testing.T) {
+	for name, replace := range map[string]func(t *testing.T, path string){
+		"empty archive": func(t *testing.T, path string) { writeGzip(t, path) },
+		"not an archive": func(t *testing.T, path string) {
+			if err := os.WriteFile(path, []byte("this is not gzip"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			tl := newArchiveTailer(dir, exp)
+			path := filepath.Join(dir, "app.log.gz")
+			writeGzip(t, path, "old-1", "old-2")
+			tl.scanDir(tl.loadCheckpoints(), true)
+			for range 3 {
+				tl.sweep(ctx, true)
+				tl.flush(ctx)
+			}
+			if got := exp.get(); !slices.Equal(got, []string{"old-1", "old-2"}) {
+				t.Fatalf("setup: exported %q", got)
+			}
+
+			archiveBefore, prefixBefore := obs.LogArchiveErrors.Value(), obs.LogPrefixLost.Value()
+			next := filepath.Join(dir, "next.tmp")
+			replace(t, next)
+			if err := os.Rename(next, path); err != nil {
+				t.Fatal(err)
+			}
+			for range 3 {
+				tl.sweep(ctx, true)
+				tl.flush(ctx)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			tl.scanDir(nil, false)
+			for range 10 {
+				tl.sweep(ctx, true)
+				tl.flush(ctx)
+			}
+
+			if _, tracked := tl.files[path]; tracked {
+				t.Error("the deleted archive is still tracked")
+			}
+			if got := obs.LogArchiveErrors.Value() - archiveBefore; got != 0 {
+				t.Errorf("LogArchiveErrors moved by %v, want 0: every line was delivered", got)
+			}
+			if got := obs.LogPrefixLost.Value() - prefixBefore; got != 0 {
+				t.Errorf("LogPrefixLost moved by %v, want 0: every line was delivered", got)
+			}
+		})
+	}
+}

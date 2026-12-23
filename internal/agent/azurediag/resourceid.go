@@ -2,14 +2,11 @@
 
 package azurediag
 
-// ARM resource-ID parsing. The diagnostic stream reports resource IDs
-// UPPERCASED (/SUBSCRIPTIONS/.../RESOURCEGROUPS/...), so every derived
-// attribute is lowercased for stable series identity; cloud.resource_id
-// keeps the verbatim form.
+// Azure reports resource IDs uppercased, so every derived attribute is lowercased for
+// stable series identity; cloud.resource_id keeps the verbatim form.
 
 import "strings"
 
-// armResource is the decomposition of one ARM resource ID.
 type armResource struct {
 	Subscription  string // the GUID
 	ResourceGroup string
@@ -18,9 +15,8 @@ type armResource struct {
 }
 
 // parseResourceID decomposes /subscriptions/<id>[/resourceGroups/<rg>]
-// [/providers/<provider>/<type>/<name>[/<subtype>/<subname>...]]. Missing or
-// malformed pieces yield empty fields, never an error — a record with an odd
-// ID still exports, just with fewer attributes.
+// [/providers/<provider>/<type>/<name>[/<subtype>/<subname>...]]. A missing or malformed
+// piece yields an empty field: the record still exports, with fewer attributes.
 func parseResourceID(id string) armResource {
 	var out armResource
 	segs := strings.Split(strings.Trim(id, "/"), "/")

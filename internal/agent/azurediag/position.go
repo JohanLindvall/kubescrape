@@ -19,11 +19,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// The bounds on fixing the starting positions of one assignment, which together
-// stay well inside the rebalance timeout. The requests are bounded one by one, and
-// the client gives up on a retriable error after lookupRetry, because a request
-// answers for many hubs: the error of one must not cost the others their answer or
-// their commit. The commit is bounded by commitTimeout.
+// The bounds on fixing the starting positions of one assignment, which together stay well
+// inside the rebalance timeout. A request answers for many hubs, so the client gives up on
+// a retriable error after lookupRetry: one hub's error must not cost the others their
+// answer.
 const (
 	lookupTimeout = 4 * time.Second
 	lookupRetry   = time.Second

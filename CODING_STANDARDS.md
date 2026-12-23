@@ -26,6 +26,12 @@ headers are enforced by `make check`.
 - Public packages under `pkg/` must never import `internal/`.
 - Do not add `recover()`. Fix panics at the parsing or conversion boundary.
 
+## Concurrent tests
+
+- Wait for the last state the test asserts, not an earlier sign of it, or run
+  the test in a `testing/synctest` bubble. When the code under test can still
+  act after that state, the assertions must allow for it.
+
 ## Performance
 
 - Keep hot paths allocation-disciplined.

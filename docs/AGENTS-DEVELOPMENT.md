@@ -100,7 +100,8 @@ CONFIGURATION.md. `internal/docscheck` rejects table rows for unregistered
 flags. `TestDocumentedMetricsExist` checks documented metric and label names.
 Chart tests require the pinned Helm under CI; without it they skip locally.
 
-Use injectable clocks instead of sleeps in store/cache tests. Use `t.Parallel`
+Test time-dependent code with an injectable clock or a `testing/synctest`
+bubble, not sleeps. Use `t.Parallel`
 only when a package has no shared mutable state: command flags and the metrics
 test clock are global, and allocation assertions must not run concurrently.
 Quote allocation counts when documenting performance, not machine-dependent

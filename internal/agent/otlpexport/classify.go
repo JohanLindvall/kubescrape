@@ -78,25 +78,14 @@ func IsPermanent(err error) bool {
 // host or path that does not match yet during a Helm upgrade.
 const grpcHTTP404Prefix = "unexpected HTTP status code received from server: 404"
 
-// grpcHTTP404 reports whether err is, or wraps, grpc-go's translation of an
-// HTTP 404 from something that is not a gRPC server. HTTPStatusConvTab maps 404 to
-// codes.Unimplemented, so without this the default protocol read an ingress's
-// route miss as a collector with no pipeline for the signal — PERMANENT — and
-// broke the rule IsPermanent documents: 404 stays transient because routes
-// reprogram during a rollout. The buffered drain dropped the whole backlog
-// with no backoff, the tailer took its permanent-drop path, and ingest told
-// senders to discard what they pushed. The HTTP arm has always kept 404
-// transient; this is that arm's rule reaching the gRPC spelling of the same
-// response.
+// grpcHTTP404 reports whether err is, or wraps, grpc-go's translation of an HTTP
+// 404 from a peer that is not a gRPC server. grpc-go maps it to
+// codes.Unimplemented; IsPermanent keeps every 404 transient.
 //
-// Only the SYNTHESIZED status is recognised, by its message, and that is the
-// whole of what can be recognised: a collector's own Unimplemented (no
-// pipeline for this signal) stays permanent, which is the 501 parity the HTTP
-// arm keeps. The known residual: an Envoy-based gateway (Istio, Contour, the
-// Gateway API) answers a gRPC route miss with a REAL trailers-only
-// grpc-status 12, which carries no such prefix, cannot be told apart from a
-// collector's own verdict, and therefore stays permanent. If a grpc-go
-// upgrade rewords the message, TestGRPC404FromANonGRPCProxyIsTransient fails.
+// The synthesized status is recognisable only by its message
+// (TestGRPC404FromANonGRPCProxyIsTransient pins the wording). Known residual: an
+// Envoy-based gateway answers a gRPC route miss with a real grpc-status 12, which
+// looks like a collector's own verdict and stays permanent.
 //
 // The status is read off the wrapped error itself: status.FromError prepends
 // the wrapping text to the message, where the prefix would never match.
@@ -125,12 +114,21 @@ func JoinErrs(errs []error) error {
 	case 1:
 		return failed[0]
 	}
-	for _, err := range failed {
-		if !IsPermanent(err) {
-			return &partialFailure{errs: failed}
-		}
+	if AnyTransient(failed) {
+		return &partialFailure{errs: failed}
 	}
 	return &allPermanent{errs: failed}
+}
+
+// AnyTransient reports whether any of errs is a failure a retry could clear; nil
+// results are ignored.
+func AnyTransient(errs []error) bool {
+	for _, err := range errs {
+		if err != nil && !IsPermanent(err) {
+			return true
+		}
+	}
+	return false
 }
 
 // allPermanent keeps Unwrap so that IsPermanent reads the verdict its leaves

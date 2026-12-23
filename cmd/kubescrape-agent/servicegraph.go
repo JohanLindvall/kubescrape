@@ -425,8 +425,7 @@ func refuseForwarded(r *servicegraph.Resharder, td ptrace.Traces) error {
 // enrichment because the payload that crosses to a sibling must be the finished
 // one — the sibling has no way to attribute it. And the owner chain happens
 // after both because it is the thing that must run exactly once per span, on one
-// shard. It runs even when another shard permanently refused its share: that
-// sender is told not to retry, so nothing else would deliver the local spans.
+// shard. It runs on whatever Reshard returns, error or not.
 type sgEntry struct {
 	resharder *servicegraph.Resharder // nil on a single-shard tier
 	owner     servicegraph.TracesExporter

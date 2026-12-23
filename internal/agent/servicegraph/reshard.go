@@ -15,10 +15,8 @@ package servicegraph
 // The hop is SYNCHRONOUS and FAILABLE, which is the one thing to understand
 // about this file. The entry shard holds the ONLY copy of a pushed span, so a
 // dropped hop is a lost span, not a lost edge: there is no shedding here, no
-// queue and no best-effort. A transient failure fails the application's push and
-// the sender's own retry is the recovery — the same contract every other receive
-// path in this repo honours. A shard's permanent refusal costs only the spans it
-// refused, and the sender is told once everything else has been delivered.
+// queue and no best-effort. The application is told of every failure and owns the
+// retry; Reshard's "# Failure" states what each kind of failure costs.
 //
 // Nothing is trimmed either: the payload that crosses is the payload the
 // collector will get, so it keeps its resource, its scope identity and every
@@ -491,9 +489,8 @@ type ReshardStats struct {
 	// kept locally — they can never pair, and piling every zero id onto the one
 	// shard that owns the zero token would be a hot spot for no gain.
 	SpansUnkeyed uint64
-	// SendsFailed is failed internal sends: one per owning shard that refused
-	// its share, per push, transiently or permanently. The application's push
-	// fails with them.
+	// SendsFailed is failed internal sends, transient or permanent: one per
+	// owning shard that refused its share, per push.
 	SendsFailed uint64
 	// LoopsBlocked is SPANS refused off application pushes carrying
 	// ForwardedMarker (CountLoopBlocked tallies the push's span count) —
@@ -640,10 +637,9 @@ func (r *Resharder) Close() error {
 
 // Reshard sends every span in td to the shard owning its trace and returns the
 // share THIS shard owns, for local pairing, span metrics and export. The
-// returned Traces holds no spans when this shard owns none, or when the push is
-// to be retried. It can hold spans BESIDE an error (see "# Failure"): the caller
-// exports them whatever the error, and answers its sender with both results
-// combined by otlpexport.JoinErrs.
+// returned Traces can hold spans BESIDE an error (see "# Failure"): the caller
+// exports them regardless, and answers its sender with both results combined by
+// otlpexport.JoinErrs.
 //
 // It TAKES OWNERSHIP of td, and the multi-owner path CONSUMES it: the
 // single-owner fast path returns (or forwards) the caller's own payload rather
@@ -658,22 +654,15 @@ func (r *Resharder) Close() error {
 // The remote shares go to their owners CONCURRENTLY, one goroutine per owner
 // (the last one inline), joined before the local share is returned. A hop is
 // synchronous all the way to the collector — the owner answers only once its
-// own owner chain has exported — so sending them one after another cost a push
-// spanning every shard the SUM of N-1 such round trips while it held an entry
-// in-flight slot; concurrently it costs the slowest one. And every owner that
-// refuses its share is counted and reported, where the serial loop stopped at
-// the first and could never count more than one failed hop per push.
+// own owner chain has exported — so a push holds its entry in-flight slot for
+// the slowest round trip rather than for their sum.
 //
 // # Failure
-//
-// An error means at least one owner did not accept its share, and the caller
-// must report it to the application.
 //
 // A PERMANENT error (otlpexport.IsPermanent) means every failure was a shard
 // rejecting its payload. Only those shares are lost: every other share is still
 // sent, the local one is returned, and the sender must not retry, which would
-// re-deliver what the others accepted. A shard that rejects a payload has
-// answered, so it is not treated as down.
+// re-deliver what the others accepted.
 //
 // Any TRANSIENT failure makes the whole push retryable, and no local spans are
 // returned: the sender re-pushes them with the rest. The retry re-splits
@@ -687,10 +676,11 @@ func (r *Resharder) Close() error {
 // ORDER is what keeps the common case from paying it: a shard whose last send
 // failed transiently is sent its share FIRST, before any other, and another
 // transient failure there refuses the push before a healthy owner has been
-// handed anything. So while one shard is down, every push touching it fails and nothing is re-delivered anywhere;
-// the re-count is confined to the push that first DISCOVERS a failure (its
-// healthy shares were already in flight beside it) and to several shards being
-// down at once (a recovered one among them may land a share twice). A
+// handed anything. So while one shard is down, every push touching it fails and
+// nothing is re-delivered anywhere; the re-count is confined to the push that
+// first DISCOVERS a failure (its healthy shares were already in flight beside
+// it) and to several shards being down at once (a recovered one among them may
+// land a share twice). A
 // suspected shard that answers is cleared and the rest follow as usual, which
 // costs that one push a second round trip. What the ordering deliberately does
 // NOT do is keep a dead shard's traces anywhere else: handing its arc to the
@@ -736,15 +726,14 @@ func (r *Resharder) Reshard(ctx context.Context, td ptrace.Traces) (ptrace.Trace
 		}
 	}
 	errs := r.sendShares(ctx, remote, suspects)
-	err := otlpexport.JoinErrs(errs)
-	if err == nil || otlpexport.IsPermanent(err) {
-		err = otlpexport.JoinErrs(append(errs, r.sendShares(ctx, remote, healthy)...))
+	if !otlpexport.AnyTransient(errs) {
+		errs = append(errs, r.sendShares(ctx, remote, healthy)...)
 	}
-	if err != nil && !otlpexport.IsPermanent(err) {
-		return ptrace.NewTraces(), err
+	if otlpexport.AnyTransient(errs) {
+		return ptrace.NewTraces(), otlpexport.JoinErrs(errs)
 	}
 	r.countLocal(local.SpanCount())
-	return local, err
+	return local, otlpexport.JoinErrs(errs)
 }
 
 // sendShares sends each named owner its share, concurrently when there is more

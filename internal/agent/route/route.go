@@ -506,7 +506,7 @@ func (r *Router) sendSplit(ctx context.Context, signal string, def func() error,
 		}
 	}
 	if reoffer {
-		if anyTransient(errs) {
+		if otlpexport.AnyTransient(errs) {
 			if r.debugEnabled() {
 				r.logger().Debug("a route share failed transiently; holding this payload's default share for the producer's retry",
 					"signal", signal)
@@ -516,16 +516,6 @@ func (r *Router) sendSplit(ctx context.Context, signal string, def func() error,
 		errs = append(errs, def())
 	}
 	return otlpexport.JoinErrs(errs)
-}
-
-// anyTransient reports whether any of errs is a failure a retry could clear.
-func anyTransient(errs []error) bool {
-	for _, err := range errs {
-		if err != nil && !otlpexport.IsPermanent(err) {
-			return true
-		}
-	}
-	return false
 }
 
 // exportRouteTraces sends td to route i. A destination without the trace

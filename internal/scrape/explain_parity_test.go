@@ -12,7 +12,7 @@ import (
 )
 
 // The explain functions MUST give the same verdict as the derivation they
-// mirror (the package's header contract). The degenerate port annotations —
+// describe. The degenerate port annotations —
 // present but splitting to zero entries (","), or present but all-blank
 // (" ") — are where the two predicates once disagreed: the derivation falls
 // back to declared ports only for an ABSENT or all-blank annotation, while
@@ -169,11 +169,8 @@ func TestExplainServicePortsParityOnSharedPodPort(t *testing.T) {
 }
 
 // A pod that is not Scrapeable yields NO target through either annotation door
-// — PodTargets and ServiceTargets return nil before resolving a port — so the
-// mirrors must claim none either. They mirrored only the port arithmetic and
-// left this gate to the server, which patched it back in; the gate is the
-// mirrors' own now, beside the path ceiling they already shared with the
-// derivation. An entry that would resolve says the POD is excluded; one that
+// — PodTargets and ServiceTargets return nil before resolving a port — so
+// explain must claim none either. An entry that would resolve says the POD is excluded; one that
 // resolves to nothing keeps its own, sharper note.
 func TestExplainPortsOfAnExcludedPodClaimNoPort(t *testing.T) {
 	now := time.Now()

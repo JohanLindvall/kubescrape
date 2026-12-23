@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -34,6 +36,10 @@ import (
 // cannot carry an alert, and fifty such monitors is fifty repeated WARN lines a
 // period.
 func TestIgnoredFieldsAreReportedPerChangeNotPerResync(t *testing.T) {
+	synctest.Test(t, ignoredFieldsAreReportedPerChangeNotPerResync)
+}
+
+func ignoredFieldsAreReportedPerChangeNotPerResync(t *testing.T) {
 	// client-go clamps a resync below one second to one second (shared_informer's
 	// "resync period is too small"), so this is the shortest period that is
 	// actually the period. The test does not trust it: it counts the deliveries
@@ -47,7 +53,7 @@ func TestIgnoredFieldsAreReportedPerChangeNotPerResync(t *testing.T) {
 		map[schema.GroupVersionResource]string{gvr: "ServiceMonitorList"},
 		monitorWithIgnoredFields("1"))
 
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(t.Context())
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, resync, "", nil)
 	index := servicemonitors.NewIndex()
 	upsert, deliveries := deliveryCounter(index.UpsertChanged)
@@ -57,6 +63,7 @@ func TestIgnoredFieldsAreReportedPerChangeNotPerResync(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := obs.MonitorFieldsIgnored.WithLabelValues("servicemonitor").Value()
+	defer shutdownInformers(cancel, factory)
 	factory.Start(ctx.Done())
 	factory.WaitForCacheSync(ctx.Done())
 
@@ -99,6 +106,15 @@ func TestIgnoredFieldsAreReportedPerChangeNotPerResync(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+// shutdownInformers stops the factory and joins its goroutines. The resync tests
+// run inside a synctest bubble — client-go's one-second resync floor then passes
+// on the bubble's fake clock instead of the wall's — and a bubble does not end
+// while a goroutine started in it is still running.
+func shutdownInformers(cancel context.CancelFunc, factory dynamicinformer.DynamicSharedInformerFactory) {
+	cancel()
+	factory.Shutdown()
 }
 
 // deliveryCounter wraps the handler's upsert so a test can count the deliveries
@@ -163,6 +179,10 @@ func monitorWithIgnoredFields(rv string) *unstructured.Unstructured {
 // its own record, and the DELETE arm must clear it, or a monitor deleted and
 // re-created unchanged would never be reported again.
 func TestNamespaceRefusalIsReportedPerChangeNotPerResync(t *testing.T) {
+	synctest.Test(t, namespaceRefusalIsReportedPerChangeNotPerResync)
+}
+
+func namespaceRefusalIsReportedPerChangeNotPerResync(t *testing.T) {
 	const resync = time.Second // client-go's floor; see the test above
 
 	// A refused monitor never reaches the upsert, so an ALLOWED sibling rides the
@@ -182,7 +202,7 @@ func TestNamespaceRefusalIsReportedPerChangeNotPerResync(t *testing.T) {
 		map[schema.GroupVersionResource]string{gvr: "ServiceMonitorList"},
 		monitorInNamespace("team-a", "1"), allowed)
 
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(t.Context())
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, resync, "", nil)
 	index := servicemonitors.NewIndex()
 	upsert, deliveries := deliveryCounter(index.UpsertChanged)
@@ -208,6 +228,7 @@ func TestNamespaceRefusalIsReportedPerChangeNotPerResync(t *testing.T) {
 	}
 
 	before := refusals()
+	defer shutdownInformers(cancel, factory)
 	factory.Start(ctx.Done())
 	deadline := time.Now().Add(10 * time.Second)
 	for !synced() {

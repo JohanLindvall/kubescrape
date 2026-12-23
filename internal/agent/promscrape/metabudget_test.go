@@ -252,7 +252,7 @@ func TestMetaLookupStopsIssuingOnceTheAllowanceIsSpent(t *testing.T) {
 	defer cancel()
 	b := metaBudgetFrom(ctx)
 
-	lctx, spent, may := s.metaLookup(ctx, nil)
+	lctx, spent, may := metaLookup(ctx, nil)
 	if !may {
 		t.Fatal("the first lookup of a scrape was refused")
 	}
@@ -272,7 +272,7 @@ func TestMetaLookupStopsIssuingOnceTheAllowanceIsSpent(t *testing.T) {
 
 	// Spend the rest as a blackholed lookup would, without waiting for it.
 	b.spent.Add(int64(b.limit))
-	if _, _, may := s.metaLookup(ctx, nil); may {
+	if _, _, may := metaLookup(ctx, nil); may {
 		t.Error("a lookup was issued after the allowance was spent")
 	}
 	// The scrape's own context is untouched: that is the whole point — what is
@@ -297,7 +297,7 @@ func TestMetaLookupClampsToTheRemainingAllowance(t *testing.T) {
 	const left = 200 * time.Millisecond
 	b.spent.Add(int64(b.limit - left)) // earlier lookups took all but 200ms
 
-	second, spent, may := s.metaLookup(ctx, nil)
+	second, spent, may := metaLookup(ctx, nil)
 	if !may {
 		t.Fatal("a lookup was refused while the allowance still had time in it")
 	}
@@ -313,9 +313,8 @@ func TestMetaLookupClampsToTheRemainingAllowance(t *testing.T) {
 // the exported FillContainerResource and brings its own deadline and its own
 // retry policy.
 func TestMetaLookupIsUnboundedWithoutAnAllowance(t *testing.T) {
-	s := New(Config{Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{}})
 	ctx := context.Background()
-	lctx, spent, may := s.metaLookup(ctx, nil)
+	lctx, spent, may := metaLookup(ctx, nil)
 	defer spent()
 	if !may {
 		t.Fatal("a lookup outside a scrape was refused")
@@ -340,21 +339,21 @@ func TestASpentAllowanceIsNotNegativeCached(t *testing.T) {
 	ctx, cancel := s.scrapeContext(context.Background(), 200*time.Millisecond, pipelineSummary)
 	defer cancel()
 
-	if p, answered := s.podMeta(ctx, "ns1", "pod1", "", nil); p != nil || answered {
+	if p, answered := s.objects.podMeta(ctx, "ns1", "pod1", "", nil); p != nil || answered {
 		t.Fatalf("a hung lookup reported (%v, answered=%v), want (nil, false)", p, answered)
 	}
-	if _, ok := s.cacheGet(podCacheKey("ns1", "pod1", "")); ok {
+	if _, ok := s.objects.cacheGet(podCacheKey("ns1", "pod1", "")); ok {
 		t.Error("a hung lookup was cached")
 	}
 	// The allowance is now spent, so the next call must not even ask.
 	before := meta.calls.Load()
-	if p, answered := s.podMeta(ctx, "ns2", "pod2", "", nil); p != nil || answered {
+	if p, answered := s.objects.podMeta(ctx, "ns2", "pod2", "", nil); p != nil || answered {
 		t.Errorf("a lookup past the allowance reported (%v, answered=%v), want (nil, false)", p, answered)
 	}
 	if got := meta.calls.Load(); got != before {
 		t.Errorf("%d lookups were issued past the allowance, want none", got-before)
 	}
-	if _, ok := s.cacheGet(podCacheKey("ns2", "pod2", "")); ok {
+	if _, ok := s.objects.cacheGet(podCacheKey("ns2", "pod2", "")); ok {
 		t.Error("an unissued lookup was cached")
 	}
 }
@@ -370,14 +369,14 @@ func TestASpentAllowanceIsWarnedAbout(t *testing.T) {
 	})
 	ctx, cancel := s.scrapeContext(context.Background(), 20*time.Millisecond, pipelineSummary)
 
-	_, spent, may := s.metaLookup(ctx, nil)
+	_, spent, may := metaLookup(ctx, nil)
 	if !may {
 		t.Fatal("the first lookup of a scrape was refused")
 	}
 	time.Sleep(15 * time.Millisecond)
 	spent()
 	for range 3 {
-		if _, _, may := s.metaLookup(ctx, nil); may {
+		if _, _, may := metaLookup(ctx, nil); may {
 			t.Fatal("a lookup was issued after the allowance was spent")
 		}
 	}
@@ -404,7 +403,7 @@ func TestAnUnspentAllowanceIsSilent(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(&buf, nil)),
 	})
 	ctx, cancel := s.scrapeContext(context.Background(), time.Second, pipelineCadvisor)
-	_, spent, may := s.metaLookup(ctx, nil)
+	_, spent, may := metaLookup(ctx, nil)
 	if !may {
 		t.Fatal("the first lookup of a scrape was refused")
 	}
@@ -424,7 +423,7 @@ func TestMetaLookupNeverOutlivesTheScrape(t *testing.T) {
 	defer cancel()
 	scrapeDeadline, _ := ctx.Deadline()
 
-	lctx, spent, may := s.metaLookup(ctx, nil)
+	lctx, spent, may := metaLookup(ctx, nil)
 	defer spent()
 	if !may {
 		t.Fatal("the first lookup of a scrape was refused")

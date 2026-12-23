@@ -180,7 +180,7 @@ func TestInPlaceRewrittenArchiveClearsRateLimitPause(t *testing.T) {
 
 	writeGzip(t, path, "new-1") // rewritten in place while paused
 
-	driveUntil(t, ctx, tl, func() bool { return slices.Contains(exp.get(), "new-1") },
+	driveUntil(t, ctx, tl, func() bool { refillTokens(tl); return slices.Contains(exp.get(), "new-1") },
 		"replacement line exported (file not wedged)")
 }
 
@@ -329,18 +329,11 @@ func TestPausedArchiveReopenDoesNotWedge(t *testing.T) {
 	// so archiveDone clears and openArchive re-opens (wiping pending).
 	appendGzip(t, path, "b-1")
 
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		tl.sweep(ctx, true)
-		tl.flush(ctx)
+	driveUntil(t, ctx, tl, func() bool {
+		refillTokens(tl)
 		got := exp.get()
-		if slices.Contains(got, "a-3") && slices.Contains(got, "b-1") {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatalf("paused archive wedged after reopen: %v (limited=%v)",
-		exp.get(), tl.files[path].limited)
+		return slices.Contains(got, "a-3") && slices.Contains(got, "b-1")
+	}, "the paused archive drains after the reopen (file not wedged)")
 }
 
 // A non-gzip file matched by a compressed source is quarantined under its

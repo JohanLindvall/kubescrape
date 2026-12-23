@@ -26,12 +26,11 @@ import (
 // resolve — over the pod's own entries and every listed Service's — must equal
 // the set of ports the node's target list actually serves for the pod.
 //
-// The per-door mirrors in internal/scrape are checked against the derivation
-// there (TestExplainPortsMatchDerivationOverGeneratedConfigurations), and they
-// are blind to the opt-in gate by contract. What only THIS layer can get wrong
-// is everything on top of them: the door-level opt-in (scrape.NoteNotOptedIn,
-// applied here), the ceiling notes, and the pod-level exclusion reaching the
-// document (the mirrors apply it; this layer must not undo it). Every earlier
+// The per-door verdicts are checked against the derivation in internal/scrape
+// (TestExplainPortsMatchDerivationOverGeneratedConfigurations). What only THIS
+// layer can get wrong is everything on top of them: the ceiling notes, which
+// Service's verdicts land where, and the whole-door gates (opt-in, excluded pod)
+// reaching the document — this layer must not undo them. Every earlier
 // fixture opted both doors in, which is exactly how explain came to list an
 // unannotated door's ports as resolving beside an empty target list — so this
 // varies the scrape annotation on both doors, the pod's phase and deletion, the

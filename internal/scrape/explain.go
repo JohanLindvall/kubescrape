@@ -2,19 +2,20 @@
 
 package scrape
 
-// The explain half of the package: per-decision diagnostics for the
-// GET /v1/explain/{ns}/{pod} endpoint. Each function here mirrors one of the
-// target-derivation functions in targets.go and MUST give the same verdict —
-// they live in this package precisely so the explanation and the derivation
-// read the same parsers (parsePort, containerPortByName, targetPodPort) and
-// cannot drift into explaining a decision the server does not make.
+// The explain half of the package: the WORDING of the target derivation's
+// decisions, for the GET /v1/explain/{ns}/{pod} endpoint. Nothing here decides
+// anything. targets.go runs the one derivation and reports why it refused what
+// it refused — portTrace for an annotation door's ports, doorRefusal for the
+// door, endpointRefusal for a monitor endpoint, unscrapeable for the pod — and
+// these functions render those codes. A second copy of a rule here, however
+// carefully kept in step, is what used to explain decisions the server does not
+// make.
 
 import (
 	"fmt"
 	"strconv"
 	"strings"
 
-	"github.com/JohanLindvall/kubescrape/internal/cli"
 	"github.com/JohanLindvall/kubescrape/internal/servicemonitors"
 	"github.com/JohanLindvall/kubescrape/internal/services"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
@@ -100,80 +101,46 @@ func pathRefusedNote(n int) string {
 		"URL the annotation does not name", AnnotationPath, n, MaxTargetPathBytes)
 }
 
-// refusedPath reports the length of an over-ceiling path annotation, mirroring
-// what schemeAndPath refuses. The two must agree, which is why this reads the
-// same constant through the same predicate rather than re-deciding.
-func refusedPath(annotations map[string]string) (int, bool) {
-	if n := len(annotations[AnnotationPath]); n > MaxTargetPathBytes {
-		return n, true
-	}
-	return 0, false
-}
-
 // MonitorEndpointNote is the ONE wording for a ServiceMonitor endpoint that
 // resolves to no target on a pod, and it lives here rather than in the handler
 // for the reason the whole file exists: every REASON an endpoint resolves to
 // nothing is decided in this package, and a note spelled over there could name
 // only the ones the handler happened to know about — which it did, twice.
 //
-// The reasons are monitorEndpoint's own: servicemonitors' size refusal it
-// honours, the POD being excluded, the port. The pod-level one was missing, so
-// a terminating pod behind a perfectly good ServiceMonitor was explained as
-// "endpoint resolves to no pod port" — sending an operator to fix a port name
-// that is fine, while the head of the same document said the pod is not
-// scrapeable.
-//
-// The pod-level reason is claimed only for an endpoint that WOULD resolve.
-// monitorEndpoint short-circuits on Scrapeable before it looks at the port, so
-// reaching this note on an excluded pod says nothing about the port — and
-// answering "this endpoint resolves" there described an endpoint naming a port
-// that does not exist as working, the inversion retractPorts already
-// refuses for the annotation doors (an entry that already resolves to nothing
-// keeps its own note). So the port is asked here, through the derivation's own
-// resolver, and a broken endpoint keeps the port wording on any pod.
+// The reasons are monitorEndpoint's own (endpointRefusal), in the order an
+// operator should fix them: a refused field, which blanks everything after it;
+// then whatever keeps the endpoint from resolving on ANY pod, the port before
+// the path; and only for an endpoint that would resolve, the pod being excluded.
+// Empty when the endpoint resolves.
 func MonitorEndpointNote(pod kubemeta.Pod, svc *services.Service, ep servicemonitors.Endpoint) string {
-	portOK := false
-	if svc != nil {
-		_, portOK = monitorPodPort(pod, svc, ep)
-	}
-	return endpointNote(pod, ep, portOK,
+	return endpointNote(monitorEndpoint(pod, svc, ep).refused, ep,
 		"endpoint resolves to no pod port (port must name a Service port, targetPort a number or declared container-port name; an endpoint naming neither resolves to nothing)")
 }
 
-// PodMonitorEndpointNote is MonitorEndpointNote's PodMonitor half: same
-// reasons in the same order (podMonitorEndpoint mirrors monitorEndpoint),
-// different port semantics (a PodMonitor's port names a CONTAINER port).
+// PodMonitorEndpointNote is MonitorEndpointNote's PodMonitor half: same reasons
+// in the same order, different port semantics (a PodMonitor's port names a
+// CONTAINER port).
 func PodMonitorEndpointNote(pod kubemeta.Pod, ep servicemonitors.Endpoint) string {
-	_, portOK := podMonitorPodPort(pod, ep)
-	return endpointNote(pod, ep, portOK,
+	return endpointNote(podMonitorEndpoint(pod, ep).refused, ep,
 		"endpoint resolves to no pod port (port must name a declared container port; targetPort a number or declared name)")
 }
 
-// endpointNote is the two monitor notes' shared decision: the size refusal
-// first (it is what an operator must fix, and it blanks everything after it),
-// then whatever keeps the endpoint from resolving on ANY pod — the port, then
-// the path ceiling defaultSchemePath applies — and only for an endpoint that
-// would resolve, the pod being excluded.
-func endpointNote(pod kubemeta.Pod, ep servicemonitors.Endpoint, portOK bool, portWording string) string {
-	if note := refusedEndpointNote(ep); note != "" {
-		return note
-	}
+func endpointNote(refused endpointRefusal, ep servicemonitors.Endpoint, portWording string) string {
 	var why string
 	switch {
-	case !portOK:
+	case refused&endpointFieldsRefused != 0:
+		return refusedEndpointNote(ep)
+	case refused&endpointNoPort != 0:
 		why = portWording
-	case len(ep.Path) > MaxTargetPathBytes:
+	case refused&endpointPathTooLong != 0:
 		// servicemonitors refuses a longer path at parse time, so this is
-		// belt and braces; it mirrors defaultSchemePath's own refusal.
+		// belt and braces.
 		why = fmt.Sprintf("endpoint path is %d bytes, over the ceiling of %d, so it yields NO target", len(ep.Path), MaxTargetPathBytes)
 	}
-	if Scrapeable(pod) {
-		if why == "" {
-			why = portWording // unreachable from a caller that asked because the endpoint did not resolve
-		}
+	switch {
+	case refused&endpointPodExcluded == 0:
 		return why
-	}
-	if why == "" {
+	case why == "":
 		return notScrapeableNote("this endpoint")
 	}
 	return why + "; the pod is also excluded from scraping (see notScrapeableWhy)"
@@ -185,12 +152,9 @@ func endpointNote(pod kubemeta.Pod, ep servicemonitors.Endpoint, portOK bool, po
 // before they resolve a single port. door names which one ("the pod", "this
 // Service").
 //
-// The explain mirrors resolve ports as the door would if it were opted in —
-// the one whole-door gate they leave to their caller (NoteNotOptedIn) — so
-// without it an unannotated pod's declared ports read "every declared port is
-// a target" beside `targets: []`. The entries are still worth listing (a user
-// who set prometheus.io/port and forgot prometheus.io/scrape needs to see what
-// it WOULD resolve to); they must just stop claiming a target.
+// The entries of such a door are still worth listing (a user who set
+// prometheus.io/port and forgot prometheus.io/scrape needs to see what it WOULD
+// resolve to); they must just not claim a target.
 func notOptedInNote(subject, door string) string {
 	return fmt.Sprintf("%s would resolve, but %s carries no %s=\"true\" annotation, so this door yields NO target; "+
 		"a ServiceMonitor or PodMonitor selecting the pod is the other way in", subject, door, AnnotationScrape)
@@ -213,14 +177,6 @@ func repeatNote(note string, repeats int) string {
 // notScrapeableNote is the ONE wording for an entry or endpoint that resolves
 // perfectly well and yields no target anyway, because the POD is excluded.
 //
-// Scrapeable is a short-circuit the diagnostic mirrors kept missing: it sits
-// inside monitorEndpoint and podMonitorEndpoint beside the port resolution, and
-// PodTargets/ServiceTargets never run at all for such a pod — while
-// ExplainPodPorts and ExplainServicePorts, which mirrored only the port
-// arithmetic, went on reporting every entry as resolving. The head of the
-// document was right (scrapeable / notScrapeableWhy) and the per-entry verdicts
-// contradicted it, which is the shape an operator reads PAST the head to reach.
-//
 // It names notScrapeableWhy rather than repeating the reasons: those are
 // ScrapeableReasons' and they are already at the head, per pod, once.
 func notScrapeableNote(subject string) string {
@@ -228,34 +184,18 @@ func notScrapeableNote(subject string) string {
 		"see notScrapeableWhy", subject)
 }
 
-// retractIfNotScrapeable is the port mirrors' copy of the derivation's
-// pod-level gate: PodTargets and ServiceTargets return nil for a pod that is
-// not Scrapeable, so every entry that would resolve loses its `ports` and says
-// why. It is applied HERE, beside the path-ceiling gate the mirrors already
-// share with the derivation, rather than by the caller — the monitor notes'
-// pod-level reason lives in this package too (endpointNote), and a gate the
-// mirror leaves to its caller is one a second caller can forget.
-func retractIfNotScrapeable(pod kubemeta.Pod, verdicts []PortVerdict) {
-	if !Scrapeable(pod) {
+// retractRefusedDoor applies the derivation's whole-door gates to a door's
+// verdicts: PodTargets and ServiceTargets resolve no port at all through a door
+// that is not opted in, or for a pod that is not Scrapeable, so every entry that
+// would resolve loses its `ports` and says why. The pod-level reason wins when
+// both apply. door names the door ("the pod", "this Service").
+func retractRefusedDoor(pod kubemeta.Pod, refused doorRefusal, door string, verdicts []PortVerdict) {
+	switch {
+	case !Scrapeable(pod):
 		retractPorts(verdicts, notScrapeableNote)
+	case refused&doorNotOptedIn != 0:
+		retractPorts(verdicts, func(subject string) string { return notOptedInNote(subject, door) })
 	}
-}
-
-// NoteNotOptedIn rewrites the verdicts of a door that does NOT opt in — the
-// pod, or a Service, carrying no prometheus.io/scrape="true" — which
-// PodTargets and ServiceTargets refuse before they resolve anything. door
-// names which one ("the pod", "this Service").
-//
-// It is the caller's to apply, unlike the Scrapeable gate, because the opt-in
-// is the one whole-door gate the mirrors deliberately leave out: they resolve
-// a door as it WOULD resolve opted in (the contract
-// explain_parity_random_test.go pins), and the caller holds the document head
-// that reports the gate. The entries stay listed; a resolving one loses its
-// `ports`, and one that already resolves to nothing keeps its own, sharper
-// note. On a pod that is not scrapeable the mirror has already retracted every
-// port, so the pod-level reason wins when both apply.
-func NoteNotOptedIn(verdicts []PortVerdict, door string) {
-	retractPorts(verdicts, func(subject string) string { return notOptedInNote(subject, door) })
 }
 
 // retractPorts is what both whole-door gates do to a door's verdicts: every
@@ -284,9 +224,6 @@ func retractPorts(verdicts []PortVerdict, note func(subject string) string) {
 // rule) — never their VALUES, which are the tenant's megabyte and, for the
 // credential refs, secret-bearing names.
 func refusedEndpointNote(ep servicemonitors.Endpoint) string {
-	if ep.Refused == "" {
-		return ""
-	}
 	why := strings.Join(ep.RefusalReasons(), ", ")
 	if why == "" {
 		why = ep.Refused
@@ -342,325 +279,141 @@ func DeclaredPorts(pod kubemeta.Pod) []DeclaredPort {
 	return out
 }
 
-// portFilter mirrors podPorts' `add`: a pod port becomes a target ONCE, and
-// only inside 1..65535. It is threaded across every verdict of one pod rather
-// than applied per entry, because podPorts dedupes across the WHOLE resolution
-// — two containers declaring the same number, `prometheus.io/port: "8080,8080"`
-// or a name and a number naming one port each yield ONE target, and explain
-// over-reported them as two. The mirrored `add` is the reason this file exists
-// (the package header's "cannot drift"); it was the one part not mirrored.
-type portFilter struct {
-	seen map[int32]struct{}
-	// kept counts the ports that became targets for this pod, so the mirror
-	// can report the per-pod ceiling the same way the derivation applies it.
-	// Without this, explain reported a capped pod's ports as WORKING targets —
-	// inverting the one question it exists to answer ("why is my 17th port not
-	// scraped?" answered with "it is") and drifting from the derivation the
-	// package header says it cannot drift from.
-	kept int
-}
-
-// keep splits the ports one entry matched into those that actually become
-// targets and a note explaining the rest.
-func (f *portFilter) keep(ports []int32) (kept []int32, note string) {
-	if f.seen == nil {
-		f.seen = map[int32]struct{}{}
-	}
-	var dup, bad, capped []string
-	for _, p := range ports {
-		_, seen := f.seen[p]
-		switch {
-		case p < 1 || p > 65535:
-			bad = append(bad, strconv.Itoa(int(p)))
-		case seen:
-			dup = append(dup, strconv.Itoa(int(p)))
-		case f.kept >= MaxPortsPerPod:
-			capped = append(capped, strconv.Itoa(int(p)))
-		default:
-			f.seen[p] = struct{}{}
-			f.kept++
-			kept = append(kept, p)
-		}
-	}
-	var notes []string
-	if len(dup) > 0 {
-		notes = append(notes, fmt.Sprintf("port %s already resolved through an earlier entry or declaration; this one adds no target", strings.Join(dup, ", ")))
-	}
-	if len(bad) > 0 {
-		notes = append(notes, fmt.Sprintf("port %s is outside 1-65535 and resolves to nothing", strings.Join(bad, ", ")))
-	}
-	if len(capped) > 0 {
-		notes = append(notes, CeilingNote("port "+strings.Join(capped, ", ")))
-	}
-	return kept, strings.Join(notes, "; ")
-}
-
-// ExplainPodPorts explains what podPorts does with this pod: one verdict per
-// annotation entry, or — with no (non-blank) annotation — one per declared
-// container port. annotated reports which of the two shapes applied.
-//
-// It applies PodTargets' whole-door gates but one: the path ceiling and the
-// pod-level exclusion (Scrapeable). The prometheus.io/scrape opt-in is left to
-// the caller (NoteNotOptedIn), which holds the document head that reports it.
+// ExplainPodPorts explains what PodTargets does with this pod's ports: one
+// verdict per distinct annotation entry, or — with no (non-blank) annotation —
+// one per declared container port. annotated reports which of the two shapes
+// applied. The ports it claims are exactly the ones PodTargets serves.
 func ExplainPodPorts(pod kubemeta.Pod) (verdicts []PortVerdict, annotated bool) {
-	// PodTargets refuses the whole door before it resolves a single port, so
-	// the mirror has to as well: reporting the ports as resolving would invert
-	// the one question this endpoint answers.
-	if n, refused := refusedPath(pod.Annotations); refused {
-		return []PortVerdict{{Entry: AnnotationPath, Note: pathRefusedNote(n)}}, true
+	_, _, refused := annotationDoor(pod.Annotations)
+	if refused&doorPathTooLong != 0 {
+		return pathRefusedVerdicts(pod.Annotations), true
 	}
-	verdicts, annotated = explainPodPortEntries(pod)
-	retractIfNotScrapeable(pod, verdicts)
-	return verdicts, annotated
-}
-
-// explainPodPortEntries is ExplainPodPorts' per-entry resolution: podPorts'
-// arithmetic with its verdicts spelled out, before any whole-door gate.
-func explainPodPortEntries(pod kubemeta.Pod) (verdicts []PortVerdict, annotated bool) {
-	filter := &portFilter{}
-	// podPorts' own fallback predicate (portAnnotation): absent or all-blank
-	// falls back to declared ports; a present annotation never does, even one
-	// whose entries all split away (","), which selects nothing.
-	ann, explicit := portAnnotation(pod.Annotations)
-	if !explicit {
-		for _, dp := range DeclaredPorts(pod) {
-			entry := strconv.Itoa(int(dp.Port))
-			if dp.Name != "" {
-				entry = dp.Name
-			}
-			ports, note := filter.keep([]int32{dp.Port})
-			if note == "" {
-				note = "declared container port (no prometheus.io/port annotation; every declared port is a target)"
-			}
-			verdicts = append(verdicts, PortVerdict{Entry: entry, Ports: ports, Note: note})
-		}
-		return verdicts, false
-	}
-	entries := cli.SplitList(ann)
-	if len(entries) == 0 {
+	ann, annotated := portAnnotation(pod.Annotations)
+	var tr portTrace
+	podPorts(nil, pod, &tr)
+	if annotated && len(tr.steps) == 0 {
 		return []PortVerdict{{
 			Entry: ann,
 			Note:  "annotation is present but contains no entries (commas and whitespace only); a present annotation never falls back to the declared container ports, so it resolves to nothing",
 		}}, true
 	}
-	// One verdict per DISTINCT entry; a repeat is folded into its first
-	// occurrence (see repeatNote). Skipping it is exactly what podPorts does
-	// with it: the port it names is already in `seen`.
-	var fold entryFold
-	for _, entry := range entries {
-		if fold.repeat(entry, len(verdicts)) {
-			continue
+	for _, st := range tr.steps {
+		verdicts = append(verdicts, podPortVerdict(pod, st))
+	}
+	retractRefusedDoor(pod, refused, "the pod", verdicts)
+	return verdicts, annotated
+}
+
+func pathRefusedVerdicts(annotations map[string]string) []PortVerdict {
+	return []PortVerdict{{Entry: AnnotationPath, Note: pathRefusedNote(len(annotations[AnnotationPath]))}}
+}
+
+// podPortVerdict words one step of podPorts, including the caveat the user
+// cannot see from the target list alone: a NUMERIC entry resolves whether or not
+// any container declares the port.
+func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
+	v := PortVerdict{Entry: st.entry}
+	declared := st.entry == ""
+	if declared {
+		v.Entry = st.portName
+		if v.Entry == "" {
+			v.Entry = strconv.Itoa(int(st.port))
 		}
-		verdicts = append(verdicts, explainPodPortEntry(pod, entry, filter))
 	}
-	fold.apply(verdicts)
-	return verdicts, true
-}
-
-// entryFold folds repeated annotation entries into their first verdict.
-type entryFold struct {
-	first   map[string]int // entry → index of its first verdict
-	repeats map[int]int    // verdict index → how many repeats folded into it
-}
-
-// repeat reports whether entry was seen before, counting it against its first
-// verdict if so; otherwise it records that entry's first verdict is next, at
-// index at.
-func (f *entryFold) repeat(entry string, at int) bool {
-	if i, dup := f.first[entry]; dup {
-		if f.repeats == nil {
-			f.repeats = map[int]int{}
+	switch st.outcome {
+	case portServed:
+		v.Ports = []int32{st.port}
+		switch {
+		case declared:
+			v.Note = "declared container port (no prometheus.io/port annotation; every declared port is a target)"
+		case st.portName != "":
+			v.Note = duplicateNameNote(pod, st.portName, st.port, podAnnotationRemedy)
+		case !containerDeclaresNumber(pod, st.port):
+			v.Note = fmt.Sprintf("no container declares port %d — the target is still served (containerPort declarations are optional), but if nothing listens there the scrape will fail", st.port)
 		}
-		f.repeats[i]++
-		return true
-	}
-	if f.first == nil {
-		f.first = map[string]int{}
-	}
-	f.first[entry] = at
-	return false
-}
-
-// apply writes the repeat counts onto the verdicts they were folded into.
-func (f *entryFold) apply(verdicts []PortVerdict) {
-	for i, n := range f.repeats {
-		verdicts[i].Note = repeatNote(verdicts[i].Note, n)
-	}
-}
-
-// explainPodPortEntry is podPorts' per-entry logic with its verdict spelled
-// out — including the caveat the user cannot see from the target list alone:
-// a NUMERIC entry resolves whether or not any container declares the port.
-func explainPodPortEntry(pod kubemeta.Pod, entry string, filter *portFilter) PortVerdict {
-	if n, ok := parsePort(entry); ok {
-		ports, note := filter.keep([]int32{n})
-		v := PortVerdict{Entry: entry, Ports: ports, Note: note}
-		if note == "" && !containerDeclaresNumber(pod, n) {
-			v.Note = fmt.Sprintf("no container declares port %d — the target is still served (containerPort declarations are optional), but if nothing listens there the scrape will fail", n)
+	case portUnresolved:
+		if allDigits(st.entry) {
+			v.Note = "not a valid port number (1-65535), and an all-digit string can never name a declared port; the entry resolves to nothing"
+		} else {
+			v.Note = fmt.Sprintf("no container declares a port named %q; the entry resolves to nothing", st.entry)
 		}
-		return v
+	case portOutOfRange:
+		v.Note = fmt.Sprintf("port %d is outside 1-65535 and resolves to nothing", st.port)
+	case portDuplicate:
+		v.Note = fmt.Sprintf("port %d already resolved through an earlier entry or declaration; this one adds no target", st.port)
+	case portCapped:
+		v.Note = CeilingNote("port " + strconv.Itoa(int(st.port)))
 	}
-	if allDigits(entry) {
-		return PortVerdict{Entry: entry, Note: "not a valid port number (1-65535), and an all-digit string can never name a declared port; the entry resolves to nothing"}
+	return foldRepeats(v, st)
+}
+
+// foldRepeats counts the entries folded into st on its verdict (repeatNote).
+func foldRepeats(v PortVerdict, st portStep) PortVerdict {
+	if st.repeats > 0 {
+		v.Note = repeatNote(v.Note, st.repeats)
 	}
-	// Through containerPortByName, the derivation's own resolver: mirroring it
-	// with a second walk is how explain came to affirm every declaration of a
-	// duplicated name while podPorts served the first.
-	port, found := containerPortByName(pod, entry)
-	if !found {
-		return PortVerdict{Entry: entry, Note: fmt.Sprintf("no container declares a port named %q; the entry resolves to nothing", entry)}
-	}
-	ports, note := filter.keep([]int32{port})
-	if note == "" {
-		note = duplicateNameNote(pod, entry, port, podAnnotationRemedy)
-	}
-	return PortVerdict{Entry: entry, Ports: ports, Note: note}
+	return v
 }
 
 // ExplainServicePorts explains what ServiceTargets does with this pod behind
 // this service: which service ports its annotation selects and what pod port
 // each translates to. annotated reports whether a port annotation narrowed
-// the selection. Its whole-door gates are ExplainPodPorts': the path ceiling
-// and Scrapeable here, the Service's opt-in left to the caller.
+// the selection. The ports it claims are exactly the ones ServiceTargets serves.
 func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []PortVerdict, annotated bool) {
-	// ServiceTargets refuses the whole door first; see ExplainPodPorts.
-	if n, refused := refusedPath(svc.Annotations); refused {
-		return []PortVerdict{{Entry: AnnotationPath, Note: pathRefusedNote(n)}}, true
+	_, _, refused := annotationDoor(svc.Annotations)
+	if refused&doorPathTooLong != 0 {
+		return pathRefusedVerdicts(svc.Annotations), true
 	}
-	verdicts, annotated = explainServicePortEntries(pod, svc)
-	retractIfNotScrapeable(pod, verdicts)
+	ann, annotated := portAnnotation(svc.Annotations)
+	var tr portTrace
+	// The door as it would be if it were opted in: what a refused one WOULD
+	// resolve to is still worth listing (notOptedInNote).
+	door := ServiceDoor{ports: selectServicePorts(svc, &tr)}
+	door.podPorts(nil, pod, &tr)
+	if annotated && len(tr.steps) == 0 {
+		return []PortVerdict{{
+			Entry: ann,
+			Note:  "annotation is present but contains no entries (commas and whitespace only); a present annotation never falls back to the declared service ports, so it selects nothing",
+		}}, true
+	}
+	for _, st := range tr.steps {
+		verdicts = append(verdicts, servicePortVerdict(pod, st, &tr))
+	}
+	retractRefusedDoor(pod, refused, "this Service", verdicts)
 	return verdicts, annotated
 }
 
-// explainServicePortEntries is ExplainServicePorts' per-entry resolution,
-// before any whole-door gate.
-func explainServicePortEntries(pod kubemeta.Pod, svc *services.Service) (verdicts []PortVerdict, annotated bool) {
-	filter := &servicePortFilter{}
-	// selectServicePorts' own predicate (portAnnotation): absent or all-blank
-	// selects every service port; a present annotation never falls back, even
-	// one whose entries all split away (","), which selects nothing.
-	ann, annotated := portAnnotation(svc.Annotations)
-	if annotated {
-		entries := cli.SplitList(ann)
-		if len(entries) == 0 {
-			return []PortVerdict{{
-				Entry: ann,
-				Note:  "annotation is present but contains no entries (commas and whitespace only); a present annotation never falls back to the declared service ports, so it selects nothing",
-			}}, true
-		}
-		// Per DISTINCT annotation entry (repeats fold into the first, see
-		// repeatNote): which service ports does it name? Through the SAME index
-		// selectServicePorts asks, so the two agree on what an entry selects,
-		// and at the same O(entries + ports) cost.
-		ix := newServicePortIndex(svc.Ports)
-		// selected mirrors selectServicePorts' own dedup: a service port is
-		// selected once, by the first entry naming it, so a LATER distinct entry
-		// naming the same port ("http, 80") is not a second selection at all —
-		// which the derivation now never offers to ServiceTargets' loop.
-		selected := make([]bool, len(svc.Ports))
-		var fold entryFold
-		var buf [8]int32
-		for _, entry := range entries {
-			if fold.repeat(entry, len(verdicts)) {
-				continue
-			}
-			matches := ix.appendMatches(buf[:0], entry)
-			if len(matches) == 0 {
-				verdicts = append(verdicts, PortVerdict{Entry: entry, Note: "no service port has this name or number; the entry resolves to nothing"})
-				continue
-			}
-			for _, i := range matches {
-				sp := svc.Ports[i]
-				if selected[i] {
-					verdicts = append(verdicts, PortVerdict{
-						Entry: entry,
-						Note:  fmt.Sprintf("names service port %d, already selected by an earlier entry; this entry adds no target", sp.Port),
-					})
-					continue
-				}
-				selected[i] = true
-				verdicts = append(verdicts, servicePortVerdict(pod, entry, sp, filter))
-			}
-		}
-		fold.apply(verdicts)
-		return verdicts, true
-	}
-	for _, sp := range svc.Ports {
-		entry := strconv.Itoa(int(sp.Port))
-		if sp.Name != "" {
-			entry = sp.Name
-		}
-		verdicts = append(verdicts, servicePortVerdict(pod, entry, sp, filter))
-	}
-	return verdicts, false
-}
-
-// servicePortFilter mirrors ServiceTargets' `seen`: one Service yields ONE
-// target per resolved pod port, however many of its service ports translate
-// to it. Keyed by the resolved pod port like the derivation's map, threaded
-// across the whole resolution in selectServicePorts' order (annotation
-// entries or the all-ports fallback) — two service ports sharing a
-// targetPort, or two entries naming one service port, yield one target, and
-// explain over-reported them as two. The value remembers the claiming
-// SERVICE port for the note. portFilter is deliberately not reused: podPorts'
-// `add` also range-checks, ServiceTargets does not, and that extra branch
-// would explain away a target the derivation serves.
-type servicePortFilter struct {
-	seen map[int32]int32
-	// kept counts the targets this Service has produced, mirroring
-	// ServiceTargets' OWN `len(targets) >= MaxPortsPerPod` break — the half of
-	// the derivation this filter did not mirror at all, so explain reported
-	// every entry past the break as resolving. It bounds ONE door; the ceiling
-	// that finally decides is the accumulator's (server.targetDedup.add),
-	// which spans every door at once and is therefore reported by the SERVER
-	// (see MaxPortsPerPod and CeilingNote). Both are needed: neither can see
-	// the other's refusals.
-	kept int
-}
-
-// claim registers a resolved pod port, or says why a service port resolving
-// to an already-claimed one adds no target.
-func (f *servicePortFilter) claim(podPort, svcPort int32) (note string, dup bool) {
-	if claimer, taken := f.seen[podPort]; taken {
-		return fmt.Sprintf("resolves to pod port %d, already claimed by service port %d; this entry adds no target", podPort, claimer), true
-	}
-	if f.seen == nil {
-		f.seen = map[int32]int32{}
-	}
-	f.seen[podPort] = svcPort
-	return "", false
-}
-
-// servicePortVerdict explains one selected service port's translation to a
-// pod port (ServiceTargets' ceiling break, then targetPodPort's decision, then
-// its seen-port dedup) — in the derivation's order, which is load-bearing:
-// ServiceTargets BREAKS before it resolves anything, so once this Service has
-// produced MaxPortsPerPod targets every remaining entry yields nothing
-// whatever it would have resolved to, and checking the ceiling after the
-// resolution would explain a port the derivation never looked at.
-func servicePortVerdict(pod kubemeta.Pod, entry string, sp services.Port, filter *servicePortFilter) PortVerdict {
-	if filter.kept >= MaxPortsPerPod {
-		return PortVerdict{Entry: entry, Note: CeilingNote("this entry")}
-	}
-	port, ok := targetPodPort(pod, sp)
-	if !ok {
-		return PortVerdict{
-			Entry: entry,
-			Note:  fmt.Sprintf("service port %d targets container port name %q, which no container of this pod declares; it resolves to nothing", sp.Port, sp.TargetPortName),
+// servicePortVerdict words one step of the Service door's walk.
+func servicePortVerdict(pod kubemeta.Pod, st portStep, tr *portTrace) PortVerdict {
+	sp := st.svcPort
+	v := PortVerdict{Entry: st.entry}
+	if v.Entry == "" {
+		v.Entry = sp.Name
+		if v.Entry == "" {
+			v.Entry = strconv.Itoa(int(sp.Port))
 		}
 	}
-	if note, dup := filter.claim(port, sp.Port); dup {
-		return PortVerdict{Entry: entry, Note: note}
+	switch st.outcome {
+	case portServed:
+		v.Ports = []int32{st.port}
+		switch {
+		case sp.TargetPortName != "":
+			v.Note = duplicateNameNote(pod, sp.TargetPortName, st.port, servicePortRemedy)
+		case !containerDeclaresNumber(pod, st.port):
+			v.Note = fmt.Sprintf("no container declares port %d — the target is still served, but if nothing listens there the scrape will fail", st.port)
+		}
+	case portUnselected:
+		v.Note = "no service port has this name or number; the entry resolves to nothing"
+	case portReselected:
+		v.Note = fmt.Sprintf("names service port %d, already selected by an earlier entry; this entry adds no target", sp.Port)
+	case portUnresolved:
+		v.Note = fmt.Sprintf("service port %d targets container port name %q, which no container of this pod declares; it resolves to nothing", sp.Port, sp.TargetPortName)
+	case portDuplicate:
+		v.Note = fmt.Sprintf("resolves to pod port %d, already claimed by service port %d; this entry adds no target", st.port, tr.servedBy(st.port).svcPort.Port)
+	case portCapped:
+		v.Note = CeilingNote("this entry")
 	}
-	filter.kept++
-	v := PortVerdict{Entry: entry, Ports: []int32{port}}
-	switch {
-	case sp.TargetPortName == "" && !containerDeclaresNumber(pod, port):
-		v.Note = fmt.Sprintf("no container declares port %d — the target is still served, but if nothing listens there the scrape will fail", port)
-	case sp.TargetPortName != "":
-		v.Note = duplicateNameNote(pod, sp.TargetPortName, port, servicePortRemedy)
-	}
-	return v
+	return foldRepeats(v, st)
 }
 
 // nameRemedy identifies the path a duplicate-name note is attached to, which

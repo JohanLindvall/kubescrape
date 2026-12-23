@@ -553,7 +553,7 @@ type Exporter interface {
 // instance prefix), so this package borrows that body rather than growing a
 // second one that would agree with it only until the first edit.
 //
-// *promscrape.Scraper implements it (FillContainerResource, which is
+// *promscrape.Resolver implements it (FillContainerResource, which is
 // cadvisorBatcher.fillResource's own body called with a cgroup-derived
 // identity).
 type Resolver interface {

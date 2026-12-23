@@ -98,7 +98,7 @@ CPU rates in cores, and working-set bytes. The sample count describes the
 current window; sparse windows may restate previous values at most twice per
 signal. A vanished container flushes its final window before retirement.
 
-Rebuild identity on every export through `Scraper.FillContainerResource` so
+Rebuild identity on every export through `promscrape.Resolver` (the scraper's own when there is one) so
 it matches cadvisor after label changes. Never export unresolved containers or
 sandbox resources. The cadvisor attribute pipeline governs these resources.
 This aggregation belongs on the node because the high-frequency readings do

@@ -3,8 +3,10 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -33,6 +35,10 @@ import (
 // was never in the index, so "did the index change?" is the wrong question),
 // the resyncs do not, and a fresh mistake does.
 func TestParseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
+	synctest.Test(t, parseErrorsAreReportedPerChangeNotPerResync)
+}
+
+func parseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 	// client-go clamps a resync below one second to one second, so this is the
 	// shortest period that is actually the period; the deliveries are counted
 	// rather than slept through (the sibling test says why).
@@ -44,7 +50,7 @@ func TestParseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 		map[schema.GroupVersionResource]string{gvr: "ServiceMonitorList"},
 		unparseableMonitor("1"))
 
-	ctx := t.Context()
+	ctx, cancel := context.WithCancel(t.Context())
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, resync, "", nil)
 	index := servicemonitors.NewIndex()
 	upsert, deliveries := deliveryCounter(index.UpsertChanged)
@@ -55,6 +61,7 @@ func TestParseErrorsAreReportedPerChangeNotPerResync(t *testing.T) {
 	}
 	count := func() float64 { return obs.MonitorParseErrors.WithLabelValues("servicemonitor").Value() }
 	before := count()
+	defer shutdownInformers(cancel, factory)
 	factory.Start(ctx.Done())
 	factory.WaitForCacheSync(ctx.Done())
 

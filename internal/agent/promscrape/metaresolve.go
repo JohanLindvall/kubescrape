@@ -16,6 +16,7 @@ package promscrape
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -32,11 +33,76 @@ type MetaSource interface {
 	Container(ctx context.Context, id string, wait time.Duration) (*kubemeta.ContainerMetadata, error)
 }
 
-// metaSource returns the metadata source shared by the kubelet scrapes and
-// the splitters. Splitters require Kubelet.Meta to be set even when the
-// kubelet scrapes are disabled.
-func (s *Scraper) metaSource() MetaSource {
-	return s.cfg.Kubelet.Meta
+// Resolver is the one identity path above as a value: given what a pipeline
+// knows about an object — a runtime container id, a namespace and pod name, the
+// uid the kubelet reported — it answers with the pod and container the metadata
+// service places it at, or builds the resource describing it.
+//
+// It holds everything that decides that answer (the cache, the static-pod and
+// container-incarnation matching, the answered/unreachable classification, the
+// label-identity fallback and the `cadvisor` attribute builder) and nothing
+// about scraping: the cgroup sampler (internal/agent/cgroupstats) needs an
+// identity and not a Scraper, and takes one of these whether or not anything on
+// the node is scraped. What a lookup may COST is its caller's: a scrape puts its
+// allowance on the context (metabudget.go), and a caller that puts none is
+// bounded by its own context alone.
+//
+// Safe for concurrent use. Share one per process: the cache is most of its
+// value, and a Scraper's is at Scraper.Resolver.
+type Resolver struct {
+	meta  MetaSource
+	attrs *attrs.Builder
+	node  nodeInfoSource
+
+	// cache backs every lookup: the cadvisor and /stats/summary batchers, the
+	// splitters and FillContainerResource, which run on concurrent scrape
+	// goroutines and the sampler's own. cacheSwept is when the expiry sweep last
+	// ran (see evictCacheLocked).
+	cacheMu    sync.Mutex
+	cache      map[string]podCacheEntry
+	cacheSwept time.Time
+}
+
+// ResolverConfig configures a Resolver. The fields are Config's own.
+type ResolverConfig struct {
+	// Meta is the metadata service. Nil is valid only while nothing is resolved.
+	Meta MetaSource
+	// Node and NodeInfo describe the agent's node (Config.Node, Config.NodeInfo).
+	Node     string
+	NodeInfo func() *attrs.NodeInfo
+	// Attrs holds the per-pipeline attribute builders; the resolver renders with
+	// the cadvisor one, which every resource it builds has to join. Nil = the
+	// built-in defaults.
+	Attrs *attrs.Builders
+}
+
+// NewResolver creates a Resolver. It starts nothing and dials nothing.
+func NewResolver(cfg ResolverConfig) *Resolver {
+	r := &Resolver{
+		meta:  cfg.Meta,
+		node:  nodeInfoSource{name: cfg.Node, get: cfg.NodeInfo},
+		cache: make(map[string]podCacheEntry),
+	}
+	if cfg.Attrs != nil {
+		r.attrs = cfg.Attrs.Cadvisor
+	}
+	return r
+}
+
+// nodeInfoSource is the agent node's metadata for attribute templates: what the
+// provider currently holds, or the bare name until it holds anything.
+type nodeInfoSource struct {
+	name string
+	get  func() *attrs.NodeInfo // may be nil
+}
+
+func (n nodeInfoSource) info() *attrs.NodeInfo {
+	if n.get != nil {
+		if ni := n.get(); ni != nil {
+			return ni
+		}
+	}
+	return &attrs.NodeInfo{Name: n.name}
 }
 
 // FillContainerResource builds the resource attributes describing one container
@@ -66,32 +132,31 @@ func (s *Scraper) metaSource() MetaSource {
 // The second bool CLASSIFIES a failure, and it exists because the two ways to
 // not resolve want opposite retry policies. See cgroupstats.Resolver for the
 // contract and containerMeta for where the classification comes from.
-func (s *Scraper) FillContainerResource(ctx context.Context, res pcommon.Resource, containerID, podUID string) (ok, answered bool) {
-	return s.fillIdentityResource(ctx, res, cadvisorIdentity{containerID: containerID, podUID: podUID, pathVouched: true})
+func (r *Resolver) FillContainerResource(ctx context.Context, res pcommon.Resource, containerID, podUID string) (ok, answered bool) {
+	return r.fillIdentityResource(ctx, res, cadvisorIdentity{containerID: containerID, podUID: podUID, pathVouched: true})
 }
 
-// fillIdentityResource is cadvisorBatcher.fillResource's body, lifted onto the
-// Scraper so the exported seam above, that batcher and the /stats/summary one
-// are literally one code path. It
-// reports whether the metadata service PLACED the identity (as opposed to the
-// resource having been built from the caller's own labels), and whether it
-// ANSWERED at all.
-func (s *Scraper) fillIdentityResource(ctx context.Context, res pcommon.Resource, ident cadvisorIdentity) (bool, bool) {
-	return s.fillIdentityResourceCreated(ctx, res, ident, time.Time{})
+// fillIdentityResource is cadvisorBatcher.fillResource's body, lifted out of it
+// so the exported seam above, that batcher and the /stats/summary one are
+// literally one code path. It reports whether the metadata service PLACED the
+// identity (as opposed to the resource having been built from the caller's own
+// labels), and whether it ANSWERED at all.
+func (r *Resolver) fillIdentityResource(ctx context.Context, res pcommon.Resource, ident cadvisorIdentity) (bool, bool) {
+	return r.fillIdentityResourceCreated(ctx, res, ident, time.Time{})
 }
 
 // fillIdentityResourceCreated is fillIdentityResource for a caller that knows
 // when the container it describes was CREATED — the /stats/summary batcher,
 // whose only way to a container's identity is a name match inside the pod
-// document (see Scraper.containerIncarnation). Zero means unknown, which is
+// document (see Resolver.containerIncarnation). Zero means unknown, which is
 // every other caller: a cgroup row resolves its incarnation by container id.
-func (s *Scraper) fillIdentityResourceCreated(ctx context.Context, res pcommon.Resource, ident cadvisorIdentity, created time.Time) (bool, bool) {
+func (r *Resolver) fillIdentityResourceCreated(ctx context.Context, res pcommon.Resource, ident cadvisorIdentity, created time.Time) (bool, bool) {
 	// Exact container incarnation via the cgroup container ID, else the pod.
 	// lookupContainerID, not ident.containerID: a container id a row merely
 	// PARSED out of a cgroup path it does not name itself must not be resolved,
 	// or a supervisor scope inherits the identity of the container it supervises.
-	actx, resolved, answered := s.resolveContextCreated(ctx, ident.lookupContainerID(), ident.namespace, ident.pod, ident.podUID, ident.container, created)
-	actx.Node = s.nodeInfo()
+	actx, resolved, answered := r.resolveContextCreated(ctx, ident.lookupContainerID(), ident.namespace, ident.pod, ident.podUID, ident.container, created)
+	actx.Node = r.node.info()
 	if resolved && actx.Container == nil && ident.container != "" {
 		// A placed pod whose document does not name the container — or names
 		// only an EARLIER incarnation (containerIncarnation) — still names it on
@@ -146,7 +211,7 @@ func (s *Scraper) fillIdentityResourceCreated(ctx context.Context, res pcommon.R
 			a.PutStr("service.name", ident.pod)
 		}
 	}
-	s.attrsFor(pipelineCadvisor).Build(res, actx)
+	r.attrs.Build(res, actx)
 	return resolved, answered
 }
 
@@ -172,21 +237,21 @@ func (s *Scraper) fillIdentityResourceCreated(ctx context.Context, res pcommon.R
 // means it could not answer at all. With no id to look up at all it is true —
 // nothing was asked, so there is no outage to wait out and no later attempt
 // that could go differently.
-func (s *Scraper) resolveContext(ctx context.Context, containerID, namespace, pod, uid, container string) (attrs.Context, bool, bool) {
-	return s.resolveContextCreated(ctx, containerID, namespace, pod, uid, container, time.Time{})
+func (r *Resolver) resolveContext(ctx context.Context, containerID, namespace, pod, uid, container string) (attrs.Context, bool, bool) {
+	return r.resolveContextCreated(ctx, containerID, namespace, pod, uid, container, time.Time{})
 }
 
 // resolveContextCreated is resolveContext for a caller that also knows when
 // the named container was CREATED (zero = unknown): the by-name match is then
 // held to that incarnation (containerIncarnation).
-func (s *Scraper) resolveContextCreated(ctx context.Context, containerID, namespace, pod, uid, container string, created time.Time) (attrs.Context, bool, bool) {
+func (r *Resolver) resolveContextCreated(ctx context.Context, containerID, namespace, pod, uid, container string, created time.Time) (attrs.Context, bool, bool) {
 	var actx attrs.Context
 	// ONE object, however many lookups it takes and however many chunks it
 	// appears in: the metadata allowance's shed count is per object (see
 	// objectShed).
 	obj := objectShed{containerID: containerID, namespace: namespace, pod: pod, uid: uid, container: container}
 	if containerID != "" {
-		pmeta, cmeta, answered := s.containerMeta(ctx, containerID, &obj)
+		pmeta, cmeta, answered := r.containerMeta(ctx, containerID, &obj)
 		if pmeta != nil {
 			actx.Pod, actx.Container = pmeta, cmeta
 			return actx, true, true
@@ -208,17 +273,17 @@ func (s *Scraper) resolveContextCreated(ctx context.Context, containerID, namesp
 		// this container id is unknown, and whether the pod lookup beside it
 		// also reached the service says nothing about that verdict.
 		if pod != "" {
-			if meta, _ := s.podMeta(ctx, namespace, pod, uid, &obj); meta != nil && podAnswersFor(meta, uid) {
+			if meta, _ := r.podMeta(ctx, namespace, pod, uid, &obj); meta != nil && podAnswersFor(meta, uid) {
 				actx.Pod = meta
 			}
 		}
 		return actx, false, answered
 	}
 	if pod != "" {
-		meta, answered := s.podMeta(ctx, namespace, pod, uid, &obj)
+		meta, answered := r.podMeta(ctx, namespace, pod, uid, &obj)
 		if meta != nil && podAnswersFor(meta, uid) {
 			if container != "" {
-				meta, actx.Container = s.containerIncarnation(ctx, meta, namespace, pod, uid, container, created, &obj)
+				meta, actx.Container = r.containerIncarnation(ctx, meta, namespace, pod, uid, container, created, &obj)
 			}
 			actx.Pod = meta
 			return actx, true, true
@@ -243,7 +308,7 @@ func (s *Scraper) resolveContextCreated(ctx context.Context, containerID, namesp
 // is exact only while the document is at least as new as the container, and
 // the /stats/summary batcher — the one caller passing a creation time — has no
 // other way to a container's identity. A document fetched before a restart and
-// served from podCache for up to podMetaCacheTTL names the PREVIOUS
+// served from the cache for up to podMetaCacheTTL names the PREVIOUS
 // incarnation's id and restart count, so the summary stamped
 // container.id=<old id> (service.instance.id=cadvisor-<old id>) on the new
 // incarnation's statistics while cadvisor, resolving the same container by its
@@ -265,21 +330,21 @@ func (s *Scraper) resolveContextCreated(ctx context.Context, containerID, namesp
 // other reason (cadvisor's CreationTime is a cgroup directory's mtime, which a
 // child cgroup moves) to a withheld container.id for that first minute rather
 // than for the container's life.
-func (s *Scraper) containerIncarnation(ctx context.Context, meta *kubemeta.Pod, namespace, pod, uid, container string, created time.Time, obj *objectShed) (*kubemeta.Pod, *kubemeta.Container) {
+func (r *Resolver) containerIncarnation(ctx context.Context, meta *kubemeta.Pod, namespace, pod, uid, container string, created time.Time, obj *objectShed) (*kubemeta.Pod, *kubemeta.Container) {
 	c := containerNamed(meta, container)
 	if c == nil || created.IsZero() || time.Since(created) >= incarnationWindow || !namesEarlierIncarnation(c, created) {
 		return meta, c
 	}
 	key := podCacheKey(namespace, pod, uid)
-	if s.cacheDrop(key, created) {
+	if r.cacheDrop(key, created) {
 		// The CACHE is why: the document was fetched before this container
 		// existed, so a fresh answer can differ.
-		if fresh, _ := s.podMeta(ctx, namespace, pod, uid, obj); fresh != nil && podAnswersFor(fresh, uid) {
+		if fresh, _ := r.podMeta(ctx, namespace, pod, uid, obj); fresh != nil && podAnswersFor(fresh, uid) {
 			meta = fresh
 			if c = containerNamed(meta, container); c == nil || !namesEarlierIncarnation(c, created) {
 				return meta, c
 			}
-			s.cacheDrop(key, time.Time{})
+			r.cacheDrop(key, time.Time{})
 		}
 	}
 	return meta, nil
@@ -434,12 +499,12 @@ type podCacheEntry struct {
 // kubelet row carries a uid, so this adds no entries on the kubelet pipelines;
 // a genuine name reuse is still cached, as the mismatching answer, under its
 // own uid.
-func (s *Scraper) podMeta(ctx context.Context, namespace, pod, uid string, obj *objectShed) (*kubemeta.Pod, bool) {
+func (r *Resolver) podMeta(ctx context.Context, namespace, pod, uid string, obj *objectShed) (*kubemeta.Pod, bool) {
 	key := podCacheKey(namespace, pod, uid)
-	if e, ok := s.cacheGet(key); ok {
+	if e, ok := r.cacheGet(key); ok {
 		return e.pod, e.pod != nil || e.answered
 	}
-	lctx, spent, may := s.metaLookup(ctx, obj)
+	lctx, spent, may := metaLookup(ctx, obj)
 	if !may {
 		// The scrape has spent its metadata allowance (metabudget.go): the object
 		// keeps its label identity, exactly as it would against a service that
@@ -447,7 +512,7 @@ func (s *Scraper) podMeta(ctx context.Context, namespace, pod, uid string, obj *
 		return nil, false
 	}
 	defer spent()
-	meta, err := s.metaSource().PodByName(lctx, namespace, pod)
+	meta, err := r.meta.PodByName(lctx, namespace, pod)
 	answered := true
 	if err != nil {
 		meta = nil
@@ -459,7 +524,7 @@ func (s *Scraper) podMeta(ctx context.Context, namespace, pod, uid string, obj *
 		}
 		answered = metaclient.IsNotFound(err)
 	}
-	s.cachePut(key, podCacheEntry{pod: meta, fetched: time.Now(), answered: answered})
+	r.cachePut(key, podCacheEntry{pod: meta, fetched: time.Now(), answered: answered})
 	return meta, meta != nil || answered
 }
 
@@ -497,60 +562,60 @@ func podCacheKey(namespace, pod, uid string) string {
 // metadata SERVICE, and the retry that follows must be soon rather than rare.
 // Both still produce a nil here, and the cadvisor path still treats them
 // alike: the row is exported with its label identity either way.
-func (s *Scraper) containerMeta(ctx context.Context, containerID string, obj *objectShed) (pod *kubemeta.Pod, ctr *kubemeta.Container, answered bool) {
+func (r *Resolver) containerMeta(ctx context.Context, containerID string, obj *objectShed) (pod *kubemeta.Pod, ctr *kubemeta.Container, answered bool) {
 	key := "c\x00" + containerID
-	if e, ok := s.cacheGet(key); ok {
+	if e, ok := r.cacheGet(key); ok {
 		if e.pod == nil {
 			return nil, nil, e.answered
 		}
 		return e.pod, e.container, true
 	}
-	lctx, spent, may := s.metaLookup(ctx, obj)
+	lctx, spent, may := metaLookup(ctx, obj)
 	if !may {
 		return nil, nil, false // allowance spent; see podMeta
 	}
 	defer spent()
-	md, err := s.metaSource().Container(lctx, containerID, 0)
+	md, err := r.meta.Container(lctx, containerID, 0)
 	if err != nil {
 		if lctx.Err() != nil {
 			return nil, nil, false // do not negative-cache cancellations
 		}
 		answered := metaclient.IsNotFound(err)
-		s.cachePut(key, podCacheEntry{fetched: time.Now(), answered: answered})
+		r.cachePut(key, podCacheEntry{fetched: time.Now(), answered: answered})
 		return nil, nil, answered
 	}
-	s.cachePut(key, podCacheEntry{pod: &md.Pod, container: &md.Container, fetched: time.Now(), answered: true})
+	r.cachePut(key, podCacheEntry{pod: &md.Pod, container: &md.Container, fetched: time.Now(), answered: true})
 	return &md.Pod, &md.Container, true
 }
 
-func (s *Scraper) cacheGet(key string) (podCacheEntry, bool) {
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	e, ok := s.podCache[key]
+func (r *Resolver) cacheGet(key string) (podCacheEntry, bool) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	e, ok := r.cache[key]
 	if !ok || time.Since(e.fetched) >= podMetaCacheTTL {
 		return podCacheEntry{}, false
 	}
 	return e, true
 }
 
-func (s *Scraper) cachePut(key string, e podCacheEntry) {
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	s.podCache[key] = e
-	s.evictCacheLocked(time.Now())
+func (r *Resolver) cachePut(key string, e podCacheEntry) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	r.cache[key] = e
+	r.evictCacheLocked(time.Now())
 }
 
 // cacheDrop forgets key and reports whether the entry it dropped had been
 // fetched before `before` — i.e. whether asking again could return anything
 // newer than what the cache was serving. A zero `before` never reports true.
-func (s *Scraper) cacheDrop(key string, before time.Time) bool {
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	e, ok := s.podCache[key]
+func (r *Resolver) cacheDrop(key string, before time.Time) bool {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	e, ok := r.cache[key]
 	if !ok {
 		return false
 	}
-	delete(s.podCache, key)
+	delete(r.cache, key)
 	return e.fetched.Before(before)
 }
 
@@ -565,35 +630,35 @@ func (s *Scraper) cacheDrop(key string, before time.Time) bool {
 // also retained 12k full pod documents. The cadence keeps the sweep amortized
 // and the low-water trim is what makes the cap real; an arbitrary eviction costs
 // the next lookup a metadata request, which is the price of the hard bound.
-func (s *Scraper) evictCacheLocked(now time.Time) {
-	if len(s.podCache) <= podCacheMaxEntries {
-		if now.Sub(s.cacheSwept) < podCacheSweepEvery {
+func (r *Resolver) evictCacheLocked(now time.Time) {
+	if len(r.cache) <= podCacheMaxEntries {
+		if now.Sub(r.cacheSwept) < podCacheSweepEvery {
 			return
 		}
-		s.cacheSwept = now
-		s.sweepExpiredLocked(now)
+		r.cacheSwept = now
+		r.sweepExpiredLocked(now)
 		return
 	}
 	// The hard trim sweeps on its way to the cap, so the cadence counts from it
 	// too: leaving cacheSwept behind made the next below-cap insert re-run a full
 	// sweep however recently this one finished.
-	s.cacheSwept = now
-	s.sweepExpiredLocked(now)
-	for k := range s.podCache {
-		if len(s.podCache) <= podCacheLowWater {
+	r.cacheSwept = now
+	r.sweepExpiredLocked(now)
+	for k := range r.cache {
+		if len(r.cache) <= podCacheLowWater {
 			break
 		}
-		delete(s.podCache, k)
+		delete(r.cache, k)
 	}
 }
 
 // sweepExpiredLocked drops entries past podMetaCacheTTL — the same predicate
 // cacheGet reads them by, so nothing usable is thrown away. Caller holds
 // cacheMu.
-func (s *Scraper) sweepExpiredLocked(now time.Time) {
-	for k, e := range s.podCache {
+func (r *Resolver) sweepExpiredLocked(now time.Time) {
+	for k, e := range r.cache {
 		if now.Sub(e.fetched) >= podMetaCacheTTL {
-			delete(s.podCache, k)
+			delete(r.cache, k)
 		}
 	}
 }

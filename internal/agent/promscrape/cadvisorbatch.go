@@ -502,7 +502,7 @@ func (cb *cadvisorBatcher) fillResource(res pcommon.Resource, ident cadvisorIden
 	// it put two increments per pod per scrape on every healthy CRI-O or kata
 	// node, on a counter whose help, CONFIGURATION.md and FIRST-RUN.md all
 	// read a sustained rate as "the metadata service is not answering".
-	resolved, _ := cb.s.fillIdentityResource(cb.ctx, res, ident)
+	resolved, _ := cb.s.objects.fillIdentityResource(cb.ctx, res, ident)
 	switch {
 	case !resolved && ident.podScoped() && ident.lookedUp():
 		cb.s.reportCadvisorIdentity(ident)

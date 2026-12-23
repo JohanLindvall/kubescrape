@@ -93,20 +93,12 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 	// per-pod WALK off the same shape (see optInServices).
 	optIn := optInServices(s.services.InNamespaces(podNamespaces(pods)), monitored)
 
-	var d targetDedup
-	// The monitor endpoints are swept once per matched SERVICE, so a pod behind
-	// two Services reaches the merge twice with the same declaration; the merge
-	// is a fold and cannot tell (monitorOffers' doc has the whole story).
-	var offers monitorOffers
+	var sweep podSweep
 	var matched []*services.Service
 	var podMonitors []podMonitorRef
 	// enrich is memoised for the request: a node's pods share a handful of
 	// owner chains and one or two namespaces (see enrichCache).
 	var enr enrichCache
-	// doors memoises each scrape-annotated Service's pod-independent half for
-	// the request (scrape.ServiceDoor): its port selection walks a
-	// tenant-authored list that nothing about the pod changes.
-	var doors serviceDoors
 	// unresolved decides the unresolved-endpoint warning per POD and asks the
 	// throttle at most once per monitor per request (see unresolvedReports).
 	var unresolved unresolvedReports
@@ -130,20 +122,12 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 		}
 		s.enrichCached(&enr, &np.Pod, np.OwnerRefs)
 
-		d.reset(&targets)
-		offers.reset()
 		unresolved.resetPod()
-		for _, t := range scrape.PodTargets(np.Pod) {
-			d.add(t)
-		}
-		for _, svc := range matched {
-			for _, t := range doors.targets(np.Pod, svc) {
-				d.add(t)
-			}
-			for _, sme := range monitored[svc.UID] {
-				o := d.offerServiceMonitor(&offers, &np.Pod, svc, sme)
+		sweep.run(&targets, &np.Pod, matched, monitored, podMonitors, func(st sweepStep) {
+			switch st.kind {
+			case sweepServiceMonitor:
 				switch {
-				case !o.resolved:
+				case !st.offer.resolved:
 					// The endpoint names a port THIS Service does not carry
 					// through to the pod (or it was refused at parse). That is
 					// not yet a verdict on the pod: the monitor may select a
@@ -151,51 +135,49 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 					// a headless Service sharing labels is the ordinary shape —
 					// and then the pod IS in the target list. Decided once the
 					// pod's every matched Service has offered, below.
-					unresolved.failed(sme)
-				case o.merged:
+					unresolved.failed(monitorEndpoint{monitor: st.monitor, endpoint: st.endpoint})
+				case st.offer.merged:
 					// Only auth/TLS material both monitors declare differently
 					// is a loss worth reporting, attributed to the monitor whose
 					// material is actually served (which may be a merged
 					// contributor's, not the URL holder's).
-					s.reportMerge(&d, "servicemonitor", sme.monitor, o.url, o.held, o.rep)
+					s.reportMerge(&sweep.d, "servicemonitor", st.monitor, st.offer.url, st.offer.held, st.offer.rep)
 				}
+			case sweepPodMonitor:
+				switch {
+				case !st.offer.resolved:
+					// A PodMonitor selects the pod directly — no enclosing
+					// per-Service loop — so a failure here IS the pod's verdict.
+					s.noteUnresolved(&unresolved, "podmonitor", st.monitor, st.endpoint, &np.Pod)
+				case st.offer.merged:
+					s.reportMerge(&sweep.d, "podmonitor", st.monitor, st.offer.url, st.offer.held, st.offer.rep)
+				}
+			case sweepPodDoor, sweepServiceDoor:
+				// Nothing to report per door: a refused port is counted where it
+				// is refused (targetDedup.refuse) and reported per pod, below.
 			}
-		}
+		})
 		// An endpoint that failed on one matched Service and resolved through
-		// another is honoured — it is in offers — so only one that resolved
-		// through NONE of them leaves the pod out of the list.
+		// another is honoured — it is in the sweep's offers — so only one that
+		// resolved through NONE of them leaves the pod out of the list.
 		for _, sme := range unresolved.pending {
 			// The asked set first: once a monitor has been put to the throttle
 			// this request, every later pod's answer is already known.
-			if unresolved.done("servicemonitor", sme.monitor) || unresolved.resolved(&offers, sme.endpoint) {
+			if unresolved.done("servicemonitor", sme.monitor) || unresolved.resolved(&sweep.offers, sme.endpoint) {
 				continue
 			}
 			s.noteUnresolved(&unresolved, "servicemonitor", sme.monitor, sme.endpoint, &np.Pod)
-		}
-		for _, pm := range podMonitors {
-			for i := range pm.monitor.Endpoints {
-				ep := &pm.monitor.Endpoints[i]
-				o := d.offerPodMonitor(&np.Pod, pm.name, ep)
-				switch {
-				case !o.resolved:
-					// A PodMonitor selects the pod directly — no enclosing
-					// per-Service loop — so a failure here IS the pod's verdict.
-					s.noteUnresolved(&unresolved, "podmonitor", pm.name, ep, &np.Pod)
-				case o.merged:
-					s.reportMerge(&d, "podmonitor", pm.name, o.url, o.held, o.rep)
-				}
-			}
 		}
 		// After every door has offered: the ceiling binds across all of them,
 		// so no single door can report it (targetDedup.capped's own comment).
 		// Reported HERE and not inside add, so /v1/explain — which derives
 		// through the same accumulator — stays read-only, like the two sibling
 		// decision signals it suppresses by not calling them.
-		if d.capped > 0 {
-			s.reportPodCapped(&np.Pod, &d)
+		if sweep.d.capped > 0 {
+			s.reportPodCapped(&np.Pod, &sweep.d)
 		}
-		if len(d.trimmed) > 0 {
-			s.reportViewsTrimmed(&np.Pod, &d)
+		if len(sweep.d.trimmed) > 0 {
+			s.reportViewsTrimmed(&np.Pod, &sweep.d)
 		}
 	}
 	s.svcSelectorEvals.Add(evals)
@@ -220,7 +202,7 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 	// final and the identities it exports can be checked against each other.
 	// AFTER the sort, so the members of a group are listed in the order the
 	// response lists them and one collision reads the same way on every request.
-	for _, c := range d.inst.Collisions(targets) {
+	for _, c := range sweep.d.inst.Collisions(targets) {
 		s.reportInstanceCollision(c)
 	}
 	return targets, true

@@ -219,6 +219,18 @@ func driveUntil(t *testing.T, ctx context.Context, tl *Tailer, cond func() bool,
 	t.Fatalf("timed out driving until %s", what)
 }
 
+// refillTokens credits every rate-limited file with a second's worth of tokens
+// by backdating its bucket, for a synchronously-driven tailer. The limit itself
+// stays low, so a pause a test sets up cannot lapse on a slow machine, and the
+// test does not wait out the refill.
+func refillTokens(tl *Tailer) {
+	for _, f := range tl.files {
+		if !f.lastRefill.IsZero() {
+			f.lastRefill = f.lastRefill.Add(-time.Second)
+		}
+	}
+}
+
 func newMultilineTailer(dir, checkpoint string, exp *fakeExporter, pos *positions.Store) *Tailer {
 	if pos == nil && checkpoint != "" {
 		pos, _ = positions.Open(checkpoint)
@@ -268,7 +280,7 @@ func panicLines() (start, rest []string) {
 	rest = []string{
 		ts + " stderr F main.main()",
 		ts + " stderr F \t/app/main.go:10 +0x20",
-		ts + " stdout F normal line",
+		ts + " stderr F normal line", // the trace's own stream: it ENDS the group
 	}
 	return start, rest
 }
@@ -300,7 +312,7 @@ func panicLines3() (a, b, c []string) {
 	}
 	c = []string{
 		ts + " stderr F \t/app/main.go:10 +0x20",
-		ts + " stdout F normal line",
+		ts + " stderr F normal line", // the trace's own stream: it ENDS the group
 	}
 	return a, b, c
 }

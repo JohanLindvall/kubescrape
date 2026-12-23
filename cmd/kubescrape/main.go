@@ -291,7 +291,7 @@ func run() error {
 	// exporter.Close fires (mirrors the agent).
 	var wg sync.WaitGroup
 	// One DEADLINE for the whole shutdown sequence, rather than a fixed budget
-	// per step (the agent's shutdownBy, same reasoning). The steps below are
+	// per step (cli.Shutdown). The steps below are
 	// each individually reasonable and their SUM was not: 10s draining the HTTP
 	// server, then up to metrics.FinalExportTimeout inside the producers' join
 	// for Registry.Run's own shutdown export, then another 10s for the final
@@ -302,29 +302,11 @@ func run() error {
 	// SIGKILLed mid-sequence against an unreachable collector, losing the very
 	// exports the budgets exist to fit inside it. Sharing a deadline means a
 	// slow step spends what the later ones would have had, and nothing overruns.
-	var shutdownBy, shutdownStart time.Time
-	// stepBudget is what remains of the deadline, capped per step. A zero
-	// shutdownBy means we are NOT on the signal path — an early return, where
-	// nothing is racing a termination grace — and each step gets its full
-	// budget.
-	deadlineWarned := false
-	stepBudget := func() time.Duration {
-		if shutdownBy.IsZero() {
-			return shutdownStep
-		}
-		budget := max(0, min(shutdownStep, time.Until(shutdownBy)))
-		// A step reached with nothing left does not fail loudly — it gets a
-		// dead context and returns instantly — so the shared deadline being
-		// blown is otherwise indistinguishable from a fast, clean shutdown.
-		// Once, not per step: what is lost after the first zero is every step
-		// after it, and the operator needs the fact, not five copies of it.
-		if budget == 0 && !deadlineWarned {
-			deadlineWarned = true
-			log.Warn("shutdown deadline exceeded; the remaining shutdown steps get no budget and their final exports are lost",
-				"budget", shutdownTotal)
-		}
-		return budget
-	}
+	//
+	// It begins on the signal path only: on an early return nothing is racing a
+	// termination grace, and each step gets its full budget.
+	shutdown := cli.NewShutdown(shutdownTotal, log)
+	stepBudget := func() time.Duration { return shutdown.Budget(shutdownStep) }
 	// Registered AFTER exporter.Close (LIFO): an early `return err` below must
 	// stop and drain the started goroutines BEFORE the exporter is closed under
 	// them. The normal path's inline join sets joined, which makes this a TRUE
@@ -524,9 +506,7 @@ func run() error {
 			log.Info("released blocked container lookups so they can be answered", "lookups", n)
 		}
 	case <-ctx.Done():
-		log.Info("shutting down")
-		shutdownStart = time.Now()
-		shutdownBy = shutdownStart.Add(shutdownTotal)
+		shutdown.Begin()
 		// WithoutCancel(ctx) rather than a bare Background: ctx is already
 		// cancelled, but its VALUES must survive into every shutdown step (the
 		// repo-wide rule — otlpexport's ownership marker rides on a context).
@@ -560,13 +540,6 @@ func run() error {
 		obs.Registry.FinalExport(fctx, selfOut, selfRes, log)
 		cancel()
 	}
-	if !shutdownStart.IsZero() {
-		// The one line that says how the shutdown FIT: an operator sizing
-		// terminationGracePeriodSeconds, or reading a pod that was SIGKILLed,
-		// needs the elapsed time against the budget, and the deadline warning
-		// above fires only once it has already been blown.
-		log.Info("shutdown complete", "elapsed", time.Since(shutdownStart).Round(time.Millisecond),
-			"budget", shutdownTotal, "deadlineExceeded", deadlineWarned)
-	}
+	shutdown.Complete()
 	return runErr
 }

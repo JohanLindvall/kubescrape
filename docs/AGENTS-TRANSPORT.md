@@ -71,7 +71,9 @@ Shutdown flushes are detached and bounded with
 markers. FinalExport uses its caller's context. Both mains use
 `cli.ShutdownContext` and `cli.WaitFor`; cancellation must not remove signal
 handling before the drain finishes. Pass lifetimes into pipeline start methods
-rather than storing a context in `pipelines`. Stop receivers and flush tail
+rather than storing a context in `pipelines`. Both spend one shared deadline
+through `cli.Shutdown`: `Begin` before the first join, `Budget(limit)` per step,
+`Complete` last, with nothing waiting after it. Stop receivers and flush tail
 decisions before closing exporters.
 
 ## Routing and transforms

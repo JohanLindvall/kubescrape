@@ -243,6 +243,7 @@ func TestPausePendingSurvivesTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	driveUntil(t, ctx, tl, func() bool {
+		refillTokens(tl)
 		got := exp.get()
 		return slices.Contains(got, "line-2") && slices.Contains(got, "line-3") && slices.Contains(got, "fresh")
 	}, "pause-retained lines survive the truncation")

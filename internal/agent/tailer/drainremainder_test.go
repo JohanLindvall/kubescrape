@@ -117,6 +117,7 @@ func TestGoneFileDrainCapDoesNotSettleWithBytesUnread(t *testing.T) {
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := capTailer(dir, exp, 4096, 8192)
+	tl.goneGrace = 0 // the drain cap is under test, not the grace before it
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	const lines = 2000

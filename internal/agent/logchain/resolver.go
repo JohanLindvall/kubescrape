@@ -140,8 +140,12 @@ func (r *Resolver) label(k string) string {
 }
 
 // identityLabel is label() for a resolved-identity key: the resource first,
-// then a lift (which every producer but ingest has already written onto that
-// resource, so the two agree), then the record. See Resolver.
+// then a lift, then the record. See Resolver.
+//
+// Every producer has already written the lift onto that resource, so there it
+// wins; ingest never writes it, so there the value the sender was RESOLVED to
+// wins. Documented (CONFIGURATION.md, log attributes) and pinned by otlpingest's
+// TestLiftsSelectLikeAProducersExceptForIdentity.
 func (r *Resolver) identityLabel(k string) string {
 	if v, ok := r.Resource.Get(k); ok {
 		return v.AsString()

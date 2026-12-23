@@ -618,21 +618,14 @@ func run() error {
 	// last). Both are started a few lines below instead; neither exports
 	// anything in between.
 	//
-	// BOUNDED, and on the normal shutdown path CLAMPED TO THE SHARED DEADLINE
-	// (shutdownBy, anchored once ctx is cancelled below). This is NOT a no-op on
-	// that path when a producer is wedged: the inline join in the shutdown
-	// sequence times out and CONTINUES to the final exports rather than finishing
-	// the wg, so a fresh shutdownDrain here would stack on top of the inline join
-	// and the steps — shutdownDrain + shutdownTotal = 15s + 45s = 60s, EXACTLY
-	// the terminationGracePeriodSeconds, SIGKILLed mid-close with nothing spared
-	// for the exporter/spool Closes below or the kubelet's own overhead. Clamping
-	// to what is left before shutdownBy (shutdownBudget) keeps the whole sequence
-	// inside shutdownTotal. On an early return shutdownBy is still zero and the
-	// full shutdownDrain is right — no steps ran, so there is nothing to fit
-	// under. Missing the deadline costs
-	// nothing a producer owns — log offsets, the journal cursor and the events
-	// position are all re-read on the next start.
-	var shutdownBy time.Time // anchored when the shutdown sequence begins (below)
+	// FOR AN EARLY RETURN ONLY. The normal path joins inline, at the head of the
+	// shutdown sequence, and a producer that outlived that join is WEDGED: waiting
+	// for it a second time here spent whatever was left of the deadline after
+	// "shutdown complete" had been logged, so that line under-reported the
+	// shutdown it exists to measure. Missing the join costs nothing a producer
+	// owns — log offsets, the journal cursor and the events position are all
+	// re-read on the next start.
+	shutdown := cli.NewShutdown(shutdownTotal, log)
 	// The sibling-shard clients (startServiceGraph) belong with the exporter and
 	// spool Closes, not above the drain: registered HERE, LIFO runs them AFTER it,
 	// so a started goroutine never has its client closed under it. p is nil until
@@ -644,16 +637,17 @@ func run() error {
 		}
 	}()
 	defer func() {
-		stop()
-		budget := shutdownBudget(shutdownDrain, shutdownBy)
-		if !cli.WaitFor(&wg, budget) {
-			log.Warn("producers did not stop within the shutdown budget; closing anyway",
-				"budget", budget)
+		if shutdown.Begun() {
+			return // joined inline
 		}
-		// The backstop for an EARLY return: shutdownBy is set exactly when the
-		// shutdown sequence begins, and that sequence always flushes the tail
-		// buffer, so a zero one means run() returned an error after the trace
-		// tier's receivers had started acking — spans no sender still holds.
+		stop()
+		if !cli.WaitFor(&wg, shutdownDrain) {
+			log.Warn("producers did not stop within the shutdown budget; closing anyway",
+				"budget", shutdownDrain)
+		}
+		// The shutdown sequence always flushes the tail buffer; this return
+		// skipped it, possibly after the trace tier's receivers had started
+		// acking — spans no sender still holds.
 		// The debug guard and startResharder are acquired before any listener
 		// serves, but startEvents, startAzure and startCgroupStats still run
 		// after the tier's receivers are up and can each return an error (a
@@ -661,7 +655,7 @@ func run() error {
 		// -cgroup-stats-root) — that, and any start added later, is this case.
 		// Before the exporter and spool Closes (registered earlier, so run
 		// later), and flushed into the spool when there is one.
-		if shutdownBy.IsZero() && p != nil && p.tailBuffer != nil {
+		if p != nil && p.tailBuffer != nil {
 			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownStep)
 			p.tailBuffer.Flush(fctx)
 			cancel()
@@ -798,25 +792,13 @@ func run() error {
 	p.spawn(func() { ready.watch(ctx, log) })
 
 	<-ctx.Done()
-	log.Info("shutting down")
-	shutdownStart := time.Now()
-	// One DEADLINE for the whole shutdown sequence, rather than a fixed budget
-	// per step. Summed literals could exceed the pod's termination grace on a
-	// fully-configured trace tier — each step is individually reasonable and
-	// the total is not — after which the kubelet SIGKILLs mid-drain and the
-	// steps that had not run yet lose their data anyway. Sharing a deadline
-	// means a slow step spends the budget the later ones would have had, and
-	// nothing overruns.
-	//
 	// Anchored BEFORE the producer join below, which is part of the sequence and
-	// can itself spend shutdownDrain. Anchoring it after made the real worst
-	// case shutdownDrain + shutdownTotal = 15s + 45s = 60s, i.e. EXACTLY the
+	// can itself spend shutdownDrain: 15s + 45s = 60s would be EXACTLY the
 	// terminationGracePeriodSeconds every shipped manifest sets, leaving nothing
 	// for the deferred exporter/spool closes or for the kubelet's own overhead —
 	// so the last step in the sequence, the disk-buffer drain, was the one
-	// SIGKILLed. Now the whole thing fits in shutdownTotal with the grace period
-	// to spare, which is what the constant's comment always claimed.
-	shutdownBy = time.Now().Add(shutdownTotal)
+	// SIGKILLed.
+	shutdown.Begin()
 	// BOUNDED. Everything that salvages in-memory state runs after this: the
 	// final log-metrics window (DynamicMetricSet.Run deliberately does not
 	// export on cancel, so this is its only chance), the final span-metrics
@@ -825,25 +807,9 @@ func run() error {
 	// the whole sequence past the kubelet's grace period and lose all of it to
 	// SIGKILL. Producers that miss the deadline lose nothing they own: log
 	// offsets, the journal cursor and the events position all re-read.
-	if drain := shutdownBudget(shutdownDrain, shutdownBy); !cli.WaitFor(&wg, drain) {
+	if drain := shutdown.Budget(shutdownDrain); !cli.WaitFor(&wg, drain) {
 		log.Warn("producers did not stop within the shutdown budget; continuing with the final exports",
 			"budget", drain)
-	}
-	deadlineWarned := false
-	stepBudget := func() time.Duration {
-		budget := shutdownBudget(shutdownStep, shutdownBy)
-		// A step reached with nothing left does not fail loudly — it gets an
-		// already-dead context and returns instantly — so a blown deadline is
-		// otherwise indistinguishable from a fast, clean shutdown. It costs
-		// real data here (the last log-metrics window, the last span-metrics
-		// window, the tail-sampling flush, the disk-buffer drain), so it gets a
-		// line. Once, not per step: the operator needs the fact, not six copies.
-		if budget == 0 && !deadlineWarned {
-			deadlineWarned = true
-			log.Warn("shutdown deadline exceeded; the remaining final exports get no budget and their windows are lost",
-				"budget", shutdownTotal)
-		}
-		return budget
 	}
 	// step runs ONE shutdown step on its own context and cancels that context
 	// the moment the step returns: the one spelling of a step (six sites used to
@@ -854,11 +820,11 @@ func run() error {
 	// whatever the caller put on the context. otlpexport.Own's durability
 	// marker rides there, and the tail-sampling flush depends on it reaching
 	// the buffer; WithoutCancel is harmless where no marker exists and correct
-	// where one does. Its budget is the shared deadline's (stepBudget), capped
-	// further at limit — shutdownStep for every step but the one with a
+	// where one does. Its budget is the shared deadline's
+	// (cli.Shutdown.Budget), capped at limit — shutdownStep for every step but the one with a
 	// tighter bound of its own.
 	step := func(limit time.Duration, fn func(context.Context)) {
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(limit, stepBudget()))
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdown.Budget(min(limit, shutdownStep)))
 		defer cancel()
 		fn(sctx)
 	}
@@ -959,12 +925,7 @@ func run() error {
 		// outlive the pod's termination grace.
 		step(shutdownStep, finalDrain)
 	}
-	// The one line that says how the shutdown FIT: an operator sizing
-	// terminationGracePeriodSeconds, or reading a pod that was SIGKILLed, needs
-	// the elapsed time against the budget, and the deadline warning above
-	// fires only once it has already been blown.
-	log.Info("shutdown complete", "elapsed", time.Since(shutdownStart).Round(time.Millisecond),
-		"budget", shutdownTotal, "deadlineExceeded", deadlineWarned)
+	shutdown.Complete()
 	if ferr := fatalErr.Load(); ferr != nil {
 		return *ferr
 	}
@@ -1303,25 +1264,22 @@ func (p *pipelines) startScraper(ctx context.Context) *promscrape.Scraper {
 // startCgroupStats starts the high-frequency cgroup sampler (-cgroup-stats).
 //
 // It takes the Scraper because the sampler must build its resources through the
-// SAME code the cadvisor scrape does — see promscrape.FillContainerResource for
-// why a second implementation would be worse than useless. sc is nil when every
-// scrape pipeline is off, and the sampler is still perfectly valid then (it is
-// the only container CPU/memory signal on such an agent), so a Scraper is
-// constructed for its resolver alone: promscrape.New starts no goroutines,
-// binds nothing and dials nothing until Run, so what is built here is the
-// metadata cache and the attribute builder and nothing else.
+// SAME code the cadvisor scrape does — see
+// promscrape.Resolver.FillContainerResource for why a second implementation
+// would be worse than useless — and shares its resolver, and so its metadata
+// cache. sc is nil when every scrape pipeline is off, and the sampler is still
+// perfectly valid then (it is the only container CPU/memory signal on such an
+// agent), so it gets a resolver of its own.
 func (p *pipelines) startCgroupStats(ctx context.Context, sc *promscrape.Scraper) error {
 	if !*cgroupStatsOn {
 		return nil
 	}
-	resolver := sc
-	if resolver == nil {
-		resolver = promscrape.New(promscrape.Config{
-			Node:     *nodeName,
-			Attrs:    p.attrBuilders,
-			NodeInfo: p.nodeInfo,
-			Logger:   p.log,
-			Kubelet:  promscrape.KubeletConfig{Meta: p.meta},
+	var resolver *promscrape.Resolver
+	if sc != nil {
+		resolver = sc.Resolver()
+	} else {
+		resolver = promscrape.NewResolver(promscrape.ResolverConfig{
+			Meta: p.meta, Node: *nodeName, NodeInfo: p.nodeInfo, Attrs: p.attrBuilders,
 		})
 	}
 	s, err := cgroupstats.New(cgroupstats.Config{
@@ -1408,27 +1366,13 @@ func startNodeInfo(ctx context.Context, meta *metaclient.Client, nodeName string
 	})
 }
 
-// shutdownDrain bounds the producer join. On the shutdown path it is clamped
-// to the shared shutdownTotal deadline (shutdownBudget), so it spends that
-// budget rather than extending the sequence — shutdownTotal alone is what has to fit inside the pod's
-// terminationGracePeriodSeconds, which the manifests set explicitly. On an
-// early return from run(), before shutdownBy is anchored, it applies in full.
+// shutdownDrain bounds the producer join. On the shutdown path it is clamped to
+// the shared shutdownTotal deadline (cli.Shutdown), so it spends that budget
+// rather than extending the sequence — shutdownTotal alone is what has to fit
+// inside the pod's terminationGracePeriodSeconds, which the manifests set
+// explicitly. On an early return from run(), before the sequence begins, it
+// applies in full.
 const shutdownDrain = 15 * time.Second
-
-// shutdownBudget is what one wait or step of the shutdown sequence may spend:
-// limit, clamped to what is left before by — the shared shutdownTotal deadline —
-// and never below zero, because a sequence that has spent the deadline has
-// nothing left to give, and a negative budget is not a wait but a number in a
-// log line that reads as one. A zero by means the deadline is not anchored yet
-// (run() returned early, before the sequence began), where limit applies in
-// full. The ONE spelling of the clamp: the producer join, the drain defer and
-// every step used to hand-roll it, and one copy went negative.
-func shutdownBudget(limit time.Duration, by time.Time) time.Duration {
-	if by.IsZero() {
-		return limit
-	}
-	return max(0, min(limit, time.Until(by)))
-}
 
 // metaTimeout is every metadata client's HTTP timeout: it must exceed the
 // LONGEST server-side wait a lookup can ask for — the container wait AND the

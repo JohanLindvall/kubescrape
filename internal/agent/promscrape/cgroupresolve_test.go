@@ -16,6 +16,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 )
@@ -41,7 +42,7 @@ func TestFillContainerResourceMatchesTheCadvisorRow(t *testing.T) {
 	// What the cadvisor batcher builds for the app container's row, labels and
 	// all.
 	cadvisorRes := pcommon.NewResource()
-	s.fillIdentityResource(context.Background(), cadvisorRes, cadvisorIdentity{
+	s.objects.fillIdentityResource(context.Background(), cadvisorRes, cadvisorIdentity{
 		namespace:   "ns1",
 		pod:         "pod1",
 		container:   "app",
@@ -54,7 +55,7 @@ func TestFillContainerResourceMatchesTheCadvisorRow(t *testing.T) {
 	// What the cgroup sampler can know: the two ids in the path
 	// /kubepods/burstable/pod<uid1>/<appCID>.
 	sampled := pcommon.NewResource()
-	if ok, _ := s.FillContainerResource(context.Background(), sampled, appCID, uid1); !ok {
+	if ok, _ := s.objects.FillContainerResource(context.Background(), sampled, appCID, uid1); !ok {
 		t.Fatal("a container the metadata service knows reported UNRESOLVED, so the sampler would never export it")
 	}
 
@@ -86,7 +87,7 @@ func TestFillContainerResourceReportsAnUnresolvableContainer(t *testing.T) {
 
 	res := pcommon.NewResource()
 	unknown := fmt.Sprintf("%064x", 0xdeadbeef)
-	ok, answered := s.FillContainerResource(context.Background(), res, unknown, uid1)
+	ok, answered := s.objects.FillContainerResource(context.Background(), res, unknown, uid1)
 	if ok {
 		t.Fatal("a container id the metadata service does not know reported RESOLVED")
 	}
@@ -125,7 +126,7 @@ func TestFillContainerResourceDoesNotResolveASandboxID(t *testing.T) {
 	// pauseCID is the sandbox of the very pod uid1 names, and that pod IS
 	// resolvable by name — the temptation to fall back to it is exactly what
 	// would resurrect the phantom per-pod resource.
-	ok, answered := s.FillContainerResource(context.Background(), res, pauseCID, uid1)
+	ok, answered := s.objects.FillContainerResource(context.Background(), res, pauseCID, uid1)
 	if ok {
 		t.Fatalf("the pod sandbox resolved, so every pod would mint a second resource carrying the pause container's numbers: %v", resourceAttrs(res))
 	}
@@ -160,7 +161,7 @@ func TestFillContainerResourceDistinguishesA404FromAnUnreachableService(t *testi
 	s := newKubeletScraper(t, "http://unused", mc, &captureExporter{}, false)
 
 	// A 404: the service ANSWERED, and its answer is definitive.
-	if ok, answered := s.FillContainerResource(context.Background(), pcommon.NewResource(), fmt.Sprintf("%064x", 1), uid1); ok || !answered {
+	if ok, answered := s.objects.FillContainerResource(context.Background(), pcommon.NewResource(), fmt.Sprintf("%064x", 1), uid1); ok || !answered {
 		t.Errorf("a 404 reported (ok=%v, answered=%v), want (false, true): an unplaceable container the service KNOWS nothing about must be able to be given up on", ok, answered)
 	}
 
@@ -168,20 +169,20 @@ func TestFillContainerResourceDistinguishesA404FromAnUnreachableService(t *testi
 	// been learned.
 	status.Store(http.StatusServiceUnavailable)
 	id503 := fmt.Sprintf("%064x", 2)
-	if ok, answered := s.FillContainerResource(context.Background(), pcommon.NewResource(), id503, uid1); ok || answered {
+	if ok, answered := s.objects.FillContainerResource(context.Background(), pcommon.NewResource(), id503, uid1); ok || answered {
 		t.Errorf("a 503 reported (ok=%v, answered=%v), want (false, false): a service that cannot answer must not produce a verdict about a container", ok, answered)
 	}
 	// And the negative CACHE keeps the classification. It is served for a
 	// minute; reconstructing "definitive" from a cached nil would turn one
 	// unreachable minute into a definitive verdict for every lookup inside it,
 	// which is the abandonment the classification exists to prevent.
-	if ok, answered := s.FillContainerResource(context.Background(), pcommon.NewResource(), id503, uid1); ok || answered {
+	if ok, answered := s.objects.FillContainerResource(context.Background(), pcommon.NewResource(), id503, uid1); ok || answered {
 		t.Errorf("the cached 503 reported (ok=%v, answered=%v), want (false, false)", ok, answered)
 	}
 
 	// And a service that is not there at all.
 	srv.Close()
-	if ok, answered := s.FillContainerResource(context.Background(), pcommon.NewResource(), fmt.Sprintf("%064x", 3), uid1); ok || answered {
+	if ok, answered := s.objects.FillContainerResource(context.Background(), pcommon.NewResource(), fmt.Sprintf("%064x", 3), uid1); ok || answered {
 		t.Errorf("an unreachable metadata service reported (ok=%v, answered=%v), want (false, false)", ok, answered)
 	}
 }
@@ -240,7 +241,7 @@ func TestFillContainerResourceIsA304InTheSteadyState(t *testing.T) {
 	// for this container fills — absorbs all but the first.
 	s := newKubeletScraper(t, "http://unused", mc, &captureExporter{}, false)
 	for range 20 {
-		if ok, _ := s.FillContainerResource(context.Background(), pcommon.NewResource(), appCID, uid1); !ok {
+		if ok, _ := s.objects.FillContainerResource(context.Background(), pcommon.NewResource(), appCID, uid1); !ok {
 			t.Fatal("the container did not resolve")
 		}
 	}
@@ -259,7 +260,7 @@ func TestFillContainerResourceIsA304InTheSteadyState(t *testing.T) {
 	// STALE entry costs a conditional GET rather than a body.
 	time.Sleep(1100 * time.Millisecond)
 	s2 := newKubeletScraper(t, "http://unused", mc, &captureExporter{}, false)
-	if ok, _ := s2.FillContainerResource(context.Background(), pcommon.NewResource(), appCID, uid1); !ok {
+	if ok, _ := s2.objects.FillContainerResource(context.Background(), pcommon.NewResource(), appCID, uid1); !ok {
 		t.Fatal("the container did not resolve after the cache expired")
 	}
 	mu.Lock()
@@ -270,5 +271,36 @@ func TestFillContainerResourceIsA304InTheSteadyState(t *testing.T) {
 	}
 	if gotBodies != 1 {
 		t.Errorf("the metadata service sent %d bodies, want 1: a stale entry must revalidate with If-None-Match and be answered 304, not re-fetched whole", gotBodies)
+	}
+}
+
+// The agent gives the cgroup sampler a Resolver of its own when no scrape
+// pipeline is on, and the Scraper's when one is. Which of the two it got must
+// not show in the resource: the series join the cadvisor ones by byte-identity,
+// across nodes and across a restart that toggled the pipelines.
+func TestStandaloneResolverBuildsTheScrapersResource(t *testing.T) {
+	src := &fakeMetaSource{}
+	builders, err := attrs.NewBuilders(nil, nil) // the shipped defaults, instance prefix included
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := func() *attrs.NodeInfo { return &attrs.NodeInfo{Name: "node1"} }
+	s := New(Config{
+		Node: "node1", NodeInfo: node, Attrs: builders,
+		Targets: staticTargets{}, Exporter: &captureExporter{},
+		Kubelet: KubeletConfig{Meta: src},
+	})
+	alone := NewResolver(ResolverConfig{Meta: src, Node: "node1", NodeInfo: node, Attrs: builders})
+
+	for _, id := range []string{appCID, fmt.Sprintf("%064x", 7)} { // resolvable, unknown
+		shared, own := pcommon.NewResource(), pcommon.NewResource()
+		ok1, answered1 := s.Resolver().FillContainerResource(context.Background(), shared, id, uid1)
+		ok2, answered2 := alone.FillContainerResource(context.Background(), own, id, uid1)
+		if ok1 != ok2 || answered1 != answered2 {
+			t.Errorf("%s: verdicts differ: scraper (%v, %v), standalone (%v, %v)", id, ok1, answered1, ok2, answered2)
+		}
+		if !reflect.DeepEqual(resourceAttrs(shared), resourceAttrs(own)) {
+			t.Errorf("%s: resources differ:\nscraper    %v\nstandalone %v", id, resourceAttrs(shared), resourceAttrs(own))
+		}
 	}
 }

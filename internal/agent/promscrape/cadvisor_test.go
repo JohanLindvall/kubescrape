@@ -745,36 +745,36 @@ func TestPodCacheIsBoundedAndSweptOnACadence(t *testing.T) {
 	// Every entry fetched inside the TTL window: nothing is expired, so only a
 	// size trim can bound the map.
 	for i := range podCacheMaxEntries + 4000 {
-		s.cachePut(fmt.Sprintf("n\x00ns/pod-%d", i), podCacheEntry{fetched: fresh})
+		s.objects.cachePut(fmt.Sprintf("n\x00ns/pod-%d", i), podCacheEntry{fetched: fresh})
 	}
-	s.cacheMu.Lock()
-	n := len(s.podCache)
-	s.cacheMu.Unlock()
+	s.objects.cacheMu.Lock()
+	n := len(s.objects.cache)
+	s.objects.cacheMu.Unlock()
 	if n > podCacheMaxEntries {
 		t.Fatalf("cache holds %d entries with a cap of %d: expiry alone is not a bound", n, podCacheMaxEntries)
 	}
 
 	// An expired entry survives an insert inside the sweep cadence...
-	s.cachePut("stale", podCacheEntry{fetched: fresh.Add(-2 * podMetaCacheTTL)})
-	s.cacheMu.Lock()
-	s.cacheSwept = time.Now()
-	s.cacheMu.Unlock()
-	s.cachePut("n\x00ns/probe-1", podCacheEntry{fetched: fresh})
-	s.cacheMu.Lock()
-	_, held := s.podCache["stale"]
-	s.cacheMu.Unlock()
+	s.objects.cachePut("stale", podCacheEntry{fetched: fresh.Add(-2 * podMetaCacheTTL)})
+	s.objects.cacheMu.Lock()
+	s.objects.cacheSwept = time.Now()
+	s.objects.cacheMu.Unlock()
+	s.objects.cachePut("n\x00ns/probe-1", podCacheEntry{fetched: fresh})
+	s.objects.cacheMu.Lock()
+	_, held := s.objects.cache["stale"]
+	s.objects.cacheMu.Unlock()
 	if !held {
 		t.Fatal("an insert inside the sweep cadence swept the whole map: the O(n) pass is not amortized")
 	}
 
 	// ...and is gone once the cadence has elapsed.
-	s.cacheMu.Lock()
-	s.cacheSwept = time.Now().Add(-2 * podCacheSweepEvery)
-	s.cacheMu.Unlock()
-	s.cachePut("n\x00ns/probe-2", podCacheEntry{fetched: fresh})
-	s.cacheMu.Lock()
-	_, held = s.podCache["stale"]
-	s.cacheMu.Unlock()
+	s.objects.cacheMu.Lock()
+	s.objects.cacheSwept = time.Now().Add(-2 * podCacheSweepEvery)
+	s.objects.cacheMu.Unlock()
+	s.objects.cachePut("n\x00ns/probe-2", podCacheEntry{fetched: fresh})
+	s.objects.cacheMu.Lock()
+	_, held = s.objects.cache["stale"]
+	s.objects.cacheMu.Unlock()
 	if held {
 		t.Fatal("the periodic sweep never ran: expired entries are retained until the cap is crossed")
 	}
@@ -850,12 +850,12 @@ func TestRecreatedPodIsAskedAboutAgainNotRefusedFromTheCache(t *testing.T) {
 		Kubelet: KubeletConfig{Meta: src},
 	})
 	ctx := context.Background()
-	if actx, resolved, _ := s.resolveContext(ctx, "", "ns1", "web-0", uidA, ""); !resolved || actx.Pod.UID != uidA {
+	if actx, resolved, _ := s.objects.resolveContext(ctx, "", "ns1", "web-0", uidA, ""); !resolved || actx.Pod.UID != uidA {
 		t.Fatalf("the first incarnation did not resolve (resolved=%v)", resolved)
 	}
 
 	src.uid.Store(uidB) // deleted and recreated under the same name
-	actx, resolved, _ := s.resolveContext(ctx, "", "ns1", "web-0", uidB, "")
+	actx, resolved, _ := s.objects.resolveContext(ctx, "", "ns1", "web-0", uidB, "")
 	if !resolved || actx.Pod == nil || actx.Pod.UID != uidB {
 		t.Fatalf("the new incarnation did not resolve (resolved=%v): it was refused from its predecessor's cache entry", resolved)
 	}
@@ -863,7 +863,7 @@ func TestRecreatedPodIsAskedAboutAgainNotRefusedFromTheCache(t *testing.T) {
 		t.Errorf("PodByName calls = %d, want 2 (one per incarnation)", got)
 	}
 	// Each incarnation is still cached: asking again issues nothing.
-	s.resolveContext(ctx, "", "ns1", "web-0", uidB, "")
+	s.objects.resolveContext(ctx, "", "ns1", "web-0", uidB, "")
 	if got := src.podCalls.Load(); got != 2 {
 		t.Errorf("PodByName calls = %d after a repeat, want 2 (the answer is cached per uid)", got)
 	}
@@ -879,11 +879,11 @@ func TestContainerMetaHitServesTheCachedValues(t *testing.T) {
 	src := &fakeMetaSource{}
 	s := newKubeletScraper(t, "http://unused", src, &captureExporter{}, false)
 	ctx := context.Background()
-	pod, ctr, answered := s.containerMeta(ctx, appCID, nil)
+	pod, ctr, answered := s.objects.containerMeta(ctx, appCID, nil)
 	if pod == nil || ctr == nil || !answered {
 		t.Fatalf("the container did not resolve (pod=%v container=%v answered=%v)", pod, ctr, answered)
 	}
-	pod2, ctr2, _ := s.containerMeta(ctx, appCID, nil)
+	pod2, ctr2, _ := s.objects.containerMeta(ctx, appCID, nil)
 	if got := src.containerCalls.Load(); got != 1 {
 		t.Fatalf("Container calls = %d, want 1: the second lookup was not a cache hit", got)
 	}
@@ -894,7 +894,7 @@ func TestContainerMetaHitServesTheCachedValues(t *testing.T) {
 		return // -race perturbs allocation counts; the identity check above still ran
 	}
 	// The one allocation left is the cache key's concatenation.
-	if got := testing.AllocsPerRun(200, func() { s.containerMeta(ctx, appCID, nil) }); got > 1 {
+	if got := testing.AllocsPerRun(200, func() { s.objects.containerMeta(ctx, appCID, nil) }); got > 1 {
 		t.Errorf("a containerMeta cache hit costs %v allocs, want at most 1 (the key)", got)
 	}
 }
@@ -913,5 +913,43 @@ func TestKubeletTransportKeepsAnIdleConnectionPerConcurrentScrape(t *testing.T) 
 	}
 	if tr.MaxIdleConnsPerHost < len(kubeletDueKeys) {
 		t.Fatalf("MaxIdleConnsPerHost = %d, want at least %d (one per kubelet scrape a cycle may run at once)", tr.MaxIdleConnsPerHost, len(kubeletDueKeys))
+	}
+}
+
+// TestSplitBatcherRoutingIsAllocationFree's sibling: a cadvisor exposition is
+// family-major too, so consecutive rows describe different containers and the
+// path that runs is a last-seen miss and a map hit. Parsing the row's identity
+// off its labels is part of it, once per sample.
+func TestCadvisorBatcherRoutingIsAllocationFree(t *testing.T) {
+	if testrace.Enabled {
+		t.Skip("-race perturbs allocation counts")
+	}
+	s := newKubeletScraper(t, "http://unused", &fakeMetaSource{}, &captureExporter{}, false)
+	cb := newCadvisorBatcher(context.Background(), s, time.Unix(2, 0))
+	rows := [2][]Label{}
+	for i := range rows {
+		cid := fmt.Sprintf("%064x", i+1)
+		rows[i] = []Label{
+			{Name: "container", Value: "app"},
+			{Name: "id", Value: "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0a1b2c3d_1111_2222_3333_444455556666.slice/cri-containerd-" + cid + ".scope"},
+			{Name: "image", Value: "registry.example.com/payments/api:v1"},
+			{Name: "name", Value: cid},
+			{Name: "namespace", Value: "prod-payments"},
+			{Name: "pod", Value: "payments-6f7b9c"},
+		}
+	}
+	monotonic := true
+	route := func(i int) {
+		cb.metric(cb.identityOf(rows[i%2]), "container_cpu_usage_seconds_total", metricMeta{},
+			func(m pmetric.Metric) { shapeNumber(m, monotonic) })
+	}
+	route(0)
+	route(1)
+	if len(cb.scopes) != 2 {
+		t.Fatalf("the two rows made %d resources, want 2: the fixture does not alternate", len(cb.scopes))
+	}
+	i := 0
+	if allocs := testing.AllocsPerRun(200, func() { route(i); i++ }); allocs != 0 {
+		t.Fatalf("routing an already-known container allocates %v times, want 0: the resource or metric key is being materialized per row, or metric() lets its per-point shape closure escape", allocs)
 	}
 }

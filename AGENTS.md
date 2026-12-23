@@ -52,6 +52,7 @@ configuration guide aligned with `logscrub.defaultSet`.
 
 ```sh
 make build             # both binaries; default tags: journald,azure,events
+make quick PKG=./internal/server   # vet and test only these packages, quietly; get it green first
 make check             # formatting, vet, lint, chart lint, tests, tag checks
 make race              # whole tree with the shipped tags
 make e2e               # local kind smoke test; leaves the cluster running
@@ -61,3 +62,13 @@ make cluster-down      # remove that cluster
 Use `make` or pass build tags explicitly: bare `go build` and `go test` do not
 select the optional agent pipelines. Operator documentation starts at
 [README.md](README.md) and [docs/FIRST-RUN.md](docs/FIRST-RUN.md).
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as GitHub issues in `JohanLindvall/kubescrape`, driven with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, both created lazily. See `docs/agents/domain.md`.

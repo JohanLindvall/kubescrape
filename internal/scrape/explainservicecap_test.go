@@ -11,13 +11,13 @@ import (
 )
 
 // ServiceTargets BREAKS at MaxPortsPerPod, and ExplainServicePorts must stop
-// where it stops. It did not: servicePortFilter mirrored only the seen-port
-// dedup, so a Service declaring more ports than the ceiling was explained with
+// where it stops. It did not, while it was a second copy of the walk that
+// mirrored only the seen-port dedup: so a Service declaring more ports than the ceiling was explained with
 // a resolving verdict for every one of them — and, on a numeric targetPort no
 // container declares, with the note "the target is still served", an
 // affirmative false statement about a target the derivation refused. That is
-// the exact inversion the package header's "MUST give the same verdict"
-// contract exists to prevent, and the one question /v1/explain answers.
+// the exact inversion of the one question /v1/explain answers. The walk is
+// shared now, and carries on past the ceiling only to say so.
 func TestExplainServicePortsStopsWhereServiceTargetsStops(t *testing.T) {
 	const ports = 20 // comfortably past MaxPortsPerPod
 

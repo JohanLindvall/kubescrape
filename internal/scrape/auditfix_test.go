@@ -57,7 +57,7 @@ func TestExplainPodPortsParityOnDuplicateResolutions(t *testing.T) {
 			}
 			// Every explained port must be one the derivation actually serves.
 			served := map[int32]bool{}
-			for _, p := range podPorts(pod) {
+			for _, p := range podPorts(nil, pod, nil) {
 				served[p] = true
 			}
 			for _, v := range verdicts {

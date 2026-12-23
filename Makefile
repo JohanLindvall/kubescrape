@@ -67,7 +67,7 @@ GOLANGCI_LINT_VERSION := v2.15.0
 # gets replaced.
 GOLANGCI_LINT         := hack/bin/golangci-lint
 
-.PHONY: all build test race vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check cluster-up cluster-down e2e chaos clean
+.PHONY: all build test quick race vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check cluster-up cluster-down e2e chaos clean
 
 all: build
 
@@ -100,6 +100,18 @@ build:
 # build it (make test TAGS=azure).
 test:
 	go test $(TAGFLAGS) ./...
+
+# The inner loop: vet, then test, the packages under change and nothing else.
+# Passing tests here log real warnings, which bury a failure, so the log records
+# are filtered out of what is printed; the unfiltered log is kept on a failure.
+# `make check` remains the pre-merge check.
+quick:
+	@test -n "$(PKG)" || { echo "usage: make quick PKG=./internal/scrape/..."; exit 2; }
+	go vet $(TAGFLAGS) $(PKG)
+	@log=$$(mktemp -t kubescrape-quick.XXXXXX); \
+		if go test $(TAGFLAGS) $(PKG) >$$log 2>&1; then rc=0; else rc=1; fi; \
+		grep -vE '^time=|^[0-9]{4}/[0-9]{2}/[0-9]{2} |\[no test files\]' $$log; \
+		if [ $$rc -eq 0 ]; then rm -f $$log; else echo "full log: $$log"; fi; exit $$rc
 
 # The whole tree under the race detector, with the shipped tags. The WHOLE tree
 # and not a hand-picked list: CI's list named six packages and skipped the ones

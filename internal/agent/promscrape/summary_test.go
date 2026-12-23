@@ -64,8 +64,15 @@ func newSummaryScraper(t *testing.T, url string, meta MetaSource, exp MetricExpo
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.cfg.Attrs = b
+	useAttrs(s, b)
 	return s
+}
+
+// useAttrs gives an already built Scraper the attribute builders New would have
+// given it: the config's and the resolver's.
+func useAttrs(s *Scraper, b *attrs.Builders) {
+	s.cfg.Attrs = b
+	s.objects = NewResolver(ResolverConfig{Meta: s.cfg.Kubelet.Meta, Node: s.cfg.Node, NodeInfo: s.cfg.NodeInfo, Attrs: b})
 }
 
 // convertFixture runs one fixture through the conversion and returns every
@@ -417,7 +424,7 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 	// through. For the POD the two agree exactly: the unresolved cadvisor
 	// pod-cgroup row carries the same namespace, pod and uid and nothing more.
 	cadvisorPod := pcommon.NewResource()
-	s.fillIdentityResource(context.Background(), cadvisorPod,
+	s.objects.fillIdentityResource(context.Background(), cadvisorPod,
 		cadvisorIdentity{namespace: "ns2", pod: "ghost", podUID: ghostUID, hasCgroup: true})
 	if want := cadvisorPod.Attributes().AsRaw(); !reflect.DeepEqual(want, podRes) {
 		t.Errorf("the unresolved summary POD resource diverges from the unresolved cadvisor pod row:\ncadvisor: %v\nsummary:  %v", want, podRes)
@@ -428,7 +435,7 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 	// and nothing else may differ.
 	const ghostCID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	cadvisorCtr := pcommon.NewResource()
-	s.fillIdentityResource(context.Background(), cadvisorCtr, cadvisorIdentity{
+	s.objects.fillIdentityResource(context.Background(), cadvisorCtr, cadvisorIdentity{
 		namespace: "ns2", pod: "ghost", podUID: ghostUID, container: "worker",
 		containerID: ghostCID, image: "registry.example/worker:1", hasCgroup: true,
 	})
@@ -452,7 +459,7 @@ func TestSummaryUnresolvedPodFallsBackLikeCadvisor(t *testing.T) {
 	// What the summary adds of its own is nothing: its container resource is
 	// what fillIdentityResource makes of the summary's own identity.
 	own := pcommon.NewResource()
-	s.fillIdentityResource(context.Background(), own,
+	s.objects.fillIdentityResource(context.Background(), own,
 		cadvisorIdentity{namespace: "ns2", pod: "ghost", podUID: ghostUID, container: "worker"})
 	if want := own.Attributes().AsRaw(); !reflect.DeepEqual(want, ctrRes) {
 		t.Errorf("the summary added to the resource fillIdentityResource builds from its own identity:\nidentity: %v\nsummary:  %v", want, ctrRes)
@@ -1173,7 +1180,7 @@ func BenchmarkScrapeSummary(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	s.cfg.Attrs = builders
+	useAttrs(s, builders)
 	b.ReportAllocs()
 	for b.Loop() {
 		if _, err := s.convertSummary(context.Background(), "u", body, summaryScrape); err != nil {

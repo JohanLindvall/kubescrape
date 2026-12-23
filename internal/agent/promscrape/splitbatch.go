@@ -278,7 +278,7 @@ func (b *splitBatcher) fillSplitResource(res pcommon.Resource, rule *compiledSpl
 		// The failure classification is the cgroup sampler's alone (it decides a
 		// retry cadence); a split row is emitted with its label identity either
 		// way.
-		ctx, resolved, _ = b.s.resolveContext(b.ctx, containerID, namespace, pod, uid, container)
+		ctx, resolved, _ = b.s.objects.resolveContext(b.ctx, containerID, namespace, pod, uid, container)
 	}
 	// The groupBy labels move onto the resource under their mapped attribute
 	// names — ALWAYS, not only when enrichment failed. putSplitLabels strips

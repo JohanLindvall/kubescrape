@@ -22,7 +22,9 @@ import (
 // overflow naive Duration arithmetic) clamp to MaxWait.
 func TestWaitClampsToMaxWait(t *testing.T) {
 	st := store.New(time.Minute)
-	srv := testServer(t, st, closedChan()) // MaxWait 500ms
+	const maxWait = 50 * time.Millisecond
+	srv := httptest.NewServer(newAPI(st, maxWait).Handler())
+	defer srv.Close()
 
 	for _, q := range []string{
 		"wait=1h",                  // duration beyond max
@@ -32,7 +34,7 @@ func TestWaitClampsToMaxWait(t *testing.T) {
 		start := time.Now()
 		getJSON(t, srv.URL+"/v1/containers/nope?"+q, http.StatusNotFound, nil)
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
-			t.Fatalf("%s: waited %v; want clamp to the 500ms MaxWait", q, elapsed)
+			t.Fatalf("%s: waited %v; want clamp to the %v MaxWait", q, elapsed, maxWait)
 		}
 	}
 }

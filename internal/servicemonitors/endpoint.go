@@ -37,7 +37,7 @@ type Endpoint struct {
 	kubemeta.ScrapeAuth
 	// MetricRelabelings holds the keep/drop subset of the endpoint's
 	// metricRelabelings; other actions are ignored (documented).
-	MetricRelabelings []RelabelRule
+	MetricRelabelings []CostedRule
 	// Interval and ScrapeTimeout are the endpoint's own cadence (Go duration
 	// strings, empty = the agent's -scrape-interval/-scrape-timeout). Honouring
 	// them matters on migration: a kube-prometheus-stack shop routinely has
@@ -134,6 +134,36 @@ func (e *Endpoint) namespaceSecretRefs(ns string) {
 // that the agent compiles — not a structurally-identical local copy for
 // internal/scrape to bridge field-by-field: one type cannot drift from itself.
 type RelabelRule = kubemeta.RelabelRule
+
+// CostedRule is a rule with its kubemeta.RelabelRegexCost, so that a merge can
+// sum costs without parsing. The cost is not on RelabelRule because that is the
+// wire type. NewCostedRule is the only way to set it.
+type CostedRule struct {
+	RelabelRule
+	cost int
+}
+
+// NewCostedRule measures rule. It fails for a regex that does not compile or is
+// too large (kubemeta.ErrRelabelRegexTooLarge).
+func NewCostedRule(rule RelabelRule) (CostedRule, error) {
+	cost, err := kubemeta.RelabelRegexCost(rule.Regex)
+	if err != nil {
+		return CostedRule{}, err
+	}
+	return CostedRule{RelabelRule: rule, cost: cost}, nil
+}
+
+// Cost is the rule's kubemeta.RelabelRegexCost.
+func (r CostedRule) Cost() int { return r.cost }
+
+// RelabelCost is the summed cost of the endpoint's chain.
+func (e Endpoint) RelabelCost() int {
+	total := 0
+	for _, r := range e.MetricRelabelings {
+		total += r.cost
+	}
+	return total
+}
 
 // endpointSpec is the shared endpoint shape of ServiceMonitor endpoints and
 // PodMonitor podMetricsEndpoints.

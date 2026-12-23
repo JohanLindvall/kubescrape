@@ -69,7 +69,8 @@ const MaxTargetBytesPerPod = 256 << 10
 //     They also bind where this one cannot — on the pod's FIRST target, which is
 //     unconditional, and (for the monitor door) on what the INDEX retains
 //     between requests rather than on one response. KEEP.
-//   - The merged-chain bounds (MaxRelabelChainRules/MaxRelabelChainBytes) and
+//   - The merged-chain bounds (MaxRelabelChainRules, MaxRelabelChainBytes,
+//     MaxRelabelChainCost) and
 //     MaxContributorsPerTarget bound growth on the MERGE arm, where no target
 //     is added. This budget now CHARGES that growth too (MergeReport.Bytes →
 //     server.targetDedup.charge), but it cannot refuse it: a refused merge

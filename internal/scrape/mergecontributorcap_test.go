@@ -36,7 +36,7 @@ func TestContributorListStopsAtTheCeiling(t *testing.T) {
 		// nothing here.
 		rep := MergeMonitorEndpoint(&held, name(i), &servicemonitors.Endpoint{
 			Interval: strconv.Itoa(monitors-i) + "s",
-		})
+		}, 0)
 		if rep.ContributorsCapped {
 			refused++
 		}
@@ -81,7 +81,7 @@ func TestContributorCeilingRefusesAttributionNotConfiguration(t *testing.T) {
 	for i := range MaxContributorsPerTarget * 2 {
 		MergeMonitorEndpoint(&held, "ns/filler-"+strconv.Itoa(i), &servicemonitors.Endpoint{
 			Interval: strconv.Itoa(59-i%50) + "s",
-		})
+		}, 0)
 	}
 	if len(held.Monitors) != MaxContributorsPerTarget {
 		t.Fatalf("setup: contributor list is %d long, want the ceiling %d", len(held.Monitors), MaxContributorsPerTarget)
@@ -96,8 +96,8 @@ func TestContributorCeilingRefusesAttributionNotConfiguration(t *testing.T) {
 	rep := MergeMonitorEndpoint(&held, "ns/late", &servicemonitors.Endpoint{
 		Interval: "1s", ScrapeTimeout: "1s",
 		ScrapeAuth:        kubemeta.ScrapeAuth{AuthSecret: "ns/tok/token"},
-		MetricRelabelings: []kubemeta.RelabelRule{keepRule},
-	})
+		MetricRelabelings: costed(keepRule),
+	}, 0)
 	if !rep.ContributorsCapped {
 		t.Error("a contribution past the ceiling was not reported")
 	}
@@ -124,18 +124,18 @@ func TestListedContributorIsNotRefusedByTheCeiling(t *testing.T) {
 	for i := range MaxContributorsPerTarget * 2 {
 		MergeMonitorEndpoint(&held, "ns/m-"+strconv.Itoa(i), &servicemonitors.Endpoint{
 			Interval: strconv.Itoa(8999-i) + "s",
-		})
+		}, 0)
 	}
 	if len(held.Monitors) != MaxContributorsPerTarget {
 		t.Fatalf("setup: contributor list is %d long, want the ceiling %d", len(held.Monitors), MaxContributorsPerTarget)
 	}
 	listed := held.Monitors[MaxContributorsPerTarget-1]
-	if rep := MergeMonitorEndpoint(&held, listed, &servicemonitors.Endpoint{Interval: "1s"}); rep.ContributorsCapped {
+	if rep := MergeMonitorEndpoint(&held, listed, &servicemonitors.Endpoint{Interval: "1s"}, 0); rep.ContributorsCapped {
 		t.Errorf("%q is on the contributor list and lost nothing, but its second endpoint was reported refused", listed)
 	}
 	// And the holder's own second endpoint stays the non-contributor it always
 	// was: it is what Monitor already names.
-	if rep := MergeMonitorEndpoint(&held, "ns/holder", &servicemonitors.Endpoint{Interval: "500ms"}); rep.ContributorsCapped {
+	if rep := MergeMonitorEndpoint(&held, "ns/holder", &servicemonitors.Endpoint{Interval: "500ms"}, 0); rep.ContributorsCapped {
 		t.Error("the URL holder's own second endpoint was reported refused by the contributor ceiling")
 	}
 }

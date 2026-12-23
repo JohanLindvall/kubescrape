@@ -7,8 +7,9 @@ import (
 	"fmt"
 	"regexp"
 	"regexp/syntax"
-	"strings"
 	"unicode/utf8"
+
+	"github.com/JohanLindvall/kubescrape/pkg/regexcost"
 )
 
 // CompileRelabelRegex compiles a relabel rule's regex with Prometheus
@@ -29,10 +30,13 @@ import (
 // agree on what is too large, and the agent never pays the compile the
 // metadata service refused to serve.
 func CompileRelabelRegex(regex string) (*regexp.Regexp, error) {
-	if _, err := RelabelRegexCost(regex); err != nil {
+	src := anchoredRelabelRegex(regex)
+	tree, _, err := parseRelabelRegex(src)
+	if err != nil {
 		return nil, err
 	}
-	return regexp.Compile(anchoredRelabelRegex(regex))
+	re, _, err := regexcost.Compile(src, tree)
+	return re, err
 }
 
 func anchoredRelabelRegex(regex string) string {
@@ -56,6 +60,8 @@ const MaxRelabelRegexCost = 16 << 10
 // can tell "too large" (shrink it) from "not a regex" (fix it).
 var ErrRelabelRegexTooLarge = errors.New("relabel regex is too large to compile")
 
+var errOverRelabelCost = fmt.Errorf("%w (limit %d)", ErrRelabelRegexTooLarge, MaxRelabelRegexCost)
+
 // RelabelRegexCost reports what compiling and holding a relabel regex would
 // cost, WITHOUT compiling it: the same anchored wrap and the same flags as
 // CompileRelabelRegex, and — since a parse is where every regexp.Compile error
@@ -76,114 +82,33 @@ var ErrRelabelRegexTooLarge = errors.New("relabel regex is too large to compile"
 //     multiplies, nothing is expanded).
 //   - PARSE, through case-folded class ranges: under (?i) every rune of a
 //     class range is folded one at a time, so 500 copies of the 13-byte
-//     `[B-\x{1E942}]` cost ~2.5 s.
+//     `[B-\x{1E942}]` cost ~2.5 s. Ranges that end in ASCII are not charged:
+//     they hold few letters, so the text's size bounds them.
 //   - PARSE, through Unicode classes: each \p or \P appends a whole Unicode
 //     table, so one class holding 2700 of them costs ~250 ms and ~80 MB.
 //
-// parseCost estimates the last two from the text, so such a regex is refused
-// without being parsed.
+// regexcost.ParseCostFrom estimates the last two from the text, so such a regex
+// is refused without being parsed.
+//
+// Go's one-pass program, which copies a class's ranges into every instruction,
+// is not charged: regexcost.Compile avoids it when it would be large.
 func RelabelRegexCost(regex string) (int, error) {
-	src := anchoredRelabelRegex(regex)
-	cost := parseCost(src)
-	if cost > MaxRelabelRegexCost {
-		return cost, fmt.Errorf("%w (limit %d)", ErrRelabelRegexTooLarge, MaxRelabelRegexCost)
+	_, cost, err := parseRelabelRegex(anchoredRelabelRegex(regex))
+	return cost, err
+}
+
+func parseRelabelRegex(src string) (*syntax.Regexp, int, error) {
+	parseCost := regexcost.ParseCostFrom(src, utf8.RuneSelf)
+	if parseCost > MaxRelabelRegexCost {
+		return nil, parseCost, errOverRelabelCost
 	}
-	re, err := syntax.Parse(src, syntax.Perl)
+	tree, err := syntax.Parse(src, syntax.Perl)
 	if err != nil {
-		return 0, err
+		return nil, 0, err
 	}
-	var ranges int
-	size := progCost(re, MaxRelabelRegexCost, &ranges)
-	cost = max(cost, size+ranges)
+	cost := max(parseCost, regexcost.ProgramSize(tree, MaxRelabelRegexCost)+regexcost.ClassRanges(tree))
 	if cost > MaxRelabelRegexCost {
-		return cost, fmt.Errorf("%w (limit %d)", ErrRelabelRegexTooLarge, MaxRelabelRegexCost)
+		return nil, cost, errOverRelabelCost
 	}
-	return cost, nil
-}
-
-const (
-	// unicodeClassCharge is at least the ranges the parser appends for any \p
-	// class; TestUnicodeClassChargeCoversEveryTable holds it there.
-	unicodeClassCharge = 2048
-	// The runes the parser folds one at a time (regexp/syntax minFold, maxFold).
-	minFold = 0x0041
-	maxFold = 0x1e943
-)
-
-// parseCost estimates from src's text what parsing it costs. It ignores
-// context, so it can refuse an unusual valid regex but never misses a wide
-// folded range: one needs an upper bound, right after a '-', that is a
-// non-ASCII rune or a \x escape. Narrower ranges are bounded by the text's size.
-func parseCost(src string) int {
-	cost := len(src) + unicodeClassCharge*(strings.Count(src, `\p`)+strings.Count(src, `\P`))
-	class := strings.IndexByte(src, '[')
-	if class < 0 || !mayFoldCase(src) {
-		return cost
-	}
-	for _, hi := range strings.Split(src[class:], "-")[1:] {
-		if strings.HasPrefix(hi, `\x`) {
-			cost += maxFold
-		} else if r, _ := utf8.DecodeRuneInString(hi); r >= utf8.RuneSelf {
-			cost += int(min(r, maxFold)) - minFold
-		}
-	}
-	return cost
-}
-
-// mayFoldCase reports whether any `(?flags` group turns on case folding (i).
-// Deliberately context-free — an `(?i` inside a class or a \Q…\E quote counts
-// too — because over-charging is the safe direction.
-func mayFoldCase(src string) bool {
-	for i := 0; ; {
-		j := strings.Index(src[i:], "(?")
-		if j < 0 {
-			return false
-		}
-		i += j + 2
-		for ; i < len(src) && strings.IndexByte("imsU-", src[i]) >= 0; i++ {
-			if src[i] == 'i' {
-				return true
-			}
-		}
-	}
-}
-
-// progCost is the size of the program re compiles to, by the arithmetic of
-// regexp/syntax's own size check (calcSize): repetition MULTIPLIES its
-// operand's size rather than being expanded, so the walk is linear in the tree
-// however large the program. It saturates just past limit so no product can
-// overflow. Every character class's range count is added to ranges — once per
-// class NODE, since the compiled copies of a repeated class share its ranges.
-func progCost(re *syntax.Regexp, limit int, ranges *int) int {
-	sat := func(n int) int { return min(n, limit+1) }
-	var size int
-	switch re.Op {
-	case syntax.OpLiteral:
-		size = len(re.Rune)
-	case syntax.OpCharClass:
-		*ranges = sat(*ranges + len(re.Rune)/2)
-		size = 1
-	case syntax.OpCapture, syntax.OpStar:
-		size = 2 + progCost(re.Sub[0], limit, ranges)
-	case syntax.OpPlus, syntax.OpQuest:
-		size = 1 + progCost(re.Sub[0], limit, ranges)
-	case syntax.OpConcat, syntax.OpAlternate:
-		for _, sub := range re.Sub {
-			size = sat(size + progCost(sub, limit, ranges))
-		}
-		if re.Op == syntax.OpAlternate && len(re.Sub) > 1 {
-			size += len(re.Sub) - 1
-		}
-	case syntax.OpRepeat:
-		sub := progCost(re.Sub[0], limit, ranges)
-		switch {
-		case re.Max == -1 && re.Min == 0:
-			size = 2 + sub
-		case re.Max == -1:
-			size = 1 + re.Min*sub
-		default:
-			size = re.Max*sub + re.Max - re.Min
-		}
-	}
-	return sat(max(1, size))
+	return tree, cost, nil
 }

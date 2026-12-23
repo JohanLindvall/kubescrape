@@ -22,8 +22,12 @@ func TestSecretKVRegexSourceIsPinned(t *testing.T) {
 		`|` + asciiFold("secret") + `|` + asciiFold("password") + `|` + asciiFold("passwd") +
 		`|` + asciiFold("pwd") + `|` + asciiFold("token") +
 		`|` + asciiFold("access") + `[_-]?` + asciiFold("key") +
-		`)` + handSuffix + `(?:\\?["\'])?\s*[:=]\s*)` +
-		`(?:(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`
+		`)` + handSuffix + `(?:\\?["\'])?\s*(?::=|=>|==|[:=])\s*)` +
+		`(?:((?:Some)?[\[(][\[(\s]*)(?:` +
+		`((?:\\[fnrt][\[(\s]*)*\\")(?:[^"\\]|\\[^"]|\\"(?:[\s,]|\\[fnrt])*\\")*|(\\')(?:[^'\\]|\\[^']|\\'[\s,]*\\')*|` +
+		`(")(?:[^"\\]|\\[\s\S]|"[\s,]*")*|((?:\\[fnrt][\[(\s]*)*')(?:[^'\\]|\\[\s\S]|'(?:[\s,]|\\[fnrt])*')*)|` +
+		`\[(?:[\w\s,.+-]|\\[fnrt])*\]|` +
+		`(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`
 	if got := builtins["secret-kv"].re.String(); got != want {
 		t.Fatalf("table-derived secret-kv regex drifted from the pinned hand-written source:\n got:  %s\nwant: %s", got, want)
 	}
@@ -79,6 +83,31 @@ func TestKeyPrefixDoesNotEatOrdinaryFields(t *testing.T) {
 	} {
 		if got := s.Scrub(in); !strings.Contains(got, redacted) {
 			t.Errorf("secret shipped in clear: %q -> %q", in, got)
+		}
+	}
+}
+
+// A structured body's key is judged by isSecretKey and a line's by the regex. A
+// key only one of them knows is a secret that ships from one source and not the
+// other.
+func TestSecretKeyAgreesWithTheRegex(t *testing.T) {
+	tails := []string{"", "s", "_", "Name", "_count", " ", `"`, `\"`, "'", `" `, ` "`, `""`, `\`, "é"}
+	for _, suffix := range kvSuffixes {
+		tails = append(tails, suffix, "_"+suffix, "-"+strings.ToUpper(suffix), "__"+suffix, "_"+suffix+`"`, suffix+"s")
+	}
+	words := []string{"", "key", "value", "api__key", "access.key", "user"}
+	for _, parts := range kvKeywords {
+		words = append(words, kvExpand(parts)...)
+	}
+	for _, head := range []string{"", "x", "X-Auth-", "db_", "my ", "a.b.", "é", `"`} {
+		for _, word := range words {
+			for _, tail := range tails {
+				for _, key := range []string{head + word + tail, strings.ToUpper(head+word) + tail} {
+					if got, want := isSecretKey(key), secretKVRegexp.MatchString(key+"=x"); got != want {
+						t.Errorf("isSecretKey(%q) = %v, the regex says %v", key, got, want)
+					}
+				}
+			}
 		}
 	}
 }

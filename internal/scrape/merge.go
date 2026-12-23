@@ -94,8 +94,12 @@ type MergeReport struct {
 	AuthConflict bool
 	// RelabelCapped reports that only a PREFIX of this endpoint's
 	// metricRelabelings was folded in — the merged chain reached
-	// MaxRelabelChainRules/MaxRelabelChainBytes and the rest filter nothing.
+	// MaxRelabelChainRules, MaxRelabelChainBytes or MaxRelabelChainCost and the
+	// rest filter nothing.
 	RelabelCapped bool
+	// RelabelCost is the summed cost of the rules this fold appended. The
+	// caller adds it to the heldCost it passes for the next fold.
+	RelabelCost int
 	// ContributorsCapped reports that this endpoint's CONFIGURATION merged but
 	// its monitor's NAME was refused from the target's contributor list, which
 	// is at MaxContributorsPerTarget. Attribution is lost, not configuration —
@@ -154,6 +158,9 @@ type MergeReport struct {
 //
 // What could not be honoured silently comes back in the MergeReport above.
 //
+// heldCost is the summed cost of the chain t already carries. The caller keeps
+// it because the target is the wire type and has nowhere to.
+//
 // # The caller contract: each endpoint is offered to a URL AT MOST ONCE
 //
 // This is a FOLD, not an idempotent operation — the second offer of a chain
@@ -177,7 +184,7 @@ type MergeReport struct {
 // tripled at three (a single Service is exactly the union, which is why
 // nothing caught it for so long). internal/server's
 // TestMergedChainIsTheUnionAcrossMatchingServices drives the real loop.
-func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicemonitors.Endpoint) MergeReport {
+func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicemonitors.Endpoint, heldCost int) MergeReport {
 	var rep MergeReport
 	// The bare gate: one arm per mergeable class of endpointMergeClass —
 	// relabel, cadence, and the whole auth group in a single ScrapeAuth
@@ -194,11 +201,11 @@ func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicem
 	// stampEndpoint built t.MetricRelabelings as a fresh copy, so appending
 	// never writes into the indexed monitor's own slice.
 	if len(ep.MetricRelabelings) > 0 && !relabelChainsEqual(t.MetricRelabelings, ep.MetricRelabelings) {
-		added, capped := appendRelabelChain(t, ep.MetricRelabelings)
-		if added {
+		held := len(t.MetricRelabelings)
+		rep.RelabelCost, rep.RelabelCapped = appendRelabelChain(t, ep, heldCost)
+		if len(t.MetricRelabelings) > held {
 			contributed = true
 		}
-		rep.RelabelCapped = capped
 	}
 	if mergeCadence(t, ep) {
 		contributed = true
@@ -224,12 +231,12 @@ func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicem
 	return rep
 }
 
-// MaxRelabelChainRules and MaxRelabelChainBytes bound the metricRelabelings a
-// single SERVED target may carry once every monitor that resolved to its URL
-// has folded in.
+// MaxRelabelChainRules, MaxRelabelChainBytes and MaxRelabelChainCost bound the
+// metricRelabelings a single SERVED target may carry once every monitor that
+// resolved to its URL has folded in.
 //
-// servicemonitors bounds ONE endpoint's chain at parse time (maxRelabelRules /
-// maxRelabelChainBytes there, both strictly under these, so a target stamped
+// servicemonitors bounds ONE endpoint's chain at parse time (maxRelabelRules,
+// maxRelabelChainBytes and maxRelabelChainCost there, all under these, so a target stamped
 // from a single endpoint can never arrive here already over). This bounds the
 // SUM, and it is a separate bound because the merge CONCATENATES and nothing
 // bounds how many monitors exist: a tenant with namespace edit rights creates
@@ -247,6 +254,9 @@ func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicem
 const (
 	MaxRelabelChainRules = 128
 	MaxRelabelChainBytes = 16 << 10
+	// In kubemeta.RelabelRegexCost units. A plain-text chain within the byte
+	// limit costs about 17k, so only patterns that expand reach this.
+	MaxRelabelChainCost = 2 * kubemeta.MaxRelabelRegexCost
 )
 
 // MaxContributorsPerTarget bounds the contributor list a single SERVED target
@@ -284,34 +294,36 @@ const (
 // target — the same order as MaxRelabelChainBytes.
 const MaxContributorsPerTarget = 32
 
-// appendRelabelChain folds a chain into the target under the ceiling above,
-// reporting whether anything was appended and whether anything was refused.
-// A rule is costed by servicemonitors.RelabelRuleBytes, the parse door's own
+// appendRelabelChain folds an endpoint's chain into the target under the
+// ceilings above, returning the cost of what it appended and whether anything
+// was refused.
+// A rule is sized by servicemonitors.RelabelRuleBytes, the parse door's own
 // accounting (empty sourceLabels included), so the two ceilings measure one
 // quantity.
 //
-// The held size is recomputed per merge rather than carried on the target: the
-// wire model (kubemeta.ScrapeTarget) is served to agents and must not grow a
-// bookkeeping field, chains are small by construction of the bound itself, and
-// a merge happens once per (URL, endpoint) per pod per derivation — not per
-// sample, where the cost would matter.
-func appendRelabelChain(t *kubemeta.ScrapeTarget, add []kubemeta.RelabelRule) (added, capped bool) {
+// The held bytes are summed again per merge, since the target is the wire type
+// and has nowhere to keep them. That is a walk over at most MaxRelabelChainRules
+// rules. The held cost is passed in, because summing it would mean parsing.
+func appendRelabelChain(t *kubemeta.ScrapeTarget, ep *servicemonitors.Endpoint, heldCost int) (added int, capped bool) {
 	held := 0
 	for i := range t.MetricRelabelings {
 		r := &t.MetricRelabelings[i]
 		held += servicemonitors.RelabelRuleBytes(r.Regex, r.SourceLabels)
 	}
-	for i := range add {
+	for _, r := range ep.MetricRelabelings {
 		if len(t.MetricRelabelings) >= MaxRelabelChainRules {
 			return added, true
 		}
-		n := servicemonitors.RelabelRuleBytes(add[i].Regex, add[i].SourceLabels)
+		n := servicemonitors.RelabelRuleBytes(r.Regex, r.SourceLabels)
 		if held+n > MaxRelabelChainBytes {
 			return added, true
 		}
+		if heldCost+added+r.Cost() > MaxRelabelChainCost {
+			return added, true
+		}
 		held += n
-		t.MetricRelabelings = append(t.MetricRelabelings, add[i])
-		added = true
+		added += r.Cost()
+		t.MetricRelabelings = append(t.MetricRelabelings, r.RelabelRule)
 	}
 	return added, false
 }
@@ -408,7 +420,7 @@ func addContributor(t *kubemeta.ScrapeTarget, monitor string) (capped bool) {
 // monitor whose rules merely appear inside the accumulated chain made its own
 // declaration and must be listed as a contributor, whatever the other monitors
 // happen to have asked for.
-func relabelChainsEqual(a, b []kubemeta.RelabelRule) bool {
+func relabelChainsEqual(a []kubemeta.RelabelRule, b []servicemonitors.CostedRule) bool {
 	if len(a) != len(b) {
 		return false
 	}

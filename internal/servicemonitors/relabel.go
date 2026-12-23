@@ -227,8 +227,8 @@ func RelabelRuleBytes(regex string, sourceLabels []string) int {
 	return n
 }
 
-// relabelChain walks the endpoint's metricRelabelings ONCE and returns all
-// three parts of the verdict: the rules kubescrape will apply, the report
+// relabelChain walks the endpoint's metricRelabelings ONCE and returns every
+// part of the verdict: the rules kubescrape will apply with their costs, the report
 // entries for every rule it refused, and — when the CHAIN cannot be honoured at
 // all — the Refused field name that refuses the endpoint itself (see the
 // ceilings above: the aggregate ones keep a prefix, the refusals below cannot).
@@ -267,7 +267,7 @@ func RelabelRuleBytes(regex string, sourceLabels []string) int {
 //     user's regex against a label that was never rewritten, which drops
 //     every series while the target reports up=1 — and the only report was
 //     "action=replace has no effect".
-func (ep endpointSpec) relabelChain() (rules []RelabelRule, ignored []string, refused string) {
+func (ep endpointSpec) relabelChain() (rules []CostedRule, ignored []string, refused string) {
 	chainBytes, chainCost := 0, 0
 	// report appends one TENANT-ECHO entry under maxRelabelIgnored, folding
 	// everything past it into the one constant entry. It is a closure rather
@@ -291,7 +291,7 @@ func (ep endpointSpec) relabelChain() (rules []RelabelRule, ignored []string, re
 	// either way (enforceFieldBounds nils it), so the prefix is dropped rather
 	// than returned, and the entry is appended directly — it is the one thing
 	// an operator must be told.
-	refuse := func(entry, field string) ([]RelabelRule, []string, string) {
+	refuse := func(entry, field string) ([]CostedRule, []string, string) {
 		return nil, append(ignored, entry), field
 	}
 	// capped is set once an AGGREGATE ceiling has bound. The chain is closed
@@ -381,25 +381,25 @@ func (ep endpointSpec) relabelChain() (rules []RelabelRule, ignored []string, re
 		// (kubemeta.CompileRelabelRegex runs it before compiling), so the two
 		// doors cannot disagree about what a regex is or what is too large —
 		// and it parses without compiling.
-		cost, err := kubemeta.RelabelRegexCost(r.Regex)
-		switch {
-		case errors.Is(err, kubemeta.ErrRelabelRegexTooLarge):
-			return refuse(relabelOversizeIgnored, relabelRefusedField)
-		case err != nil:
-			return refuse(relabelInvalidIgnored, relabelRefusedField)
-		case chainCost+cost > maxRelabelChainCost:
-			ignored = append(ignored, relabelCappedIgnored)
-			capped = true
-			continue
-		}
-		chainCost += cost
-		chainBytes += n
-		rules = append(rules, RelabelRule{
+		rule, err := NewCostedRule(RelabelRule{
 			// Normalized, so everything downstream compares one spelling.
 			Action:       strings.ToLower(r.Action),
 			SourceLabels: r.SourceLabels,
 			Regex:        r.Regex,
 		})
+		switch {
+		case errors.Is(err, kubemeta.ErrRelabelRegexTooLarge):
+			return refuse(relabelOversizeIgnored, relabelRefusedField)
+		case err != nil:
+			return refuse(relabelInvalidIgnored, relabelRefusedField)
+		case chainCost+rule.cost > maxRelabelChainCost:
+			ignored = append(ignored, relabelCappedIgnored)
+			capped = true
+			continue
+		}
+		chainCost += rule.cost
+		chainBytes += n
+		rules = append(rules, rule)
 	}
 	return rules, ignored, ""
 }

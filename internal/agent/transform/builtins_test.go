@@ -799,7 +799,7 @@ func TestPatternCostIsBoundedNotJustItsLength(t *testing.T) {
 	}
 	for _, tc := range []struct{ name, pat, want string }{
 		{"a counted repeat of a class", strings.Repeat(`\w{1000}`, 1000), "instructions"},
-		{"an alternation of repeated classes", strings.Join(alt, "|"), "instructions"},
+		{"an alternation of repeated classes", strings.Join(alt, "|"), "too slow to parse"},
 		// (Nested repeats are already bounded by regexp itself — a product of
 		// counts past 1000 is "invalid repeat count" — so the multiplier
 		// that reaches the cache is a counted repeat of a long subexpression.)

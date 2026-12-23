@@ -543,8 +543,7 @@ pipeline is off, never that it is healthy.
 
 ## Accepted security residuals
 
-An adversarial review of this repo's own security work found seven things that
-were argued about and **left in place**. They are written here, in the document
+These things were argued about and **left in place**. They are written here, in the document
 an operator reads, rather than only in the comment at the code that leaves
 them — a residual nobody can find is indistinguishable from one nobody thought
 about. Each says what it is, why the obvious closure was rejected, and what
@@ -726,7 +725,26 @@ so. **What you can do**: the same NetworkPolicies as residual 1
 memory limit, which turns the worst case into a restart rather than a node
 problem.
 
-**An eighth, smaller one is documented at its flag rather than here**: with
+**8. Log scrubbing misses some shapes of secret, and never looks at OTLP
+attributes.** Three gaps are accepted, all described under
+[Agent: log scrubbing](#agent-log-scrubbing):
+
+* *Text lines* in the partial-redaction table there, such as
+  `{"secret":{"data":"hunter2"}}` or `password=correct horse`. The line can say
+  `[REDACTED]` and still carry the secret. Finding where such a value ends needs
+  a scanner, and guessing would redact into the next field.
+* *A nested map under a secret key* in a structured OTLP body. The map is judged
+  by its own keys, so `secret: {value: hunter2}` is forwarded unchanged.
+* *OTLP attributes* on resources, scopes and log records. Scrubbing covers
+  bodies only.
+
+`kubescrape_log_scrubbed_total` cannot show any of them. **What you can do**:
+quote values, avoid nesting objects under secret keys, add `logScrubbing` rules
+for the text and body shapes your applications write, and drop or rewrite
+sensitive attributes with a [transform](#agent-transforms-starlark) or in the
+sender.
+
+**A smaller one is documented at its flag rather than here**: with
 `-debug-token-file` set, the `/debug/otlp/ui` page cannot present the token from
 its own `fetch`, so the UI is reachable through a port-forward or a
 header-adding proxy but not by pasting a token into the page. A token is
@@ -2068,7 +2086,7 @@ too often to be defaults).
 Built-ins run in the order listed, except that `private-key`, when selected,
 always runs first: another pattern could otherwise redact part of the PEM
 header and leave the key body in the line. An unquoted `SECRET_KEY=<PEM>`
-therefore becomes `SECRET_KEY=[REDACTED]]` and counts under both `private-key`
+therefore counts under both `private-key`
 and `secret-kv`.
 
 `secret-kv` keeps the key and separator so the line stays readable, and
@@ -2076,19 +2094,49 @@ redacts a QUOTED value to its closing quote, so a passphrase containing
 spaces or commas does not survive as a tail. That includes a quote ESCAPED
 inside it (`{"password":"he said \"hi\" ok"}` goes whole) and the
 escaped-quote spelling a payload stringified into a JSON field takes
-(`{"msg":"password=\"hunter2\" tail"}`, which used to emit
-`password=[REDACTED]"hunter2\"` — a line that CLAIMS a redaction and still
-carries the secret). Two shapes are **not** fully redacted, both visible in
-the output: an UNQUOTED value containing one of the value class' own
-delimiters (`&`, `,`, `;`, `}`, `]`, `)`, whitespace or a quote) is redacted
-only up to that delimiter — quote the value, which every structured logger
-already does — and more than ONE level of escaping is not decoded.
+(`{"msg":"password=\"hunter2\" tail"}`). The separators are `:`, `=`, `:=`, `=>` and `==`. A quoted
+value may also stand inside `(` or `Some(`, and a list of strings collapses to
+one element, so `{"X-Auth-Token":["a","b"]}` becomes
+`{"X-Auth-Token":["[REDACTED]"]}` and stays valid JSON. Inside a JSON string the
+list may be pretty-printed, with its line breaks written as `\n`. A list of
+numbers or bare words goes whole, like a bare number: `{"token":[1234,5678]}`
+becomes `{"token":[REDACTED]}`, and so does an empty list.
+
+These shapes are **not** fully redacted in text lines. The line can say
+`[REDACTED]` and still carry the rest of the secret:
+
+| Shape | Example | What you can do |
+|---|---|---|
+| Unquoted value with a space, a quote or one of `&` `,` `;` `}` `]` `)` | `password=correct horse`, `password={noop}hunter2` | Quote the value |
+| Nested object, object in a list, or nested list | `{"secret":{"data":"hunter2"}}`, `{"token":[{"v":"hunter2"}]}`, `{"token":[[1,2],[3]]}` | Add a rule, or do not log it |
+| List that mixes strings with other values or quote kinds | `["a", b]`, `['a', "b"]` | Add a rule, or quote every element the same way |
+| Quoted value after any other prefix | `password=b'hunter2'`, `password: Ok("hunter2")` | Add a rule, or log the plain string |
+| YAML block value | `password: \|` with the value on the next line | Write the value quoted on the key's line; the next line is usually a separate record |
+| More than one level of escaping | `{\\\"password\\\":\\\"hunter2\\\"}` | Add a rule, or stringify once |
+
+A rule runs after the built-ins, so write it for the line they leave behind. The
+shapes are pinned by `TestKnownPartialRedactions`.
+
 `url-userinfo` redacts to the LAST `@` in the token, so a DSN password
 containing one (`svc:p@ss@db-1`) goes whole.
 
+In a **structured** OTLP log body (a map or a list) the key decides. With
+`secret-kv` enabled, a key the pattern recognises replaces its whole value with
+`[REDACTED]`: a string with whatever spaces or delimiters it holds, a number, a
+boolean, bytes, and each such element of a list. The redaction counts under
+`secret-kv`, also when another pattern would have matched the value. Harmless
+text goes too (`token: expired for user bob`), while keys such as `secretName`
+and `token_count` are left alone. Not covered:
+
+* **Nested maps under a secret key**, in a list or not. A map is judged by its
+  own keys, so `secret: {value: hunter2}` is forwarded unchanged and
+  `secret: {password: hunter2}` is redacted.
+* **OTLP attributes** — resource, scope and log record attributes that a sender
+  pushes. Scrubbing covers bodies only.
+
 The opposite direction is accepted, deliberately — over-redaction is far safer
 than under-redaction in a compliance control, though it is not free, since
-scrubbing runs before every downstream extraction. Four shapes lose more than
+scrubbing runs before every downstream extraction. Five shapes lose more than
 the secret:
 
 * **A quoted keyword followed by `:` or `=`** is, to RE2, indistinguishable
@@ -2110,6 +2158,9 @@ the secret:
   in a quoted value are lost:
   `{"password":"-----BEGIN PRIVATE KEY----- bad header","msg":"kept"}` becomes
   `{"password":"[REDACTED]`.
+* **An assignment that ends its string**, with or without an opening `(` or
+  `[`, runs into the next field: `{"msg":"parse token: (","user":"bob"}` becomes
+  `{"msg":"parse token: ("[REDACTED]"user":"bob"}`.
 
 Each is pinned by a test (`TestKnownOverRedactionsAreAccepted`,
 `TestSecretValueSuffixOverReachesOnSDKCallNames`), so a future change to the
@@ -3638,7 +3689,14 @@ traces: |
   `bytes`, and `print` and `fail`, which render their arguments exactly as
   `str()` does, plus `re.findall`/`re.replace`), and `*` and `+` — operators, with
   no builtin to shadow — are rewritten into guarded calls between parse and
-  resolve. `int` is shadowed as well, for CPU rather than memory: it refuses a
+  resolve. So are slices: one that copies (any list slice, and a string, bytes
+  or tuple slice with a step) is charged to the allocation budget. `list`,
+  `tuple`, `sorted`, `reversed`, `enumerate` and `zip` are
+  refused before they allocate, `zip` at rows × columns; an iterable with no
+  known length (`codepoints()`, `codepoint_ords()`, `bytes.elems()`) is read
+  only up to the limit. Not bounded: methods such as `l.extend(…)`, and
+  unpacking such an iterable into a call, `f(*s.codepoints())`, which builds
+  the whole argument list first. `int` is shadowed as well, for CPU rather than memory: it refuses a
   string argument over 4096 characters (positional or `x=`), because Go's
   decimal parse is quadratic and runs inside one uninterruptible step, so
   neither the step limit nor the clock could stop an `int()` over a long log
@@ -3662,8 +3720,10 @@ predeclared environment:
   is a script error like any other, and so is one too costly to cache for the
   life of the process — which matters only when a script builds patterns from
   data: over 8 KiB of text, over 64 capture groups (use `(?:…)` for groups
-  nothing reads), or compiling to more than 16Ki instructions (a counted
-  repeat multiplies what it repeats: `\w{1000}` is a thousand of them).
+  nothing reads), slow to parse (many `\p` classes, or several class ranges
+  tens of thousands of characters wide under `(?i)`), or compiling to more than
+  16Ki instructions (a counted repeat multiplies what it repeats: `\w{1000}` is
+  a thousand of them, and a class such as `\pL` counts for its Unicode table).
 * **`log(msg)`** — a throttled (1/s per script) line into the agent log, for
   debugging a predicate without flooding the agent's own stream. The text
   arrives as `output=` on a `msg="transform script log"` line — it used to be
@@ -4031,9 +4091,11 @@ Template context and functions:
 
 A `regexMatch`/`regexReplace` pattern whose compiled program would exceed
 8192 instructions is refused rather than compiled. A repeat multiplies —
-`x{999}` alone is ~1000 — so a few kilobytes of pattern can be a program of
-tens of megabytes. A LITERAL pattern that large fails startup (and
-`-check-config`); a pattern built from pod data (an annotation, a label)
+`x{999}` alone is ~1000 — and a class such as `\pL` counts for its Unicode
+table, so a few kilobytes of pattern can be a program of tens of megabytes. A
+pattern that is slow to parse is refused too: many `\p` classes, or several
+class ranges tens of thousands of characters wide under `(?i)`. A LITERAL
+pattern refused this way fails startup (and `-check-config`); a pattern built from pod data (an annotation, a label)
 omits the attribute from that resource, like any other failed render.
 
 Order of application: defaults → static → templates → enable/disable filter.
@@ -4201,7 +4263,8 @@ may spend that whole 8 KiB (the one shape that is legitimately large is a
 metric allowlist written as one `keep` rule with a long alternation); a
 **served target** may carry 128 rules totalling 16 KiB once every monitor that
 resolved to its URL has merged in (chains concatenate, so N monitors on one URL
-would otherwise multiply). The rule-count and chain-byte ceilings keep the
+would otherwise multiply), and may cost at most 32k units, measured as described
+below. The rule-count, chain-byte and chain-cost ceilings keep the
 PREFIX and refuse the rest — the excess filters nothing, which **fails open**
 for the refused tail: a `keep` that does not survive the cut was an allowlist,
 and without it the target exports what the allowlist excluded. A single rule
@@ -4215,9 +4278,14 @@ case-folded class ranges and `\p{…}` classes expand while parsing: 8 KiB of
 `a{1000}` compiles to over a million instructions) and charged the same way:
 16k units per endpoint's chain, one rule over them refuses the endpoint
 (`metricRelabelings.regex(oversize)`) and rules that overflow them together
-keep the prefix. An 8 KiB metric-name allowlist measures about half that. The
-parsing half is estimated from the text, so a case-insensitive (`(?i)`) class
-range ending in a `\x` escape is always refused; write the character itself.
+keep the prefix. A served target's merged chain gets twice that, 32k units
+(32,768), so a few monitors with unusually expensive regexes on one URL can lose
+their last rules; plain-text chains within the rule and byte limits cost about
+17k at most and are not affected. An 8 KiB metric-name allowlist measures about half that. The
+parsing half is estimated from the text: a case-insensitive (`(?i)`) class
+range that ends above ASCII is charged for the characters it spans, whether its
+bounds are written directly or as `\x` or octal escapes, so a very wide one, or
+many moderately wide ones, are refused.
 After a `[`, a `(?i)` regex may also be refused for a `-` directly before a
 high non-ASCII character such as a Chinese or Japanese one, even outside a class.
 Neither is

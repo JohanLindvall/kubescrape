@@ -23,10 +23,11 @@ package transform
 // universe stays as it is.
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"regexp"
-	resyntax "regexp/syntax"
+	"regexp/syntax"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +37,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/clip"
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
-	"github.com/JohanLindvall/kubescrape/internal/regexcost"
+	"github.com/JohanLindvall/kubescrape/pkg/regexcost"
 )
 
 // maxCachedPatterns bounds the compiled-regex cache. Scripts use literal
@@ -70,9 +71,7 @@ const maxPatternBytes = 8 << 10
 const maxCachedPatternBytes = 1 << 20
 
 // maxPatternInsts bounds ONE pattern's compiled program, ESTIMATED from its
-// parse tree before anything is compiled (regexcost.Insts — the same
-// arithmetic regexp/syntax applies for its own ErrLarge check, so the estimate
-// tracks the real program to within the instructions every program carries). It is
+// parse tree before anything is compiled (regexcost.Insts). It is
 // the bound on both costs a data-derived pattern can amplify: the compile (and
 // the memory it retains in the cache), and every MATCH, since RE2's matcher is
 // linear in the subject with a constant proportional to the program. 16Ki is
@@ -134,20 +133,18 @@ func compiledPattern(pat string) (*regexp.Regexp, error) {
 	// that fails to compile (or is refused) is never cached, so a stream of
 	// them pays this per call. A racing duplicate compile is wasted work and
 	// nothing worse.
-	insts, err := patternCost(pat)
+	tree, insts, err := parsePattern(pat)
 	if err != nil {
 		return nil, err
 	}
-	// A COPY, exactly len(pat) long, before anything retains it: the cache
-	// keeps the string twice — as the map key, and as the compiled Regexp's
-	// source text — and a data-derived pattern is usually a VIEW of something
-	// much larger (r.body[0:16] slices the body; an escape-free lifted JSON
-	// attribute aliases the whole line), so without the copy each entry pinned
-	// its subject for the life of the process while reCacheLen counted only
-	// the pattern: 32 sixteen-byte patterns sliced from 1 MiB bodies kept 32
-	// MiB live under a tally reading 512 bytes.
-	pat = strings.Clone(pat)
-	re, err := regexp.Compile(pat)
+	// A COPY, before anything retains it: the cache keeps the string as the map
+	// key and as the compiled Regexp's source text, and a data-derived pattern is
+	// usually a VIEW of something much larger (r.body[0:16] slices the body; an
+	// escape-free lifted JSON attribute aliases the whole line), so without the
+	// copy each entry pinned its subject for the life of the process while
+	// reCacheLen counted only the pattern: 32 sixteen-byte patterns sliced from
+	// 1 MiB bodies kept 32 MiB live under a tally reading 512 bytes.
+	re, pat, err := regexcost.Compile(strings.Clone(pat), tree)
 	if err != nil {
 		return nil, err
 	}
@@ -191,27 +188,28 @@ func evictOnePattern() bool {
 	return evicted
 }
 
-// patternCost parses pat — as regexp.Compile will, with the Perl flags — and
-// refuses it when its capture groups or its ESTIMATED program exceed the
-// bounds above, returning the estimate the cache accounts it under. It costs a
-// second parse on a cache miss, and the walk is O(pattern): what it must not
-// do is compile to count (Simplify + syntax.Compile measured 297 ms for the
-// million-instruction shape, as much as the compile it would guard).
-func patternCost(pat string) (int, error) {
-	tree, err := resyntax.Parse(pat, resyntax.Perl)
+// parsePattern parses pat and refuses it when the parse would take too long, or
+// when its capture groups or its ESTIMATED program exceed the bounds above. It
+// returns the tree and the estimate the cache accounts it under. It must not
+// compile to count: that costs as much as the compile it would guard.
+func parsePattern(pat string) (*syntax.Regexp, int, error) {
+	tree, err := regexcost.Parse(pat)
+	if syn, ok := errors.AsType[*syntax.Error](err); ok && syn.Code == syntax.ErrLarge {
+		return nil, 0, errors.New("pattern is too slow to parse: a counted repeat multiplies what it repeats, each \\p class appends a whole Unicode table, and under (?i) every character of a class range is folded on its own — use fewer repeats and \\p classes, or narrower ranges")
+	}
 	if err != nil {
-		return 0, err // regexp.Compile would fail identically; same error text
+		return nil, 0, err
 	}
 	if g := tree.MaxCap(); g > maxPatternGroups {
-		return 0, fmt.Errorf("pattern with %d capture groups is over the %d-group limit (each submatch step copies every group's slots, so the cost grows much faster than the count) — use (?:...) for groups nothing reads",
+		return nil, 0, fmt.Errorf("pattern with %d capture groups is over the %d-group limit (each submatch step copies every group's slots, so the cost grows much faster than the count) — use (?:...) for groups nothing reads",
 			g, maxPatternGroups)
 	}
 	n := regexcost.Insts(tree, maxPatternInsts)
 	if n > maxPatternInsts {
-		return 0, fmt.Errorf("pattern compiles to more than %d instructions (a counted repeat multiplies what it repeats: x{1000} is a thousand copies of x) — the program is retained in the cache and walked per subject byte, so a data-derived pattern must not be arbitrarily large",
+		return nil, 0, fmt.Errorf("pattern compiles to more than %d instructions (a counted repeat multiplies what it repeats: x{1000} is a thousand copies of x, and a class such as \\pL counts for its table) — the program is retained in the cache and walked per subject byte, so a data-derived pattern must not be arbitrarily large",
 			maxPatternInsts)
 	}
-	return n, nil
+	return tree, n, nil
 }
 
 // bytesPerMatch is what one re.findall match costs: the []string entry the
@@ -650,14 +648,18 @@ func predeclared(signal string) starlark.StringDict {
 		"log":   logBuiltin(signal),
 		"print": printBuiltin(signal),
 		"fail":  failBuiltin(),
-		// The `*` and `+` rewrite targets. Named, not anonymous, because the
+		// The `*`, `+` and slice rewrite targets. Named, not anonymous, because the
 		// resolver only binds names — checkReservedNames keeps a script from
 		// binding them itself.
 		mulGuard:  mulBuiltin(),
 		addGuard:  addBuiltin(),
 		iaddGuard: iaddBuiltin(),
-		"range":   boundedRange(),
-		"int":     boundedInt(),
+
+		sliceGuard: sliceBuiltin(sliceGuard, false),
+		stepGuard:  sliceBuiltin(stepGuard, true),
+
+		"range": boundedRange(),
+		"int":   boundedInt(),
 	}
 	for _, name := range materialisers {
 		d[name] = boundedMaterialiser(name)

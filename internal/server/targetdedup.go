@@ -68,6 +68,9 @@ type targetDedup struct {
 	// holder pointed operators at a monitor with no auth material at all.
 	// Lazily allocated: most pods never merge an auth group.
 	authOwner map[string]string
+	// relabelCost is the summed cost of the relabel chain each URL's monitor
+	// target carries, absent when zero. Lazily allocated.
+	relabelCost map[string]int
 	// base is where this pod's targets start in *out — the dedup is per pod
 	// while the slice accumulates across the node, and collisions() needs the
 	// pod's own window.
@@ -213,6 +216,7 @@ func (d *targetDedup) reset(out *[]kubemeta.ScrapeTarget) {
 		clear(d.urlOwner)
 	}
 	clear(d.authOwner)
+	clear(d.relabelCost)
 	clear(d.contribCapReported)
 }
 
@@ -251,19 +255,31 @@ func (d *targetDedup) servingAuth(url, holder string) string {
 
 // mergeInto folds a monitor endpoint into the target already holding its URL
 // (scrape.MergeMonitorEndpoint) and does the merge's ACCOUNTING: the byte
-// charge against the pod's budget and the record of an adopted credential. The
+// charge against the pod's budget, the chain's running cost and the record of an
+// adopted credential. The
 // verdicts come back on the report for the caller to act on — the served
 // derivation REPORTS them (reportMerge), /v1/explain renders them — which is
 // why the two halves are separate: explain must run every accounting step and
 // none of the reporting, and an accounting step spelled by hand at each call
 // site is one a future step would silently miss.
 func (d *targetDedup) mergeInto(held *kubemeta.ScrapeTarget, url, monitor string, ep *servicemonitors.Endpoint) scrape.MergeReport {
-	rep := scrape.MergeMonitorEndpoint(held, monitor, ep)
+	rep := scrape.MergeMonitorEndpoint(held, monitor, ep, d.relabelCost[url])
 	d.charge(rep.Bytes)
+	d.chargeRelabelCost(url, rep.RelabelCost)
 	if rep.AuthAdopted {
 		d.adoptedAuth(url, monitor)
 	}
 	return rep
+}
+
+func (d *targetDedup) chargeRelabelCost(url string, cost int) {
+	if cost == 0 {
+		return
+	}
+	if d.relabelCost == nil {
+		d.relabelCost = make(map[string]int, 1)
+	}
+	d.relabelCost[url] += cost
 }
 
 // monitorHolder returns the MONITOR-derived target already holding a URL, when
@@ -358,11 +374,19 @@ func (d *targetDedup) offerServiceMonitor(offers *monitorOffers, pod *kubemeta.P
 		return endpointOffer{url: url, resolved: true, merged: true, held: held,
 			rep: d.mergeInto(held, url, sme.monitor, sme.endpoint)}
 	}
+	return d.offerNew(url, sme.endpoint, scrape.MonitorTargets(*pod, svc, sme.monitor, *sme.endpoint))
+}
+
+// offerNew adds the targets of a monitor endpoint whose URL no monitor target
+// holds yet.
+func (d *targetDedup) offerNew(url string, ep *servicemonitors.Endpoint, targets []kubemeta.ScrapeTarget) endpointOffer {
 	o := endpointOffer{url: url, resolved: true}
-	for _, t := range scrape.MonitorTargets(*pod, svc, sme.monitor, *sme.endpoint) {
+	for _, t := range targets {
 		if v := d.add(t); !v.ok() {
 			o.refused = v
+			continue
 		}
+		d.chargeRelabelCost(url, ep.RelabelCost())
 	}
 	return o
 }
@@ -380,13 +404,7 @@ func (d *targetDedup) offerPodMonitor(pod *kubemeta.Pod, name string, ep *servic
 		return endpointOffer{url: url, resolved: true, merged: true, held: held,
 			rep: d.mergeInto(held, url, name, ep)}
 	}
-	o := endpointOffer{url: url, resolved: true}
-	for _, t := range scrape.PodMonitorTargets(*pod, name, *ep) {
-		if v := d.add(t); !v.ok() {
-			o.refused = v
-		}
-	}
-	return o
+	return d.offerNew(url, ep, scrape.PodMonitorTargets(*pod, name, *ep))
 }
 
 // targetVerdict is add's answer: accepted, or WHICH of the two per-pod ceilings

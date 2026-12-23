@@ -3,6 +3,7 @@
 package logscrub
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -155,6 +156,22 @@ func TestQuotedCredentialsAreRemovedWhole(t *testing.T) {
 		{name: "escape-quoted", tmpl: `{"msg":"password=\"%s\" tail"}`, quote: '"', escaped: true},
 		{name: "json-in-json", tmpl: `{\"access_token\":\"%s\"}`, quote: '"', escaped: true},
 		{name: "escape-quoted-single", tmpl: `token=\'%s\'`, quote: '\'', escaped: true},
+		{name: "go-assign", tmpl: `password := "%s"`, quote: '"'},
+		{name: "ruby-hash", tmpl: `{"password"=>"%s"}`, quote: '"'},
+		{name: "comparison", tmpl: `token == '%s'`, quote: '\''},
+		{name: "escaped-go-assign", tmpl: `{"msg":"password := \"%s\" tail"}`, quote: '"', escaped: true},
+		{name: "escaped-ruby-hash", tmpl: `{"msg":"{\"password\"=>\"%s\"}"}`, quote: '"', escaped: true},
+		{name: "escaped-comparison", tmpl: `{"msg":"token == \"%s\""}`, quote: '"', escaped: true},
+		{name: "paren", tmpl: `password: ("%s")`, quote: '"'},
+		{name: "rust-some", tmpl: `password: Some("%s"), user: "bob"`, quote: '"'},
+		{name: "rust-some-pretty", tmpl: "password: Some(\n    \"%s\",\n)", quote: '"'},
+		{name: "escaped-paren", tmpl: `{"msg":"password: (\"%s\")"}`, quote: '"', escaped: true},
+		{name: "escaped-rust-some", tmpl: `{"msg":"password: Some(\"%s\")"}`, quote: '"', escaped: true},
+		{name: "json-list", tmpl: `{"X-Auth-Token":["%s"],"user":["bob"]}`, quote: '"'},
+		{name: "single-quoted-list", tmpl: `{'token': ['%s'], 'user': 'bob'}`, quote: '\''},
+		{name: "escaped-list", tmpl: `{"msg":"{\"token\":[\"%s\"]}"}`, quote: '"', escaped: true},
+		{name: "escaped-single-quoted-list", tmpl: `token=[\'%s\']`, quote: '\'', escaped: true},
+		{name: "list-in-some", tmpl: `token: Some(["%s"])`, quote: '"'},
 	}
 	values := []string{
 		"hunter2",
@@ -193,6 +210,91 @@ func TestQuotedCredentialsAreRemovedWhole(t *testing.T) {
 	}
 }
 
+// A list collapses to one element, whatever separates or fills its strings.
+func TestSecretKVCollapsesQuotedLists(t *testing.T) {
+	s := mustNew(t, Config{Builtin: []string{"defaults"}})
+	for _, c := range []struct{ in, want string }{
+		{`{"X-Auth-Token":["hunter2","a, b]"],"user":"bob"}`, `{"X-Auth-Token":["[REDACTED]"],"user":"bob"}`},
+		{`{"token": [ "a\"b" , "", "c" ], "ids": ["1", "2"]}`, `{"token": [ "[REDACTED]" ], "ids": ["1", "2"]}`},
+		{`{"token":["","hunter2"]}`, `{"token":["[REDACTED]"]}`},
+		{`{"msg":"{\"token\":[\"a\", \"b\"]}","user":"bob"}`, `{"msg":"{\"token\":[\"[REDACTED]\"]}","user":"bob"}`},
+		{`{"token"=>["a", "b"]}`, `{"token"=>["[REDACTED]"]}`},
+		{`token=['a', 'b'] tail`, `token=['[REDACTED]'] tail`},
+		{`token=("a", "b") tail`, `token=("[REDACTED]") tail`},
+		// Go's %q of a []string has no commas.
+		{`map["X-Auth-Token":["a" "b"]]`, `map["X-Auth-Token":["[REDACTED]"]]`},
+		// A cut line redacts to its end.
+		{`{"token":["a","hunt`, `{"token":["[REDACTED]`},
+	} {
+		got := s.Scrub(c.in)
+		if got != c.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+		if json.Valid([]byte(c.in)) && !json.Valid([]byte(got)) {
+			t.Errorf("scrub broke the JSON: %q -> %q", c.in, got)
+		}
+	}
+}
+
+// Inside a JSON string a pretty-printer's newline is the two characters \n.
+func TestSecretKVReadsEscapedLineBreaks(t *testing.T) {
+	s := mustNew(t, Config{Builtin: []string{"defaults"}})
+	for _, c := range []struct{ in, want string }{
+		{`{"msg":"{\n  \"token\": [\n    \"hunter2\"\n  ],\n  \"user\": \"bob\"\n}"}`,
+			`{"msg":"{\n  \"token\": [\n    \"[REDACTED]\"\n  ],\n  \"user\": \"bob\"\n}"}`},
+		{`{"msg":"{\"token\": [\"a\",\n    \"hunter2\"], \"user\": \"bob\"}"}`,
+			`{"msg":"{\"token\": [\"[REDACTED]\"], \"user\": \"bob\"}"}`},
+		{`{"msg":"{\r\n\t\"token\": [\r\n\t\t\"a\",\r\n\t\t\"hunter2\"\r\n\t]"}`,
+			`{"msg":"{\r\n\t\"token\": [\r\n\t\t\"[REDACTED]\"\r\n\t]"}`},
+		{`{"msg":"password: Some(\n    \"hunter2\",\n)"}`, `{"msg":"password: Some(\n    \"[REDACTED]\",\n)"}`},
+		{`{"msg":"password: Some(\n    [\n \"a\",\n \"hunter2\"])"}`, `{"msg":"password: Some(\n    [\n \"[REDACTED]\"])"}`},
+		{`{"msg":"{\n  token: [\n    'a',\n    'hunter2'\n  ],\n  user: 'bob'"}`,
+			`{"msg":"{\n  token: [\n    '[REDACTED]'\n  ],\n  user: 'bob'"}`},
+		{`{"msg":"{\"token\":[\n  1234,\n  5678\n],\n\"user\":\"bob\"}"}`,
+			`{"msg":"{\"token\":[REDACTED],\n\"user\":\"bob\"}"}`},
+		// The quote that closes the message is no list element.
+		{`{"msg":"parse token: [\n","user":"bob"}`, `{"msg":"parse token: [REDACTED]","user":"bob"}`},
+	} {
+		if got := s.Scrub(c.in); got != c.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}
+
+// A list of bare words or numbers goes whole, brackets included, as a bare
+// scalar does.
+func TestSecretKVRedactsUnquotedLists(t *testing.T) {
+	s := mustNew(t, Config{Builtin: []string{"defaults"}})
+	for _, c := range []struct{ in, want string }{
+		{`{"token":[1234,5678]}`, `{"token":[REDACTED]}`},
+		{`{"token": [ -1.5e+3, null, true ], "ids": [1, 2]}`, `{"token": [REDACTED], "ids": [1, 2]}`},
+		{`{"token":[],"user":"bob"}`, `{"token":[REDACTED],"user":"bob"}`},
+		{`password=[104 117 110] user=bob`, `password=[REDACTED] user=bob`},
+		// Another key inside the brackets is not part of the list.
+		{`token=[abc user=bob]`, `token=[REDACTED] user=bob]`},
+		{`{"msg":"parse token: [1, 2","ids":[3]}`, `{"msg":"parse token: [REDACTED], 2","ids":[3]}`},
+	} {
+		if got := s.Scrub(c.in); got != c.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestSecretKVUnquotedValueAfterWideSeparators(t *testing.T) {
+	s := mustNew(t, Config{Builtin: []string{"defaults"}})
+	for _, c := range []struct{ in, want string }{
+		{`password := hunter2 tail`, `password := [REDACTED] tail`},
+		{`password => hunter2 tail`, `password => [REDACTED] tail`},
+		{`password == hunter2 tail`, `password == [REDACTED] tail`},
+		{`password=>hunter2`, `password=>[REDACTED]`},
+		{`password: Some(hunter2)`, `password: [REDACTED])`},
+	} {
+		if got := s.Scrub(c.in); got != c.want {
+			t.Errorf("Scrub(%q)\n got %q\nwant %q", c.in, got, c.want)
+		}
+	}
+}
+
 // The invariant behind the cases above, over the shapes whose credential the
 // scrubber can DELIMIT — a quoted value of any of the forms above, an unquoted
 // value with no delimiter inside it, a Bearer token, an AWS key id, a DSN
@@ -207,8 +309,8 @@ func TestQuotedCredentialsAreRemovedWhole(t *testing.T) {
 // leaving the failing shapes out of the corpus was the same
 // report-success-while-failing this package exists to prevent. The shapes
 // where the scrubber CANNOT see where the value ends — an unquoted value
-// containing one of its own delimiters, and more than one level of escaping —
-// are enumerated, explained and pinned by TestKnownPartialRedactions. A case
+// containing one of its own delimiters, more than one level of escaping, and
+// nested or prefixed values — are enumerated, explained and pinned by TestKnownPartialRedactions. A case
 // added here that belongs there is the overclaim; a case there that starts
 // passing here belongs here.
 func TestRedactionNeverClaimsMoreThanItRemoved(t *testing.T) {
@@ -249,7 +351,7 @@ func TestRedactionNeverClaimsMoreThanItRemoved(t *testing.T) {
 }
 
 // The residual holes in the invariant above, named and pinned rather than left
-// out of a corpus. Both are shapes where the scrubber cannot see where the
+// out of a corpus. They are shapes where the scrubber cannot see where the
 // value ENDS, so redacting to the end would corrupt the record instead — and
 // scrubbing runs BEFORE logAttributes, enrich, logMetrics and the rules, so a
 // corrupted line kills every field extraction downstream of it.
@@ -257,7 +359,7 @@ func TestRedactionNeverClaimsMoreThanItRemoved(t *testing.T) {
 // These outputs are pinned EXACTLY, in both directions. If a change makes one
 // of them redact the whole credential, this test fails and the case belongs in
 // TestRedactionNeverClaimsMoreThanItRemoved. If a change makes one of them
-// redact LESS, or opens a third hole, this test fails too. That is the whole
+// redact LESS, or opens another hole, this test fails too. That is the whole
 // point: the decision gets re-made here, deliberately, instead of a case
 // quietly disappearing from a corpus.
 func TestKnownPartialRedactions(t *testing.T) {
@@ -268,14 +370,15 @@ func TestKnownPartialRedactions(t *testing.T) {
 	// is a password containing an ampersand; nothing on the line distinguishes
 	// them. The delimiter class is what keeps `{"password":nospaces}` from
 	// swallowing the closing brace (TestScrubKeepsJSONWellFormed), so widening
-	// it trades a bounded leak for a corrupted record on every JSON line. The
-	// fix available to an operator is quoting the value, which every structured
-	// logger already does.
+	// it trades a bounded leak for a corrupted record on every JSON line. This is
+	// the one hole that quoting the value closes.
 	for _, c := range []struct{ in, want string }{
 		{`password=a&b`, `password=[REDACTED]&b`},
 		{`password=p@ss,w0rd`, `password=[REDACTED],w0rd`},
 		{`password=a;b`, `password=[REDACTED];b`},
 		{`password=a}b`, `password=[REDACTED]}b`},
+		{`password={noop}hunter2`, `password=[REDACTED]}hunter2`},
+		{`password=correct horse`, `password=[REDACTED] horse`},
 	} {
 		if got := s.Scrub(c.in); got != c.want {
 			t.Errorf("unquoted-delimiter hole changed shape:\n  in:   %s\n  got:  %s\n  want: %s\n"+
@@ -303,6 +406,27 @@ func TestKnownPartialRedactions(t *testing.T) {
 				"If the whole value now goes, move this case into TestRedactionNeverClaimsMoreThanItRemoved.", c.in, got, c.want)
 		}
 	}
+
+	// HOLE 3 — nested or prefixed values. Finding their end needs a scanner, not
+	// a regular expression, and accepting any text before a quote would run
+	// `{"msg":"token=b","user":"bob"}` into the next field.
+	for _, c := range []struct{ in, want string }{
+		{`{"secret":{"data":"hunter2"}}`, `{"secret":[REDACTED]"data":"hunter2"}}`},
+		{`{"token":[{"v":"hunter2"}]}`, `{"token":[REDACTED]"v":"hunter2"}]}`},
+		{`{"token":[["a"],["hunter2"]]}`, `{"token":[["[REDACTED]"],["hunter2"]]}`},
+		{`{"token":[[1,2],[3]]}`, `{"token":[REDACTED],2],[3]]}`},
+		{`token=["a", hunter2]`, `token=["[REDACTED]", hunter2]`},
+		{`{"token":["a",1,"hunter2"]}`, `{"token":["[REDACTED]",1,"hunter2"]}`},
+		{`token=['a', "hunter2"]`, `token=['[REDACTED]', "hunter2"]`},
+		{`password=b'hunter2'`, `password=[REDACTED]'hunter2'`},
+		{`password: Ok("hunter2")`, `password: [REDACTED]"hunter2")`},
+		{"password: |\n  hunter2", "password: [REDACTED]\n  hunter2"},
+	} {
+		if got := s.Scrub(c.in); got != c.want {
+			t.Errorf("nested-value hole changed shape:\n  in:   %s\n  got:  %s\n  want: %s\n"+
+				"If the whole value now goes, move this case into TestRedactionNeverClaimsMoreThanItRemoved.", c.in, got, c.want)
+		}
+	}
 }
 
 // The accepted OVER-redactions, pinned the way
@@ -326,6 +450,9 @@ func TestKnownPartialRedactions(t *testing.T) {
 //
 // CLASS 3, from private-key running first: a PEM header with no END marker is
 // redacted to the end of the record, taking the fields after it.
+//
+// CLASS 4: an assignment that ends its string, with or without an opener, takes
+// the closing quote for an opening one and runs into the next field.
 func TestKnownOverRedactionsAreAccepted(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, c := range []struct{ in, want string }{
@@ -350,6 +477,10 @@ func TestKnownOverRedactionsAreAccepted(t *testing.T) {
 		{`password="C:\" other="b"`, `password="[REDACTED]"b"`},
 		// CLASS 3.
 		{`{"password":"-----BEGIN PRIVATE KEY----- bad header","msg":"kept"}`, `{"password":"[REDACTED]`},
+		// CLASS 4.
+		{`{"msg":"token=","user":"bob"}`, `{"msg":"token="[REDACTED]"user":"bob"}`},
+		{`{"msg":"parse token: (","user":"bob"}`, `{"msg":"parse token: ("[REDACTED]"user":"bob"}`},
+		{`{"msg":"parse token: [","user":"bob"}`, `{"msg":"parse token: ["[REDACTED]"user":"bob"}`},
 	} {
 		if got := s.Scrub(c.in); got != c.want {
 			t.Errorf("a pinned over-redaction class changed shape:\n  in:   %s\n  got:  %s\n  want: %s\n"+

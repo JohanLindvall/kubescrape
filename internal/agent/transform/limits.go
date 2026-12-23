@@ -2,57 +2,31 @@
 
 package transform
 
-// What bounds one Starlark invocation, and why the step limit alone does not.
+// What bounds one Starlark invocation. The step limit does not: starlark-go
+// counts bytecode instructions, so `list(range(1<<26))` is eleven steps and
+// about 1 GB. The transforms file hot-reloads and its module body runs at
+// startup, so one such line can crash-loop every agent in a cluster.
 //
-// starlark-go charges thread.Steps++ once per BYTECODE INSTRUCTION in the
-// interpreter loop (starlark/interp.go) and nowhere else, so every byte a
-// Go-implemented builtin or operator allocates is free. Measured against the
-// 10,000,000-step budget: `list(range(1<<26))` is ELEVEN steps and ~1 GB,
-// `[0] * ((1<<30)-1)` is ~15 steps and ~17 GB (starlark-go's own maxAlloc
-// guard applies to the repeat operator only and counts ELEMENTS, and a Value
-// is 16 bytes), `s = s + s` reaches 2 GiB in 74 steps, and the same gap bounds
-// no wall time either — `s = s + "0123456789abcdef"` is O(n) per step, so
-// 200,000 iterations took 1m51.8s while spending 20% of the budget.
+// Each limit refuses with an ordinary script error, which the hooks (fail open)
+// and the reloader (keep the last good program) already handle:
 //
-// That is not academic. The transforms file is an operator-edited ConfigMap
-// that HOT-RELOADS: one module-level `_hog = list(range(1<<26))` OOM-killed
-// every agent in a cluster within ~75s of one kubectl apply and then
-// CrashLooped them permanently, because CompileFile re-evaluates the module at
-// startup and the process died before there was a last-good program to keep.
-// Compile-then-commit protects against SYNTAX errors only.
+//   - PER VALUE: maxStringBytes, maxSeqElems and maxIntBits. Checked before the
+//     value is built, since one instruction can allocate it whole; `*` and `+`
+//     are rewritten into guarded calls for that (rewrite.go). Exceptions: a
+//     slice, set(), dict() and bytes() are charged once built, as they hold no
+//     more elements than their operand, and an iterable without a length is read
+//     until it passes the limit (boundRows).
+//   - PER INVOCATION: budget.alloc, which every guarded allocation is charged to.
+//   - WALL CLOCK: budget.start, checked between steps and on entry to every
+//     builtin here except the slice guard, whose work the allocation budget
+//     bounds. The script runs on the exporting goroutine; on the tailer that is
+//     the one goroutine serving every log file on the node.
 //
-// So every construct that can turn a small input into a large value is bounded
-// at its entry point, and a refusal is an ordinary script error — which the
-// hooks' fail-open and the reloader's keep-the-last-good-program already
-// handle. Three layers:
-//
-//   - PER VALUE (the guards below): no single string, sequence or bignum a
-//     script BUILDS may exceed maxStringBytes / maxSeqElems / maxIntBits. This
-//     is the only layer that can bound a ONE-INSTRUCTION allocation, which is
-//     why the `*` and `+` operators are rewritten into calls to it (rewrite.go)
-//     — an operator has no hook, and a watchdog that can only interrupt
-//     BETWEEN steps never sees the 17 GB happen. Every guard here is
-//     PREDICTIVE for the same reason: a charge taken after the value exists
-//     can report the pathology but cannot prevent it, which is why every
-//     render — str()/repr(), log(), print(), fail() and an emit_metric label —
-//     is projected first (renderSize, checkRender) and re.replace/re.findall
-//     project their result (builtins.go) instead of charging what they just
-//     built.
-//   - PER INVOCATION (budget.alloc): every guarded allocation is charged, so
-//     accumulating bounded values in a loop is bounded too.
-//   - WALL CLOCK (budget.start): checked between interpreter steps via
-//     OnMaxSteps and on entry to every builtin this package defines, because a
-//     script can spend minutes inside a handful of O(n) steps. The invocation
-//     runs on the exporting goroutine — on the tailer, the single sweep
-//     goroutine serving every log file on the node.
-//
-// Residual, deliberately: the String METHODS (.replace/.format/.join) and the
-// `%` operator can still amplify an operand the script already holds, in one
-// instruction, and the dict/list methods allocate uncharged. Bounding those
-// would mean rewriting every attribute access, which costs more than it buys
-// here — the transforms file is a privileged config surface, and these limits
-// exist to make an operator's ACCIDENT survivable, not to sandbox someone who
-// can already point the agent's exporter anywhere.
+// Not bounded: the string methods and `%`, the dict and list methods, and
+// unpacking a call's arguments (`f(*s.codepoints())`, like `l.extend(...)`,
+// reads an iterable without a length to its end). That would take rewriting
+// every attribute access and call, and these limits exist to survive an
+// operator's accident, not to sandbox a script.
 
 import (
 	"bytes"
@@ -118,8 +92,8 @@ const (
 	// maxAllocBytes bounds what ONE invocation may build in total. Per-value
 	// caps cannot bound a loop that keeps appending bounded values: 500
 	// iterations of `l.append("x" * (16<<20))` is 8 GiB and costs ~2500 steps.
-	// Only the guarded amplifiers are charged (concat, repeat, the
-	// materialising builtins, a re.replace that matched) — never the batch
+	// Only the guarded amplifiers are charged (concat, repeat, a copying
+	// slice, the materialising builtins, a re.replace that matched) — never the batch
 	// itself. What that does NOT make it is independent of the batch: an
 	// invocation is one BATCH, so a script rewriting every record's body spends
 	// (rewrites per record) x (the batch's body bytes), and 128 MiB is eight
@@ -562,6 +536,36 @@ func iaddBuiltin() *starlark.Builtin {
 	})
 }
 
+// sliceBuiltin charges the copy a slice made. It never reads the clock: the work
+// is proportional to the charge.
+func sliceBuiltin(name string, stepped bool) *starlark.Builtin {
+	return starlark.NewBuiltin(name, func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
+		if n := sliceBytes(args[0], stepped); n > 0 {
+			if err := budgetOf(th).spend(n); err != nil {
+				return nil, positioned(th, err)
+			}
+		}
+		return args[0], nil
+	})
+}
+
+// sliceBytes is what building the slice v copied: a list always, a string,
+// bytes or a tuple only when stepped, a range never. A written step of 1 is
+// charged as a copy although it shares.
+func sliceBytes(v starlark.Value, stepped bool) int64 {
+	if l, ok := v.(*starlark.List); ok {
+		return satMul(int64(l.Len()), bytesPerValue)
+	}
+	if !stepped {
+		return 0
+	}
+	if t, ok := v.(starlark.Tuple); ok {
+		return satMul(int64(len(t)), bytesPerValue)
+	}
+	n, _ := textLen(v)
+	return n
+}
+
 // extend appends y's elements to xl, reporting how many.
 //
 // An INDEXABLE y (list, tuple) is read by position rather than through an
@@ -970,16 +974,15 @@ func boundedMaterialiser(name string) *starlark.Builtin {
 	if !ok {
 		panic("transform: no universe builtin named " + name) // a starlark-go upgrade removed it
 	}
-	renders := renderers[name] // resolved once per program, not per call
+	// Resolved once per program, not per call.
+	renders, buildsRows := renderers[name], rowBuilders[name]
 	return starlark.NewBuiltin(name, func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		bud := budgetOf(th)
 		if err := bud.overtime(); err != nil {
 			return nil, positioned(th, err)
 		}
-		// Refuse an over-limit input before it is copied. Unreachable while
-		// range is the only unbounded source (nothing that big can exist), and
-		// kept because the next lazy Sequence added to this package would make
-		// it reachable again.
+		// Refuse an over-limit input before it is copied. Reachable only
+		// through a host sequence (a span's or a metric's), since range is capped.
 		for _, a := range args {
 			if s, ok := a.(starlark.Sequence); ok && int64(s.Len()) > maxSeqElems {
 				return nil, positioned(th, fmt.Errorf("%s() of %d elements is over the %d-element limit", name, s.Len(), int64(maxSeqElems)))
@@ -995,15 +998,134 @@ func boundedMaterialiser(name string) *starlark.Builtin {
 				return nil, positioned(th, fmt.Errorf("%s(): %w", name, err))
 			}
 		}
+		maxRows := int64(maxSeqElems)
+		if buildsRows {
+			var err error
+			if args, kwargs, maxRows, err = boundRows(name, bud, args, kwargs); err != nil {
+				return nil, positioned(th, fmt.Errorf("%s(): %w", name, err))
+			}
+		}
 		v, err := inner.CallInternal(th, args, kwargs)
 		if err != nil {
 			return nil, err
+		}
+		if buildsRows && int64(starlark.Len(v)) > maxRows {
+			if maxRows == maxSeqElems {
+				return nil, positioned(th, fmt.Errorf("%s() would build more than %d elements, over the element limit for one value", name, int64(maxSeqElems)))
+			}
+			return nil, positioned(th, fmt.Errorf("%s(): %w", name, bud.overBudget(math.MaxInt64)))
 		}
 		if err := bud.spend(materialisedBytes(name, v)); err != nil {
 			return nil, positioned(th, err)
 		}
 		return v, nil
 	})
+}
+
+// rowBuilders are the materialisers whose result is a sequence with one row per
+// element of what they are given, duplicates included.
+var rowBuilders = map[string]bool{"enumerate": true, "list": true, "reversed": true, "sorted": true, "tuple": true, "zip": true}
+
+// rowSources is the arguments a row builder iterates: every one for zip(), the
+// first for the rest. Only sorted() takes its source by keyword.
+func rowSources(name string, args starlark.Tuple, kwargs []starlark.Tuple) starlark.Tuple {
+	if name == "zip" {
+		return args
+	}
+	if len(args) > 0 {
+		return args[:1]
+	}
+	for _, kv := range kwargs {
+		if kv[0] == starlark.String("iterable") {
+			return kv[1:]
+		}
+	}
+	return nil
+}
+
+// boundRows holds a row builder to what the invocation may still allocate. It
+// refuses outright when every source has a length. Otherwise it returns
+// arguments whose lengthless sources end one element past maxRows, so that a
+// result longer than maxRows is one the caller must refuse.
+func boundRows(name string, bud *budget, args starlark.Tuple, kwargs []starlark.Tuple) (_ starlark.Tuple, _ []starlark.Tuple, maxRows int64, _ error) {
+	sources := rowSources(name, args, kwargs)
+	perRow := rowBytes(name, len(sources))
+	maxRows = min(maxSeqElems, bud.remaining()/perRow)
+	rows, lengthless := int64(math.MaxInt64), false
+	for _, src := range sources {
+		switch src := src.(type) {
+		case starlark.Sequence:
+			n := int64(src.Len())
+			if n > maxSeqElems {
+				return nil, nil, 0, fmt.Errorf("%d elements is over the %d-element limit", n, int64(maxSeqElems))
+			}
+			rows = min(rows, n)
+		case starlark.Iterable:
+			lengthless = true
+		default:
+			return args, kwargs, maxRows, nil // the builtin's own type error
+		}
+	}
+	if !lengthless {
+		if len(sources) == 0 {
+			rows = 0
+		}
+		return args, kwargs, maxRows, bud.project(satMul(rows, perRow))
+	}
+	args = cutLengthless(args, maxRows+1)
+	kwargs = slices.Clone(kwargs)
+	for i, kv := range kwargs {
+		kwargs[i] = cutLengthless(kv, maxRows+1)
+	}
+	return args, kwargs, maxRows, nil
+}
+
+// cutLengthless copies vs with every iterable that has no length ending after
+// n elements.
+func cutLengthless(vs starlark.Tuple, n int64) starlark.Tuple {
+	vs = slices.Clone(vs)
+	for i, v := range vs {
+		it, ok := v.(starlark.Iterable)
+		if _, sized := v.(starlark.Sequence); ok && !sized {
+			vs[i] = cutIterable{it, n}
+		}
+	}
+	return vs
+}
+
+type cutIterable struct {
+	starlark.Iterable
+	n int64
+}
+
+func (c cutIterable) Iterate() starlark.Iterator {
+	return &cutIterator{c.Iterable.Iterate(), c.n}
+}
+
+type cutIterator struct {
+	starlark.Iterator
+	left int64
+}
+
+func (c *cutIterator) Next(p *starlark.Value) bool {
+	if c.left <= 0 {
+		return false
+	}
+	c.left--
+	return c.Iterator.Next(p)
+}
+
+// rowBytes is what one row of a row builder's result costs: a list word and,
+// for enumerate() and zip(), the row's own tuple.
+func rowBytes(name string, sources int) int64 {
+	switch name {
+	case "enumerate":
+		sources = 2 // (index, value)
+	case "zip":
+	default:
+		return bytesPerValue
+	}
+	return bytesPerValue + satMul(int64(sources), bytesPerValue) + boxedSliceBytes
 }
 
 // boxedSliceBytes is the heap header a slice-typed value costs once it is
@@ -1022,12 +1144,9 @@ const boxedSliceBytes = 24
 func materialisedBytes(name string, v starlark.Value) int64 {
 	if name == "enumerate" || name == "zip" {
 		if l, ok := v.(*starlark.List); ok && l.Len() > 0 {
-			arity := int64(2) // enumerate's (index, value)
 			if t, ok := l.Index(0).(starlark.Tuple); ok {
-				arity = int64(len(t)) // zip's: one slot per argument
+				return satMul(int64(l.Len()), rowBytes(name, len(t)))
 			}
-			per := satAdd(satAdd(bytesPerValue, satMul(arity, bytesPerValue)), boxedSliceBytes)
-			return satMul(int64(l.Len()), per)
 		}
 	}
 	return valueBytes(v)

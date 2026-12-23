@@ -2,7 +2,7 @@
 
 package transform
 
-// Bounding the two amplifiers that are OPERATORS.
+// Bounding the amplifiers that are OPERATORS.
 //
 // A builtin can be bounded by shadowing it: name resolution consults
 // predeclared before the universe (resolve.useToplevel), so `list` resolves to
@@ -18,6 +18,11 @@ package transform
 // augmented forms rewrite in place to the same calls. The guards bound the
 // result and then delegate to starlark.Binary, so every shape's semantics —
 // including the error text for an unsupported operand pair — is the library's.
+//
+// A slice copies at most its operand, so it is charged once built: x[a:b]
+// becomes __kubescrape_slice__(x[a:b]), and a slice with a step
+// __kubescrape_step__(x[a:b:c]), because only a step makes a string or a tuple
+// copy.
 //
 // The augmented forms cost one extra rule, because the target has to appear
 // TWICE in the rewritten tree — once written, once read. It is DUPLICATED
@@ -58,8 +63,8 @@ package transform
 // The rewriter walks with syntax.Walk and mutates the PARENT's field, so a
 // node type whose Expr children it forgets would silently leave that operator
 // unguarded — the exact hole it exists to close. verifyRewritten re-walks with
-// the library's own exhaustive visitor and refuses the script if any PLUS or
-// STAR survived, so an incomplete rewriter is a clean config error rather than
+// the library's own exhaustive visitor and refuses the script if any PLUS,
+// STAR or slice survived, so an incomplete rewriter is a clean config error rather than
 // a fleet-wide OOM.
 
 import (
@@ -70,17 +75,28 @@ import (
 
 // The guard names. Reserved: a script that uses one AS A NAME is refused,
 // because a global of that name would shadow the predeclared guard (globals
-// resolve first) and quietly redefine every `*` and `+` in the file. Only as a
+// resolve first) and quietly redefine every operator it bounds. Only as a
 // name — see checkReservedNames for the Idents that cannot bind and are
 // therefore left alone.
 const (
 	addGuard  = "__kubescrape_add__"
 	iaddGuard = "__kubescrape_iadd__"
 	mulGuard  = "__kubescrape_mul__"
+
+	sliceGuard = "__kubescrape_slice__"
+	stepGuard  = "__kubescrape_step__"
 )
 
 func isGuardName(s string) bool {
-	return s == addGuard || s == iaddGuard || s == mulGuard
+	return s == addGuard || s == iaddGuard || s == mulGuard || s == sliceGuard || s == stepGuard
+}
+
+// guardedSlice returns the slice that n, a call built by guarded, charges.
+func guardedSlice(n *syntax.CallExpr) *syntax.SliceExpr {
+	if id, ok := n.Fn.(*syntax.Ident); ok && (id.Name == sliceGuard || id.Name == stepGuard) {
+		return n.Args[0].(*syntax.SliceExpr)
+	}
+	return nil
 }
 
 // rewriteAmplifiers rewrites f in place. The file must be freshly parsed and
@@ -156,6 +172,9 @@ func rewriteAmplifiers(f *syntax.File) error {
 		case *syntax.DotExpr:
 			n.X = guarded(n.X) // never n.Name: that is the attribute, not an operand
 		case *syntax.CallExpr:
+			if guardedSlice(n) != nil {
+				break // guarding the argument again would never end
+			}
 			n.Fn = guarded(n.Fn)
 			guardAll(n.Args)
 		case *syntax.LambdaExpr:
@@ -171,7 +190,7 @@ func rewriteAmplifiers(f *syntax.File) error {
 
 // checkReservedNames refuses a script that uses a guard name AS A NAME: a
 // global (or a parameter, or a def) of that name resolves before the
-// predeclared guard and would silently redefine every `*` and `+` in the file.
+// predeclared guard and would silently redefine every operator it bounds.
 //
 // Two Ident nodes are NOT names and are skipped, because refusing them would
 // CrashLoop a fleet over a spelling that cannot shadow anything: the attribute
@@ -207,7 +226,7 @@ func checkReservedNames(f *syntax.File) error {
 			}
 		case *syntax.Ident:
 			if isGuardName(n.Name) && !notNames[n] {
-				bad = fmt.Errorf("%s: %s is a reserved identifier: the * and + operators compile to calls to it", n.NamePos, n.Name)
+				bad = fmt.Errorf("%s: %s is a reserved identifier: the *, + and slice operators compile to calls to it", n.NamePos, n.Name)
 			}
 		}
 		return true
@@ -221,11 +240,17 @@ func guardAll(es []syntax.Expr) {
 	}
 }
 
-// guarded replaces `x * y` / `x + y` with a call to the bounding builtin, and
-// returns everything else untouched. The operands travel into the call
+// guarded replaces `x * y`, `x + y` and a slice with a call to the bounding
+// builtin, and returns everything else untouched. The operands travel into the call
 // unchanged: the walk descends into the new node, so an operand that is itself
 // a product or a sum is rewritten in turn.
 func guarded(e syntax.Expr) syntax.Expr {
+	if s, ok := e.(*syntax.SliceExpr); ok {
+		if s.Step != nil {
+			return guardCall(stepGuard, s.Lbrack, s)
+		}
+		return guardCall(sliceGuard, s.Lbrack, s)
+	}
 	b, ok := e.(*syntax.BinaryExpr)
 	if !ok {
 		return e
@@ -239,11 +264,11 @@ func guarded(e syntax.Expr) syntax.Expr {
 	return e
 }
 
-func guardCall(name string, pos syntax.Position, x, y syntax.Expr) syntax.Expr {
+func guardCall(name string, pos syntax.Position, args ...syntax.Expr) syntax.Expr {
 	return &syntax.CallExpr{
 		Fn:     &syntax.Ident{NamePos: pos, Name: name},
 		Lparen: pos,
-		Args:   []syntax.Expr{x, y},
+		Args:   args,
 		Rparen: pos,
 	}
 }
@@ -471,11 +496,21 @@ func targetKind(e syntax.Expr) string {
 // miss into a refused config.
 func verifyRewritten(f *syntax.File) error {
 	var bad error
+	charged := map[*syntax.SliceExpr]bool{} // filled from the parent, visited first
 	syntax.Walk(f, func(n syntax.Node) bool {
 		if bad != nil {
 			return false
 		}
 		switch n := n.(type) {
+		case *syntax.CallExpr:
+			if s := guardedSlice(n); s != nil {
+				charged[s] = true
+			}
+		case *syntax.SliceExpr:
+			if !charged[n] {
+				bad = fmt.Errorf("%s: this slice cannot be bounded: a slice is not an assignment target, and anywhere else transform/rewrite.go is missing a node type; refusing the script rather than running it unbounded",
+					n.Lbrack)
+			}
 		case *syntax.BinaryExpr:
 			if n.Op == syntax.STAR || n.Op == syntax.PLUS {
 				bad = fmt.Errorf("%s: internal: the %s operator was not bounded (transform/rewrite.go is missing a node type); refusing the script rather than running it unbounded",

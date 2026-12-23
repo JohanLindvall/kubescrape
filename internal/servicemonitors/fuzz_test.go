@@ -132,6 +132,9 @@ func checkParsed(t *testing.T, ns string, eps []Endpoint) {
 		}
 		chain := 0
 		for _, r := range ep.MetricRelabelings {
+			if cost, _ := kubemeta.RelabelRegexCost(r.Regex); r.Cost() != cost {
+				t.Fatalf("endpoint %d carries cost %d for a rule costing %d", i, r.Cost(), cost)
+			}
 			chain += RelabelRuleBytes(r.Regex, r.SourceLabels)
 			if r.Action != "keep" && r.Action != "drop" {
 				t.Fatalf("endpoint %d applies a %q rule; only lower-case keep/drop are applied", i, r.Action)

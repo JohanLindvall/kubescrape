@@ -14,9 +14,9 @@ import (
 	"strings"
 )
 
-// The secret-kv VOCABULARY — one table, four consumers: the regex alternation
+// The secret-kv VOCABULARY — one table, five consumers: the regex alternation
 // (kvKeywordAlt), keySuffix's alternation (kvSuffixAlt), the prefilter's
-// first-byte dispatch (kvDispatch, plus kvTail's suffix probe) and the
+// first-byte dispatch (kvDispatch, plus kvTail's suffix probe), isSecretKey and the
 // coverage test's cross product all render from these two lists. Keeping them
 // in one place IS the security property: a keyword present in the regex but
 // absent from the dispatch makes the prefilter narrower than its pattern —
@@ -179,14 +179,36 @@ var keySuffix = `(?:[_-]?(?:` + kvSuffixAlt() + `))?`
 // is the false redaction above — while keeping `\` before anything
 // else, or `password=C:\Users\svc` would redact `C:` and ship the path.
 //
+// A bracketed quoted value collapses to one element: strings may follow each
+// other separated by commas or whitespace, and the last closing quote stays in
+// the line. The list branches come first, or the unquoted branch would take the
+// bracket and stop at the quote. The openers are a closed list because a quote
+// after other unquoted text usually closes the string around the assignment
+// (`{"msg":"password=hunter2"}`).
+//
+// A bracketed list of bare words or numbers goes whole. It holds no `=` or `:`,
+// so it cannot take a neighbouring key with it.
+//
 // The keyword alternation and keySuffix render from the
 // kvKeywords/kvSuffixes tables — the same tables the prefilter's
 // dispatch is built from, which is what keeps regex and prefilter in
 // lockstep (see kvDispatch).
 var secretKVRegexp = regexp.MustCompile(`((?:^|[^0-9A-Za-z_.-])[0-9A-Za-z_.-]*?(?:` +
 	kvKeywordAlt() +
-	`)` + keySuffix + `(?:\\?["\'])?\s*[:=]\s*)` +
-	`(?:(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`)
+	`)` + keySuffix + `(?:\\?["\'])?\s*(?::=|=>|==|[:=])\s*)` +
+	`(?:` + kvListOpener + `(?:` +
+	`(` + kvEscapedOpener + `\\")(?:[^"\\]|\\[^"]|\\"(?:[\s,]|\\[fnrt])*\\")*|(\\')(?:[^'\\]|\\[^']|\\'[\s,]*\\')*|` +
+	`(")(?:[^"\\]|\\[\s\S]|"[\s,]*")*|(` + kvEscapedOpener + `')(?:[^'\\]|\\[\s\S]|'(?:[\s,]|\\[fnrt])*')*)|` +
+	`\[(?:[\w\s,.+-]|\\[fnrt])*\]|` +
+	`(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`)
+
+const (
+	// kvListOpener is the closed list of openers before a quoted value or list.
+	kvListOpener = `((?:Some)?[\[(][\[(\s]*)`
+	// kvEscapedOpener continues it after a line break inside a JSON string. Only
+	// the quotes that can stand there take it: a bare " closes that string.
+	kvEscapedOpener = `(?:\\[fnrt][\[(\s]*)*`
+)
 
 // secret-kv's prefilter.
 //
@@ -220,6 +242,14 @@ var kvDispatch = func() (d [256][]string) {
 			c := lowerASCII(w[0])
 			d[c] = append(d[c], w)
 		}
+	}
+	return
+}()
+
+// kvSpellings is every keyword spelling, for isSecretKey.
+var kvSpellings = func() (all []string) {
+	for _, parts := range kvKeywords {
+		all = append(all, kvExpand(parts)...)
 	}
 	return
 }()
@@ -284,7 +314,9 @@ func kvTail(s string, j int) bool {
 
 // kvAssign matches the regex's `["\']?\s*[:=]\s*["\']?` plus the first byte of
 // its value class — a keyword with no value after the separator is not a
-// credential and must not cost a regex pass.
+// credential and must not cost a regex pass. The separators `:=`, `=>` and `==`
+// and the list openers need no case of their own: their next byte is one the
+// unquoted class admits.
 func kvAssign(s string, j int) bool {
 	// The key's own closing quote may be ESCAPED — `{\"password\":\"x\"}`, JSON
 	// inside a JSON message field — which is the regex's `(?:\\?["'])?`.
@@ -343,4 +375,42 @@ func isValueDelim(c byte) bool {
 		return true
 	}
 	return isRegexpSpace(c)
+}
+
+// isSecretKey reports whether secretKVRegexp accepts key, all of it, as the key
+// of an assignment. TestSecretKeyAgreesWithTheRegex holds the two together.
+func isSecretKey(key string) bool {
+	key = strings.TrimRight(key, "\t\n\f\r ")
+	if n := len(key); n > 0 && (key[n-1] == '"' || key[n-1] == '\'') {
+		key = strings.TrimSuffix(key[:n-1], `\`)
+	}
+	if endsInKeyword(key) {
+		return true
+	}
+	for _, w := range kvSuffixes {
+		if !hasSuffixFold(key, w) {
+			continue
+		}
+		head := key[:len(key)-len(w)]
+		if n := len(head); n > 0 && (head[n-1] == '_' || head[n-1] == '-') {
+			head = head[:n-1]
+		}
+		if endsInKeyword(head) {
+			return true
+		}
+	}
+	return false
+}
+
+func endsInKeyword(key string) bool {
+	for _, w := range kvSpellings {
+		if hasSuffixFold(key, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuffixFold(s, lowerWord string) bool {
+	return len(s) >= len(lowerWord) && hasPrefixFold(s[len(s)-len(lowerWord):], lowerWord)
 }

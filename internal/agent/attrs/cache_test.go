@@ -13,8 +13,8 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
-	"github.com/JohanLindvall/kubescrape/internal/regexcost"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
+	"github.com/JohanLindvall/kubescrape/pkg/regexcost"
 )
 
 // countGenerations is the live entry count across both generations.

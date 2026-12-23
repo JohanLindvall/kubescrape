@@ -98,14 +98,14 @@ func (f *fakeSource) close() error { return nil }
 // fakeOpener builds an opener that, on each (re)open, replays the entries whose
 // cursor sorts after afterCursor — mirroring cursor-based resume.
 func fakeOpener(all []rawEntry, ended bool) openFunc {
-	return func(_ Config, afterCursor string) (source, error) {
+	return func(_ Config, from position) (source, position, error) {
 		var kept []rawEntry
 		for _, e := range all {
-			if afterCursor == "" || e.cursor > afterCursor {
+			if from.cursor == "" || e.cursor > from.cursor {
 				kept = append(kept, e)
 			}
 		}
-		return &fakeSource{entries: kept, ended: ended}, nil
+		return &fakeSource{entries: kept, ended: ended}, from, nil
 	}
 }
 
@@ -152,7 +152,7 @@ func startReaderWith(t *testing.T, cfg Config, open openFunc, failures int) (*ca
 	// Every commit durable at once, so a test waiting on the positions file
 	// does not depend on how the entries happened to split into batches
 	// (TestCursorPersistIsRateLimited pins the production cadence).
-	r.cursorPersistEvery = 0
+	r.positionPersistEvery = 0
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -221,12 +221,12 @@ func TestJournalCursorResume(t *testing.T) {
 	// proves only that the wait was short.
 	opened := make(chan string, 1)
 	replay := fakeOpener(entries, false)
-	startReaderWith(t, Config{Positions: mustOpenPositions(t, posPath)}, func(cfg Config, after string) (source, error) {
+	startReaderWith(t, Config{Positions: mustOpenPositions(t, posPath)}, func(cfg Config, from position) (source, position, error) {
 		select {
-		case opened <- after:
+		case opened <- from.cursor:
 		default:
 		}
-		return replay(cfg, after)
+		return replay(cfg, from)
 	}, 0)
 	select {
 	case after := <-opened:
@@ -257,8 +257,8 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 		if err := r.flush(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if r.cursor != cursor {
-			t.Fatalf("in-memory commit = %q after exporting %s; the commit must not wait for the file", r.cursor, cursor)
+		if r.pos.cursor != cursor {
+			t.Fatalf("in-memory commit = %q after exporting %s; the commit must not wait for the file", r.pos.cursor, cursor)
 		}
 	}
 
@@ -267,7 +267,7 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 		t.Fatalf("first commit persisted as %q, want c00 at once: with no stored cursor a crash reopens at the tail", got)
 	}
 	commit("c01")
-	now = now.Add(cursorPersistEvery - time.Second)
+	now = now.Add(positionPersistEvery - time.Second)
 	commit("c02")
 	if got := pos.JournalCursor(); got != "c00" {
 		t.Fatalf("stored cursor = %q inside the interval, want c00: the positions file was rewritten per batch", got)
@@ -281,7 +281,7 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 	if got := pos.JournalCursor(); got != "c03" {
 		t.Fatalf("stored cursor = %q right after a write, want c03", got)
 	}
-	if !r.saveCursor(true) || pos.JournalCursor() != "c04" {
+	if !r.savePosition(true) || pos.JournalCursor() != "c04" {
 		t.Fatalf("forced save left %q, want c04", pos.JournalCursor())
 	}
 }
@@ -436,7 +436,7 @@ func TestJournalPermanentRejectionSkips(t *testing.T) {
 	cfg := Config{Positions: pos, Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 10 * time.Millisecond}
 	r := New(cfg)
 	r.open = fakeOpener(entries, false)
-	r.cursorPersistEvery = 0 // see startReader
+	r.positionPersistEvery = 0 // see startReader
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -477,7 +477,7 @@ func TestJournalPermanentRejectionCountsRecords(t *testing.T) {
 	}
 	r := New(cfg)
 	r.open = fakeOpener(entries, false)
-	r.cursorPersistEvery = 0 // see startReader
+	r.positionPersistEvery = 0 // see startReader
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
@@ -675,22 +675,22 @@ func (j *tailJournal) at(i int) (rawEntry, bool) {
 	return rawEntry{}, false
 }
 
-// open positions just after afterCursor, or at the tail when it is empty.
-func (j *tailJournal) open(_ Config, afterCursor string) (source, error) {
+// open positions just after from.cursor, or at the tail when it is empty.
+func (j *tailJournal) open(_ Config, from position) (source, position, error) {
 	j.mu.Lock()
 	j.opens++
 	pos := len(j.entries) // tail: only genuinely new entries are seen
-	if afterCursor != "" {
+	if from.cursor != "" {
 		pos = 0
 		for i, e := range j.entries {
-			if e.cursor == afterCursor {
+			if e.cursor == from.cursor {
 				pos = i + 1
 				break
 			}
 		}
 	}
 	j.mu.Unlock()
-	return &tailSource{j: j, pos: pos}, nil
+	return &tailSource{j: j, pos: pos}, from, nil
 }
 
 type tailSource struct {
@@ -806,7 +806,7 @@ func TestStalePayloadIsNotReusedAfterRestart(t *testing.T) {
 	r := New(Config{Exporter: exp, FlushInterval: time.Hour, RestartBackoff: time.Millisecond})
 	// A cursor HAS been committed before, so Run's restart path applies (with
 	// none it deliberately retries the pending batch instead of reopening).
-	r.cursor = "c00"
+	r.pos = position{cursor: "c00"}
 	ctx := context.Background()
 
 	r.open = fakeOpener(first, true)
@@ -825,7 +825,7 @@ func TestStalePayloadIsNotReusedAfterRestart(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("entry %q was never exported, but the cursor advanced to %q (exported: %v)",
-				want, r.cursor, got)
+				want, r.pos.cursor, got)
 		}
 	}
 }

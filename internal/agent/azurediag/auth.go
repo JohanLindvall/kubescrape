@@ -274,11 +274,8 @@ func (t *tokenSource) retryAt(now time.Time) time.Time {
 //
 // It is what makes the consumer REBUILD honest. A rebuild happens for the one
 // class of fetch error no further fetch can clear (kafka.go's fatalFetchErr: a
-// group or cluster authorization refusal, which kgo reports inside an
-// ErrGroupSession), and both that log line and Run's promise credentials read
-// afresh. It does NOT cover a token the broker rejects at the SASL handshake:
-// kgo retries that inside the connection without ever surfacing a fetch error,
-// so no rebuild is triggered and the cached token stands until its own expiry. The connection-string path delivers
+// credential refused for the whole namespace), and both that log line and Run's
+// promise credentials read afresh. The connection-string path delivers
 // that for free — plain.Plain re-reads its file per SASL session — while an
 // Entra token is cached for up to ~55 minutes, so without this the new client
 // re-presents the very credential the broker just rejected and an operator who

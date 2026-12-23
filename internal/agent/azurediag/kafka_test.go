@@ -56,24 +56,6 @@ func TestKafkaEndToEnd(t *testing.T) {
 	}
 	produce(logEnvelope)
 
-	// The first reader is torn down only once its commit has reached the
-	// broker, never after a guessed delay: with autocommit off, a commit
-	// cancelled or not yet sent makes the second reader re-consume, and the
-	// test would then fail with the message a real resume bug produces.
-	// Observed at RECEIPT, which is enough: the cluster hands the commit to the
-	// group's goroutine before it reads another request, so the replacement
-	// reader's OffsetFetch is answered after it. The send must not block — this
-	// runs on kfake's cluster goroutine, and a second commit would wedge it.
-	committed := make(chan struct{}, 1)
-	cluster.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
-		cluster.KeepControl()
-		select {
-		case committed <- struct{}{}:
-		default:
-		}
-		return nil, nil, false // observe only; the cluster handles it as normal
-	})
-
 	run := func(exp *captureExporter, wantRecords int) {
 		t.Helper()
 		r := New(Config{
@@ -107,13 +89,9 @@ func TestKafkaEndToEnd(t *testing.T) {
 			case <-time.After(20 * time.Millisecond):
 			}
 		}
-		select {
-		case <-committed:
-		case <-deadline:
-			cancel()
-			<-done
-			t.Fatal("the reader exported its records but never committed their offset")
-		}
+		// The reader commits its starting position too, so wait for the offset
+		// past the exported message, or the second reader re-consumes it.
+		waitCommitted(t, cluster, "kubescrape-test", "insights-logs-audit", 1)
 		cancel()
 		<-done
 	}
@@ -170,10 +148,7 @@ func errFetch(topic string, partition int32, err error) kgo.Fetches {
 	}}}}
 }
 
-// A fetch carrying errors and NO records must not clear the readiness gate: by
-// its records alone it is indistinguishable from a clean empty poll, so
-// consume would report a consumer that can never consume as ready. It must
-// equally not fail the poll when the error is SCOPED to one topic — Run then
+// A fetch error must not fail the poll when it is SCOPED to one topic — Run then
 // closes the source (a full LeaveGroup) and rebuilds after a backoff, so the
 // likeliest partial shape (read permission on nine of ten insights-* hubs, a
 // hub mid-deletion, Event Hubs recycling a group session) turns into a
@@ -201,12 +176,9 @@ func TestScopedFetchErrorsAreNotFatal(t *testing.T) {
 		{"group session, unknown member", errFetch("", 0, &kgo.ErrGroupSession{Err: kerr.UnknownMemberID})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs, healthy, err := pollResult(tc.fetches, log, nil)
+			msgs, err := pollResult(tc.fetches, log, nil)
 			if err != nil {
 				t.Fatalf("err = %v, want nil: a rebuilt client cannot fix this and the LeaveGroup takes every other hub with it", err)
-			}
-			if healthy {
-				t.Error("healthy = true for an errors-only fetch; the readiness gate would clear for an unconsumable hub")
 			}
 			if len(msgs) != 0 {
 				t.Errorf("msgs = %q, want none", msgs)
@@ -237,15 +209,15 @@ func TestUnscopedFatalFetchErrorsFailThePoll(t *testing.T) {
 		{"client closed", errFetch("", -1, kgo.ErrClientClosed), kgo.ErrClientClosed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			msgs, healthy, err := pollResult(tc.fetches, log, nil)
+			msgs, err := pollResult(tc.fetches, log, nil)
 			if err == nil {
 				t.Fatal("a cluster-wide failure must fail the poll and reach the reopen arm")
 			}
 			if !errors.Is(err, tc.want) {
 				t.Errorf("err = %v, want the partition error preserved for errors.Is", err)
 			}
-			if healthy || msgs != nil {
-				t.Errorf("healthy=%v msgs=%v, want neither from a failed poll", healthy, msgs)
+			if msgs != nil {
+				t.Errorf("msgs=%v, want none from a failed poll", msgs)
 			}
 		})
 	}
@@ -275,13 +247,13 @@ func TestGroupAuthorizationRefusalFailsThePoll(t *testing.T) {
 	}
 	defer cluster.Close()
 
-	src, err := newKafkaSource(&Config{
+	src, err := New(Config{
 		Kafka: KafkaConfig{
 			Brokers: cluster.ListenAddrs(), Group: "kubescrape-test", Topics: []string{hub},
 			Mechanism: plain.Auth{User: "reader", Pass: "reader-pw"}.AsMechanism(),
 		},
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
+	}).open()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,12 +277,34 @@ func TestGroupAuthorizationRefusalFailsThePoll(t *testing.T) {
 	}
 }
 
-// Records beside errors stay a healthy poll: the records are processed, kgo
-// retries the broken partitions, and a clean empty fetch is what lets the
-// readiness gate clear on a quiet but reachable hub.
-func TestRecordsAndCleanFetchesAreHealthy(t *testing.T) {
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+// A credential the broker rejects at the SASL handshake reaches the rebuild too,
+// once kgo's metadata requests have kept failing.
+func TestRejectedCredentialFailsThePoll(t *testing.T) {
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, testHub),
+		kfake.EnableSASL(), kfake.Superuser("PLAIN", "admin", "admin"))
+	if err != nil {
+		t.Skipf("kfake unavailable: %v", err)
+	}
+	defer cluster.Close()
 
+	src, err := New(Config{
+		Kafka: KafkaConfig{
+			Brokers: cluster.ListenAddrs(), Group: testGroup,
+			Mechanism: plain.Auth{User: "reader", Pass: "wrong"}.AsMechanism(),
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}).open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.close()
+	if _, _, err := src.poll(testContext(t)); !errors.Is(err, kerr.SaslAuthenticationFailed) {
+		t.Fatalf("poll returned %v, want the rejected credential", err)
+	}
+}
+
+// Records beside errors are processed; kgo retries the broken partitions.
+func TestRecordsBesideErrorsAreKept(t *testing.T) {
 	partial := kgo.Fetches{{Topics: []kgo.FetchTopic{{
 		Topic: "insights-logs-audit",
 		Partitions: []kgo.FetchPartition{
@@ -318,16 +312,12 @@ func TestRecordsAndCleanFetchesAreHealthy(t *testing.T) {
 			{Partition: 1, Err: kerr.NotLeaderForPartition},
 		},
 	}}}}
-	msgs, healthy, err := pollResult(partial, log, nil)
-	if err != nil || !healthy {
-		t.Fatalf("errors beside records: healthy=%v err=%v, want healthy and nil", healthy, err)
+	msgs, err := pollResult(partial, slog.New(slog.DiscardHandler), nil)
+	if err != nil {
+		t.Fatalf("errors beside records: err=%v, want nil", err)
 	}
 	if len(msgs) != 1 || string(msgs[0]) != "x" {
 		t.Fatalf("msgs = %q, want the fetched record kept", msgs)
-	}
-
-	if msgs, healthy, err = pollResult(kgo.Fetches{}, log, nil); err != nil || !healthy || len(msgs) != 0 {
-		t.Fatalf("clean empty fetch: msgs=%v healthy=%v err=%v, want empty, healthy and nil", msgs, healthy, err)
 	}
 }
 

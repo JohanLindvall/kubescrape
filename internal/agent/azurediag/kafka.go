@@ -23,6 +23,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/sasl"
 
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
@@ -177,8 +178,11 @@ const defaultTopicPattern = "^insights-.*"
 
 // kafkaSource wraps a kgo client as a source.
 type kafkaSource struct {
-	cl  *kgo.Client
-	log *slog.Logger
+	cl    *kgo.Client
+	log   *slog.Logger
+	start *starter
+	// proven is whether this consumer has proved that it can work.
+	proven bool
 	// fetchWarn throttles the per-fetch error line by (topic, partition). An
 	// identity without read permission on one hub of a namespace produces the
 	// SAME error on every poll for as long as the deployment lives, and the
@@ -221,7 +225,10 @@ func topicList(m map[string][]int32) string {
 	return strings.Join(slices.Sorted(maps.Keys(m)), ",")
 }
 
-func newKafkaSource(cfg *Config) (source, error) {
+// newKafkaSource opens a consumer. started is when the reader was created: a
+// rebuilt consumer must not move where a new hub begins. emptySettle is how long
+// owning no partition must last to count as ready.
+func newKafkaSource(cfg *Config, started time.Time, emptySettle time.Duration) (source, error) {
 	k := &cfg.Kafka
 	log := cfg.Logger
 	if log == nil {
@@ -240,27 +247,42 @@ func newKafkaSource(cfg *Config) (source, error) {
 		// Event Hubs closes idle Kafka connections aggressively; an
 		// explicit session timeout inside its accepted window keeps group
 		// membership stable across quiet hubs.
-		kgo.SessionTimeout(30 * time.Second),
+		kgo.SessionTimeout(sessionTimeout),
+		kgo.RetryTimeoutFn(retryTimeout),
 	}
 	if len(k.Topics) > 0 {
 		opts = append(opts, kgo.ConsumeTopics(k.Topics...))
 	} else {
 		opts = append(opts, kgo.ConsumeTopics(defaultTopicPattern), kgo.ConsumeRegex())
 	}
-	if k.Start == StartBeginning {
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
-	} else {
-		opts = append(opts, kgo.ConsumeResetOffset(kgo.NewOffset().AtEnd()))
-	}
+	start := newStarter(log, k.Start, started, emptySettle)
+	// The group is joined before NewClient has returned the client that the
+	// callback needs.
+	opened := make(chan *kgo.Client, 1)
+	opts = append(opts,
+		kgo.ConsumeStartOffset(start.start),
+		// For an offset that turns out not to be in the log: the log start if
+		// this consumer has read nothing yet, else a minute back, so that a
+		// truncated hub is not re-read whole.
+		kgo.ConsumeResetOffset(kgo.RewindOffset(time.Minute)),
+		kgo.AdjustFetchOffsetsFn(func(ctx context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
+			select {
+			case cl := <-opened:
+				opened <- cl
+				return start.adjust(ctx, cl, offsets)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}),
+	)
 	if k.TLSConfig != nil {
 		opts = append(opts, kgo.DialTLSConfig(k.TLSConfig))
 	}
 	if k.Mechanism != nil {
 		opts = append(opts, kgo.SASL(k.Mechanism))
 	}
-	// kgo retries connection/TLS/SASL failures internally and forever, so
-	// without a logger a wrong credential is a consumer that blocks in silence
-	// (see kgolog.go).
+	// kgo retries connection/TLS/SASL failures internally, so without a logger
+	// most of them are a consumer that blocks in silence (see kgolog.go).
 	opts = append(opts, kgo.WithLogger(kgoLoggerFor(log)))
 	// The assignment callbacks feed kubescrape_azure_partitions_assigned and
 	// narrate each change at Info: a consumer that joined its group and owns
@@ -272,18 +294,21 @@ func newKafkaSource(cfg *Config) (source, error) {
 	// (a missed heartbeat), which is worth a Warn where a revoke is not.
 	opts = append(opts,
 		kgo.OnPartitionsAssigned(func(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+			start.assigned(assigned)
 			n := countPartitions(assigned)
 			total := assignedPartitions.Add(int64(n))
 			log.Info("event hubs partitions assigned", "group", k.Group, "topics", topicList(assigned),
 				"partitions", n, "assignedTotal", total)
 		}),
 		kgo.OnPartitionsRevoked(func(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
+			start.revoked(revoked)
 			n := countPartitions(revoked)
 			total := assignedPartitions.Add(-int64(n))
 			log.Info("event hubs partitions revoked (rebalance)", "group", k.Group, "topics", topicList(revoked),
 				"partitions", n, "assignedTotal", total)
 		}),
 		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, lost map[string][]int32) {
+			start.lost(lost)
 			n := countPartitions(lost)
 			total := assignedPartitions.Add(-int64(n))
 			log.Warn("event hubs partitions lost: the group gave this member up without a rebalance handshake; they are reassigned by the next one",
@@ -294,6 +319,7 @@ func newKafkaSource(cfg *Config) (source, error) {
 	if err != nil {
 		return nil, fmt.Errorf("building the kafka client: %w", err)
 	}
+	opened <- cl
 	// One line per opened consumer: what it will talk to and how. The topic
 	// selection in particular is derived (an EntityPath, or the ^insights-.*
 	// pattern), so "which hubs am I actually consuming" is otherwise only
@@ -302,20 +328,56 @@ func newKafkaSource(cfg *Config) (source, error) {
 	log.Info("event hubs consumer opened", "brokers", strings.Join(k.Brokers, ","),
 		"topics", topicSelection(k), "group", k.Group, "mechanism", describeMechanism(k),
 		"startMode", startOrDefault(k.Start))
-	return &kafkaSource{cl: cl, log: log, fetchWarn: logdedupe.New(fetchWarnKeys, fetchWarnEvery)}, nil
+	return &kafkaSource{cl: cl, log: log, start: start, fetchWarn: logdedupe.New(fetchWarnKeys, fetchWarnEvery)}, nil
 }
 
-// poll blocks for the next fetch and returns the message values.
-func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
-	fetches := s.cl.PollFetches(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, false, err
+const sessionTimeout = 30 * time.Second
+
+// retryTimeout is how long the client retries a request by itself: its defaults,
+// except for lookups (lookupRetry).
+func retryTimeout(key int16) time.Duration {
+	switch kmsg.Key(key) {
+	case kmsg.ListOffsets:
+		return lookupRetry
+	case kmsg.JoinGroup, kmsg.SyncGroup, kmsg.Heartbeat, kmsg.ConsumerGroupHeartbeat:
+		return sessionTimeout
 	}
-	return pollResult(fetches, s.log, s.fetchWarn)
+	return 30 * time.Second
 }
 
-// pollResult separates a fetch's records from its errors, classifies the
-// errors by SCOPE, and reports whether the fetch was a real one.
+func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
+	for {
+		if s.start.settle(ctx, s.cl) && !s.proven {
+			s.proven = true
+			return nil, true, nil
+		}
+		// The client does not return for an empty fetch, so a quiet namespace is
+		// polled for a limited time between looks at the starting positions.
+		pctx, cancel := context.WithTimeout(ctx, settleEvery)
+		fetches := s.cl.PollFetches(pctx)
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		if timedOut(fetches) {
+			continue
+		}
+		s.start.received(fetches)
+		s.proven = s.proven || fetches.NumRecords() > 0
+		msgs, err := pollResult(fetches, s.log, s.fetchWarn)
+		return msgs, s.proven && err == nil, err
+	}
+}
+
+// timedOut reports whether a poll ended because its context expired, which the
+// client returns as a single unscoped error.
+func timedOut(fetches kgo.Fetches) bool {
+	errs := fetches.Errors()
+	return fetches.NumRecords() == 0 && len(errs) == 1 && errs[0].Topic == "" && errs[0].Err == context.DeadlineExceeded
+}
+
+// pollResult separates a fetch's records from its errors and classifies the
+// errors by SCOPE.
 //
 // kgo delivers EVERY partition-level notification through the same record-less
 // shape — addFakeReadyForDraining builds a Fetch with no records and
@@ -334,18 +396,9 @@ func (s *kafkaSource) poll(ctx context.Context) ([][]byte, bool, error) {
 // So an error naming a TOPIC never fails the poll: it is scoped to that topic,
 // kgo retries it, and the rest of the namespace keeps streaming. Only a
 // condition no further fetch can clear does (see fatalFetchErr) — a closed
-// client, or the group/cluster authorization refusal kgo reports inside an
-// ErrGroupSession.
-//
-// healthy is false whenever a fetch carried errors and NO records. By the
-// records alone such a fetch is indistinguishable from a clean empty poll, so
-// the caller must not clear the azure-eventhub readiness gate on it — that is
-// how a consumer which can never consume is kept from reporting ready without
-// also tearing the group down over it.
-func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (msgs [][]byte, healthy bool, err error) {
-	var seen bool
+// client, or a credential refused for the whole namespace.
+func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (msgs [][]byte, err error) {
 	fetches.EachRecord(func(rec *kgo.Record) {
-		seen = true
 		if len(rec.Value) > 0 {
 			msgs = append(msgs, rec.Value)
 		}
@@ -358,7 +411,11 @@ func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (m
 		// client, which is a transition an operator must see every time. A
 		// scoped one is a persisting state (see kafkaSource.fetchWarn).
 		isFatal := fatalFetchErr(fe)
-		if isFatal {
+		if loss, ok := errors.AsType[*kgo.ErrDataLoss](fe.Err); ok {
+			obs.AzureOffsetResets.Inc()
+			log.Warn("event hubs lost records that were already read; the position was reset, so a gap or duplicates are possible",
+				"topic", fe.Topic, "partition", fe.Partition, "consumedTo", loss.ConsumedTo, "resetTo", loss.ResetTo)
+		} else if isFatal {
 			log.Warn("event hubs fetch failed for the whole namespace; the consumer is closed and rebuilt with freshly read credentials",
 				"topic", fe.Topic, "partition", fe.Partition, "error", fe.Err)
 		} else if allow, saturated := warnAllow(warn, fe); allow {
@@ -377,9 +434,9 @@ func pollResult(fetches kgo.Fetches, log *slog.Logger, warn *logdedupe.Table) (m
 		}
 	}
 	if fatal != nil {
-		return nil, false, fatal
+		return nil, fatal
 	}
-	return msgs, seen || len(errs) == 0, nil
+	return msgs, nil
 }
 
 // warnAllow asks the throttle whether this fetch error may log. A nil table
@@ -406,18 +463,12 @@ func warnAllow(t *logdedupe.Table, fe kgo.FetchError) (allow, saturated bool) {
 // logged) and a CREDENTIAL refusal covering the whole namespace
 // (credentialRefusal).
 //
-// That second arm arrives in ONE shape: kgo reports every group-management
-// failure unscoped, as *kgo.ErrGroupSession wrapping the broker's error
-// (consumer_group.go's manageFailWait), and nothing else reaches PollFetches
-// unscoped. This function used to exempt ErrGroupSession wholesale and look
-// for a RAW non-retriable kerr instead — a shape kgo never produces — so a
-// group authorization refusal was logged as "kgo retries it and the rest of the
-// namespace keeps streaming" while nothing streamed, and the rebuild with fresh
-// credentials never happened. The session is unwrapped now, and matched
-// against an ALLOW-list rather than !Retriable: RebalanceInProgress,
-// IllegalGeneration and UnknownMemberID are Retriable=false too, and kgo heals
-// each of them by rejoining — a rebuild there only adds a LeaveGroup to a
-// rebalance already under way.
+// kgo reports every group-management failure unscoped, as *kgo.ErrGroupSession
+// wrapping the broker's error, and a persistent metadata failure unscoped as it
+// is. Both are matched against an ALLOW-list rather than !Retriable:
+// RebalanceInProgress, IllegalGeneration and UnknownMemberID are Retriable=false
+// too, and kgo heals each of them by rejoining — a rebuild there only adds a
+// LeaveGroup to a rebalance already under way.
 func fatalFetchErr(fe kgo.FetchError) bool {
 	if errors.Is(fe.Err, kgo.ErrClientClosed) {
 		return true
@@ -430,12 +481,9 @@ func fatalFetchErr(fe kgo.FetchError) bool {
 
 // credentialRefusal reports a broker error that refuses this client's
 // credential for the whole namespace: a group or cluster authorization failure,
-// or a rejected SASL session. The last is listed for completeness rather than
-// because it arrives here — kgo (checked on v1.22.0, the go.mod pin) retries a
-// failed SASL handshake once on a new connection and otherwise fails only the
-// request that dialled it, never a fetch: a kfake cluster refusing the
-// credential leaves PollFetches returning no error at all. It is visible only
-// through kgo's own log (kgolog.go).
+// or a rejected SASL session. kgo reports the last one only once its metadata
+// requests have kept failing for several seconds, unscoped and outside any
+// ErrGroupSession (TestRejectedCredentialFailsThePoll).
 func credentialRefusal(err error) bool {
 	return errors.Is(err, kerr.GroupAuthorizationFailed) ||
 		errors.Is(err, kerr.ClusterAuthorizationFailed) ||

@@ -50,20 +50,20 @@ func (f *feeder) openedAt() time.Time {
 	return f.opened
 }
 
-// open positions a fresh source just after afterCursor, exactly as
+// open positions a fresh source just after from.cursor, exactly as
 // sdjournal.SeekCursor does.
-func (f *feeder) open(_ Config, afterCursor string) (source, error) {
+func (f *feeder) open(_ Config, from position) (source, position, error) {
 	f.mu.Lock()
 	f.opens++
 	if f.opens == 1 {
 		f.opened = time.Now()
 	}
 	pos := 0
-	for pos < len(f.all) && f.all[pos].cursor <= afterCursor {
+	for pos < len(f.all) && f.all[pos].cursor <= from.cursor {
 		pos++
 	}
 	f.mu.Unlock()
-	return &feedSource{f: f, pos: pos}, nil
+	return &feedSource{f: f, pos: pos}, from, nil
 }
 
 type feedSource struct {
@@ -146,7 +146,7 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 	fd.release(1)
 	waitFor(t, "the first entry exported", func() bool { return len(exp.records()) == 1 })
 	// Read the cursor through the positions store, whose accessor is locked:
-	// r.cursor belongs to the Run goroutine.
+	// r.pos.cursor belongs to the Run goroutine.
 	waitFor(t, "the cursor committed", func() bool { return pos.JournalCursor() != "" })
 	dropped := obs.LogRulesDropped.Value()
 	failures := obs.JournalExportFailures.Value()
@@ -207,7 +207,7 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 func TestReopenDiscardsAPayloadThatOutlivedItsBatch(t *testing.T) {
 	exp := &captureExporter{}
 	r := New(Config{Exporter: exp, FlushInterval: time.Hour, RestartBackoff: time.Millisecond})
-	r.cursor = "c00"
+	r.pos = position{cursor: "c00"}
 	// A batch and its rendering, as an interrupted stream would leave them.
 	r.ingest(mkEntry("c01", "a.service", "stale", "6"), "stale", 0)
 	stale := r.pending.Render(r.convert)
@@ -229,8 +229,8 @@ func TestReopenDiscardsAPayloadThatOutlivedItsBatch(t *testing.T) {
 		t.Fatalf("exported %v, want [stale fresh]: the payload of the discarded batch "+
 			"must go with it, or the re-read entries are committed past unexported", got)
 	}
-	if r.cursor != "c02" {
-		t.Fatalf("cursor = %q, want c02", r.cursor)
+	if r.pos.cursor != "c02" {
+		t.Fatalf("cursor = %q, want c02", r.pos.cursor)
 	}
 }
 

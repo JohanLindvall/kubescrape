@@ -99,8 +99,7 @@ func Parse(id string) (podUID, containerID string, podContainer bool) {
 // leaves a caller cross-checking a by-name lookup with nothing to check
 // against, so under a static pod's cgroup an unrelated pod that happens to
 // share the name is accepted — the whole control plane's cgroups on every node
-// (see podAnswersFor in internal/agent/promscrape's metaresolve.go, which every
-// by-name resolution consults: it reads a mirror pod's annotations to decide
+// (see kubemeta.Pod.AnswersFor, which every by-name resolution consults: it reads a mirror pod's annotations to decide
 // whether it answers for the uid a path carries).
 //
 // 32 hex digits are also unambiguous where this is used: a segment reaches the

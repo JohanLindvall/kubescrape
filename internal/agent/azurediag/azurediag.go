@@ -15,7 +15,8 @@
 // Delivery is at-least-once with the offsets as the position store: a poll's
 // records are converted and exported, and the group offsets are committed
 // only after the collector (or the disk buffer, when -buffer-dir is on)
-// acknowledges every signal. A crash or rebalance before the commit replays
+// acknowledges every signal. Only a partition without a usable commit is
+// committed before that, at the exact offset it starts from. A crash or rebalance before the commit replays
 // the poll — duplicates, never loss. A payload the collector PERMANENTLY
 // rejects is dropped, counted, and committed past, exactly as the events
 // and journald pipelines skip poison batches.
@@ -39,7 +40,8 @@ import (
 // Start modes for a consumer group with no committed offsets, mirroring the
 // tailer's -logs-unknown-files and the events reader's -events-start.
 const (
-	// StartEnd begins at each partition's high watermark (skip the backlog).
+	// StartEnd begins at the first record since the process started (skip the
+	// backlog).
 	StartEnd = "end"
 	// StartBeginning replays everything the hub retains.
 	StartBeginning = "start"
@@ -72,8 +74,10 @@ type Config struct {
 
 	Exporter otlpexport.Exporter
 	Logger   *slog.Logger
-	// Ready is called once, after the first successful poll (empty or not):
-	// the group is joined and the hub reachable.
+	// Ready is called once, when the reader has proved that it can work: a
+	// record was received, the broker accepted a commit for every assigned
+	// partition, or the group gave this member none. A later rebalance or
+	// rebuilt consumer does not take it back.
 	Ready func()
 	// RetryBackoff is the initial delay before retrying a failed export or
 	// poll, doubled to a 30s cap.
@@ -84,11 +88,10 @@ type Config struct {
 // unit-tested without a broker (the journald source pattern). poll blocks
 // until records, an error, or ctx; commit commits everything polled so far.
 type source interface {
-	// poll blocks for the next fetch. healthy reports that it was a REAL
-	// fetch — records, or a genuinely clean empty one — as opposed to one
-	// carrying only errors, which by its records alone is indistinguishable
-	// from a clean empty poll.
-	poll(ctx context.Context) (msgs [][]byte, healthy bool, err error)
+	// poll blocks for the next fetch. proven reports that the consumer has
+	// proved that it can work (Config.Ready); becoming so ends the wait
+	// without a message.
+	poll(ctx context.Context) (msgs [][]byte, proven bool, err error)
 	commit(ctx context.Context) error
 	close()
 }
@@ -100,6 +103,8 @@ type Reader struct {
 	log *slog.Logger
 	// open creates the source; a var so tests inject a fake.
 	open func() (source, error)
+	// emptySettle is a field so tests can change it.
+	emptySettle time.Duration
 	// decodeWarn throttles the undecodable-data warning (see reportDecodeError),
 	// commitWarn the offset-commit failure (once per poll otherwise).
 	decodeWarn logdedupe.Throttle
@@ -124,8 +129,9 @@ func New(cfg Config) *Reader {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	r := &Reader{cfg: cfg, log: cfg.Logger}
-	r.open = func() (source, error) { return newKafkaSource(&r.cfg) }
+	r := &Reader{cfg: cfg, log: cfg.Logger, emptySettle: defaultEmptySettle}
+	started := time.Now()
+	r.open = func() (source, error) { return newKafkaSource(&r.cfg, started, r.emptySettle) }
 	return r
 }
 
@@ -149,15 +155,13 @@ func (r *Reader) Run(ctx context.Context) {
 		}
 		bo.ResetIfHealthy(started)
 		// The consumer is rebuilt for exactly one class of error — one no
-		// further fetch can clear, which fatalFetchErr admits as a group or
-		// cluster authorization refusal (or a closed client) — and both that
+		// further fetch can clear, which fatalFetchErr admits as a refused
+		// credential (or a closed client) — and both that
 		// line and this one say the rebuild reads credentials afresh. Make it
 		// so: the connection string is re-read by the SASL session itself,
 		// while a cached Entra token would otherwise be re-presented for up to
 		// ~55 minutes, so an operator who FIXES the role assignment would see
-		// no recovery. A credential rejected at the SASL handshake does NOT
-		// come through here: kgo retries that inside the connection and no
-		// fetch reports it (see credentialRefusal).
+		// no recovery.
 		r.cfg.Kafka.invalidateCredentials()
 		r.log.Warn("event hubs consumer stopped; reopening", "error", err, "backoff", bo.Delay())
 		bo.Sleep(ctx)
@@ -166,22 +170,14 @@ func (r *Reader) Run(ctx context.Context) {
 
 // consume is the poll → convert → export → commit loop over one source.
 func (r *Reader) consume(ctx context.Context, src source) error {
-	ready := r.cfg.Ready
 	for ctx.Err() == nil {
-		msgs, healthy, err := src.poll(ctx)
+		msgs, proven, err := src.poll(ctx)
 		if err != nil {
 			return err
 		}
-		if ready != nil && healthy {
-			// The first HEALTHY poll (even empty) means the group is joined
-			// and the hub reachable. A fetch carrying only errors is not one:
-			// it leaves the gate closed, so an unconsumable hub — an identity
-			// without read permission on it — never reports ready, while
-			// staying non-fatal, because rebuilding the client cannot fix a
-			// permission problem and the LeaveGroup/JoinGroup churn would take
-			// every OTHER hub in the namespace down with it.
-			ready()
-			ready = nil
+		if proven && r.cfg.Ready != nil {
+			r.cfg.Ready()
+			r.cfg.Ready = nil
 		}
 		if len(msgs) == 0 {
 			continue
@@ -192,7 +188,7 @@ func (r *Reader) consume(ctx context.Context, src source) error {
 		}
 		// Commit even an all-undecodable poll: poison data must not wedge
 		// the partition.
-		if err := src.commit(ctx); err != nil && ctx.Err() == nil {
+		if err := r.commit(ctx, src); err != nil {
 			obs.AzureCommitErrors.Inc()
 			// Throttled: the commit runs once per poll, so on a busy hub an
 			// unwritable offset is a line per fetch. The consequence is
@@ -207,6 +203,14 @@ func (r *Reader) consume(ctx context.Context, src source) error {
 		}
 	}
 	return ctx.Err()
+}
+
+// commit runs on a context of its own: the records are delivered, and at
+// shutdown ctx is already cancelled.
+func (r *Reader) commit(ctx context.Context, src source) error {
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), commitTimeout)
+	defer cancel()
+	return src.commit(cctx)
 }
 
 // decode splits every message into records. Undecodable messages or records
@@ -249,6 +253,10 @@ func (r *Reader) decode(msgs [][]byte) []record {
 	}
 	return recs
 }
+
+// commitTimeout bounds one commit. A commit that times out is covered by the
+// next poll's.
+const commitTimeout = 5 * time.Second
 
 // commitWarnEvery re-warns while offset commits keep failing.
 const commitWarnEvery = time.Minute

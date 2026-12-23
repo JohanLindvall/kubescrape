@@ -129,7 +129,7 @@ func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 	tab := logdedupe.New(fetchWarnKeys, fetchWarnEvery)
 	f := errFetch("insights-logs-audit", 0, kerr.TopicAuthorizationFailed)
 	for range 4 {
-		if _, _, err := pollResult(f, log, tab); err != nil {
+		if _, err := pollResult(f, log, tab); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -142,7 +142,7 @@ func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 	}
 
 	// A DIFFERENT topic is a different condition and gets its own line.
-	if _, _, err := pollResult(errFetch("insights-logs-other", 0, kerr.TopicAuthorizationFailed), log, tab); err != nil {
+	if _, err := pollResult(errFetch("insights-logs-other", 0, kerr.TopicAuthorizationFailed), log, tab); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(dump(), "topic=insights-logs-other") {
@@ -156,7 +156,7 @@ func TestFatalFetchErrorIsLoggedAsSuch(t *testing.T) {
 	log, dump := capturedLog()
 	// The shape kgo produces for a namespace-wide credential refusal.
 	f := errFetch("", 0, &kgo.ErrGroupSession{Err: kerr.GroupAuthorizationFailed})
-	if _, _, err := pollResult(f, log, logdedupe.New(fetchWarnKeys, fetchWarnEvery)); err == nil {
+	if _, err := pollResult(f, log, logdedupe.New(fetchWarnKeys, fetchWarnEvery)); err == nil {
 		t.Fatal("want the poll to fail")
 	}
 	if !strings.Contains(dump(), "closed and rebuilt") {
@@ -183,8 +183,8 @@ func TestKgoLoggerLevels(t *testing.T) {
 	}
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	if lv := kgoLoggerFor(quiet).Level(); lv != kgo.LogLevelWarn {
-		t.Errorf("Level() = %v under an Info logger, want Warn (kgo must not format its chatter)", lv)
+	if lv := kgoLoggerFor(quiet).Level(); lv != kgo.LogLevelInfo {
+		t.Errorf("Level() = %v under an Info logger, want Info (kgo must not format its Debug chatter)", lv)
 	}
 }
 
@@ -217,6 +217,22 @@ func TestKgoWarningsAreThrottledPerMessage(t *testing.T) {
 	}
 	if n := strings.Count(dump(), "read from broker errored"); n != 1 {
 		t.Errorf("a second kgo condition produced %d lines, want 1:\n%s", n, dump())
+	}
+}
+
+// A message about one partition is one condition per partition: kgo reports a
+// consumer overtaken by retention this way, and nothing else names the hub.
+func TestKgoWarningsAreThrottledPerPartition(t *testing.T) {
+	log, dump := capturedLog()
+	kl := kgoLoggerFor(log)
+	for range 3 {
+		for partition := range int32(2) {
+			kl.Log(kgo.LogLevelWarn, "received OFFSET_OUT_OF_RANGE while consuming", "broker", "1",
+				"topic", "insights-logs-audit", "partition", partition)
+		}
+	}
+	if n := strings.Count(dump(), "OFFSET_OUT_OF_RANGE"); n != 2 {
+		t.Errorf("want one line per partition, got %d:\n%s", n, dump())
 	}
 }
 

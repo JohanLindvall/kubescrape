@@ -16,18 +16,36 @@ import (
 // promptly between waits.
 const waitTimeout = time.Second
 
+// journal is the part of *sdjournal.Journal the source drives. It is the seam
+// the positioning tests fake: what a seek does when nothing matches yet differs
+// between libsystemd versions.
+type journal interface {
+	AddMatch(match string) error
+	SeekHead() error
+	SeekTail() error
+	SeekCursor(cursor string) error
+	SeekRealtimeUsec(usec uint64) error
+	Next() (uint64, error)
+	Previous() (uint64, error)
+	GetCursor() (string, error)
+	TestCursor(cursor string) error
+	GetDataValue(field string) (string, error)
+	GetRealtimeUsec() (uint64, error)
+	Wait(timeout time.Duration) int
+	Close() error
+}
+
 // sdSource reads the systemd journal through libsystemd.
 type sdSource struct {
-	j *sdjournal.Journal
-	// skipCursor, when set, is the resume cursor whose (already-exported) entry
-	// must be skipped once — but only if it is still present (it may have been
-	// rotated away, in which case the first entry is genuinely new).
+	j journal
+	// skipCursor, when set, names the entry to resume after. It is skipped once,
+	// if it is still present: when it was rotated away, the first entry read is
+	// new.
 	skipCursor string
 }
 
-// openJournal opens the journal positioned just after afterCursor, or at the
-// tail when afterCursor is empty. It is the default Reader.open.
-func openJournal(cfg Config, afterCursor string) (source, error) {
+// openJournal opens the journal at from. It is the default Reader.open.
+func openJournal(cfg Config, from position) (source, position, error) {
 	// A journal with no journal files under it opens FINE and then never
 	// yields an entry, so the only report of a missing mount is this one
 	// (journalfiles.go). It sits here rather than in New because this is the
@@ -44,38 +62,71 @@ func openJournal(cfg Config, afterCursor string) (source, error) {
 		j, err = sdjournal.NewJournal()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("opening journal: %w", err)
+		return nil, position{}, fmt.Errorf("opening journal: %w", err)
 	}
+	return newSource(j, cfg, from)
+}
 
+// newSource positions j at from, or at a new starting position when from is
+// zero, and closes it on failure.
+func newSource(j journal, cfg Config, from position) (source, position, error) {
+	start, err := seekStart(j, cfg.Units, from)
+	if err != nil {
+		_ = j.Close()
+		return nil, position{}, err
+	}
+	return &sdSource{j: j, skipCursor: start.cursor}, start, nil
+}
+
+func seekStart(j journal, units []string, from position) (position, error) {
 	// Matches on the same field are OR'd by systemd, so multiple units become a
 	// disjunction automatically.
-	for _, unit := range cfg.Units {
+	for _, unit := range units {
 		if err := j.AddMatch("_SYSTEMD_UNIT=" + unit); err != nil {
-			_ = j.Close()
-			return nil, fmt.Errorf("adding unit match %q: %w", unit, err)
+			return position{}, fmt.Errorf("adding unit match %q: %w", unit, err)
 		}
 	}
+	if from == (position{}) {
+		return firstPosition(j)
+	}
+	if from.cursor != "" {
+		if err := j.SeekCursor(from.cursor); err != nil {
+			return position{}, fmt.Errorf("seeking cursor: %w", err)
+		}
+	} else if err := j.SeekRealtimeUsec(from.since); err != nil {
+		return position{}, fmt.Errorf("seeking start time: %w", err)
+	}
+	return from, nil
+}
 
-	s := &sdSource{j: j}
-	if afterCursor != "" {
-		if err := j.SeekCursor(afterCursor); err != nil {
-			_ = j.Close()
-			return nil, fmt.Errorf("seeking cursor: %w", err)
-		}
-		s.skipCursor = afterCursor
-	} else {
-		// Start at the tail: SeekTail anchors past the end; Previous positions on
-		// the last existing entry so the first Next moves to genuinely new ones.
-		if err := j.SeekTail(); err != nil {
-			_ = j.Close()
-			return nil, fmt.Errorf("seeking tail: %w", err)
-		}
-		if _, err := j.Previous(); err != nil {
-			_ = j.Close()
-			return nil, fmt.Errorf("anchoring tail: %w", err)
-		}
+// firstPosition moves j behind the newest matching entry and returns that
+// position.
+//
+// With no match it is the head: libsystemd does not read on correctly from a
+// tail it could not step back from. A restart then resumes from the time, not
+// from the head, because a journal that is merely not mounted looks empty too
+// and its backlog must stay unread. The time is taken before the search, so that
+// no later entry is stamped earlier.
+func firstPosition(j journal) (position, error) {
+	now := uint64(time.Now().UnixMicro())
+	if err := j.SeekTail(); err != nil {
+		return position{}, fmt.Errorf("seeking tail: %w", err)
 	}
-	return s, nil
+	n, err := j.Previous()
+	if err != nil {
+		return position{}, fmt.Errorf("finding the newest entry: %w", err)
+	}
+	if n == 0 {
+		if err := j.SeekHead(); err != nil {
+			return position{}, fmt.Errorf("seeking head: %w", err)
+		}
+		return position{since: now}, nil
+	}
+	cursor, err := j.GetCursor()
+	if err != nil {
+		return position{}, fmt.Errorf("reading the newest entry's cursor: %w", err)
+	}
+	return position{cursor: cursor}, nil
 }
 
 func (s *sdSource) next(ctx context.Context) (rawEntry, bool, error) {

@@ -52,17 +52,15 @@ func TestPollReportsRecoveryAfterAFailedLookup(t *testing.T) {
 	get := startPoll(t, resolve, PollConfig[kubemeta.Pod]{
 		Refresh: time.Minute, What: "this pod's own metadata", Log: log,
 	})
-	line := waitFor(t, &out, "the recovery line", func(s string) bool {
-		return strings.Contains(s, "succeeded again")
+	// The line is logged before the value is stored, so wait for both.
+	line := waitFor(t, &out, "the recovery line and the resolved value", func(s string) bool {
+		return strings.Contains(s, "succeeded again") && get() != nil
 	})
 	if !strings.Contains(line, `level=WARN msg="resolving this pod's own metadata failed`) {
 		t.Errorf("the first failure must warn and name WHAT failed:\n%s", line)
 	}
 	if !strings.Contains(line, "failures=1") {
 		t.Errorf("the recovery must say how many attempts the outage cost:\n%s", line)
-	}
-	if p := get(); p == nil {
-		t.Error("the provider must serve the resolved value after the recovery")
 	}
 }
 

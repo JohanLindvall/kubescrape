@@ -230,7 +230,8 @@ var (
 	JournalEntryDefects = Registry.CounterVec("kubescrape_journal_entry_defects_total",
 		"Journal entries the reader had to repair before exporting, by defect: invalid_utf8 (raw bytes the journal "+
 			"stored that are not valid UTF-8; each is replaced with U+FFFD, so the exported body differs from what "+
-			"the producer wrote) and no_timestamp (the entry carried no realtime stamp, so the record is dated with "+
+			"the producer wrote), invalid_identifier (the same repair to the entry's syslog identifier, which is "+
+			"service.name for an entry without a unit) and no_timestamp (the entry carried no realtime stamp, so the record is dated with "+
 			"the agent's clock at read time instead of the producer's). Each carries a throttled warning naming the "+
 			"unit.", "defect")
 	JournalExportFailures = Registry.Counter("kubescrape_journal_export_failures_total",

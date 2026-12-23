@@ -294,13 +294,11 @@ func TestPerUnitDebugCostsNothingAtInfo(t *testing.T) {
 	}
 }
 
-// TestCursorWriteFailureWarnsOnceAndRecovers. The positions file is the SAME
-// store the tailer writes, and the tailer throttles its failure; the journal
-// cursor used to warn on every retry (every cursorPersistEvery, and on every
-// batch before the first cursor ever landed) with no end marker. A read-only
+// TestPositionWriteFailureWarnsOnceAndRecovers. The positions file is the SAME
+// store the tailer writes, and is throttled like it. A read-only
 // mount or a full disk persists, so the useful information is the first line,
 // a periodic reminder and the line that says it is over.
-func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
+func TestPositionWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root writes into a read-only directory anyway")
 	}
@@ -310,7 +308,7 @@ func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	}
 	pos := mustOpenPositions(t, filepath.Join(dir, "positions.json"))
 	r := New(Config{Positions: pos, Exporter: &captureExporter{}})
-	r.cursorPersistEvery = 0 // every commit is a write attempt
+	r.positionPersistEvery = 0 // every commit is a write attempt
 	now := time.Unix(1_700_000_000, 0)
 	r.now = func() time.Time { return now }
 	logs := captureLog(r, slog.LevelInfo)
@@ -337,7 +335,7 @@ func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
-	const failed, recovered = "writing journal cursor to positions file", "journal cursor write recovered"
+	const failed, recovered = "writing journal position to positions file", "journal position write recovered"
 	count := func(msg string, want int, when string) {
 		t.Helper()
 		if got := strings.Count(logs.String(), msg); got != want {
@@ -350,7 +348,7 @@ func TestCursorWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 		commit()
 	}
 	count(failed, 1, "six failed writes inside a minute")
-	now = now.Add(cursorWarnEvery)
+	now = now.Add(positionWarnEvery)
 	commit()
 	count(failed, 2, "a failed write once the interval elapsed")
 	count(recovered, 0, "still failing")
@@ -392,5 +390,37 @@ func TestPerUnitDebugNamesWhatTheResourceCarries(t *testing.T) {
 	}
 	if !strings.Contains(out, "journal unit active\" unit=journald entries=1") {
 		t.Fatalf("an entry with neither a unit nor an identifier is not reported by the name its resource carries (journald):\n%s", out)
+	}
+}
+
+// An entry without a unit is named by its syslog identifier, which the journal
+// stores as raw bytes too: unrepaired, the resource name alone can get a whole
+// payload refused.
+func TestInvalidIdentifierIsRepairedBeforeExport(t *testing.T) {
+	bad := mkEntry("c00", "", "m", "6")
+	bad.ident = "caf\xe9-daemon"
+	good := mkEntry("c01", "", "m", "6")
+	good.ident = "café-daemon"
+	const want = "caf\uFFFD-daemon"
+
+	before := obs.JournalEntryDefects.WithLabelValues("invalid_identifier").Value()
+	exp, _ := startReader(t, Config{}, []rawEntry{bad, good}, false, 0)
+	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+
+	exp.mu.Lock()
+	defer exp.mu.Unlock()
+	got := map[string]string{} // service.name -> syslog.identifier
+	for _, ld := range exp.batches {
+		for _, rl := range ld.ResourceLogs().All() {
+			name, _ := rl.Resource().Attributes().Get("service.name")
+			ident, _ := rl.ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("syslog.identifier")
+			got[name.Str()] = ident.Str()
+		}
+	}
+	if len(got) != 2 || got[want] != want || got["café-daemon"] != "café-daemon" {
+		t.Fatalf("service.name -> syslog.identifier = %q, want the invalid byte replaced in both and the valid one untouched", got)
+	}
+	if n := obs.JournalEntryDefects.WithLabelValues("invalid_identifier").Value() - before; n != 1 {
+		t.Fatalf("invalid_identifier counted %v, want 1", n)
 	}
 }

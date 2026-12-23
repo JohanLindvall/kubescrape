@@ -1280,17 +1280,29 @@ the log-metric and rules counters by the number of retries an outage spanned.
 The attempts are counted `kubescrape_journal_export_failures_total`. The cursor is
 persisted only through `-positions-file` (there is no standalone journald
 cursor file), at the tailer's cadence — at most every 10s, plus once at
-shutdown, and the very first commit at once — because each write rewrites and
+shutdown, and the first position at once — because each write rewrites and
 fsyncs that whole shared file: a hard kill re-reads up to ten seconds of
-entries (duplicates, never loss). Without it, every start begins at the journal tail — which the
-reader now says out loud at startup (`start=tail` or `start=cursor`), because
+entries (duplicates, never loss). A first start skips the existing backlog and
+saves where it started before anything is exported, so entries written while the
+agent restarts are delivered even from a unit that had been quiet. That position
+is the newest entry of the configured units or, if they have none yet, the time.
+Two gaps remain. If the units had no entry yet, the clock is then set back, and
+the agent restarts before its first export, entries stamped before the first
+start are skipped. And journal files that share neither a sequence nor a boot
+(after a corrupted file was replaced, or copied from another machine) are ordered
+by their time stamps: while the newest entry read is stamped ahead of the clock,
+new entries in another such file are skipped until the clock passes it. Without `-positions-file`, every
+start begins at the journal tail. The reader says which it is at startup
+(`start=tail`, `start=cursor` or `start=time`), because
 "everything already in the journal is never exported" is correct behaviour that
 reads exactly like a broken pipeline.
 
-Two read-side repairs change the exported record INVISIBLY and are therefore
+Three read-side repairs change the exported record INVISIBLY and are therefore
 counted, `kubescrape_journal_entry_defects_total{defect}`: `invalid_utf8` (the
 journal stores raw bytes, so U+FFFD replacement makes the body differ from what
-the producer wrote) and `no_timestamp` (the entry carried no realtime stamp, so
+the producer wrote), `invalid_identifier` (the same repair to the syslog
+identifier, which is `service.name` for an entry without a unit) and
+`no_timestamp` (the entry carried no realtime stamp, so
 the record is dated with the agent's clock at read time). Each carries a
 throttled warning naming the unit. An unknown PRIORITY is deliberately NOT
 counted — it is visible in the record's own severity field. Over-cap messages
@@ -1362,7 +1374,7 @@ exported as fresh occurrences. This reader's own node is never stamped on a
 record — the node an event is about is the involved object's property.
 
 A Pod that does **not** resolve — the metadata service could not answer, or a
-pod of that name exists with a different UID — is still exported, under the
+pod of that name exists but is not the one the event names — is still exported, under the
 identity the event itself carries, and counted
 `kubescrape_events_unresolved_total{reason}` (`lookup` or `uid_mismatch`) with a
 throttled Warn naming the pod. That is lost **correlation**, not lost data,
@@ -1370,7 +1382,11 @@ which is exactly why it needs its own counter: correlation is the point of this
 pipeline, the events keep flowing when it fails, and every other counter stays
 green. A sustained rate means the metadata service is not answering; a
 `uid_mismatch` rate means pods are being recreated under the same name faster
-than the events about them are delivered. Each lookup is bounded at 2s, and one
+than the events about them are delivered. Events about static pods are not
+refused: the kubelet names its own UID for the pod in them, and that UID is
+checked against the mirror pod's `kubernetes.io/config.mirror` and
+`kubernetes.io/config.hash` annotations, by the same rule as
+[the kubelet's statistics](#statssummary--ephemeral-storage-and-volumes). Each lookup is bounded at 2s, and one
 that runs out of it (a metadata service that hangs rather than refuses) pauses
 pod lookups for 30s, with a throttled Warn: the lookups run on the reader's only
 goroutine, so an unbounded hang would stall the event stream itself, and the
@@ -1439,14 +1455,11 @@ own expiry) so an unreachable endpoint does not put a round trip in front of
 every new Kafka connection. When the consumer is rebuilt after a fetch error
 that only a new client can clear — the broker refusing the group or the
 cluster to this credential (`GROUP_AUTHORIZATION_FAILED`,
-`CLUSTER_AUTHORIZATION_FAILED`) — the cached token is dropped with it, so
-fixing a wrong role assignment that surfaces that way takes effect at the next
-rebuild rather than at the token's next expiry, which can be the better part of
-an hour away. A credential the broker rejects at the **SASL handshake** is a
-different shape: the Kafka client retries the connection internally and no
-fetch error ever reports it, so it triggers no rebuild and the cached token is
-presented until it expires; it is visible only as the client's own `sasl` /
-connection errors in the agent log.
+`CLUSTER_AUTHORIZATION_FAILED`), or rejecting it at the **SASL handshake** for
+several seconds (`SASL_AUTHENTICATION_FAILED`) — the cached token is dropped
+with it, so fixing a wrong role assignment takes effect at the next rebuild
+rather than at the token's next expiry, which can be the better part of an hour
+away.
 Both protocols are implemented directly (two small HTTP exchanges) — no
 Azure SDK dependency. On the Azure side the identity needs the **Azure Event
 Hubs Data Receiver** role on the namespace (or hub); a connection string
@@ -1503,8 +1516,7 @@ one group, one set of offsets. Entity-scoped credentials force one client per
 hub — that is a property of SAS, not of this agent. Each client owns its
 offsets and its `/readyz` gate; with more than one, the gate names what it
 consumes (`azure-eventhub[myns.servicebus.windows.net/azure]`), so an
-unreadable hub is identified rather than masked by a sibling that polled
-first. Two entries resolving to the same namespace *and* topics are refused as
+unreadable hub is identified rather than masked by a readable sibling. Two entries resolving to the same namespace *and* topics are refused as
 a duplicate — and so is an entity-scoped string for an `insights-*` hub beside
 a namespace-scoped one for the same namespace, whose `^insights-.*` default
 already reads that hub: accepted, every record of it would be exported twice.
@@ -1531,6 +1543,45 @@ namespace and topics never arise: that is the duplicate refused above.)
 several renames the first one's group, and a group's committed offsets *are*
 the resume position — so that transition restarts consumption per
 `-azure-start` rather than resuming where it left off.
+
+**Position.** A partition without a committed offset gets one as soon as it is
+assigned, before anything is exported: the oldest retained record with
+`-azure-start=start`, the first record since the agent started with `end`. A
+restart therefore resumes there, and a hub created while the agent runs is read
+from its first record. `end` compares record timestamps with the agent's clock,
+so a clock that runs ahead of the producers' skips records from that interval.
+The agent's start also decides for a hub that was created, but not yet
+discovered, when the agent restarted: with `end`, the records it received before
+the restart are skipped.
+An existing commit always wins over `-azure-start`. If its offset is no longer
+in the log (it expired, or the hub was truncated or recreated), reading resumes
+at the oldest retained record. So does a running reader that has received nothing
+yet; one that has re-reads a truncated hub from one minute before the last
+record. Each reset logs a warning naming the
+hub and partition, and `kubescrape_azure_offset_resets_total` counts it; a reader
+that retention overtakes while it consumes is only logged. If a starting position
+cannot be looked up or committed, a warning says so,
+`kubescrape_azure_commit_errors_total` counts each attempt, and it is retried, at
+most 30 seconds apart, until it is committed or a record arrives.
+These retries run between exports, so while they fail they can delay exporting by
+about a second each, longer if a broker does not answer.
+
+**Readiness.** The `azure-eventhub` gate opens once a client has proved that it
+can work:
+
+- it received a record; or
+- the broker accepted an offset commit for every partition assigned to it. An
+  existing commit is committed again unchanged for this, so a quiet hub becomes
+  ready too. A refused commit is retried, at most 30 seconds apart; or
+- it owned no partition for 15 seconds after joining the group, as a surplus
+  replica does. `kubescrape_azure_partitions_assigned` covers that state.
+
+An identity without read permission therefore stays not ready, and the log names
+each refused hub and partition. So does a client that finds no hub to consume,
+which never joins the group. The gate does not close again: after a rebalance, or
+when the consumer is rebuilt because its credential was rejected, watch the
+warnings and counters. A client that was not ready yet has to prove itself with
+its new partitions or connection.
 
 **Records.** Each Event Hubs message is the `{"records":[...]}` envelope;
 every record is classified individually, so logs and metrics may share a
@@ -3954,8 +4005,9 @@ their exports, and for those the router sends the route shares first and, while
 a route fails transiently, **holds the default share back** for the retry
 instead of spooling a duplicate: the default tenant's records from that batch
 are delayed with the route, not copied. (A first run that restarts before its
-first successful export cannot re-read what it held — journald, events and
-Azure diagnostics resume from a committed position, and have none yet.) The
+first successful export cannot re-read what it held for events and Azure
+diagnostics: events save no position before that export, and Azure diagnostics
+only lack one while the commit of the starting position fails.) The
 scrape, ingest and self-metrics paths never re-send a failed payload, so their
 default share still goes out on every attempt. Per-route destinations are **direct
 (unbuffered) by design** — only the default chain keeps the `-buffer-dir`

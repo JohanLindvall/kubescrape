@@ -18,8 +18,8 @@ import (
 // the `azure` build tag is set. See buildtags.go for the pair.
 const azureBuilt = true
 
-// gateAzure is satisfied by the first successful Event Hubs poll (the group
-// is joined and the namespace reachable).
+// gateAzure is satisfied once the Event Hubs reader has proved that it can work
+// (azurediag.Config.Ready).
 const gateAzure = "azure-eventhub"
 
 // validateAzureFlags checks the -azure-* flag surface, before anything is
@@ -89,7 +89,7 @@ func (p *pipelines) startAzure(ctx context.Context) error {
 			Logger:   p.log,
 			// A gate per source, named for what it consumes: one hub nobody
 			// may read keeps /readyz honest AND says which one, instead of
-			// being masked by a sibling that polled first.
+			// being masked by a readable sibling.
 			Ready: p.ready.gate(azureGateName(sources, kafka)),
 		})
 		p.spawn(func() { reader.Run(ctx) })

@@ -541,14 +541,14 @@ func (r *Reader) stream(ctx context.Context) error {
 	if start.redelivers && len(r.batch) > 0 {
 		// Everything buffered is AFTER the resume point (entries only outlive a
 		// flush that failed, and the position never advanced past them), so
-		// this stream delivers every one of them again — a positioned watch
-		// re-sends them, and a replay's list snapshot still contains them.
-		// Keeping the batch would duplicate the
-		// whole backlog once per restart and grow memory without bound across
-		// a long collector outage; dropping it loses nothing — the entries
-		// are re-ingested from the re-delivery. Only the cold skip-backlog
-		// path (redelivers=false) starts past the buffered entries and must
-		// retain them.
+		// this stream delivers them again. Keeping the batch would duplicate
+		// the whole backlog once per restart and grow memory without bound
+		// across a long collector outage. A positioned watch re-sends every
+		// entry; a replay, after the resume revision expired, lists only each
+		// Event's latest state, so dropping the batch then loses any earlier
+		// occurrence it still held. Only the cold skip-backlog path
+		// (redelivers=false) starts past the buffered entries and must retain
+		// them.
 		clear(r.batch)
 		r.batch = r.batch[:0]
 		clear(r.resCache)

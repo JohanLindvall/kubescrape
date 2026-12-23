@@ -50,20 +50,20 @@ func (f *feeder) openedAt() time.Time {
 	return f.opened
 }
 
-// open positions a fresh source just after afterCursor, exactly as
+// open positions a fresh source just after from.cursor, exactly as
 // sdjournal.SeekCursor does.
-func (f *feeder) open(_ Config, afterCursor string) (source, error) {
+func (f *feeder) open(_ Config, from position) (source, position, error) {
 	f.mu.Lock()
 	f.opens++
 	if f.opens == 1 {
 		f.opened = time.Now()
 	}
 	pos := 0
-	for pos < len(f.all) && f.all[pos].cursor <= afterCursor {
+	for pos < len(f.all) && f.all[pos].cursor <= from.cursor {
 		pos++
 	}
 	f.mu.Unlock()
-	return &feedSource{f: f, pos: pos}, nil
+	return &feedSource{f: f, pos: pos}, from, nil
 }
 
 type feedSource struct {

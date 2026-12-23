@@ -394,3 +394,35 @@ func TestPerUnitDebugNamesWhatTheResourceCarries(t *testing.T) {
 		t.Fatalf("an entry with neither a unit nor an identifier is not reported by the name its resource carries (journald):\n%s", out)
 	}
 }
+
+// An entry without a unit is named by its syslog identifier, which the journal
+// stores as raw bytes too: unrepaired, the resource name alone can get a whole
+// payload refused.
+func TestInvalidIdentifierIsRepairedBeforeExport(t *testing.T) {
+	bad := mkEntry("c00", "", "m", "6")
+	bad.ident = "caf\xe9-daemon"
+	good := mkEntry("c01", "", "m", "6")
+	good.ident = "café-daemon"
+	const want = "caf\uFFFD-daemon"
+
+	before := obs.JournalEntryDefects.WithLabelValues("invalid_identifier").Value()
+	exp, _ := startReader(t, Config{}, []rawEntry{bad, good}, false, 0)
+	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+
+	exp.mu.Lock()
+	defer exp.mu.Unlock()
+	got := map[string]string{} // service.name -> syslog.identifier
+	for _, ld := range exp.batches {
+		for _, rl := range ld.ResourceLogs().All() {
+			name, _ := rl.Resource().Attributes().Get("service.name")
+			ident, _ := rl.ScopeLogs().At(0).LogRecords().At(0).Attributes().Get("syslog.identifier")
+			got[name.Str()] = ident.Str()
+		}
+	}
+	if len(got) != 2 || got[want] != want || got["café-daemon"] != "café-daemon" {
+		t.Fatalf("service.name -> syslog.identifier = %q, want the invalid byte replaced in both and the valid one untouched", got)
+	}
+	if n := obs.JournalEntryDefects.WithLabelValues("invalid_identifier").Value() - before; n != 1 {
+		t.Fatalf("invalid_identifier counted %v, want 1", n)
+	}
+}

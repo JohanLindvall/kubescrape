@@ -343,3 +343,30 @@ func TestOpenReportsWhereItResumes(t *testing.T) {
 		t.Fatalf("the resume line listed stored paths; it must report counts only. got:\n%s", out)
 	}
 }
+
+// The start time is the journald position only until there is a cursor.
+func TestJournalStartRoundTripsUntilACursorReplacesIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "positions.json")
+	reopen := func() *Store {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	const start = 1_700_000_000_123_456
+	if err := reopen().SetJournalStart(start); err != nil {
+		t.Fatal(err)
+	}
+	s := reopen()
+	if s.JournalStart() != start || s.JournalCursor() != "" {
+		t.Fatalf("start = %d, cursor = %q, want the stored start alone", s.JournalStart(), s.JournalCursor())
+	}
+	if err := s.SetJournalCursor("s=abc;i=1"); err != nil {
+		t.Fatal(err)
+	}
+	if s = reopen(); s.JournalStart() != 0 || s.JournalCursor() != "s=abc;i=1" {
+		t.Fatalf("start = %d, cursor = %q, want the cursor alone", s.JournalStart(), s.JournalCursor())
+	}
+}

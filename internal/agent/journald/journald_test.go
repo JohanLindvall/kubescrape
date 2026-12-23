@@ -98,14 +98,14 @@ func (f *fakeSource) close() error { return nil }
 // fakeOpener builds an opener that, on each (re)open, replays the entries whose
 // cursor sorts after afterCursor — mirroring cursor-based resume.
 func fakeOpener(all []rawEntry, ended bool) openFunc {
-	return func(_ Config, afterCursor string) (source, error) {
+	return func(_ Config, from position) (source, position, error) {
 		var kept []rawEntry
 		for _, e := range all {
-			if afterCursor == "" || e.cursor > afterCursor {
+			if from.cursor == "" || e.cursor > from.cursor {
 				kept = append(kept, e)
 			}
 		}
-		return &fakeSource{entries: kept, ended: ended}, nil
+		return &fakeSource{entries: kept, ended: ended}, from, nil
 	}
 }
 
@@ -221,12 +221,12 @@ func TestJournalCursorResume(t *testing.T) {
 	// proves only that the wait was short.
 	opened := make(chan string, 1)
 	replay := fakeOpener(entries, false)
-	startReaderWith(t, Config{Positions: mustOpenPositions(t, posPath)}, func(cfg Config, after string) (source, error) {
+	startReaderWith(t, Config{Positions: mustOpenPositions(t, posPath)}, func(cfg Config, from position) (source, position, error) {
 		select {
-		case opened <- after:
+		case opened <- from.cursor:
 		default:
 		}
-		return replay(cfg, after)
+		return replay(cfg, from)
 	}, 0)
 	select {
 	case after := <-opened:
@@ -675,22 +675,22 @@ func (j *tailJournal) at(i int) (rawEntry, bool) {
 	return rawEntry{}, false
 }
 
-// open positions just after afterCursor, or at the tail when it is empty.
-func (j *tailJournal) open(_ Config, afterCursor string) (source, error) {
+// open positions just after from.cursor, or at the tail when it is empty.
+func (j *tailJournal) open(_ Config, from position) (source, position, error) {
 	j.mu.Lock()
 	j.opens++
 	pos := len(j.entries) // tail: only genuinely new entries are seen
-	if afterCursor != "" {
+	if from.cursor != "" {
 		pos = 0
 		for i, e := range j.entries {
-			if e.cursor == afterCursor {
+			if e.cursor == from.cursor {
 				pos = i + 1
 				break
 			}
 		}
 	}
 	j.mu.Unlock()
-	return &tailSource{j: j, pos: pos}, nil
+	return &tailSource{j: j, pos: pos}, from, nil
 }
 
 type tailSource struct {

@@ -2,8 +2,9 @@
 
 // Package journald reads the systemd journal through libsystemd (via
 // github.com/coreos/go-systemd/v22/sdjournal — cgo) and exports the entries as
-// OTLP log records. Delivery is at-least-once: the cursor of the newest
-// exported entry is persisted only after a successful export, and on a SOURCE
+// OTLP log records. Delivery is at-least-once: the starting position is
+// persisted as soon as the journal is open, the cursor of the newest exported
+// entry only after a successful export, and on a SOURCE
 // failure the reader restarts from the persisted cursor, re-reading whatever
 // was in flight. An EXPORT failure does not restart the reader — the batch is
 // retried in place (flushRetry), which is what keeps the per-record chain from
@@ -47,10 +48,10 @@ type Config struct {
 	// Units restricts to these systemd units (matched on _SYSTEMD_UNIT);
 	// empty reads everything.
 	Units []string
-	// Positions persists the last exported cursor across restarts (nil = no
-	// persistence; every start then begins at the tail). It is written at
-	// most every cursorPersistEvery and once more at shutdown, so a hard kill
-	// replays up to that much (saveCursor).
+	// Positions persists the position across restarts (nil = no persistence;
+	// every start then begins at the tail). It is written when a first start
+	// fixes its position, then at most every cursorPersistEvery and once more
+	// at shutdown, so a hard kill replays up to that much (saveCursor).
 	Positions *positions.Store
 
 	BatchSize     int           // flush after this many entries
@@ -113,9 +114,18 @@ type source interface {
 	close() error
 }
 
-// openFunc opens a source positioned just after afterCursor ("" = start at the
-// journal tail). It is a field so tests can inject a fake journal.
-type openFunc func(cfg Config, afterCursor string) (source, error)
+// position is where reading resumes: just after the entry cursor names or, when
+// cursor is empty, at the first entry stamped since or later. The zero position
+// is a first start.
+type position struct {
+	cursor string
+	since  uint64 // realtime, microseconds
+}
+
+// openFunc opens a source at from and returns the position it starts at, which
+// for the zero position is a new one the reader must keep. It is a field so
+// tests can inject a fake journal.
+type openFunc func(cfg Config, from position) (source, position, error)
 
 // Reader reads the journal and exports its entries. All fields are owned by the
 // single Run goroutine.
@@ -123,7 +133,7 @@ type Reader struct {
 	cfg Config
 	log *slog.Logger
 	// defectWarn throttles the read-side repair warnings, ONE GATE PER DEFECT
-	// CLASS (invalid UTF-8, a missing timestamp), indexed by the defect's label
+	// CLASS (an invalid message or identifier, a missing timestamp), indexed by the defect's label
 	// value. A unit logging raw bytes does it on EVERY message, so an
 	// unthrottled line would be one per entry from precisely the noisiest
 	// producer; the rate is kubescrape_journal_entry_defects_total.
@@ -157,16 +167,21 @@ type Reader struct {
 	exportOutage logdedupe.Outage
 	open         openFunc
 
-	batch       []entry
-	batchBytes  int    // summed body sizes of the buffered entries
-	cursor      string // last successfully exported cursor
+	batch      []entry
+	batchBytes int // summed body sizes of the buffered entries
+	// cursor is that of the last successfully exported entry or, before the
+	// first export, of the newest entry the first start found.
+	cursor string
+	// since is the start time of a first start on an empty journal. It means
+	// something only while cursor is empty.
+	since       uint64
 	batchCursor string // cursor of the newest buffered entry
-	// savedCursor is the cursor the positions file holds as far as this reader
+	// saved is the position the positions file holds as far as this reader
 	// knows (the one it loaded, or the last it wrote), and lastCursorSave when
 	// it last wrote one. cursorPersistEvery rate-limits those writes — see
 	// saveCursor — and now is the clock it reads, injectable for tests (the
 	// store.now pattern).
-	savedCursor        string
+	saved              position
 	lastCursorSave     time.Time
 	cursorPersistEvery time.Duration
 	now                func() time.Time
@@ -228,8 +243,9 @@ func New(cfg Config) *Reader {
 		// class added without a gate reports its counter and stays silent
 		// rather than sharing another class's window.
 		defectWarn: map[string]*logdedupe.Throttle{
-			defectInvalidUTF8: {},
-			defectNoTimestamp: {},
+			defectInvalidUTF8:       {},
+			defectInvalidIdentifier: {},
+			defectNoTimestamp:       {},
 		},
 		unitDebug:  logdedupe.New(maxDebugUnits, unitDebugEvery),
 		unitCounts: make(map[string]unitTally, 16),
@@ -238,11 +254,10 @@ func New(cfg Config) *Reader {
 
 // Run reads until ctx is done, restarting the reader on any failure.
 func (r *Reader) Run(ctx context.Context) {
-	r.cursor = r.loadCursor()
-	r.savedCursor = r.cursor
+	r.loadPosition()
 	// Lifecycle, once, and the one journald fact an operator needs on a first
-	// live run: WHERE this reader starts. With no stored cursor the source
-	// seeks to the journal TAIL, so everything already in the journal is never
+	// live run: WHERE this reader starts. With no stored position the source
+	// starts at the journal TAIL, so everything already in the journal is never
 	// exported — which is correct (it is history) but is indistinguishable
 	// from a broken reader if you are looking for last night's kubelet logs
 	// and nobody said so. A resumed cursor is the other half of the same
@@ -258,11 +273,7 @@ func (r *Reader) Run(ctx context.Context) {
 	for ctx.Err() == nil {
 		// No batch can reach this point: stream retries a failed export IN
 		// PLACE and only ever returns once the batch is settled or ctx is dead
-		// (flushRetry), so the loop restarts the SOURCE and nothing else. This
-		// used to carry a special case for the cursor-less first run — a reopen
-		// with an empty cursor seeks to the journal TAIL, so the buffered
-		// entries would have been gone — and flushRetry generalises it: no
-		// batch is discarded for an export failure, cursor or not.
+		// (flushRetry), so the loop restarts the SOURCE and nothing else.
 		started := time.Now()
 		err := r.stream(ctx)
 		if ctx.Err() != nil {
@@ -283,13 +294,10 @@ func (r *Reader) Run(ctx context.Context) {
 	// shutdownDrain. (azurediag deliberately has NO final flush at all: its
 	// position is the consumer group's committed offsets, so an uncommitted
 	// poll simply replays.) Missing the deadline loses nothing this reader
-	// owns ONCE A CURSOR EXISTS: the cursor is committed only on a successful
-	// export, so a dropped final batch is re-read from the journal after the
-	// restart. The exception is a shutdown before ANY cursor has been committed
-	// (first run, or no positions store) — a reopen with an empty cursor seeks
-	// to the journal TAIL, so a lost final batch cannot be recovered; the
-	// in-place retry inside stream narrows that window but the final flush here
-	// is single-shot, because it is the one flush that must fit a budget.
+	// owns: the cursor is committed only on a successful export, so a dropped
+	// final batch is re-read from the journal after the restart — from the
+	// starting position if nothing was ever exported. The exception is a reader
+	// without a positions store, whose next start is at the journal TAIL.
 	//
 	// WithoutCancel, not Background: the values the caller put on ctx (the
 	// otlpexport ownership marker rides there) must survive.
@@ -298,8 +306,8 @@ func (r *Reader) Run(ctx context.Context) {
 	if err := r.flush(fctx); err != nil {
 		r.log.Warn("final journal flush failed", "error", err)
 	}
-	// Whatever the final flush did: r.cursor only ever holds a cursor whose
-	// batch settled, so writing it is always safe, and it is what the
+	// Whatever the final flush did: r.cursor only ever holds the start or a
+	// cursor whose batch settled, so writing it is always safe, and it is what the
 	// rate-limited saves during the run may still owe (saveCursor).
 	r.saveCursor(true)
 }
@@ -325,7 +333,7 @@ const (
 // and retries it in place, so the entries are never re-read and the per-record
 // chain never runs over them twice.
 func (r *Reader) stream(ctx context.Context) error {
-	src, err := r.open(r.cfg, r.cursor)
+	src, start, err := r.open(r.cfg, r.position())
 	if err != nil {
 		return err
 	}
@@ -341,6 +349,10 @@ func (r *Reader) stream(ctx context.Context) error {
 		r.log.Debug("journal source opened", "start", r.startLabel(), "dir", r.cfg.Dir,
 			"units", strings.Join(r.cfg.Units, ","))
 	}
+	// A first start's position is kept at once: entries written from here on
+	// are owed, across a reopen and a restart, before anything was exported.
+	r.cursor, r.since = start.cursor, start.since
+	r.saveCursor(false)
 
 	// The CONVERTED payload belongs to the batch discarded here, and goes with
 	// it (resetBatch): this reopen re-reads those entries from the committed
@@ -412,6 +424,10 @@ func (r *Reader) stream(ctx context.Context) error {
 				if err := flushNow(); err != nil {
 					return err
 				}
+			} else {
+				// A quiet journal settles no batch, so a write that failed or
+				// was held back by the rate limit is retried here.
+				r.saveCursor(false)
 			}
 		case e, ok := <-entries:
 			if !ok {
@@ -455,7 +471,7 @@ func (r *Reader) stream(ctx context.Context) error {
 func (r *Reader) ingest(re rawEntry, body string, origLen int) {
 	e := entry{
 		unit:      re.unit,
-		ident:     re.ident,
+		ident:     r.repairIdent(re.ident, re.unit),
 		transport: re.transport,
 		body:      body,
 		ts:        re.realtime,
@@ -671,14 +687,25 @@ func (r *Reader) resetBatch() {
 	r.pending.Discard()
 }
 
-// startLabel names where the source opens: at the committed cursor, or — with
-// none stored — at the journal TAIL, so nothing already in the journal is
-// exported (see Run).
+// startLabel names where the source opens: at the kept cursor, at the time a
+// first start found the journal empty, or — with neither — at the journal TAIL,
+// so nothing already in the journal is exported (see Run).
 func (r *Reader) startLabel() string {
-	if r.cursor != "" {
+	switch {
+	case r.cursor != "":
 		return "cursor"
+	case r.since != 0:
+		return "time"
 	}
 	return "tail"
+}
+
+// position is where the next open resumes.
+func (r *Reader) position() position {
+	if r.cursor != "" {
+		return position{cursor: r.cursor}
+	}
+	return position{since: r.since}
 }
 
 // debugBatch reports one settled batch and the units in it, at Debug.
@@ -720,15 +747,15 @@ func (r *Reader) debugBatch(ctx context.Context, delivered, truncated int) {
 	}
 }
 
-func (r *Reader) loadCursor() string {
+func (r *Reader) loadPosition() {
 	if r.cfg.Positions != nil {
-		return r.cfg.Positions.JournalCursor()
+		r.cursor, r.since = r.cfg.Positions.JournalCursor(), r.cfg.Positions.JournalStart()
 	}
-	return ""
+	r.saved = r.position()
 }
 
-// saveCursor persists the committed cursor to the shared positions store and
-// reports whether the store now holds it.
+// saveCursor persists the position to the shared positions store and reports
+// whether the store now holds it.
 //
 // It is RATE-LIMITED to cursorPersistEvery unless forced (Run's end), because
 // the write is not a cursor write: positions.Store rewrites the WHOLE shared
@@ -741,29 +768,35 @@ func (r *Reader) loadCursor() string {
 // while a cursor resume reads a backlog.
 //
 // What the limit costs is replay, never loss: the stored cursor stays a lower
-// bound on what was delivered (r.cursor only ever holds a settled batch's
-// cursor), so a hard kill re-reads at most one interval of entries — the
+// bound on what was delivered (r.cursor only ever holds the start or a settled
+// batch's cursor), so a hard kill re-reads at most one interval of entries — the
 // at-least-once duplicates a crash already produced. The ONE exception is a
-// store holding NO cursor yet: a reopen with an empty cursor seeks to the
-// journal TAIL, so everything delivered before the first write would be
-// unrecoverable-and-unreplayed rather than replayed. The first commit is
-// therefore written at once, keeping that window exactly as narrow as it was.
+// store holding NO position yet: the next start would begin at the journal
+// TAIL and skip whatever was written in between. The first position is
+// therefore written at once, and retried without the limit until it lands.
 func (r *Reader) saveCursor(force bool) bool {
 	if r.cfg.Positions == nil {
 		return false
 	}
-	switch r.cursor {
-	case "":
+	pos := r.position()
+	switch pos {
+	case position{}:
 		return false
-	case r.savedCursor:
+	case r.saved:
 		return true
 	}
 	now := r.now()
-	if !force && r.savedCursor != "" && now.Sub(r.lastCursorSave) < r.cursorPersistEvery {
+	if !force && r.saved != (position{}) && now.Sub(r.lastCursorSave) < r.cursorPersistEvery {
 		return false
 	}
 	r.lastCursorSave = now
-	if err := r.cfg.Positions.SetJournalCursor(r.cursor); err != nil {
+	var err error
+	if pos.cursor != "" {
+		err = r.cfg.Positions.SetJournalCursor(pos.cursor)
+	} else {
+		err = r.cfg.Positions.SetJournalStart(pos.since)
+	}
+	if err != nil {
 		// Throttled, like the tailer's write to the SAME store: a read-only
 		// mount or a full disk persists, and the write is retried every
 		// cursorPersistEvery — six identical lines a minute from every node for
@@ -777,7 +810,7 @@ func (r *Reader) saveCursor(force bool) bool {
 	if failures, lasted, ok := r.cursorOutage.Recover(now); ok {
 		r.log.Info("journal cursor write recovered", "failures", failures, "outage", lasted)
 	}
-	r.savedCursor = r.cursor
+	r.saved = pos
 	return true
 }
 

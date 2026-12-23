@@ -87,12 +87,27 @@ func (r *Reader) sanitize(msg, unit string) (body string, origLen int) {
 	return strings.Clone(cut), raw
 }
 
+// repairIdent makes a syslog identifier exportable. The journal stores it as raw
+// bytes like the message, and it names the resource of an entry without a unit.
+func (r *Reader) repairIdent(ident, unit string) string {
+	if utf8.ValidString(ident) {
+		return ident
+	}
+	ident = strings.ToValidUTF8(ident, utf8Replacement)
+	if unit == "" {
+		unit = ident // what the entry is exported under (entry.groupUnit)
+	}
+	r.reportDefect(defectInvalidIdentifier, unit)
+	return ident
+}
+
 // Defect label values for kubescrape_journal_entry_defects_total. Spelled once
 // here because they are metric label values as well as log values, and the
 // metric's help text enumerates exactly these.
 const (
-	defectInvalidUTF8 = "invalid_utf8"
-	defectNoTimestamp = "no_timestamp"
+	defectInvalidUTF8       = "invalid_utf8"
+	defectInvalidIdentifier = "invalid_identifier"
+	defectNoTimestamp       = "no_timestamp"
 )
 
 // reportDefect counts one read-side repair and, throttled, says which unit
@@ -114,6 +129,9 @@ func (r *Reader) reportDefect(defect, unit string) {
 	switch defect {
 	case defectInvalidUTF8:
 		r.log.Warn("journal message is not valid UTF-8; the invalid bytes are replaced before export, so the exported body differs from what the producer wrote",
+			"unit", unit, "defect", defect)
+	case defectInvalidIdentifier:
+		r.log.Warn("journal entry's syslog identifier is not valid UTF-8; the invalid bytes are replaced before export, so the exported name differs from what the producer wrote",
 			"unit", unit, "defect", defect)
 	default:
 		r.log.Warn("journal entry carried no timestamp; the record is dated with this agent's clock at read time, not the producer's",

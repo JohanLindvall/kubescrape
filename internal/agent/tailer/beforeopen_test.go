@@ -244,3 +244,99 @@ func TestExcludedFileRotatedBeforeFirstOpenIsNotALoss(t *testing.T) {
 		t.Fatalf("prefix lost %v, unresolved lost %v for an excluded file, want 0", p, u)
 	}
 }
+
+func TestFileDeletedBeforeFirstOpenIsCountedOnce(t *testing.T) {
+	line := func(body string) string { return timeNowCRI() + " stdout F " + body }
+	for _, tc := range []struct {
+		name                       string
+		metadata                   MetadataSource
+		readFirst                  bool
+		prefixLost, unresolvedLost float64
+	}{
+		{name: "never opened", metadata: fakeMeta{}, prefixLost: 1},
+		{name: "read before the deletion", metadata: fakeMeta{}, readFirst: true},
+		{name: "never resolved", metadata: &flakyMeta{fails: 1 << 30}, unresolvedLost: 1},
+		{name: "excluded", metadata: annotatedMeta{annotation: `{"exclude": true}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			tl := driveTailer(dir, &fakeExporter{})
+			tl.cfg.Metadata = tc.metadata
+			tl.scanDir(tl.loadCheckpoints(), true)
+			delta := lossDelta()
+
+			writeLog(t, dir, line("only"))
+			tl.scanDir(nil, false)
+			if tc.readFirst {
+				pass(ctx, tl, 1)
+			}
+			if err := os.Remove(filepath.Join(dir, logName)); err != nil {
+				t.Fatal(err)
+			}
+			tl.sweep(ctx, true)
+			pass(ctx, tl, 4)
+			if len(tl.files) != 0 {
+				t.Fatal("the deleted file is still tracked")
+			}
+			wantLoss(t, delta, tc.prefixLost, tc.unresolvedLost, 0)
+		})
+	}
+}
+
+// The deleted incarnation is lost and the one rotated away before it is not,
+// however many sweeps the replay takes to export.
+func TestFileRotatedThenDeletedBeforeFirstOpen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := blockedTailer(dir, exp)
+	delta := lossDelta()
+	writeLog(t, dir, timeNowCRI()+" stdout F first")
+	pass(ctx, tl, 1)
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F second")
+	tl.scanDir(nil, false)
+	unblock(tl, fakeMeta{})
+	if err := os.Remove(filepath.Join(dir, logName)); err != nil {
+		t.Fatal(err)
+	}
+	exp.fail = 6 // two failed flushes of three attempts
+	tl.sweep(ctx, true)
+	pass(ctx, tl, 5)
+	if got := exp.get(); !slices.Equal(got, []string{"first"}) {
+		t.Fatalf("exported %v, want the rotated incarnation", got)
+	}
+	if len(tl.files) != 0 {
+		t.Fatal("the deleted file is still tracked")
+	}
+	wantLoss(t, delta, 1, 0, 1)
+}
+
+func TestArchiveDeletedBeforeFirstOpen(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := newArchiveTailer(dir, exp)
+	tl.scanDir(tl.loadCheckpoints(), true)
+	delta := lossDelta()
+
+	unread, stray := filepath.Join(dir, "unread.log.gz"), filepath.Join(dir, "stray.log.gz")
+	if err := os.WriteFile(stray, []byte("this is not gzip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pass(ctx, tl, 1)
+	writeGzip(t, unread, "line")
+	tl.scanDir(nil, false)
+	for _, path := range []string{unread, stray} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tl.sweep(ctx, true)
+	pass(ctx, tl, 3)
+	if len(tl.files) != 0 {
+		t.Fatal("the deleted archives are still tracked")
+	}
+	wantLoss(t, delta, 1, 0, 0) // the unread archive, not the stray file
+}

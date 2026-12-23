@@ -44,12 +44,27 @@ func (t *Tailer) settleGone(ctx context.Context) {
 	t.flush(ctx)
 	for _, g := range t.goneDrains {
 		if t.settledGone(g.f) || t.chargeGoneStall(g.f, g.gen, g.committedBefore) {
+			t.countNeverOpened(g.f)
 			t.release(g.f)
 			delete(t.files, g.path)
 		}
 	}
 	clear(t.goneDrains)
 	t.goneDrains = t.goneDrains[:0]
+}
+
+// countNeverOpened reports a file deleted before its first open as lost. It may
+// have been empty, which nothing can tell any more. An unresolved file was
+// counted by drainGone, and one without an inode is a quarantined non-gzip file.
+//
+// Called on release, so it counts once and never for a file whose path came back.
+func (t *Tailer) countNeverOpened(f *file) {
+	if f.opened || !f.resolved || f.excluded || f.inode == 0 {
+		return
+	}
+	obs.LogPrefixLost.Inc()
+	t.log.Warn("log file deleted before it was opened; its content is lost",
+		"path", f.path, "inode", f.inode, "committed", f.committed)
 }
 
 // drainGone reads whatever the vanished file still holds into the batch. The

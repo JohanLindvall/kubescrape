@@ -35,7 +35,8 @@ Enrichment does not modify the body.
 
 The tailer has one sweep goroutine; exports and retries are synchronous.
 Metadata resolves before consuming container data, with bounded, jittered
-backoff. Count unresolved loss and exhausted metadata budgets separately.
+backoff. Count unresolved loss and exhausted metadata budgets separately. A
+resolved file deleted before its first open counts as a lost prefix.
 fsnotify drives discovery with polling fallback; retain the resolved target
 directory even if adding a watch fails.
 

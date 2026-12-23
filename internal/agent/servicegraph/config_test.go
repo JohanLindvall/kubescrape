@@ -11,14 +11,9 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// TestConfigDecodesFromYAML is the test the whole section is worth: the agent
-// config is YAML decoded through sigs.k8s.io/yaml (YAML -> JSON ->
-// encoding/json), which accepts only a raw nanosecond integer for a
-// time.Duration. The documented `wait: 10s` / `staleAfter: 15m` spellings —
-// what README, docs/CONFIGURATION-TRACES.md and the chart's values all show — must
-// therefore decode, and because the agent config is UnmarshalStrict'ed a
-// failure here rejects the ENTIRE file: both the DaemonSet and the shard
-// StatefulSet fail to start.
+// The documented `wait: 10s` / `staleAfter: 15m` spellings must decode: a
+// time.Duration field would accept only nanosecond integers, and the config is
+// decoded strictly, so a failure here rejects the whole file.
 func TestConfigDecodesFromYAML(t *testing.T) {
 	const doc = `
 wait: 10s
@@ -47,10 +42,8 @@ virtualNodePeerAttributes: [peer.service, db.name, db.system]
 	}
 }
 
-// The two duration fields' full contract: empty takes the default, "0" DISABLES
-// staleAfter (three doc sites say so, and the Registry has a <= 0 branch that is
-// dead code otherwise), an unparseable value is a Validate error naming the
-// field and the value, and a negative one is refused.
+// Empty takes the default, "0" disables staleAfter, and an unparseable or
+// negative value is a Validate error naming the field and the value.
 func TestConfigDurationSemantics(t *testing.T) {
 	if got, err := (Config{}).wait(); err != nil || got != DefaultWait {
 		t.Errorf("empty wait = %v, %v; want %v", got, err, DefaultWait)
@@ -64,12 +57,8 @@ func TestConfigDurationSemantics(t *testing.T) {
 	if got, err := (Config{StaleAfter: "0s"}).staleAfter(); err != nil || got != 0 {
 		t.Errorf(`staleAfter "0s" = %v, %v; want 0 (eviction disabled)`, got, err)
 	}
-	// A zero wait is not a pairing window at all (every half-edge would expire
-	// before its partner could arrive) — and it is REFUSED (config.Positive),
-	// not silently read as the default: an explicit "0" substituting 10s with
-	// no diagnostic was a third zero-policy beside the config taxonomy's two.
-	// The default still rides along so the constructor can fall back; Validate
-	// is what reports it.
+	// A zero wait would expire every half-edge before its partner could arrive,
+	// so it is refused. The default rides along for the constructor to fall back to.
 	if got, err := (Config{Wait: "0"}).wait(); err == nil || got != DefaultWait {
 		t.Errorf(`wait "0" = %v, %v; want an error carrying the default %v`, got, err, DefaultWait)
 	}
@@ -97,8 +86,7 @@ func TestConfigDurationSemantics(t *testing.T) {
 		})
 	}
 
-	// An unparseable value never refuses to aggregate — Validate reports it and
-	// the constructors fall back to the default, exactly as spanmetrics does.
+	// The constructors fall back to the default; Validate reports the bad value.
 	if got := NewProcessor(Config{Wait: "nonsense"}, nil, discardLog()).Wait(); got != DefaultWait {
 		t.Errorf("a bad wait fell back to %v, want %v", got, DefaultWait)
 	}
@@ -107,9 +95,6 @@ func TestConfigDurationSemantics(t *testing.T) {
 	}
 }
 
-// staleAfter: "0" must genuinely reach the Registry's disable branch — the
-// branch existed from the start and was unreachable, because the old
-// time.Duration field mapped 0 to the 15m default in withDefaults.
 func TestStaleAfterZeroDisablesEviction(t *testing.T) {
 	r := NewRegistry(Config{StaleAfter: "0"}, nil)
 	if got := r.store.StaleAfter(); got != 0 {
@@ -121,8 +106,7 @@ func TestStaleAfterZeroDisablesEviction(t *testing.T) {
 
 	exp := &capExporter{}
 	export(t, r, exp) // renders, then marks the values delivered
-	// Far past any plausible staleAfter, with the values delivered: eviction
-	// would fire here if it were enabled.
+	// Far past any plausible staleAfter: eviction would fire here if enabled.
 	now = now.Add(24 * time.Hour)
 	export(t, r, exp)
 	if r.store.Len() != 1 {
@@ -130,22 +114,13 @@ func TestStaleAfterZeroDisablesEviction(t *testing.T) {
 	}
 }
 
-// TestDefaultPeerAttributesAreTempoVerbatim pins a WIRE CONTRACT, not an
-// implementation detail: this list names the virtual node, i.e. the `server`
-// label Grafana's Service Graph view and every dashboard ported from Tempo
-// select on. Changing it silently renames nodes in existing dashboards.
-//
-// It is deliberately NOT updated to current semconv even though, as of v1.44.0,
-// all three entries are deprecated upstream — db.name -> db.namespace
-// (v1.26.0), db.system -> db.system.name (v1.30.0), peer.service ->
-// service.peer.name (v1.39.0). The escape hatch is per-deployment config
-// (`serviceGraph.virtualNodePeerAttributes`), which CONFIGURATION-TRACES.md documents
-// with the both-spellings list; widening the DEFAULT is a product decision.
-//
-// Note the asymmetry this preserves with processor.go's databaseAttrs, which
-// DOES carry both spellings: a modern client still classifies as `database`,
-// it just mints no virtual node. peer.service is the sharper gap, being the
-// general (non-database) case.
+// A wire contract: this list names the virtual node, i.e. the `server` label
+// that Grafana's Service Graph view and dashboards ported from Tempo select on,
+// so changing it silently renames nodes. It stays on Tempo's spellings although
+// semconv deprecates all three; operators override it with
+// serviceGraph.virtualNodePeerAttributes. databaseAttrs carries both spellings,
+// so a client on current semconv classifies as `database` but, deliberately,
+// gets no virtual node by default.
 func TestDefaultPeerAttributesAreTempoVerbatim(t *testing.T) {
 	got := DefaultPeerAttributes()
 	want := []string{"peer.service", "db.name", "db.system"}
@@ -158,9 +133,7 @@ func TestDefaultPeerAttributesAreTempoVerbatim(t *testing.T) {
 		}
 	}
 
-	// databaseAttrs may drift ahead of this list; that is the documented
-	// asymmetry. What must NOT happen is the reverse — a db spelling reaching
-	// the default virtual-node list without the product decision above.
+	// databaseAttrs may carry more spellings than this list, never fewer.
 	for _, k := range got[1:] {
 		if !slices.Contains(databaseAttrs, k) {
 			t.Errorf("%q names a virtual node but no longer classifies connection_type", k)

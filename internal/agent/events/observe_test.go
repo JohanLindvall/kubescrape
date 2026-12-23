@@ -27,7 +27,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// metricCapture reads a counter's exported total.
 type metricCapture struct{ md []pmetric.Metrics }
 
 func (c *metricCapture) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
@@ -63,11 +62,9 @@ func (c *metricCapture) sum(name string) float64 {
 	return total
 }
 
-// redeliverClient hands every Watch call a FRESH watcher pre-loaded with the
-// same events and already stopped — the API server's behaviour for a watch
-// positioned at a resourceVersion the reader never committed past: the stream
-// ends (a randomized timeout, an apiserver rollout, an LB blip) and the next
-// one re-sends everything after that position.
+// redeliverClient answers every Watch with a fresh, already stopped watcher holding the
+// same events: what the API server does for a watch at a position the reader never
+// committed past.
 type redeliverClient struct {
 	*fake.Clientset
 	events  []*corev1.Event
@@ -85,29 +82,16 @@ func newRedeliverClient(events ...*corev1.Event) *redeliverClient {
 		for _, e := range c.events {
 			w.Add(e)
 		}
-		// Stop closes the channel; the buffered events are still delivered
-		// before the consumer sees the close, so one stream carries them all
-		// and then ends.
+		// The buffered events are still delivered before the consumer sees the
+		// close, so one stream carries them all and then ends.
 		w.Stop()
 		return true, w, nil
 	})
 	return c
 }
 
-// A collector outage must not inflate the counters an operator reads DURING
-// that outage.
-//
-// The events reader cannot retry in place the way journald does: when a watch
-// ends while a batch is un-acked, the next stream re-delivers every buffered
-// entry, so the batch and its rendering are dropped and rebuilt (stream). That
-// rebuild re-runs the shared per-record chain — so before the observed set,
-// every user-configured log metric and every kubescrape_log_rules_dropped_total
-// increment was multiplied by the number of watch restarts the outage spanned.
-// Measured with the shape below: 10 observations for 2 events across 5 laps,
-// and 5 rule drops for 1 dropped event, with nothing delivered at all.
-//
-// Delivery is at-least-once and duplicate records are the accepted cost of
-// that; OBSERVATION is once per delivery, because these series are cumulative
+// A redelivering restart rebuilds the batch and re-runs the per-record chain. Delivery
+// is at-least-once, but observation is once per delivery: these series are cumulative,
 // and nothing downstream can undo a double count.
 func TestEventsObserveOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
@@ -128,16 +112,13 @@ func TestEventsObserveOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 		event("backoff", "BackOff", "noise back-off", "Warning", "21", 1, now),
 	)
 	exp := &captureExporter{failN: 1000, err: errors.New("collector down")}
-	// BatchSize above the two events: nothing flushes inside stream, so each
-	// lap is exactly one restart plus one export attempt and the test needs no
-	// clock at all.
+	// BatchSize is above the two events, so nothing flushes inside stream: each lap
+	// is one restart plus one export attempt.
 	r := New(Config{
 		Client: client, Exporter: exp, BatchSize: 100,
 		Chain: logchain.Config{LogMetrics: set, Rules: rules}, Meta: fakeMeta{},
 	})
-	// A committed position is the precondition: it is what makes the restart a
-	// REDELIVERING one (startResourceVersion), which is the path that drops the
-	// batch and rebuilds it.
+	// A committed position is what makes the restart a redelivering one.
 	r.committed.ResourceVersion = "5"
 
 	dropped := obs.LogRulesDropped.Value()
@@ -177,18 +158,14 @@ func TestEventsObserveOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	if got := obs.EventsExportFailures.Value() - failures; got != laps {
 		t.Errorf("kubescrape_events_export_failures_total delta = %v, want %d (one per failed attempt)", got, laps)
 	}
-	// kubescrape_log_export_failures_total documents itself as the TAILER's
-	// rewind counter ("files rewound"). This reader rewinds nothing and the
-	// singleton that runs it has -logs=false, so there is no file anywhere in
-	// the process to rewind — an operator alerting on that counter was paged
-	// by a pod that owns none.
+	// kubescrape_log_export_failures_total counts the tailer's rewound files, and
+	// this reader has none.
 	if got := obs.LogExportFailures.Value() - rewinds; got != 0 {
 		t.Errorf("kubescrape_log_export_failures_total delta = %v, want 0: the events reader must not "+
 			"bump the tailer's files-rewound counter", got)
 	}
 
-	// The collector returns: the batch must still deliver, once, with the
-	// kept record — suppressing the COUNTING must not suppress the record.
+	// Suppressing the counting must not suppress the record.
 	exp.mu.Lock()
 	exp.failN = 0
 	exp.mu.Unlock()
@@ -206,19 +183,15 @@ func TestEventsObserveOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	if got := mexp.sum("event_lines_total"); got != 2 {
 		t.Errorf("event_lines_total = %v after the delivery, want 2", got)
 	}
-	// Settled entries retire their proof: the set is bounded by what the batch
-	// still owes, or a long-lived leader accumulates a key per event forever.
+	// Settled entries leave the set, or it would grow by a key per event forever.
 	if len(r.observed) != 0 {
 		t.Errorf("observed set holds %d keys after the batch settled, want 0", len(r.observed))
 	}
 }
 
-// Scrubbing is counted where it happens — at ingest, before the entry exists —
-// and a redelivering watch restart re-ingests every buffered event, so
-// kubescrape_log_scrubbed_total stepped once per restart over the whole
-// retained batch. An occurrence an earlier convert already ran the chain over
-// is redacted the same and not counted again; and a scrub-only config (no
-// metrics, no rules) must still keep the observed set that decides it.
+// Scrubbing is counted at ingest, so a redelivering restart would count every buffered
+// event again. A scrub-only config, with no metrics or rules, must keep the observed
+// set too.
 func TestEventsScrubCountsOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	sc, err := logscrub.New(logscrub.Config{Rules: []logscrub.Rule{{Name: "events-rewind-probe", Regexp: `token=\w+`}}})
 	if err != nil {
@@ -266,18 +239,13 @@ func TestEventsScrubCountsOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	}
 }
 
-// Enrichment's counters are per RECORD too (logchain.Input.Observed gates them
-// through logenrich.ApplyUncounted), and -enrich is ON by default — so a
-// default config, with no log metrics and no rules, kept no observed set at all
-// and kubescrape_log_enriched_total stepped once per redelivering restart over
-// the whole retained batch: measured 10 for 2 events across 5 laps. It is read
-// as the decomposition of the delivered-record count by format, so a multiple
-// of it is a wrong answer, not a noisy one.
+// Enrichment's counters are per record too, and -enrich is on by default, so a default
+// config must keep the observed set.
 func TestEventsEnrichCountsOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	now := time.Now()
 	client := newRedeliverClient(
-		// level=error on a Normal event: enrichment's severity override is the
-		// visible proof the re-render was still ENRICHED, only not re-counted.
+		// level=error on a Normal event: enrichment's severity override shows the
+		// re-render was still enriched.
 		event("pulled", "Pulled", `{"level":"error","msg":"pulled image"}`, "Normal", "20", 1, now),
 		event("backoff", "BackOff", `{"level":"warn","msg":"back-off restarting"}`, "Warning", "21", 1, now),
 	)
@@ -309,7 +277,6 @@ func TestEventsEnrichCountsOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 			"one per record per delivery, not per restart", got, laps)
 	}
 
-	// Suppressing the COUNT must not suppress the enrichment itself.
 	exp.mu.Lock()
 	exp.failN = 0
 	exp.mu.Unlock()
@@ -332,18 +299,10 @@ func TestEventsEnrichCountsOncePerDeliveryAcrossWatchRestarts(t *testing.T) {
 	}
 }
 
-// The suppression must key on the OCCURRENCE, not on the content and not on
-// the object: two distinct events carrying the same message are two
-// observations, and a REPEAT — which Kubernetes aggregates into one object
-// re-sent as Modified with a growing count, the "BackOff x47" case — is a new
-// occurrence with a new resourceVersion and must be observed again.
-//
-// This is the over-claiming direction, and it is the dangerous one:
-// re-observing merely inflates a counter, while suppressing an occurrence that
-// was never counted destroys it invisibly. So the redelivery has to be crossed
-// with a genuine repeat, which is what the second lap does — a key that dropped
-// the resourceVersion (the object alone) or hashed the BODY would each read one
-// of these three as already counted.
+// Suppression keys on the occurrence. Distinct events with the same message are two
+// observations, and a repeat re-sent as Modified has a new resourceVersion and is
+// another. Suppressing an occurrence that was never counted loses it invisibly, so the
+// redelivery is crossed with a genuine repeat.
 func TestObservationKeysOnTheOccurrence(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "event_lines_total", Type: metrics.CounterType, Value: "1",
@@ -352,7 +311,7 @@ func TestObservationKeysOnTheOccurrence(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	// Two DIFFERENT objects with the SAME body; the repeat arrives on lap two.
+	// Two different objects with the same body; the repeat arrives on lap two.
 	same := "BackOff pulling image"
 	a := event("a", "BackOff", same, "Warning", "10", 1, now)
 	b := event("b", "BackOff", same, "Warning", "11", 1, now)
@@ -369,8 +328,7 @@ func TestObservationKeysOnTheOccurrence(t *testing.T) {
 		t.Fatal("the pre-stopped watch must end the stream")
 	}
 	r.tryFlush(ctx)
-	// The watch restarts and re-delivers both, and object a has meanwhile been
-	// re-sent with a growing count.
+	// Both are re-delivered, and object a has been re-sent with a growing count.
 	client.events = []*corev1.Event{a, b, repeat}
 	if err := r.stream(ctx); err == nil {
 		t.Fatal("the pre-stopped watch must end the stream")
@@ -387,9 +345,8 @@ func TestObservationKeysOnTheOccurrence(t *testing.T) {
 	}
 }
 
-// An event carrying neither a UID nor a resourceVersion claims nothing: with no
-// identity there is no positional proof, and under-claiming re-counts while
-// over-claiming would suppress a genuine observation.
+// An event with neither UID nor resourceVersion gives no proof of redelivery, so it
+// must be counted again rather than suppressed.
 func TestUnidentifiableEventIsNeverClaimedObserved(t *testing.T) {
 	r := New(Config{Client: fake.NewSimpleClientset(), Exporter: &captureExporter{}})
 	if (obsKey{}).valid() {
@@ -398,8 +355,8 @@ func TestUnidentifiableEventIsNeverClaimedObserved(t *testing.T) {
 	if r.wasObserved(obsKey{}) {
 		t.Fatal("an empty key must never read as observed")
 	}
-	// Marking it must not put anything in the set either — a second entry with
-	// the same empty key would otherwise be suppressed.
+	// Marking it must not add the empty key, which would suppress the next such
+	// event.
 	r.cfg.Chain.LogMetrics = &metrics.DynamicMetricSet{}
 	r.markObserved([]entry{{}, {}})
 	if len(r.observed) != 0 {
@@ -407,19 +364,11 @@ func TestUnidentifiableEventIsNeverClaimedObserved(t *testing.T) {
 	}
 }
 
-// The RELIST lap is the same defect by another route, and it is the worse one:
-// a Gone watch replays the whole event TTL, so the batch dropped and rebuilt on
-// every lap is the entire backlog rather than one flush window.
+// A relist lap rebuilds the entire backlog, so it must not observe it again.
 //
-// The reader is armed exactly as expire leaves it — no committed
-// resourceVersion, relist set, an hour-old watermark that filters nothing — and
-// the collector is down, so no lap ever commits and each one re-lists, re-
-// ingests and re-converts the same three events.
-//
-// What ends each lap is the backlog list's continue token aging out on the
-// second page: the walk no longer returns just because an export failed (it
-// holds for the collector — exportUntil), so a SNAPSHOT expiry is the ordinary
-// way a relist lap repeats during an outage.
+// The reader is armed as expire leaves it and the collector is down, so every lap
+// re-reads the same events. Each lap ends because the list's continue token expires on
+// the second page.
 func TestRelistLapsObserveTheBacklogOnce(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "event_lines_total", Type: metrics.CounterType, Value: "1",
@@ -453,14 +402,13 @@ func TestRelistLapsObserveTheBacklogOnce(t *testing.T) {
 	})
 
 	exp := &captureExporter{failN: 1000, err: errors.New("collector down")}
-	// BatchSize 3: the count trigger renders — and observes — the page's three
-	// events before the second page is asked for.
+	// BatchSize 3: the count trigger renders, and observes, the page's three events
+	// before the second page is asked for.
 	r := New(Config{
 		Client: client, Exporter: exp, BatchSize: 3,
 		FlushInterval: time.Millisecond, Chain: logchain.Config{LogMetrics: set}, Meta: fakeMeta{},
 	})
-	// Exactly what expire() leaves behind: no resume point, a relist armed, and
-	// a watermark old enough that wanted() filters nothing out of the backlog.
+	// What expire() leaves behind, with a watermark old enough to filter nothing.
 	r.relist = true
 	r.committed.Watermark = now.Add(-time.Hour)
 	clock := now

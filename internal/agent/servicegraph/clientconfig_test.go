@@ -10,12 +10,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 )
 
-// clientConfig now builds on otlpexport.Config.TransportOnly. This pins that
-// the result is byte-identical to the hand-spelled derivation it replaced: the
-// transport tuning (compression, timeout, send cap) inherited from the base,
-// every destination-scoped base field (endpoint, credentials, TLS material,
-// headers) dropped, the shard section's own destination filled in, and the
-// retry shape pinned to a single attempt.
+// A shard client inherits the base's transport tuning (compression, timeout,
+// send cap) and none of its destination (endpoint, credentials, TLS material,
+// headers), and makes a single attempt.
 func TestClientConfigInheritsOnlyTransport(t *testing.T) {
 	base := otlpexport.Config{
 		// Destination-scoped: none of these may survive into a shard client.

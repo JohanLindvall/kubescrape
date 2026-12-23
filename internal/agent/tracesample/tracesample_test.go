@@ -71,8 +71,7 @@ func TestProbabilisticConsistentAndProportional(t *testing.T) {
 		t.Fatalf("kept %d of 4000 at p=0.25, want ~1000", kept)
 	}
 
-	// Deterministic: the identical payload samples identically (a sender
-	// retry must not re-roll the dice).
+	// A sender's retry must sample identically.
 	next2 := &capExporter{}
 	s2 := New(Config{Probability: 0.25}, next2)
 	if err := s2.ExportTraces(context.Background(), payload(4000, false, 0)); err != nil {
@@ -83,11 +82,8 @@ func TestProbabilisticConsistentAndProportional(t *testing.T) {
 	}
 }
 
-// keepErrors, isolated from keepSlowerThan: an ERROR span is kept at a
-// probability that keeps nothing else, and only while the guard rail is on —
-// which it is by DEFAULT. The test this replaced used one span that was both
-// an error and slow, so either arm of keep() could be deleted with every test
-// in this package (and tailbuffer's and tailsample's) still passing.
+// Isolated from keepSlowerThan, so that neither arm of keep() can be deleted
+// unnoticed. The guard rail is on by default.
 func TestKeepErrorsGuardRail(t *testing.T) {
 	off := false
 	for _, tc := range []struct {
@@ -113,9 +109,8 @@ func TestKeepErrorsGuardRail(t *testing.T) {
 	}
 }
 
-// KeepsErrors is the answer configWarnings reads, so it must be the one the
-// sampler arms — including the unset-means-on default, which is what a
-// re-derived copy of it would drift on.
+// configWarnings reads KeepsErrors, so it must be what the sampler arms, including
+// the unset-means-on default.
 func TestKeepsErrorsIsWhatTheSamplerArms(t *testing.T) {
 	on, off := true, false
 	for _, tc := range []struct {
@@ -139,8 +134,7 @@ func TestKeepsErrorsIsWhatTheSamplerArms(t *testing.T) {
 	}
 }
 
-// keepSlowerThan, isolated from keepErrors (off here): a span at or above the
-// threshold is kept, one below it is sampled like any other.
+// Isolated from keepErrors, which is off here.
 func TestKeepSlowerThanGuardRail(t *testing.T) {
 	off := false
 	for _, tc := range []struct {
@@ -165,12 +159,9 @@ func TestKeepSlowerThanGuardRail(t *testing.T) {
 	}
 }
 
-// A span that ENDS before it starts (unfinished, or a clock that stepped) is
-// not slow either, however the timestamps sit. A modest inversion converts to a
-// negative duration on its own; an EXTREME one — a garbage start near the top
-// of the uint64 range — wraps end-start around to a small POSITIVE number, and
-// only the end > start guard keeps that from reading as a slow span that must
-// be kept at any probability.
+// A span that ends before it starts is not slow. With a garbage start near the top
+// of the uint64 range, end-start wraps to a small positive number that only the
+// end > start guard catches.
 func TestKeepSlowerThanIgnoresASpanThatEndsBeforeItStarts(t *testing.T) {
 	off := false
 	for _, tc := range []struct {
@@ -200,10 +191,8 @@ func TestKeepSlowerThanIgnoresASpanThatEndsBeforeItStarts(t *testing.T) {
 	}
 }
 
-// A span with no start timestamp (0 = unknown in OTLP) is not "slow": measured
-// anyway it spans from the Unix epoch to its end, ~56 years, and every such
-// span was kept whatever the probability. tailsample's traceDuration skips
-// start-less spans for the same reason.
+// Start 0 means unknown in OTLP. Measured anyway, the span would last since the Unix
+// epoch and always be kept.
 func TestKeepSlowerThanIgnoresASpanWithNoStart(t *testing.T) {
 	off := false
 	next := &capExporter{}
@@ -262,9 +251,8 @@ func TestForwardErrorPropagates(t *testing.T) {
 	}
 }
 
-// The sampler must NEVER mutate its input: the spanmetrics tap sits above it
-// and aggregates from the payload after a successful forward — an in-place
-// prune would derive RED metrics from the sampled subset only.
+// The spanmetrics tap above aggregates from the payload after a successful forward,
+// so pruning it in place would derive RED metrics from the sampled subset only.
 func TestInputPayloadNotMutated(t *testing.T) {
 	next := &capExporter{}
 	s := New(Config{Probability: 0.25}, next)
@@ -278,7 +266,7 @@ func TestInputPayloadNotMutated(t *testing.T) {
 	if next.spans() >= 1000 || next.spans() == 0 {
 		t.Fatalf("forwarded %d, want a sampled subset", next.spans())
 	}
-	// All-kept fast path forwards without copying and without mutation.
+	// The all-kept fast path forwards without copying.
 	next2 := &capExporter{}
 	s2 := New(Config{Probability: 1}, next2)
 	td2 := payload(10, false, 0)
@@ -290,10 +278,8 @@ func TestInputPayloadNotMutated(t *testing.T) {
 	}
 }
 
-// keepSlowerThan is documented as a Go duration string ("2s"). The config is
-// decoded through sigs.k8s.io/yaml -> encoding/json, which cannot unmarshal a
-// string into time.Duration — so a time.Duration-typed field made the
-// DOCUMENTED spelling a fatal startup error (the loader is strict).
+// The documented spelling is a duration string, which a time.Duration field cannot
+// decode, and the loader is strict.
 func TestKeepSlowerThanAcceptsDurationString(t *testing.T) {
 	var c Config
 	if err := yaml.UnmarshalStrict([]byte("keepSlowerThan: 2s\n"), &c); err != nil {
@@ -316,19 +302,15 @@ func TestKeepSlowerThanAcceptsDurationString(t *testing.T) {
 	}
 }
 
-// The all-kept fast path must PAY for what it forwards. It used to peek the
-// bucket without consuming, so every payload smaller than the current fill
-// bypassed the cap and the bucket refilled to full before the next one — a
-// 10/s cap forwarding 100 spans/s with reason="rate" at 0. The cap only bound
-// payloads that were ALSO losing spans to probability.
+// The all-kept fast path must consume from the bucket, or payloads smaller than the
+// current fill bypass the cap.
 func TestRateCapBindsWhenNothingIsSampledAway(t *testing.T) {
 	next := &capExporter{}
 	s := New(Config{MaxSpansPerSecond: 10}, next) // probability defaults to keep-all
 	now := time.Unix(0, 0)
 	s.now = func() time.Time { return now }
 
-	// Twenty payloads of five spans each, all within one second: 100 spans
-	// offered against a 10/s cap with a 10-span burst.
+	// 100 spans offered within one second against a 10/s cap with a 10-span burst.
 	for range 20 {
 		if err := s.ExportTraces(context.Background(), payload(5, false, 0)); err != nil {
 			t.Fatal(err)
@@ -338,7 +320,7 @@ func TestRateCapBindsWhenNothingIsSampledAway(t *testing.T) {
 		t.Errorf("forwarded %d spans under a 10/s cap with a 10-span burst; the fast path never debited the bucket", got)
 	}
 
-	// And the cap still refills: a second later the next payload goes through.
+	// A second later the next payload goes through.
 	now = now.Add(time.Second)
 	before := next.spans()
 	if err := s.ExportTraces(context.Background(), payload(5, false, 0)); err != nil {

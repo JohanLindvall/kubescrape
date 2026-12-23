@@ -2,16 +2,9 @@
 
 package events
 
-// Benchmarks for the events pipeline's per-event cost: ingest (newEventMeta +
-// resource resolution + append), convert (batch -> OTLP grouping, bare and
-// with the rules+enrich chain), and newEventMeta alone.
-//
-// Context for the budgets: this pipeline is LOW-RATE — tens of events/second
-// cluster-wide, bursting on incidents — and a cluster-singleton, so it does
-// not carry the tailer's 0-alloc line budget or promscrape's per-sample
-// discipline. What matters is that one event's cost is microseconds, not
-// milliseconds, and that a batch flush does not balloon against the
-// singleton's 256Mi limit.
+// The pipeline is low-rate, tens of events per second cluster-wide, so it has no
+// zero-allocation budget. What matters is that an event costs microseconds and that a
+// flush does not balloon against the singleton's memory limit.
 
 import (
 	"context"
@@ -27,11 +20,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// benchSink defeats dead-code elimination of pure-function results.
 var benchSink eventMeta
 
-// benchPod is the involved pod every benchmark event resolves to, shaped like
-// a real resolved pod (owner chain, node, IP, labels).
+// benchPod is the involved pod every benchmark event resolves to.
 func benchPod() *kubemeta.Pod {
 	return &kubemeta.Pod{
 		Name: "web-abc", Namespace: "default", UID: "pod-uid", NodeName: "node1",
@@ -41,19 +32,16 @@ func benchPod() *kubemeta.Pod {
 	}
 }
 
-// benchEvent is one realistic Warning occurrence; the involved object's UID
-// matches benchPod, so ingest takes the resolved-identity path.
+// benchEvent's involved UID matches benchPod, so ingest takes the resolved path.
 func benchEvent() *corev1.Event {
 	return event("web-abc.17f3a2b9c1d0e4f5", "BackOff",
 		"Back-off restarting failed container app in pod web-abc_default(11111111-2222-3333-4444-555555555555)",
 		"Warning", "12345", 7, time.Now())
 }
 
-// benchFill ingests n events spread across pods involved objects. The
-// involved UID stays "pod-uid" so every event resolves through fakeMeta and
-// carries a full resolved resource; the involved NAME varies, so the batch
-// still groups into `pods` distinct ResourceLogs — realistic group count and
-// resource size, identical identity content.
+// benchFill ingests n events across `pods` involved objects. The involved UID stays
+// "pod-uid" so every event resolves through fakeMeta; the name varies, so the batch
+// still groups into `pods` ResourceLogs.
 func benchFill(b *testing.B, r *Reader, n, pods int) {
 	b.Helper()
 	ctx := context.Background()
@@ -75,9 +63,7 @@ func benchFill(b *testing.B, r *Reader, n, pods int) {
 	}
 }
 
-// BenchmarkIngest is the per-event ingest cost: newEventMeta, the metadata
-// resolution (fakeMeta, so the metaclient's own cost is excluded) and the
-// resource build, plus the batch append.
+// BenchmarkIngest excludes the metaclient's own cost by resolving through fakeMeta.
 func BenchmarkIngest(b *testing.B) {
 	r := New(Config{Meta: fakeMeta{pod: benchPod()}, Exporter: &captureExporter{}})
 	ctx := context.Background()
@@ -90,11 +76,9 @@ func BenchmarkIngest(b *testing.B) {
 	}
 }
 
-// BenchmarkIngestAtCap is the admission cost once the batch is at retainCap
-// and every arriving event has to shed, with a rendered prefix frozen by a
-// failed flush. The shed's memmove dominates it, which is what shedChunk
-// amortises; this is the binding cost of an outage now that a failed export no
-// longer tears the watch down and throttles arrivals.
+// BenchmarkIngestAtCap is the admission cost during an outage: the batch is at
+// retainCap, so every event sheds, behind a prefix frozen by a failed flush. The
+// shed's memmove dominates, which shedChunk amortises.
 func BenchmarkIngestAtCap(b *testing.B) {
 	r := New(Config{Meta: fakeMeta{pod: benchPod()}, Exporter: &captureExporter{}, BatchSize: 1 << 30})
 	ctx := context.Background()
@@ -109,9 +93,7 @@ func BenchmarkIngestAtCap(b *testing.B) {
 	}
 }
 
-// BenchmarkConvert renders a realistic flush: 256 events across 32 involved
-// pods, grouped into per-object ResourceLogs. convert only reads the batch,
-// so one ingested batch serves every iteration.
+// convert only reads the batch, so one ingested batch serves every iteration.
 func BenchmarkConvert(b *testing.B) {
 	const nEvents, nPods = 256, 32
 
@@ -135,9 +117,7 @@ func BenchmarkConvert(b *testing.B) {
 	b.Run("bare", func(b *testing.B) {
 		run(b, Config{})
 	})
-	// The full record chain: enrichment plus a rules pass (a keep rule on the
-	// synthetic __severity__, so every record takes the scratch-slice path and
-	// the batch composition matches bare).
+	// The keep rule matches every record, so the batch composition matches bare.
 	b.Run("rules+enrich", func(b *testing.B) {
 		rules, err := logline.NewLineFilter([]logline.LineRule{
 			{Action: "keep", Match: []string{"__severity__=warn"}},
@@ -149,8 +129,7 @@ func BenchmarkConvert(b *testing.B) {
 	})
 }
 
-// BenchmarkEventMeta isolates capturing the record attributes an entry
-// retains (it was a boxed map[string]any: 16 allocs, ~1.1 KB per event).
+// BenchmarkEventMeta isolates capturing the record attributes an entry retains.
 func BenchmarkEventMeta(b *testing.B) {
 	e := benchEvent()
 	b.ReportAllocs()

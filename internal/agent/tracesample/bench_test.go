@@ -13,16 +13,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// The sampler runs on the trace tier's per-push path, so its cost is per SPAN
-// of everything the cluster sends. The fixtures below are what an instrumented
-// service actually pushes — a resource carrying the tier's enrichment and spans
-// with the attribute and event count otelhttp emits — because the whole cost of
-// the sampling path is COPYING spans, and a span with no attributes costs
-// almost nothing to copy. Benchmarking the bare shape would have said the path
-// was free.
+// The sampling path's cost is copying spans, so the fixtures carry the attributes
+// and events real ones do; a bare span copies for almost nothing.
 
-// benchResource is the resource shape the tier's enricher leaves on a pushed
-// payload: the sender's own service identity plus the k8s attributes.
+// benchResource is the resource the tier's enricher leaves on a pushed payload.
 func benchResource(res pcommon.Resource) {
 	a := res.Attributes()
 	a.PutStr("service.name", "checkout")
@@ -41,7 +35,6 @@ func benchResource(res pcommon.Resource) {
 	a.PutStr("telemetry.sdk.version", "1.32.0")
 }
 
-// benchSpan is a typical instrumented HTTP span: 14 attributes, 2 events.
 func benchSpan(s ptrace.Span, tid pcommon.TraceID, i int) {
 	s.SetTraceID(tid)
 	var sid pcommon.SpanID
@@ -76,8 +69,7 @@ func benchSpan(s ptrace.Span, tid pcommon.TraceID, i int) {
 }
 
 // benchPayload is an SDK batch: `traces` traces of `perTrace` spans each, one
-// resource and one scope, which is what a single service's BatchSpanProcessor
-// emits.
+// resource and one scope.
 func benchPayload(traces, perTrace int) ptrace.Traces {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -102,10 +94,7 @@ type nopExporter struct{}
 
 func (nopExporter) ExportTraces(context.Context, ptrace.Traces) error { return nil }
 
-// BenchmarkExportTraces prices the sampler at the probabilities an operator
-// actually sets. The 1.0 arm is the all-kept fast path (no copy at all); the
-// others take the copying path, which is where every span of the cluster's
-// traffic is paid for.
+// The 1.0 arm is the all-kept fast path, with no copy; the others copy.
 func BenchmarkExportTraces(b *testing.B) {
 	ctx := context.Background()
 	for _, p := range []struct {
@@ -131,9 +120,8 @@ func BenchmarkExportTraces(b *testing.B) {
 	}
 }
 
-// The all-kept fast path forwards the caller's own payload: it must allocate
-// nothing at all, or the commonest configuration (sampling off, the rate cap as
-// a pure safety valve) pays a payload copy for nothing.
+// The all-kept fast path forwards the caller's own payload, so the commonest
+// configuration must not pay for a copy.
 func TestExportAllKeptIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -150,21 +138,10 @@ func TestExportAllKeptIsAllocationFree(t *testing.T) {
 	}
 }
 
-// The sampling path's cost must follow the spans that SHIP, not the spans that
-// arrive. It used to deep-copy the whole payload and then delete the drops out
-// of it, so `probability: 0.01` paid the identical 4822 allocations per 200-span
-// batch that `probability: 1` would have — on the trace tier's per-push path,
-// for every span the cluster emits.
-//
-// The bound is expressed against the cost of copying the WHOLE payload,
-// measured here rather than written down, so it pins the PROPERTY (the copy is
-// proportional to what survives) instead of one machine's number and cannot be
-// invalidated by a pdata release changing what a span copy costs. At
-// probability 0.1 roughly a tenth of the spans survive and the measured figure
-// is 266 allocations against 4822 for the whole-payload copy, so an EIGHTH is
-// the ceiling — the shape this replaced exceeded the whole-payload copy
-// outright, so the bound has two and a half times the headroom it needs and
-// still fails that shape by a factor of eight.
+// The sampling path's cost must follow the spans that ship, not those that arrive.
+// The bound is relative to copying the whole payload, so it survives a pdata release
+// changing that cost. At probability 0.1 about a tenth survive, and an eighth
+// leaves headroom.
 func TestSampledCopyIsProportionalToKeptSpans(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")

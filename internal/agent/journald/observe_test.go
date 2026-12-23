@@ -17,18 +17,16 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// feeder is fakeOpener's cursor-resume replay with a tap the test controls:
-// entries become visible to the reader only once released, so a test can get a
-// cursor committed BEFORE the collector starts failing. That ordering is the
-// whole point — with no committed cursor the reader cannot reopen at all, and
-// the re-read this file is about never happens.
+// feeder replays by cursor like fakeOpener, but shows entries only once released, so a
+// test can get a cursor committed before the collector starts failing. Without a
+// committed cursor the reader cannot reopen.
 type feeder struct {
 	mu       sync.Mutex
 	all      []rawEntry
 	released int
 	opens    int
-	// opened is when the FIRST open landed — the phase reference for the flush
-	// ticker, which stream creates microseconds later.
+	// opened is when the first open landed: the phase reference for the flush ticker,
+	// which stream creates right after.
 	opened time.Time
 }
 
@@ -50,8 +48,7 @@ func (f *feeder) openedAt() time.Time {
 	return f.opened
 }
 
-// open positions a fresh source just after from.cursor, exactly as
-// sdjournal.SeekCursor does.
+// open positions a fresh source just after from.cursor, as SeekCursor does.
 func (f *feeder) open(_ Config, from position) (source, position, error) {
 	f.mu.Lock()
 	f.opens++
@@ -91,20 +88,9 @@ func (s *feedSource) next(ctx context.Context) (rawEntry, bool, error) {
 
 func (s *feedSource) close() error { return nil }
 
-// A collector outage must not inflate the counters an operator reads DURING
-// that outage.
-//
-// An export failure used to tear the reader down; Run then reopened at the
-// committed cursor and re-read the whole in-flight batch, and re-reading
-// re-runs the per-record chain — so every configured log metric and every
-// kubescrape_log_rules_dropped_total increment was multiplied by the number of
-// restarts the outage spanned. Measured before the fix, with the shape below:
-// 46 observations for 6 entries across 8 restarts, and 9 rule drops for 1
-// actually-dropped entry.
-//
-// Delivery is at-least-once and duplicate records are the accepted cost of
-// that; OBSERVATION is exactly-once per delivery, because these series are
-// cumulative and nothing downstream can undo a double count.
+// Re-reading a batch re-runs the per-record chain. Delivery is at-least-once, but
+// observation is once per delivery: these series are cumulative, and nothing downstream
+// can undo a double count.
 func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
 		Name: "journal_lines_total", Type: metrics.CounterType, Value: "1",
@@ -141,18 +127,17 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	// Land one entry first: the reader now HAS a committed cursor, which is
-	// what the re-read path needs.
+	// Land one entry first, so the reader has a committed cursor to re-read from.
 	fd.release(1)
 	waitFor(t, "the first entry exported", func() bool { return len(exp.records()) == 1 })
-	// Read the cursor through the positions store, whose accessor is locked:
-	// r.pos.cursor belongs to the Run goroutine.
+	// Read through the positions store, whose accessor is locked: r.pos.cursor
+	// belongs to the Run goroutine.
 	waitFor(t, "the cursor committed", func() bool { return pos.JournalCursor() != "" })
 	dropped := obs.LogRulesDropped.Value()
 	failures := obs.JournalExportFailures.Value()
 	rewinds := obs.LogExportFailures.Value()
 
-	// Now the collector goes away for eight attempts.
+	// The collector goes away for eight attempts.
 	exp.mu.Lock()
 	exp.failures = 8
 	exp.mu.Unlock()
@@ -165,8 +150,7 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 	if err := set.Export(context.Background(), mexp, 0); err != nil {
 		t.Fatal(err)
 	}
-	// 6 entries observed; the 5th ("noise three") is dropped by the rules but
-	// metrics see every entry, so the total is 6, not 5.
+	// The rules drop "noise three", but metrics see every entry.
 	if got := mexp.sum("journal_lines_total"); got != 6 {
 		t.Errorf("journal_lines_total = %v after an outage spanning 8 failed attempts, want 6 — "+
 			"one observation per entry per DELIVERY, not per export attempt", got)
@@ -179,16 +163,13 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 		t.Errorf("kubescrape_journal_export_failures_total delta = %v, want 8 "+
 			"(one per failed attempt)", got)
 	}
-	// kubescrape_log_export_failures_total documents itself as the TAILER's
-	// rewind counter ("files rewound"). This reader rewinds nothing and runs
-	// happily with -logs=false, where no file exists to rewind, so a journal
-	// export failure landing there described something that cannot happen.
+	// kubescrape_log_export_failures_total counts the tailer's rewound files, and
+	// this reader has none.
 	if got := obs.LogExportFailures.Value() - rewinds; got != 0 {
 		t.Errorf("kubescrape_log_export_failures_total delta = %v, want 0: "+
 			"journald must not bump the tailer's files-rewound counter", got)
 	}
-	// The reader must not have been torn down: a failed export is a collector
-	// problem, and restarting the journal source is what caused the re-read.
+	// A failed export must not restart the source, which would re-read the batch.
 	if fd.openCount() != 1 {
 		t.Errorf("journal source opened %d times, want 1: an export failure must "+
 			"retry in place, not restart the reader", fd.openCount())
@@ -198,12 +179,9 @@ func TestJournaldObservesOncePerDeliveryAcrossACollectorOutage(t *testing.T) {
 	}
 }
 
-// The reopen path's clear of the converted payload is now DEFENSIVE — an
-// export failure retries in place, so nothing reaches a reopen with a batch
-// buffered — which is exactly why it needs its own test: the invariant it keeps
-// is silent and catastrophic. A payload outliving the batch it describes makes
-// the first flush after the reopen export the PREVIOUS entries and then commit
-// the NEW batch's cursor, skipping everything the new batch held.
+// A failed export retries in place, so nothing reaches a reopen with a batch buffered.
+// The clear still matters: a payload that outlived its batch would be exported in place
+// of the new one, whose cursor is then committed past unexported entries.
 func TestReopenDiscardsAPayloadThatOutlivedItsBatch(t *testing.T) {
 	exp := &captureExporter{}
 	r := New(Config{Exporter: exp, FlushInterval: time.Hour, RestartBackoff: time.Millisecond})
@@ -222,9 +200,8 @@ func TestReopenDiscardsAPayloadThatOutlivedItsBatch(t *testing.T) {
 	}, true)
 	_ = r.stream(context.Background())
 
-	// The reopen re-reads from the COMMITTED cursor, so both entries come back
-	// and both must be exported. A retained payload would have exported only
-	// the stale one and then committed c02 on top of it — "fresh" gone.
+	// The reopen re-reads from the committed cursor, so both entries must be
+	// exported.
 	if got := exp.records(); len(got) != 2 || got[0] != "stale" || got[1] != "fresh" {
 		t.Fatalf("exported %v, want [stale fresh]: the payload of the discarded batch "+
 			"must go with it, or the re-read entries are committed past unexported", got)
@@ -234,9 +211,8 @@ func TestReopenDiscardsAPayloadThatOutlivedItsBatch(t *testing.T) {
 	}
 }
 
-// stampExporter records when each batch was accepted, and can hold the flush
-// for a fixed duration afterwards. The delay is not colour: it is what makes
-// the cadence test's failure mode deterministic — see the comment there.
+// stampExporter records when each batch was accepted, and can hold the flush for a fixed
+// duration, which the cadence test depends on.
 type stampExporter struct {
 	mu    sync.Mutex
 	delay time.Duration
@@ -259,24 +235,15 @@ func (e *stampExporter) stamps() []time.Time {
 	return append([]time.Time(nil), e.when...)
 }
 
-// THE MECHANISM: the flush ticker measures its interval from the last FLUSH,
-// not from the last tick and not from the stream's start. stream resets it
-// after every flush, whatever triggered that flush.
+// The flush ticker measures its interval from the last flush, whatever triggered it. A
+// batch-size flush lands half an interval into the ticker's cycle, and the next flush is
+// timed from it:
 //
-// This is the deterministic half of the cadence coverage, and it is a
-// single-event test rather than a statistical one: it puts a BATCH-SIZE flush
-// half an interval into the ticker's cycle and then measures when the next,
-// ticker-driven, flush lands. Three implementations, three separated answers,
-// no averaging needed:
+//	reset after every flush (correct)       -> 1.00x
+//	free-running ticker                     -> 0.50x
+//	free-running ticker, early tick skipped -> 1.50x
 //
-//	reset after every flush (correct)  : half a period + a full one -> 1.00x
-//	free-running ticker, no reset      : the tick already pending     -> 0.50x
-//	free-running ticker + the old guard: that tick skipped, the next  -> 1.50x
-//
-// so a window of 1.00x +/- 0.25x rejects both defects with 100ms of slack on
-// either side at a 400ms interval. The lower bound is what a lost
-// ticker.Reset trips; the upper bound is what the guard
-// TestJournaldFlushCadenceHonoursTheInterval was written for trips.
+// The window of 1.00x +/- 0.25x rejects both defects.
 func TestFlushTickerRestartsFromTheLastFlush(t *testing.T) {
 	const interval = 400 * time.Millisecond
 	fd := &feeder{all: []rawEntry{
@@ -296,13 +263,12 @@ func TestFlushTickerRestartsFromTheLastFlush(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	// The ticker is created a few microseconds after the source is opened, so
-	// the open is the phase reference. Releasing at half a period is what puts
-	// the two wrong answers on opposite sides of the right one.
+	// Releasing at half a period puts the two wrong answers on opposite sides of the
+	// right one.
 	waitFor(t, "the journal source opened", func() bool { return fd.openCount() == 1 })
 	time.Sleep(time.Until(fd.openedAt().Add(interval / 2)))
-	// All three at once: the loop takes them one at a time, so the second
-	// triggers the batch flush and the third lands in the batch behind it.
+	// The second entry triggers the batch flush and the third lands in the batch
+	// behind it.
 	fd.release(3)
 
 	waitFor(t, "the batch-size flush and the ticker flush behind it",
@@ -320,40 +286,25 @@ func TestFlushTickerRestartsFromTheLastFlush(t *testing.T) {
 		gap.Round(time.Millisecond), float64(gap)/float64(interval), interval)
 }
 
-// -journald-flush-interval is documented, in the flag help and on
-// Config.FlushInterval, as "flush at least this often" — an UPPER bound on how
-// long an entry waits. THE PROMISE, where the test above pins the mechanism
-// that keeps it.
+// -journald-flush-interval is an upper bound on how long an entry waits. A guard on the
+// time since the last flush completed would skip the tick the entries wait for, and
+// deliver at up to twice the interval.
 //
-// It delivered at up to 2.00x. The tick handler guarded on
-// time.Since(lastFlush) >= FlushInterval while lastFlush was stamped AFTER the
-// flush completed, so the tick the entries were waiting for arrived early
-// against its own guard, was skipped, and the flush slid to the tick after it.
+// The export delay is essential: such a guard skips a tick only when the previous flush
+// took longer than the tick's wakeup latency, so an instant exporter would make the
+// failure a coin flip. With it the two cadences separate:
 //
-// THE EXPORT DELAY IS THE LOAD-BEARING PART OF THIS TEST. The guard skips a
-// tick exactly when that tick's goroutine wakeup latency is smaller than the
-// previous flush's own duration — so with an instant exporter it is a coin
-// flip per tick, the buggy cadence averages 1.5x, and a threshold at 1.5x is a
-// threshold at the bug's central tendency: measured, the previous version of
-// this test passed once in eight runs against a deliberately restored guard
-// (gaps came back as a mix of 100ms and 200ms at a 100ms interval). Holding
-// every export for 60ms against a 200ms interval makes the skip certain
-// instead — wakeup latency would have to swing by 60ms between consecutive
-// ticks to un-skip one — so the two cadences separate cleanly:
+//	correct:      interval + export = 260ms per flush
+//	skipped tick: two intervals     = 400ms per flush
 //
-//	fixed: interval + export        = 260ms per flush
-//	buggy: two intervals            = 400ms per flush
-//
-// The threshold is the midpoint, 330ms, and it is applied to the MEAN over
-// seven gaps rather than to any single gap, so one scheduling hiccup cannot
-// fail it: the fix has 70ms of headroom per gap on average.
+// The threshold is the midpoint, applied to the mean so that one scheduling hiccup
+// cannot fail it.
 func TestJournaldFlushCadenceHonoursTheInterval(t *testing.T) {
 	const (
 		interval  = 200 * time.Millisecond
 		exportFor = 60 * time.Millisecond
 		flushes   = 8
-		// The midpoint of the fixed cadence (interval+exportFor) and the buggy
-		// one (2*interval).
+		// The midpoint of interval+exportFor and 2*interval.
 		budget = interval + exportFor + (interval-exportFor)/2
 	)
 	all := make([]rawEntry, 0, 256)
@@ -372,7 +323,6 @@ func TestJournaldFlushCadenceHonoursTheInterval(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	// A steady trickle, so there is always something to flush.
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
@@ -391,8 +341,7 @@ func TestJournaldFlushCadenceHonoursTheInterval(t *testing.T) {
 	waitFor(t, "eight flushes", func() bool { return len(exp.stamps()) >= flushes })
 	stamps := exp.stamps()[:flushes]
 
-	// Between the FIRST and last stamp: the delay from the stream's start to
-	// the first flush is not a gap and would only dilute the measurement.
+	// From the first stamp: the delay before the first flush is not a gap.
 	span := stamps[flushes-1].Sub(stamps[0])
 	mean := span / (flushes - 1)
 	if mean > budget {
@@ -406,14 +355,8 @@ func TestJournaldFlushCadenceHonoursTheInterval(t *testing.T) {
 		flushes, mean.Round(time.Millisecond), float64(mean)/float64(interval), interval, exportFor)
 }
 
-// A shutdown must not be charged to the collector. backoff.Sleep returns EARLY
-// when ctx is done, so the cancellation that ends a retry wait used to be spent
-// immediately on one more ExportLogs — an attempt the collector never saw, a
-// context.Canceled "failure", and one more
-// kubescrape_journal_export_failures_total on every rolling update.
-//
-// Counted rather than timed: the assertion is on the number of export ATTEMPTS
-// the reader makes across the whole shutdown, which the bug changes from 2 to 3.
+// backoff.Sleep returns early when ctx is done. The reader must not then spend another
+// export attempt, which would count a failure on every rolling update.
 func TestShutdownDoesNotSpendAnotherExportAttempt(t *testing.T) {
 	fd := &feeder{all: []rawEntry{mkEntry("c01", "kubelet.service", "one", "6")}}
 	exp := &captureExporter{failures: 1 << 30} // the collector is down for good
@@ -434,8 +377,8 @@ func TestShutdownDoesNotSpendAnotherExportAttempt(t *testing.T) {
 	cancel()
 	<-done
 
-	// One attempt from the stream (which then waits out its backoff and is
-	// cancelled), one from Run's final flush on its detached budgeted context.
+	// One attempt from the stream, cancelled in its backoff, and one from Run's final
+	// flush on its own context.
 	if got := exp.attempts(); got != 2 {
 		t.Errorf("%d export attempts across the shutdown, want 2 (the streaming one "+
 			"and the final flush): a cancelled context must end the retry loop, not "+

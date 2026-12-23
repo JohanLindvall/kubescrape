@@ -21,8 +21,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// otlpexportConfigForTest is a flag-built base config as main would hand it to
-// NewResharder: the COLLECTOR's endpoint and credentials.
+// otlpexportConfigForTest is the flag-built base config, holding the collector's
+// endpoint and credentials.
 func otlpexportConfigForTest() otlpexport.Config {
 	return otlpexport.Config{
 		Endpoint:        "otel-collector.observability.svc:4317",
@@ -38,7 +38,6 @@ func otlpexportConfigForTest() otlpexport.Config {
 
 // --- fixtures ---
 
-// captureExporter records every payload it is handed, and can be made to fail.
 type captureExporter struct {
 	mu   sync.Mutex
 	got  []ptrace.Traces
@@ -73,9 +72,8 @@ func (c *captureExporter) calls() int {
 	return c.call
 }
 
-// fwdTraceID builds a distinct, non-zero trace id per n. The +1 matters: an
-// all-zero id is "no trace id", which is deliberately kept local, so a fixture
-// starting at 0 would silently test one trace fewer than it claims.
+// fwdTraceID builds a distinct trace id per n. The +1 avoids the all-zero id,
+// which means "no trace id" and is kept local.
 func fwdTraceID(n uint64) pcommon.TraceID {
 	n++
 	var id pcommon.TraceID
@@ -94,9 +92,7 @@ func fwdSpanID(n uint64) pcommon.SpanID {
 	return id
 }
 
-// realisticResource is an ENRICHED resource as the tier's entry path produces
-// it: the service identity plus the k8s attributes plus the operator's static
-// ones.
+// realisticResource is an enriched resource as the tier's entry path produces it.
 func realisticResource(res pcommon.Resource, svc string) {
 	a := res.Attributes()
 	a.PutStr("service.name", svc)
@@ -116,8 +112,6 @@ func realisticResource(res pcommon.Resource, svc string) {
 	a.PutStr("telemetry.sdk.version", "1.32.0")
 }
 
-// realisticSpan is a typical instrumented HTTP span: 15 attributes, 2 events, a
-// status message, a name.
 func realisticSpan(s ptrace.Span, kind ptrace.SpanKind, tid pcommon.TraceID, sid, parent pcommon.SpanID) {
 	s.SetTraceID(tid)
 	s.SetSpanID(sid)
@@ -152,8 +146,8 @@ func realisticSpan(s ptrace.Span, kind ptrace.SpanKind, tid pcommon.TraceID, sid
 	e2.Attributes().PutInt("retry.attempt", 3)
 }
 
-// realisticBatch builds one resource with edge and INTERNAL spans, as an
-// instrumented service actually pushes: internal spans dominate.
+// realisticBatch builds one resource with edge and INTERNAL spans; as in a real
+// push, internal spans dominate.
 func realisticBatch(traces, internalPerTrace int) ptrace.Traces {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -172,8 +166,8 @@ func realisticBatch(traces, internalPerTrace int) ptrace.Traces {
 	return td
 }
 
-// fakeShards builds n PEER shards (shard-1 .. shard-n) plus the name "shard-0"
-// for the process under test, which never gets a client of its own.
+// fakeShards builds n peer shards (shard-1 .. shard-n) plus the name "shard-0" for
+// the process under test, which never gets a client of its own.
 func fakeShards(t testing.TB, n int) (map[string]TracesExporter, []*captureExporter) {
 	t.Helper()
 	m := make(map[string]TracesExporter, n)
@@ -204,7 +198,6 @@ func marshal(t testing.TB, td ptrace.Traces) []byte {
 	return b
 }
 
-// spanIDsOf collects every (trace, span) pair in a payload.
 func spanIDsOf(td ptrace.Traces) map[[2]string]int {
 	out := map[[2]string]int{}
 	rss := td.ResourceSpans()
@@ -223,10 +216,8 @@ func spanIDsOf(td ptrace.Traces) map[[2]string]int {
 
 // --- routing ---
 
-// TestEverySpanIsDeliveredExactlyOnce is the invariant the whole hop exists to
-// hold: the entry shard is the only copy of a pushed span, so the union of what
-// it forwards and what it keeps must be the input, with nothing duplicated and
-// nothing dropped.
+// The entry shard holds the only copy of a pushed span, so what it forwards plus
+// what it keeps must be exactly the input.
 func TestEverySpanIsDeliveredExactlyOnce(t *testing.T) {
 	clients, caps := fakeShards(t, 7)
 	r := testResharder(t, clients, 0)
@@ -266,10 +257,8 @@ func TestEverySpanIsDeliveredExactlyOnce(t *testing.T) {
 	}
 }
 
-// TestBothHalvesOfATraceLandOnOneShard: two entry shards see the two halves of
-// the same request (the tier's Service round-robins), and both must route them
-// to the SAME owner — otherwise no edge can ever form, which is the failure the
-// ring exists to prevent.
+// Two entry shards seeing the two halves of one request must route them to the same
+// owner, or no edge can form.
 func TestBothHalvesOfATraceLandOnOneShard(t *testing.T) {
 	const peers, traces = 7, 2000
 	clientsA, capsA := fakeShards(t, peers)
@@ -296,7 +285,7 @@ func TestBothHalvesOfATraceLandOnOneShard(t *testing.T) {
 		t.Fatalf("Reshard B: %v", err)
 	}
 
-	// Per OWNER (the local share counts as owner selfShard), the set of trace ids.
+	// Trace ids per owner; the local share counts as owner selfShard.
 	collect := func(local ptrace.Traces, caps []*captureExporter) map[string]map[pcommon.TraceID]bool {
 		out := map[string]map[pcommon.TraceID]bool{}
 		add := func(owner string, td ptrace.Traces) {
@@ -351,9 +340,6 @@ func TestBothHalvesOfATraceLandOnOneShard(t *testing.T) {
 	}
 }
 
-// TestSpansThisShardOwnsTakeNoHop: the share this shard already owns must stay
-// in-process. It is 1/N of the tier's traffic, and sending it over the network
-// to ourselves would double the internal bandwidth for nothing.
 func TestSpansThisShardOwnsTakeNoHop(t *testing.T) {
 	clients, _ := fakeShards(t, 3)
 	r := testResharder(t, clients, 0)
@@ -372,8 +358,7 @@ func TestSpansThisShardOwnsTakeNoHop(t *testing.T) {
 	}
 }
 
-// TestSingleShardTierIsPassthrough: with one shard there is nothing to hash, and
-// the payload must not be copied at all.
+// With one shard there is nothing to hash, and the payload must not be copied.
 func TestSingleShardTierIsPassthrough(t *testing.T) {
 	r := testResharder(t, nil, 0)
 	in := realisticBatch(3, 1)
@@ -384,17 +369,15 @@ func TestSingleShardTierIsPassthrough(t *testing.T) {
 	if local != in {
 		t.Error("a single-shard tier copied the payload")
 	}
-	// And a nil resharder (the disabled case) behaves identically.
+	// A nil resharder (the disabled case) behaves identically.
 	var nilR *Resharder
 	if out, err := nilR.Reshard(context.Background(), in); err != nil || out != in {
 		t.Errorf("nil Reshard = %v, %v; want the input back", out, err)
 	}
 }
 
-// TestSpansWithNoTraceIDStayLocal: they cannot be hashed, and every zero id
-// hashes to the same token — routing them would pile the cluster's malformed
-// spans onto one shard. They must still be delivered, though: they are real
-// spans and the collector is expecting them.
+// Every zero id hashes to the same token, so routing these would pile the cluster's
+// malformed spans onto one shard. They must still be delivered.
 func TestSpansWithNoTraceIDStayLocal(t *testing.T) {
 	clients, caps := fakeShards(t, 3)
 	r := testResharder(t, clients, 0)
@@ -422,12 +405,9 @@ func TestSpansWithNoTraceIDStayLocal(t *testing.T) {
 	}
 }
 
-// A MIXED batch — trace-id-less spans before and after keyed spans whose traces
-// hash to several shards — is the one shape where the single-owner pass looks
-// at the unkeyed spans and then bails out to the split pass, which looks at
-// them again. Each unkeyed span must be counted exactly once however many
-// passes see it, and none may be counted from the zeroed shells the split
-// leaves behind in the input.
+// In a mixed batch both the single-owner pass and the split pass look at the
+// unkeyed spans. Each must be counted once, and the zeroed shells the split leaves
+// in the input not at all.
 func TestUnkeyedSpansInAMixedShardedBatchAreCountedOnce(t *testing.T) {
 	clients, _ := fakeShards(t, 2)
 	r := testResharder(t, clients, 0)
@@ -456,10 +436,8 @@ func TestUnkeyedSpansInAMixedShardedBatchAreCountedOnce(t *testing.T) {
 	}
 }
 
-// TestInternalSpansAreForwarded: the hop carries the WHOLE trace now, because
-// the owner is what exports it. Dropping INTERNAL spans here — which the
-// pairing store ignores — would silently delete most of every trace from the
-// collector.
+// The owner exports what it receives, so dropping INTERNAL spans, which the pairing
+// store ignores, would delete most of every trace.
 func TestInternalSpansAreForwarded(t *testing.T) {
 	clients, caps := fakeShards(t, 3)
 	r := testResharder(t, clients, 0)
@@ -499,9 +477,8 @@ func TestInternalSpansAreForwarded(t *testing.T) {
 	}
 }
 
-// TestForwardedPayloadKeepsFullFidelity: the owner exports what it receives, so
-// span names, events, status messages, attributes, scope identity and schema
-// urls all have to survive the hop.
+// The owner exports what it receives, so everything on a span, scope and resource
+// must survive the hop.
 func TestForwardedPayloadKeepsFullFidelity(t *testing.T) {
 	clients, caps := fakeShards(t, 1)
 	r := testResharder(t, clients, 0)
@@ -513,8 +490,8 @@ func TestForwardedPayloadKeepsFullFidelity(t *testing.T) {
 	ss.Scope().SetName("go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp")
 	ss.Scope().SetVersion("0.58.0")
 	ss.SetSchemaUrl("https://opentelemetry.io/schemas/1.30.0")
-	// Two traces, so the payload actually splits rather than taking the
-	// single-owner fast path; keep pushing until one lands on the peer.
+	// Enough traces that the payload splits, rather than taking the single-owner
+	// fast path.
 	for i := range 64 {
 		realisticSpan(ss.Spans().AppendEmpty(), ptrace.SpanKindClient, fwdTraceID(uint64(i)), fwdSpanID(uint64(i)), pcommon.SpanID{})
 	}
@@ -548,10 +525,8 @@ func TestForwardedPayloadKeepsFullFidelity(t *testing.T) {
 
 // --- failure ---
 
-// TestFailedHopFailsThePush: a dropped hop is a lost SPAN, not a lost edge, so
-// the entry shard must refuse the application's push and let the sender retry.
-// (This is the difference from a best-effort side channel, and getting it wrong
-// silently deletes 1/N of the cluster's traces.)
+// A dropped hop is a lost span, so the entry shard must refuse the push and let
+// the sender retry.
 func TestFailedHopFailsThePush(t *testing.T) {
 	clients, caps := fakeShards(t, 3)
 	boom := errors.New("connection refused")
@@ -570,7 +545,6 @@ func TestFailedHopFailsThePush(t *testing.T) {
 	}
 }
 
-// ownersOf reports which peer shards own a share of td, without consuming it.
 func ownersOf(r *Resharder, td ptrace.Traces) map[string]bool {
 	out := map[string]bool{}
 	rss := td.ResourceSpans()
@@ -588,13 +562,10 @@ func ownersOf(r *Resharder, td ptrace.Traces) map[string]bool {
 	return out
 }
 
-// A healthy owner that accepted its share has exported AND counted it — the
-// owner's taps count after its own successful export, which says nothing about
-// a sibling's — so a push that fails on a sibling and is retried re-counts it.
-// While one shard is down that would be EVERY push touching it: the healthy
-// owners' edges and RED counters multiplied by the senders' retry count. The
-// shard whose last send failed is therefore sent its share first, and alone,
-// so the refusal lands before anything healthy has been handed a span.
+// A healthy owner exports and counts its share, so a push that then fails on a
+// sibling is retried and counted there again. The shard whose last send failed is
+// therefore tried first, alone, so the refusal lands before a healthy one is sent
+// anything.
 func TestAHealthyOwnerIsNotReDeliveredWhileASiblingIsDown(t *testing.T) {
 	clients, caps := fakeShards(t, 2)
 	boom := errors.New("connection refused")
@@ -614,12 +585,11 @@ func TestAHealthyOwnerIsNotReDeliveredWhileASiblingIsDown(t *testing.T) {
 		t.Errorf("the down shard was offered %d shares, want 20 (one per push)", got)
 	}
 	// The first push discovers the failure with the healthy share already in
-	// flight beside it; every later one refuses before sending it.
+	// flight; every later one must refuse before sending it.
 	if got := healthy.calls(); got > 1 {
 		t.Errorf("the healthy owner received its share %d times across 20 retried pushes, want at most once: each extra delivery re-counts its edges and RED metrics", got)
 	}
 
-	// Recovery: the suspect answers, is cleared, and the rest follow.
 	down.mu.Lock()
 	down.err = nil
 	down.mu.Unlock()
@@ -635,9 +605,7 @@ func TestAHealthyOwnerIsNotReDeliveredWhileASiblingIsDown(t *testing.T) {
 	}
 }
 
-// Every owner that refuses its share is counted and named in the error — the
-// serial loop stopped at the first, so SendsFailed could move at most once per
-// push however many owners were down.
+// Every owner that refuses its share is counted and named, not only the first.
 func TestEveryFailedOwnerIsCounted(t *testing.T) {
 	clients, caps := fakeShards(t, 3)
 	boom1, boom2 := errors.New("shard-1 refused"), errors.New("shard-2 refused")
@@ -656,8 +624,8 @@ func TestEveryFailedOwnerIsCounted(t *testing.T) {
 	}
 }
 
-// barrierExporter accepts only once `want` sends are in flight at the same time,
-// or fails after a deadline: a serial fan-out never gets past its first send.
+// barrierExporter accepts only once `want` sends are in flight together, or fails
+// after a deadline, so a serial fan-out never gets past its first send.
 type barrierExporter struct {
 	entered *atomic.Int32
 	want    int32
@@ -677,10 +645,8 @@ func (b barrierExporter) ExportTraces(context.Context, ptrace.Traces) error {
 	}
 }
 
-// A hop is synchronous through the owner's own export to the collector, so a
-// serial fan-out made a push spanning every shard wait for the SUM of N-1 such
-// round trips, holding an entry in-flight slot throughout. The shares go out
-// together: the push costs the slowest hop.
+// A hop is synchronous through the owner's own export, so a serial fan-out would
+// cost the sum of the hops, holding an in-flight slot throughout.
 func TestRemoteSharesAreSentConcurrently(t *testing.T) {
 	var entered atomic.Int32
 	b := barrierExporter{entered: &entered, want: 3, all: make(chan struct{}), once: new(sync.Once)}
@@ -695,10 +661,8 @@ func TestRemoteSharesAreSentConcurrently(t *testing.T) {
 	}
 }
 
-// TestForwardedMarkerIsStampedAndStripped: the marker rides the wire so the
-// ingest path can refuse a hop addressed to the wrong port, and the owner takes
-// it off so application telemetry never reaches the collector carrying
-// kubescrape's internal plumbing.
+// The marker lets the ingest path refuse a hop sent to the wrong port. The owner
+// strips it so it never reaches the collector.
 func TestForwardedMarkerIsStampedAndStripped(t *testing.T) {
 	clients, caps := fakeShards(t, 3)
 	r := testResharder(t, clients, 0)
@@ -723,9 +687,8 @@ func TestForwardedMarkerIsStampedAndStripped(t *testing.T) {
 	}
 }
 
-// TestIsForwardedFindsAMarkerOnAnyResource: a payload is refused if ANY of its
-// resources is marked, not just the first — the split groups by resource, so a
-// looped payload can carry a mix.
+// The split groups by resource, so a looped payload can mix marked and unmarked
+// resources; one marked resource refuses it.
 func TestIsForwardedFindsAMarkerOnAnyResource(t *testing.T) {
 	td := ptrace.NewTraces()
 	realisticResource(td.ResourceSpans().AppendEmpty().Resource(), "a")
@@ -740,10 +703,7 @@ func TestIsForwardedFindsAMarkerOnAnyResource(t *testing.T) {
 	}
 }
 
-// TestCountLoopBlocked: the counter belongs to the resharder even though the
-// refusal happens on the receive path, and a NIL receiver — the single-shard
-// tier, which is the deployment likeliest to have an internal hop pointed at the
-// wrong port — counts rather than swallowing the tally.
+// A nil receiver, the single-shard tier, must count too.
 func TestCountLoopBlocked(t *testing.T) {
 	r := testResharder(t, nil, 0)
 	r.CountLoopBlocked(12)
@@ -758,9 +718,7 @@ func TestCountLoopBlocked(t *testing.T) {
 	}
 }
 
-// TestReshardDoesNotMutateTheLocalShare: the payload handed back for local
-// processing must still be exactly what the sender pushed for the traces it
-// covers — the split copies, it does not edit.
+// The share handed back for local processing must be exactly what was pushed.
 func TestReshardDoesNotMutateTheLocalShare(t *testing.T) {
 	r := testResharder(t, nil, 0) // single shard: the whole payload is local
 	in := realisticBatch(5, 2)
@@ -782,8 +740,8 @@ func TestShardTargetsFromTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shardTargets: %v", err)
 	}
-	// 4319, not 4317/4318: the default MUST be the INTERNAL receiver's port. The
-	// application-facing ingest ports on the same pods would loop.
+	// The default must be the internal receiver's port: the application-facing
+	// ports on the same pods would loop.
 	if DefaultShardPort != 4319 {
 		t.Fatalf("DefaultShardPort = %d, want 4319 (the internal receiver's own default)", DefaultShardPort)
 	}
@@ -801,10 +759,9 @@ func TestShardTargetsFromTemplate(t *testing.T) {
 		}
 	}
 
-	// The HTTP protocol needs a scheme, and every way of asking for TLS must
-	// produce https — otlpexport ignores Insecure for HTTP, so here the scheme IS
-	// the TLS decision, and a request for TLS that fell through to plaintext
-	// would put the shared bearer token on the wire in the clear.
+	// otlpexport ignores Insecure for HTTP, so the scheme is the TLS decision: a
+	// request for TLS that fell through to http would send the shared bearer
+	// token in the clear.
 	base := ReshardConfig{StatefulSet: "kubescrape-servicegraph", Replicas: 1,
 		Namespace: "monitoring", Protocol: "http", Port: 4318}
 	const plain = "http://kubescrape-servicegraph-0.kubescrape-servicegraph.monitoring.svc:4318"
@@ -819,9 +776,8 @@ func TestShardTargetsFromTemplate(t *testing.T) {
 		{"caFile", func(c *ReshardConfig) { c.CAFile = "/etc/ca.pem" }, secure},
 		{"insecureSkipVerify", func(c *ReshardConfig) { c.InsecureSkipVerify = &yes }, secure},
 		{"insecure: false", func(c *ReshardConfig) { c.Insecure = &no }, secure},
-		// An explicit insecure wins, so caFile beside it is a contradiction —
-		// which otlpexport.New then refuses loudly rather than quietly
-		// handshaking or quietly not.
+		// An explicit insecure wins; otlpexport.New then refuses the caFile
+		// beside it.
 		{"insecure: true beats a caFile", func(c *ReshardConfig) { c.Insecure, c.CAFile = &yes, "/etc/ca.pem" }, plain},
 	} {
 		t.Run("http/"+tc.name, func(t *testing.T) {
@@ -834,7 +790,7 @@ func TestShardTargetsFromTemplate(t *testing.T) {
 			if got[0].endpoint != tc.want {
 				t.Errorf("endpoint = %q, want %q", got[0].endpoint, tc.want)
 			}
-			// And the exporter config agrees with the scheme it just derived.
+			// The exporter config must agree with the derived scheme.
 			cc := c.clientConfig(got[0], otlpexportConfigForTest())
 			if wantInsecure := tc.want == plain; cc.Insecure != wantInsecure {
 				t.Errorf("clientConfig Insecure = %v, want %v (it must match the scheme)", cc.Insecure, wantInsecure)
@@ -842,7 +798,6 @@ func TestShardTargetsFromTemplate(t *testing.T) {
 		})
 	}
 
-	// Explicit endpoints win, and the name IS the endpoint.
 	cfg.Endpoints = []string{"sg-a:4319", " sg-b:4319 "}
 	got, _ = cfg.shardTargets()
 	if len(got) != 2 || got[0].name != "sg-a:4319" || got[1].endpoint != "sg-b:4319" {
@@ -877,9 +832,8 @@ func TestReshardConfigValidate(t *testing.T) {
 	}
 }
 
-// TestClientConfigDoesNotInheritCredentials: the base config points at the
-// COLLECTOR. Inheriting its bearer token would present that credential to a
-// sibling shard because a field was left empty.
+// The base config points at the collector. Inheriting its bearer token would
+// present that credential to a sibling shard.
 func TestClientConfigDoesNotInheritCredentials(t *testing.T) {
 	base := otlpexportConfigForTest()
 	cfg := ReshardConfig{StatefulSet: "sg", Replicas: 1, Namespace: "monitoring", BearerTokenFile: "/var/run/sg/token"}
@@ -897,7 +851,6 @@ func TestClientConfigDoesNotInheritCredentials(t *testing.T) {
 	if got.Endpoint != "sg-0:4319" {
 		t.Errorf("endpoint = %q", got.Endpoint)
 	}
-	// Transport tuning IS inherited.
 	if got.Timeout != base.Timeout || got.Compression != base.Compression || got.MaxSendBytes != base.MaxSendBytes {
 		t.Errorf("transport tuning not inherited: %+v", got)
 	}
@@ -909,8 +862,6 @@ func TestClientConfigDoesNotInheritCredentials(t *testing.T) {
 	}
 }
 
-// TestNewResharderDisabled: wiring it unconditionally must be free, and a
-// single-shard tier is legitimately "disabled".
 func TestNewResharderDisabled(t *testing.T) {
 	r, err := NewResharder(ReshardConfig{}, otlpexportConfigForTest(), discardLog())
 	if err != nil || r != nil {
@@ -924,8 +875,7 @@ func TestNewResharderDisabled(t *testing.T) {
 	}
 }
 
-// TestNewResharderBuildsRingAndSkipsSelf: the ring's names come from the
-// template and include this pod, but no client is opened to ourselves.
+// The ring's names include this pod, but no client is opened to ourselves.
 func TestNewResharderBuildsRingAndSkipsSelf(t *testing.T) {
 	r, err := NewResharder(ReshardConfig{StatefulSet: "sg", Replicas: 3, Namespace: "monitoring", Self: "sg-1"},
 		otlpexportConfigForTest(), discardLog())
@@ -951,17 +901,9 @@ func TestNewResharderBuildsRingAndSkipsSelf(t *testing.T) {
 	}
 }
 
-// The split path MOVES each span into its owner's share. Two things follow, and
-// both are contract rather than optimisation: the input is CONSUMED (Reshard's
-// doc says so, and a caller that read td afterwards would read zeroed spans),
-// and the hop's cost stops scaling with what a span CARRIES.
-//
-// The allocation bound is expressed against the cost of copying the same
-// payload, measured here rather than written down, so it pins the property
-// instead of one machine's number and survives a pdata release changing what a
-// span copy costs. The shape this replaced allocated MORE than a whole-payload
-// copy (it copied every span and then built the per-owner grouping around it):
-// 2603 allocations for a 100-span batch against 303 now.
+// split moves each span into its owner's share, so the input is consumed and the
+// cost does not scale with what a span carries. The allocation bound is relative to
+// copying the same payload, so it survives a pdata release changing that cost.
 func TestSplitMovesSpansRatherThanCopyingThem(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -979,8 +921,7 @@ func TestSplitMovesSpansRatherThanCopyingThem(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	// Consumed: every span was handed over, so the input holds only the zeroed
-	// husks the move left behind.
+	// Consumed: the input holds only the zeroed husks the move left behind.
 	if got := liveSpans(in); got != 0 {
 		t.Errorf("%d of %d input spans still carry a trace id; split copied instead of moving", got, spans)
 	}
@@ -990,18 +931,15 @@ func TestSplitMovesSpansRatherThanCopyingThem(t *testing.T) {
 		out := ptrace.NewTraces()
 		ref.CopyTo(out)
 	})
-	// A quarter, not half: the measured figure is 303 against ~2450 for the
-	// whole-payload copy — an eighth — and the headroom is there for the eight
-	// per-owner resource copies the split legitimately makes, not for a span
-	// copy creeping back in.
+	// The headroom is for the per-owner resource copies the split legitimately
+	// makes, not for a span copy.
 	if limit := whole / 4; split > limit {
 		t.Errorf("splitting a %d-span batch across 8 shards allocates %d times, want at most %d (a quarter of the %d a whole-payload copy costs)", spans, split, limit, whole)
 	}
 }
 
-// mallocsDuring counts the heap objects f allocates. Exact rather than
-// sampled — MemStats.Mallocs is a counter — so one call is enough and the
-// measurement does not depend on the machine.
+// mallocsDuring counts the heap objects f allocates. MemStats.Mallocs is an exact
+// counter, so one call is enough.
 func mallocsDuring(f func()) uint64 {
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -1010,8 +948,7 @@ func mallocsDuring(f func()) uint64 {
 	return after.Mallocs - before.Mallocs
 }
 
-// liveSpans counts the spans of td that still carry a trace id, i.e. the ones a
-// move has not emptied.
+// liveSpans counts the spans a move has not emptied.
 func liveSpans(td ptrace.Traces) int {
 	n := 0
 	rss := td.ResourceSpans()
@@ -1031,15 +968,10 @@ func liveSpans(td ptrace.Traces) int {
 
 // --- benchmark ---
 
-// BenchmarkReshard measures what the entry shard pays per pushed batch: the
-// owner walk plus, when the batch spans several owners, the per-span hand-over.
-// The SEND is a no-op here; the cost being measured is the routing itself.
+// BenchmarkReshard measures the routing; the send is a no-op.
 //
-// Each iteration gets its OWN payload, because Reshard consumes what it splits
-// (it moves each span into its owner's share). Rebuilding one per iteration
-// would measure the builder, so a ring of them is built ahead with the timer
-// STOPPED — testing charges neither time nor allocations to a stopped stretch —
-// and refilled when it runs out.
+// Reshard consumes what it splits, so each iteration needs its own payload. A ring
+// of them is built with the timer stopped and refilled when it runs out.
 func BenchmarkReshard(b *testing.B) {
 	clients := map[string]TracesExporter{}
 	for i := 1; i < 8; i++ {
@@ -1077,8 +1009,7 @@ func BenchmarkReshard(b *testing.B) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(spansPerBatch), "ns/span")
 }
 
-// BenchmarkReshardSingleOwner is the fast path: a one-shard tier (and any batch
-// whose traces hash to one owner) must not copy anything.
+// The single-owner fast path must not copy anything.
 func BenchmarkReshardSingleOwner(b *testing.B) {
 	r := testResharder(b, nil, 0)
 	td := realisticBatch(20, 3)
@@ -1095,18 +1026,10 @@ type nopExporter struct{}
 
 func (nopExporter) ExportTraces(context.Context, ptrace.Traces) error { return nil }
 
-// The single-shard tier is the commonest topology there is, and it takes the
-// fast path — which returns the payload before either counting pass runs. The
-// unkeyable tally must still move there: its metric's whole promise is that a
-// moving rate means an SDK is emitting malformed spans, and frozen at zero it
-// says the opposite about a shard that is drowning in them.
-//
-// Built through NewResharder with a DISABLED section, because that is the shape
-// production reaches: `-service-graph` without serviceGraphShards yields a NIL
-// *Resharder, and a counting path that only worked on a constructed one left
-// every kubescrape_service_graph_* series at zero on the un-charted single-shard
-// deployment. The counters of the nil resharder are process-wide (there is one
-// nil resharder), so the assertions are DELTAS.
+// The single-shard fast path returns before either counting pass, and must still
+// count unkeyable spans. NewResharder with a disabled section yields the nil
+// *Resharder that production has there. Its counters are process-wide, so the
+// assertions are deltas.
 func TestSpansWithNoTraceIDAreCountedOnASingleShardTier(t *testing.T) {
 	r, err := NewResharder(ReshardConfig{}, otlpexportConfigForTest(), discardLog())
 	if err != nil {
@@ -1141,9 +1064,7 @@ func TestSpansWithNoTraceIDAreCountedOnASingleShardTier(t *testing.T) {
 		t.Errorf("SpansLocal moved by %d, want 7", got)
 	}
 
-	// The loop guard's tally is on the same block, and a single-shard tier is
-	// where a misdirected internal hop is likeliest — nothing else in the
-	// deployment names the internal port.
+	// A single-shard tier is where a misdirected internal hop is likeliest.
 	r.CountLoopBlocked(3)
 	if got := r.Stats().LoopsBlocked - before.LoopsBlocked; got != 3 {
 		t.Errorf("LoopsBlocked moved by %d, want 3", got)

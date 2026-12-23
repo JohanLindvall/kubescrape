@@ -2,8 +2,6 @@
 
 package azurediag
 
-// When the reader reports ready, over a real consumer group against kfake.
-
 import (
 	"context"
 	"fmt"
@@ -39,7 +37,6 @@ func (rr *runningReader) wantNotReady(t *testing.T) {
 	}
 }
 
-// waitLogged waits for n lines containing every one of wants.
 func (rr *runningReader) waitLogged(t *testing.T, n int, wants ...string) {
 	t.Helper()
 	waitUntil(t, fmt.Sprintf("%d log lines with %q", n, wants), func() bool { return len(rr.log.linesWith(wants...)) >= n })

@@ -12,8 +12,8 @@ import (
 	"testing"
 )
 
-// The probe has to name the same directories openJournal opens, or its verdict
-// describes a journal nobody reads.
+// The probe must name the directories openJournal opens, or it describes a journal nobody
+// reads.
 func TestJournalRootsMirrorOpenJournal(t *testing.T) {
 	if got := journalRoots(""); !slices.Equal(got, []string{"/run/log/journal", "/var/log/journal"}) {
 		t.Errorf("journalRoots(\"\") = %v; sd_journal_open reads the volatile journal AND the persistent one", got)
@@ -31,15 +31,14 @@ func TestCountJournalFiles(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(mid, "deeper"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// The <machine-id> layout, live and archived. `.journal~` counts: a resumed
-	// cursor still reads it.
+	// `.journal~` counts: a resumed cursor still reads it.
 	writeJournalFile(t, filepath.Join(mid, "system.journal"))
 	writeJournalFile(t, filepath.Join(mid, "system@0005.journal~"))
 	writeJournalFile(t, filepath.Join(mid, "README"))
 	writeJournalFile(t, filepath.Join(mid, "deeper", "system.journal")) // two levels down: not searched
 
-	// An explicit -journald-dir takes no gate (sd_journal_open_directory, no
-	// flags), so every id-named subdirectory counts.
+	// An explicit -journald-dir takes no gate, so every id-named subdirectory
+	// counts.
 	n, refused, err := countJournalFiles(root, machineGate{})
 	if err != nil {
 		t.Fatal(err)
@@ -52,9 +51,8 @@ func TestCountJournalFiles(t *testing.T) {
 	}
 }
 
-// The gate is libsystemd's, and getting it wrong in either direction is bad:
-// too loose and the probe stays quiet through the failure it exists to report,
-// too strict and it warns on every healthy node.
+// The gate mirrors libsystemd's. Too loose and the probe stays quiet through the failure
+// it exists to report; too strict and it warns on healthy nodes.
 func TestMachineGateMirrorsLocalOnly(t *testing.T) {
 	const mid = "0123456789abcdef0123456789abcdef"
 	other := "fedcba9876543210fedcba9876543210"
@@ -70,18 +68,18 @@ func TestMachineGateMirrorsLocalOnly(t *testing.T) {
 		{"persistent root, matching id", machineGate{on: true, id: mid}, "/var/log/journal", mid, true},
 		{"persistent root, other node's id", machineGate{on: true, id: mid}, "/var/log/journal", other, false},
 		{"persistent root, no machine id at all", machineGate{on: true}, "/var/log/journal", mid, false},
-		// A namespaced directory is not the default namespace's, and the reader
-		// asks for no namespace — under EVERY root, an explicit one included.
+		// The reader asks for no namespace, so a namespaced directory is never
+		// read, under any root.
 		{"persistent root, namespaced dir", machineGate{on: true, id: mid}, "/var/log/journal", mid + ".custom", false},
 		{"volatile root, namespaced dir", machineGate{on: true}, "/run/log/journal", mid + ".custom", false},
 		{"explicit dir, namespaced dir", machineGate{}, "/x", mid + ".custom", false},
-		// Only 128-bit-id names are descended into at all (dirent_is_journal_subdir):
-		// systemd-journal-remote's `remote/` is never read, whatever the root.
+		// Only 128-bit-id names are descended into, so systemd-journal-remote's
+		// `remote/` is never read.
 		{"explicit dir, non-id dir", machineGate{}, "/x", "remote", false},
 		{"volatile root, non-id dir", machineGate{on: true}, "/run/log/journal", "remote", false},
 		{"explicit dir, 16-hex dir", machineGate{}, "/x", "3f2b0c9e1a2b4c5d", false},
-		// id128_is_valid takes either case and the dashed UUID form, and the
-		// comparison is by the parsed id, not the spelling.
+		// Either case and the dashed UUID form are valid, and the comparison is by
+		// the parsed id.
 		{"persistent root, uppercase own id", machineGate{on: true, id: mid}, "/var/log/journal", strings.ToUpper(mid), true},
 		{"persistent root, UUID-form own id", machineGate{on: true, id: mid}, "/var/log/journal",
 			"01234567-89ab-cdef-0123-456789abcdef", true},
@@ -92,11 +90,9 @@ func TestMachineGateMirrorsLocalOnly(t *testing.T) {
 	}
 }
 
-// The SHIPPED failure, and the one this probe could not see before: /var/log is
-// mounted, the node's persistent journal is right there, and libsystemd reads
-// none of it because the container has no /etc/machine-id. Counting those files
-// as found is what kept the warning silent through a pipeline exporting zero
-// records.
+// The node's persistent journal is mounted, but libsystemd reads none of it because the
+// container has no /etc/machine-id. Counting those files as found would keep the warning
+// silent while nothing is exported.
 func TestPersistentJournalWithNoMachineIDWarnsAndNamesTheRemedy(t *testing.T) {
 	root := t.TempDir()
 	const nodeID = "0123456789abcdef0123456789abcdef"
@@ -108,7 +104,7 @@ func TestPersistentJournalWithNoMachineIDWarnsAndNamesTheRemedy(t *testing.T) {
 	// The default open's two roots, redirected at the fixture.
 	defer swap(t, &defaultJournalRoots, []string{filepath.Join(root, "absent"), root})()
 
-	// No /etc/machine-id: the shipped image has none.
+	// The shipped image has no /etc/machine-id.
 	defer swap(t, &machineIDPath, filepath.Join(root, "no-such-machine-id"))()
 
 	found, refused, detail := probeJournalFiles("")
@@ -130,10 +126,8 @@ func TestPersistentJournalWithNoMachineIDWarnsAndNamesTheRemedy(t *testing.T) {
 		t.Errorf("the warning names the wrong remedy — a missing machine id is not a missing mount: %q", out)
 	}
 
-	// The PARTIAL shape: the volatile journal has a file the reader can see, so
-	// records flow — and the persistent one, which is where the node keeps its
-	// history, is still refused. Every counter looks healthy, so this too has to
-	// produce a line.
+	// The partial shape: the volatile journal is readable, so records flow, while the
+	// persistent one is still refused. This needs a line too.
 	volatile := t.TempDir()
 	writeJournalFile(t, filepath.Join(volatile, "system.journal"))
 	restoreRoots := swap(t, &defaultJournalRoots, []string{volatile, root})
@@ -145,8 +139,8 @@ func TestPersistentJournalWithNoMachineIDWarnsAndNamesTheRemedy(t *testing.T) {
 	}
 	restoreRoots()
 
-	// Mount the node's machine-id and the same journal becomes readable, so the
-	// warning must stop: a warning on healthy nodes is one nobody reads.
+	// With the node's machine-id mounted the journal is readable, so the warning
+	// must stop.
 	idFile := filepath.Join(root, "machine-id")
 	if err := os.WriteFile(idFile, []byte(nodeID+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -162,15 +156,9 @@ func TestPersistentJournalWithNoMachineIDWarnsAndNamesTheRemedy(t *testing.T) {
 	}
 }
 
-// A CORRECTLY mounted node must stay silent, whatever else sits beside its
-// journal. libsystemd never opens a `<id>.<ns>` directory (no namespace is
-// requested) nor a non-id one such as systemd-journal-remote's `remote/`, and
-// under LOCAL_ONLY it skips a FOREIGN id — the directory a node cloned from a
-// template keeps from before its machine id was regenerated. None of them is
-// fixable by mounting /etc/machine-id, and counting them as "refused" fired the
-// partial warning on a healthy node, naming a remedy (mount the machine id) that
-// was already applied and a fallback (-journald-dir) that would read the
-// template's journal as this node's.
+// libsystemd never opens a namespaced or non-id directory, and skips a foreign id, such
+// as one left from before the machine id was regenerated. Mounting /etc/machine-id fixes
+// none of these, so a correctly mounted node must stay silent about them.
 func TestForeignAndNamespacedJournalDirsDoNotDriveTheMachineIDRemedy(t *testing.T) {
 	const nodeID = "0123456789abcdef0123456789abcdef"
 	const oldID = "fedcba9876543210fedcba9876543210"
@@ -198,15 +186,11 @@ func TestForeignAndNamespacedJournalDirsDoNotDriveTheMachineIDRemedy(t *testing.
 		t.Errorf("warned on a correctly mounted node: %q", buf.String())
 	}
 
-	// The volatile root is exempt from the machine-id rule but not from the
-	// name rules — the allows() table pins that per directory, and the name
-	// check in countJournalFiles is the same for every root, which the explicit
-	// directory below exercises.
+	// The volatile root is exempt from the machine-id rule but not from the name
+	// rules, which are the same for every root.
 
-	// And with an explicit -journald-dir: no gate, the same name rules. Only the
-	// two bare ids are read (the foreign one too — the directory was named
-	// outright), so the namespaced and non-id files must not reach `found` and
-	// hide a "nothing readable" warning they cannot justify.
+	// With an explicit -journald-dir only the two bare ids are read. The namespaced
+	// and non-id files must not reach `found` and hide a "nothing readable" warning.
 	if n, ref, err := countJournalFiles(root, machineGate{}); err != nil || n != 2 || ref != 0 {
 		t.Errorf("explicit dir: found=%d refused=%d err=%v, want 2/0 (the two bare-id directories)", n, ref, err)
 	}
@@ -223,9 +207,8 @@ func TestForeignAndNamespacedJournalDirsDoNotDriveTheMachineIDRemedy(t *testing.
 		t.Errorf("an explicit dir holding only directories libsystemd never opens was reported readable: %q", buf.String())
 	}
 
-	// The machine id alone is not proof the node's directory is there: with
-	// NO directory named after it, the other ids ARE what the gate refuses, and
-	// the remedy is the right one.
+	// With no directory named after the machine id, the other ids are what the gate
+	// refuses, and the remedy is the right one.
 	noOwn := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(noOwn, oldID), 0o755); err != nil {
 		t.Fatal(err)
@@ -234,10 +217,8 @@ func TestForeignAndNamespacedJournalDirsDoNotDriveTheMachineIDRemedy(t *testing.
 	if n, ref, err := countJournalFiles(noOwn, machineGate{on: true, id: nodeID}); err != nil || n != 0 || ref != 1 {
 		t.Errorf("no directory for the mounted id: found=%d refused=%d err=%v, want 0/1", n, ref, err)
 	}
-	// ...and it still WARNS: a readable id that names no directory (one baked
-	// into an image, or a machine-id mounted from the wrong source) is the
-	// silent failure this probe exists for, so silencing foreign ids must not
-	// key on the id being readable alone.
+	// A readable id that names no directory, as one baked into an image, must still
+	// warn, so silencing foreign ids cannot key on the id being readable.
 	defer swap(t, &defaultJournalRoots, []string{noOwn})()
 	buf.Reset()
 	warnIfJournalUnreadable(Config{Logger: slog.New(slog.NewTextHandler(&buf, nil))})
@@ -246,7 +227,6 @@ func TestForeignAndNamespacedJournalDirsDoNotDriveTheMachineIDRemedy(t *testing.
 	}
 }
 
-// swap sets *p to v and returns a restore func.
 func swap[T any](t *testing.T, p *T, v T) func() {
 	t.Helper()
 	old := *p
@@ -270,12 +250,9 @@ func TestProbeReportsEveryRoot(t *testing.T) {
 	}
 }
 
-// The measured failure: an agent with the shipped /var/log-only volume set and
-// -journald on a node with a volatile journal starts cleanly, logs "journald
-// reader started", answers /readyz 200 and exports zero records — with no
-// counter moving, because an untouched counter is never exported. This warning
-// is the only signal that exists, so it must fire exactly then, name the
-// directory it searched and name the mount that is missing.
+// An agent whose volumes miss the node's journal starts cleanly, is ready and exports
+// nothing, with no counter moving. This warning is the only signal, so it must name the
+// directory searched and the missing mount.
 func TestWarnsOnlyWhenTheJournalHoldsNothing(t *testing.T) {
 	root := t.TempDir()
 	var buf bytes.Buffer
@@ -301,8 +278,7 @@ func TestWarnsOnlyWhenTheJournalHoldsNothing(t *testing.T) {
 	}
 }
 
-// New fills Logger, but this path runs to report a misconfiguration and must
-// not become one: there is no recover() in this binary.
+// This path reports a misconfiguration and must not panic: there is no recover().
 func TestWarnWithNoLoggerDoesNotPanic(t *testing.T) {
 	warnIfJournalUnreadable(Config{Dir: t.TempDir()})
 }

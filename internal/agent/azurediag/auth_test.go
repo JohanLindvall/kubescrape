@@ -35,7 +35,7 @@ func TestWorkloadIdentityFetch(t *testing.T) {
 			gotForm[k] = r.PostForm.Get(k)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// The real endpoint returns expires_in as a NUMBER.
+		// Entra returns expires_in as a number.
 		_, _ = w.Write([]byte(`{"token_type":"Bearer","expires_in":3599,"access_token":"entra-token"}`))
 	}))
 	defer srv.Close()
@@ -77,7 +77,7 @@ func TestIMDSFetch(t *testing.T) {
 			t.Errorf("client_id = %q", q.Get("client_id"))
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// IMDS returns expires_in as a STRING.
+		// IMDS returns expires_in as a string.
 		_, _ = w.Write([]byte(`{"access_token":"imds-token","expires_in":"3599","token_type":"Bearer"}`))
 	}))
 	defer srv.Close()
@@ -154,7 +154,6 @@ func TestTokenSourceCachesAndRefreshes(t *testing.T) {
 	if fetches != 1 {
 		t.Fatalf("fetches = %d, want 1 (cached)", fetches)
 	}
-	// Inside the refresh margin: a fetch happens.
 	now = now.Add(time.Hour - refreshMargin + time.Second)
 	if _, err := ts.get(context.Background()); err != nil {
 		t.Fatal(err)
@@ -164,8 +163,8 @@ func TestTokenSourceCachesAndRefreshes(t *testing.T) {
 	}
 }
 
-// A refresh failure while the old token is still VALID serves the old token:
-// a token-endpoint blip must not fail every new Kafka connection.
+// A failed refresh while the old token is still valid serves the old token: a
+// token-endpoint blip must not fail every new Kafka connection.
 func TestTokenSourceServesStaleOnRefreshFailure(t *testing.T) {
 	calls := 0
 	now := time.Unix(1000, 0)
@@ -182,13 +181,12 @@ func TestTokenSourceServesStaleOnRefreshFailure(t *testing.T) {
 	if _, err := ts.get(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// Inside the margin, still before expiry: stale token served.
+	// Inside the margin, still before expiry.
 	now = now.Add(time.Hour - time.Minute)
 	tok, err := ts.get(context.Background())
 	if err != nil || tok != "tok" {
 		t.Fatalf("stale-serve: %q, %v", tok, err)
 	}
-	// Past expiry: the failure surfaces.
 	now = now.Add(2 * time.Minute)
 	if _, err := ts.get(context.Background()); err == nil {
 		t.Fatal("an expired token with a failing refresh must error")
@@ -227,7 +225,6 @@ func TestParseTokenResponseRejectsGarbage(t *testing.T) {
 			t.Errorf("%q: want an error", bad)
 		}
 	}
-	// Absent expires_in falls back to a sane default.
 	tok, ttl, err := parseTokenResponse([]byte(`{"access_token":"t"}`), "test")
 	if err != nil || tok != "t" || ttl != time.Hour {
 		t.Fatalf("default ttl: %q %v %v", tok, ttl, err)
@@ -248,7 +245,7 @@ func TestConnectionStringMechanismReadsPerSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Rotate the secret; the next session must carry the new string.
+	// The next session must carry the rotated secret.
 	if err := os.WriteFile(path, []byte("Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKey=two"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -264,18 +261,11 @@ func TestConnectionStringMechanismReadsPerSession(t *testing.T) {
 	}
 }
 
-// parseConnectionString handles both the namespace-scoped and the
-// ENTITY-scoped shapes, over realistic strings — including a base64
-// SharedAccessKey ending in '=' padding, which sits BETWEEN the two fields
-// that are read and so must not disturb them.
-//
-// Note what this does NOT pin: swapping the first-'=' cut for a naive
-// split-on-every-'=' leaves every case here passing, because neither Endpoint
-// nor EntityPath has a '=' in its value. That is a property of what is read,
-// not of the parse (see parseConnectionString) — do not read this test as
-// proof the cut is load-bearing.
+// Covers the namespace-scoped and entity-scoped shapes, with a padded base64
+// SharedAccessKey between the two fields that are read. It does not prove the
+// first-'=' cut is needed: neither Endpoint nor EntityPath has a '=' in its value.
 func TestParseConnectionString(t *testing.T) {
-	// Never put a real key in a test file: obviously fake, but the right shape.
+	// Obviously fake; never put a real key in a test file.
 	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 
 	for _, tc := range []struct {
@@ -324,10 +314,8 @@ func TestParseConnectionString(t *testing.T) {
 	}
 }
 
-// The SASL password is the connection string VERBATIM, EntityPath and all:
-// the operator's credential goes on the wire exactly as issued. Rewriting a
-// secret in flight would make a failed authentication a puzzle whose answer
-// is in our code rather than in their portal.
+// The credential goes on the wire exactly as issued, EntityPath included: rewriting
+// it would make a failed authentication hard to explain.
 func TestConnectionStringPasswordIsVerbatim(t *testing.T) {
 	const cs = "Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=test;SharedAccessKey=AAAA=;EntityPath=azure"
 	path := filepath.Join(t.TempDir(), "cs")
@@ -338,7 +326,6 @@ func TestConnectionStringPasswordIsVerbatim(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// SASL PLAIN is \x00user\x00pass.
 	parts := bytes.Split(payload, []byte{0})
 	if len(parts) != 3 || string(parts[1]) != "$ConnectionString" {
 		t.Fatalf("unexpected PLAIN payload shape: %q", payload)
@@ -348,16 +335,9 @@ func TestConnectionStringPasswordIsVerbatim(t *testing.T) {
 	}
 }
 
-// TestParseTokenResponseExpiryBoundIsSafeInIntegerSpace pins the boundary the
-// float-space bound got wrong. float64(math.MaxInt64) rounds UP to exactly
-// 2^63, so the old ceiling (that value divided by float64(time.Second)) was
-// ITSELF unsafe: 9223372036.854776 — the single float64 the decimals around
-// 9223372036.8547758 round to — passed `secs <= maxTokenTTL`, multiplied back
-// to exactly 2^63, and converted to MinInt64 on amd64. The resulting expiry in
-// the year 1734 defeats BOTH halves of tokenSource.get: the refresh-margin
-// cache (a full IMDS/Entra exchange per franz-go SASL session) and the
-// stale-but-valid fallback (a transient token-endpoint blip then fails every
-// new Kafka connection). No output may be a negative duration.
+// float64(math.MaxInt64) rounds up to 2^63, so a bound checked in float space admits
+// a value that converts to a negative duration. A token that looks expired defeats
+// both the refresh-margin cache and the stale-but-valid fallback.
 func TestParseTokenResponseExpiryBoundIsSafeInIntegerSpace(t *testing.T) {
 	for _, s := range []string{
 		"9223372036.8547758",   // the poison value: rounds to 2^63 nanoseconds
@@ -375,8 +355,7 @@ func TestParseTokenResponseExpiryBoundIsSafeInIntegerSpace(t *testing.T) {
 			t.Errorf("expires_in=%s gave ttl=%v; want the positive default", s, ttl)
 		}
 	}
-	// The widest ACCEPTED value still converts to a positive duration — the
-	// bound must reject only what overflows, not everything large.
+	// The bound must reject only what overflows, not everything large.
 	_, ttl, err := parseTokenResponse([]byte(`{"access_token":"t","expires_in":9223372036}`), "test")
 	if err != nil {
 		t.Fatal(err)
@@ -386,8 +365,8 @@ func TestParseTokenResponseExpiryBoundIsSafeInIntegerSpace(t *testing.T) {
 	}
 }
 
-// A non-finite expires_in ("Inf"/"+Inf") must not become a negative TTL (which
-// would force a token refresh on every connection). Regression.
+// A non-finite expires_in must not become a negative TTL, which would force a token
+// refresh on every connection.
 func TestParseTokenResponseRejectsNonFiniteExpiry(t *testing.T) {
 	for _, s := range []string{`"Inf"`, `"+Inf"`, `"Infinity"`, `"NaN"`} {
 		_, ttl, err := parseTokenResponse([]byte(`{"access_token":"t","expires_in":`+s+`}`), "test")
@@ -398,7 +377,6 @@ func TestParseTokenResponseRejectsNonFiniteExpiry(t *testing.T) {
 			t.Errorf("expires_in=%s gave ttl=%v; want the positive default (a non-finite value must not land in the past)", s, ttl)
 		}
 	}
-	// A normal numeric value is still honoured.
 	if _, ttl, _ := parseTokenResponse([]byte(`{"access_token":"t","expires_in":"3599"}`), "test"); ttl != 3599*time.Second {
 		t.Errorf("numeric expires_in ttl = %v", ttl)
 	}

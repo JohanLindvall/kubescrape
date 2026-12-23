@@ -45,7 +45,6 @@ func (l *syncLog) Write(p []byte) (int, error) {
 	return l.buf.Write(p)
 }
 
-// linesWith returns the logged lines containing every one of wants.
 func (l *syncLog) linesWith(wants ...string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -160,7 +159,6 @@ func waitCommitted(t *testing.T, cluster *kfake.Cluster, group, hub string, want
 	}
 }
 
-// waitUntil polls for a state that nothing signals.
 func waitUntil(t *testing.T, what string, reached func() bool) {
 	t.Helper()
 	ctx := testContext(t)

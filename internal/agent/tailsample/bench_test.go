@@ -11,17 +11,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// Decide sits on the assembly layer's decision path — once per trace, on
-// whatever goroutine drains the buffer — so it must not allocate. Every
-// benchmark here is expected to report 0 allocs/op; the numbers in the package
-// history are ~10-60ns for a leaf policy.
-//
-// The two things that would break it are easy to add by accident: building a
-// slice or a map per trace (there is no per-trace scratch anywhere, by design),
-// and formatting a name (composite's qualified names are precomputed).
+// Decide runs once per assembled trace and must not allocate: no per-trace slice
+// or map, and no name formatting. TestDecideAllocationBudget enforces it.
 
-// benchTrace is a realistic assembled trace: a handful of spans over one
-// resource, with the attributes a policy list actually looks at.
 func benchTrace(spans int) Trace {
 	defs := make([]spanDef, spans)
 	for i := range defs {
@@ -66,8 +58,7 @@ func BenchmarkDecideStringAttributeExact(b *testing.B) {
 	benchDecide(b, benchTrace(10), p)
 }
 
-// The regex path with a warm cache — the steady state for a route-shaped
-// attribute, and the reason the cache exists at all.
+// The warm cache is the steady state for a route-shaped attribute.
 func BenchmarkDecideStringAttributeRegexCached(b *testing.B) {
 	p := pol("route", TypeStringAttribute)
 	p.StringAttribute = &StringAttributeConfig{
@@ -76,7 +67,7 @@ func BenchmarkDecideStringAttributeRegexCached(b *testing.B) {
 	benchDecide(b, benchTrace(10), p)
 }
 
-// The cold path: every value is a cache miss, so the regexes actually run.
+// Every value is a cache miss, so the regexes actually run.
 func BenchmarkDecideStringAttributeRegexUncached(b *testing.B) {
 	p := pol("route", TypeStringAttribute)
 	p.StringAttribute = &StringAttributeConfig{
@@ -110,9 +101,8 @@ func BenchmarkDecideProbabilistic(b *testing.B) {
 	benchDecide(b, benchTrace(10), probPol(10))
 }
 
-// rateLimiting is the one leaf that reads the clock and takes a lock. The rate
-// is set high enough that the bucket never binds, so this measures the admitted
-// path rather than the refusal.
+// rateLimiting reads the clock and takes a lock. The rate never binds, so this
+// measures the admitted path.
 func BenchmarkDecideRateLimiting(b *testing.B) {
 	benchDecide(b, benchTrace(10), ratePol(1e12))
 }
@@ -135,9 +125,7 @@ func BenchmarkDecideComposite(b *testing.B) {
 			errs, pol("rest", TypeAlwaysSample)))
 }
 
-// The worst case an operator actually writes: a list where nothing matches, so
-// every policy runs and every span is walked by each of them. This is the
-// number to watch — the per-trace cost is the LIST, not one policy.
+// The worst realistic case: nothing matches, so every policy walks every span.
 func BenchmarkDecideNoMatch(b *testing.B) {
 	excl := pol("exclude-healthz", TypeStringAttribute)
 	excl.StringAttribute = &StringAttributeConfig{Key: "http.route", Values: []string{"/healthz"}, InvertMatch: true}
@@ -153,10 +141,8 @@ func BenchmarkDecideNoMatch(b *testing.B) {
 	benchDecide(b, noMatchTrace(10), excl, errs, slow, num, boolp, probPol(0.0001))
 }
 
-// noMatchTrace is benchTrace WITHOUT the error span: nothing in the no-match
-// list (BenchmarkDecideNoMatch, TestDecideAllocationBudget) matches it, so every
-// policy runs and walks every span. benchTrace itself cannot serve — its last
-// span is an ERROR, so the errors policy samples and the rest never run.
+// noMatchTrace is benchTrace without its ERROR span, which would let the errors
+// policy decide and keep the later policies from running.
 func noMatchTrace(spans int) Trace {
 	defs := make([]spanDef, spans)
 	for i := range defs {
@@ -167,11 +153,9 @@ func noMatchTrace(spans int) Trace {
 	return mkTrace(1, map[string]any{"service.name": "checkout"}, defs...)
 }
 
-// resourceKeyedTrace is a trace whose policy key lives on the RESOURCE, the
-// realistic shape of a tenancy or namespace policy: an enriched resource of 25
-// attributes and spans of 6, none of which carries the key. A policy on such a
-// key that matches nothing has to consult the resource for every span, which
-// is the cost anySpanMatches' per-handle memo removes.
+// resourceKeyedTrace carries the policy key on an enriched resource and not on its
+// spans, the shape of a namespace policy. It exercises anySpanMatches' per-handle
+// memo.
 func resourceKeyedTrace(spans int) Trace {
 	res := map[string]any{"k8s.namespace.name": "checkout", "service.name": "checkout"}
 	for i := len(res); i < 25; i++ {
@@ -187,39 +171,29 @@ func resourceKeyedTrace(spans int) Trace {
 	return mkTrace(1, res, defs...)
 }
 
-// resourceKeyedPolicy never matches resourceKeyedTrace.
 func resourceKeyedPolicy() PolicyConfig {
 	p := pol("tenant", TypeStringAttribute)
 	p.StringAttribute = &StringAttributeConfig{Key: "k8s.namespace.name", Values: []string{"payments"}}
 	return p
 }
 
-// A resource-keyed policy that matches nothing, over a deep trace.
 func BenchmarkDecideResourceKeyedNoMatch(b *testing.B) {
 	benchDecide(b, resourceKeyedTrace(200), resourceKeyedPolicy())
 }
 
-// One span versus many: every span-walking policy is linear in the assembled
-// span count, which is the cost model the buffering layer needs when it decides
-// how big a trace it is willing to hold.
+// Every span-walking policy is linear in the span count, which bears on how large a
+// trace the buffering layer should hold.
 func BenchmarkDecideManySpans(b *testing.B) {
 	p := pol("errors", TypeStatusCode)
 	p.StatusCode = &StatusCodeConfig{StatusCodes: []string{"OK"}} // never matches: full walk
 	benchDecide(b, benchTrace(200), p)
 }
 
-// The benchmarks above REPORT the budget; a benchmark cannot fail a build, so
-// this is what holds it. Decide runs once per assembled trace on the buffering
-// layer's decision goroutine, and the package's whole shape — no per-trace
-// scratch, precomputed composite names, a regex cache keyed by value — exists
-// to keep it at zero. A slice, a map, a fmt call or a closure per trace would
-// each cost one allocation and nothing else would notice.
+// Decide runs once per assembled trace on the buffering layer's decision goroutine.
 //
-// Every BUILT-IN policy type has a row, and every row asserts the decision it
-// measures: a row whose trace an EARLIER policy decides never runs the later
-// ones, and the no-match row once measured nothing past its second policy for
-// exactly that reason. (script is not here: it costs whatever its injected
-// decide(trace) body costs.)
+// Every built-in policy type has a row, and every row asserts its decision: a trace
+// an earlier policy decides never runs the later ones. script is absent because it
+// costs whatever its injected body costs.
 func TestDecideAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -250,14 +224,12 @@ func TestDecideAllocationBudget(t *testing.T) {
 		name     string
 		policies []PolicyConfig
 		trace    Trace
-		// charged re-decides: the trace carries the first decision's spend, so
-		// the measured evaluations take the Peek arm (Trace.Charged).
+		// charged re-decides with the first decision's spend, so the measured
+		// evaluations take the Peek arm (Trace.Charged).
 		charged bool
-		// want is the decision measured; nil for probabilistic, whose answer
-		// is a hash of the trace id and not the point of the row.
+		// want is nil for probabilistic, whose answer is a hash of the trace id.
 		want *Decision
 	}{
-		// One leaf of each kind.
 		{name: "always", policies: []PolicyConfig{pol("a", TypeAlwaysSample)}, trace: benchTrace(10),
 			want: &Decision{Sampled: true, Policy: "a"}},
 		{name: "status-code", policies: []PolicyConfig{errs}, trace: benchTrace(10),
@@ -268,8 +240,8 @@ func TestDecideAllocationBudget(t *testing.T) {
 		{name: "numeric-attribute", policies: []PolicyConfig{num}, trace: benchTrace(10), want: &none},
 		{name: "boolean-attribute", policies: []PolicyConfig{bl}, trace: benchTrace(10), want: &none},
 		{name: "probabilistic", policies: []PolicyConfig{probPol(0.5)}, trace: benchTrace(10)},
-		// The two that take a lock and read the clock, at a rate that never
-		// binds — and again as a re-decision, which peeks instead of spending.
+		// These take a lock and read the clock, at a rate that never binds.
+		// A re-decision peeks instead of spending.
 		{name: "rate-limiting", policies: []PolicyConfig{ratePol(1e12)}, trace: benchTrace(10),
 			want: &Decision{Sampled: true, Policy: "rate"}},
 		{name: "rate-limiting-charged", policies: []PolicyConfig{ratePol(1e12)}, trace: benchTrace(10), charged: true,
@@ -280,13 +252,10 @@ func TestDecideAllocationBudget(t *testing.T) {
 			want: &Decision{Sampled: true, Policy: "composite/errors"}},
 		{name: "and", policies: []PolicyConfig{and}, trace: benchTrace(10),
 			want: &Decision{Sampled: true, Policy: "and"}},
-		// The worst case an operator actually writes: a list where nothing
-		// matches, so every policy runs and every span is walked by each.
+		// Nothing matches, so every policy walks every span.
 		{name: "no-match-list", policies: []PolicyConfig{excl, errs, slow, num, bl, probPol(0.0001)},
 			trace: noMatchTrace(10), want: &none},
-		// A deep trace: the per-span walk must not allocate per span either —
-		// a span-keyed policy, and a resource-keyed one over an enriched
-		// resource.
+		// The per-span walk must not allocate per span either.
 		{name: "many-spans", policies: []PolicyConfig{errs}, trace: benchTrace(200),
 			want: &Decision{Sampled: true, Policy: "errors"}},
 		{name: "resource-keyed-no-match", policies: []PolicyConfig{resourceKeyedPolicy()}, trace: resourceKeyedTrace(200),

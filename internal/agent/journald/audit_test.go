@@ -16,10 +16,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// TestAuditNilPositionsStartsAtTail confirms the documented contract: with no
-// positions store, loadCursor returns "" so every start opens at the journal
-// TAIL — pre-existing entries are history and never exported, only entries that
-// arrive after the reader opened are seen.
+// Without a positions store every start opens at the journal tail: earlier entries are
+// history and never exported.
 func TestAuditNilPositionsStartsAtTail(t *testing.T) {
 	j := &tailJournal{entries: []rawEntry{
 		mkEntry("h0", "a.service", "history-0", "6"),
@@ -43,9 +41,6 @@ func TestAuditNilPositionsStartsAtTail(t *testing.T) {
 	}
 }
 
-// TestAuditTruncationIsCountedAndMarked is a regression guard for commit
-// 9c30b18: an over-long journal message is truncated, counted in
-// obs.JournalTruncated, and marked with log.truncated + log.original_length.
 func TestAuditTruncationIsCountedAndMarked(t *testing.T) {
 	before := obs.JournalTruncated.Value()
 	big := strings.Repeat("A", 5000)
@@ -70,24 +65,12 @@ func TestAuditTruncationIsCountedAndMarked(t *testing.T) {
 	}
 }
 
-// TestAuditByteCapCountsBodiesOnly enforces a scope limit of MaxBatchBytes: it
-// bounds the summed message BODY bytes only, so the marshaled OTLP payload runs
-// larger — record attributes (syslog.identifier, process.pid, the enriched
-// exception.*), the resource, timestamps and per-record framing are all
-// uncounted. It is a soft in-memory bound and not a wire guarantee; the hard
-// per-payload bound is the exporter's (otlpexport.Config.MaxSendBytes, which
-// splits an over-cap payload through pkg/otlpsplit before sending), which is
-// what keeps this scope limit from being a rejected-batch bug.
+// MaxBatchBytes bounds the summed message bodies only; attributes, the resource and
+// framing are not counted. The hard bound on a payload is the exporter's MaxSendBytes.
 //
-// Both halves of the shape are chosen so the assertion can actually FAIL — the
-// version this replaces could not: its only terminal branch was a t.Skipf when
-// the payload stayed within the cap, and it fell off the end when it did not.
-// Bodies are SMALL relative to the cap (a batch holds ~20 of them), so the
-// marshaled size is dominated by the uncounted part; and the amplifier is a
-// long SYSLOG_IDENTIFIER rather than enrichment output, so the margin cannot
-// quietly evaporate when a parsing dependency emits fewer attributes. Widen the
-// accounting to charge those attributes and batches shrink to a couple of
-// records, the payload lands near the cap, and this fails — which is the point.
+// The bodies are small and SYSLOG_IDENTIFIER is long, so the uncounted part dominates
+// and charging it to the cap would fail the test. Enrichment output would not do as the
+// long part: a parsing dependency can start emitting fewer attributes.
 func TestAuditByteCapCountsBodiesOnly(t *testing.T) {
 	const capBytes = 2000
 	line := `{"@l":"Error","@mt":"boom","pad":"` + strings.Repeat("p", 60) + `"}`
@@ -98,8 +81,8 @@ func TestAuditByteCapCountsBodiesOnly(t *testing.T) {
 		e.ident = ident
 		entries = append(entries, e)
 	}
-	// Not startReader: its 20ms flush interval could split a batch before the
-	// byte cap does, and this test is about what the byte cap admits.
+	// Not startReader: its 20ms flush interval could split a batch before the byte
+	// cap does.
 	exp := &captureExporter{}
 	r := New(Config{Exporter: exp, Chain: logchain.Config{Enrich: true}, MaxBatchBytes: capBytes, BatchSize: 1000,
 		FlushInterval: 200 * time.Millisecond, RestartBackoff: 10 * time.Millisecond})
@@ -123,10 +106,8 @@ func TestAuditByteCapCountsBodiesOnly(t *testing.T) {
 		}
 	}
 	t.Logf("largest marshaled batch = %d bytes vs MaxBatchBytes=%d (bodies-only cap)", worst, capBytes)
-	// "Several times past", not merely past: one entry always exports alone
-	// however big it is, so a bare `> capBytes` would hold for any accounting
-	// at all and assert nothing. Bodies-only puts ~20 records with a 900-byte
-	// identifier each in one batch, i.e. ~10x the cap.
+	// One entry always exports alone however big it is, so a bare `> capBytes`
+	// would hold for any accounting.
 	if worst <= 2*capBytes {
 		t.Errorf("largest marshaled batch = %d bytes against a %d-byte cap: every record carries a "+
 			"900-byte identifier the cap does not count, so the payload should run several times past it — "+
@@ -137,8 +118,8 @@ func TestAuditByteCapCountsBodiesOnly(t *testing.T) {
 
 func mkCursor(i int) string { return "c" + string(rune('a'+i)) }
 
-// erroringSource yields a fixed list, then (if err != nil) returns that read
-// error, else blocks like a live follower.
+// erroringSource yields a fixed list, then returns err, or blocks like a live follower
+// when it is nil.
 type erroringSource struct {
 	mu      sync.Mutex
 	entries []rawEntry
@@ -163,13 +144,10 @@ func (s *erroringSource) next(ctx context.Context) (rawEntry, bool, error) {
 
 func (s *erroringSource) close() error { return nil }
 
-// drainedSource replays a fixed list and then blocks like a live follower,
-// closing drained on the first next() call that finds nothing left. That call
-// is the proof the Run loop has RECEIVED the last entry: the reader goroutine
-// hands entries over an unbuffered channel, so it asks again only once the
-// previous send completed, and the loop ingests a received entry before it
-// next selects on ctx.Done. (A signal on handing out the last entry would fire
-// before that send, while the entry could still be lost to the cancel.)
+// drainedSource replays a fixed list and then blocks like a live follower. It closes
+// drained on the first next() call that finds nothing left: the reader asks again only
+// once its previous unbuffered send completed, so the Run loop has every entry by then.
+// Signalling on handing out the last entry would fire before that send.
 type drainedSource struct {
 	mu      sync.Mutex
 	entries []rawEntry
@@ -198,7 +176,7 @@ type recordingOpener struct {
 	opened []string
 }
 
-// opener resumes by cursor and injects a read error on the FIRST open only.
+// opener resumes by cursor and injects a read error on the first open only.
 func (o *recordingOpener) opener(all []rawEntry) openFunc {
 	return func(_ Config, from position) (source, position, error) {
 		o.mu.Lock()
@@ -225,11 +203,8 @@ func (o *recordingOpener) reopens() []string {
 	return append([]string(nil), o.opened...)
 }
 
-// TestAuditReaderErrorReopensFromCommittedCursor exercises the task's specific
-// angle: a reader (src.next) error AFTER a cursor has been committed. The
-// buffered entries are flushed on the way out (committing their cursor), and the
-// source is reopened FROM THE COMMITTED CURSOR — nothing re-emitted, nothing
-// lost.
+// A read error flushes the buffered entries and reopens from the committed cursor, so
+// nothing is lost or repeated.
 func TestAuditReaderErrorReopensFromCommittedCursor(t *testing.T) {
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", "one", "6"),
@@ -237,8 +212,7 @@ func TestAuditReaderErrorReopensFromCommittedCursor(t *testing.T) {
 	}
 	o := &recordingOpener{}
 	exp := &captureExporter{}
-	// BatchSize 100 + long flush interval: both entries are buffered (uncommitted)
-	// when the read error hits, so the error path must flush them.
+	// Both entries are still buffered when the read error hits.
 	r := New(Config{Exporter: exp, BatchSize: 100, FlushInterval: 2 * time.Second, RestartBackoff: 5 * time.Millisecond})
 	r.open = o.opener(entries)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -247,7 +221,7 @@ func TestAuditReaderErrorReopensFromCommittedCursor(t *testing.T) {
 	defer func() { cancel(); <-done }()
 
 	waitFor(t, "both entries flushed on the read error", func() bool { return len(exp.records()) == 2 })
-	// Let a couple of restart cycles run; nothing must be re-emitted.
+	// Let a couple of restart cycles run; nothing may be re-emitted.
 	time.Sleep(80 * time.Millisecond)
 	if got := exp.records(); len(got) != 2 || got[0] != "one" || got[1] != "two" {
 		t.Fatalf("records = %v; want exactly one/two", got)
@@ -256,15 +230,13 @@ func TestAuditReaderErrorReopensFromCommittedCursor(t *testing.T) {
 	if len(reopens) < 2 {
 		t.Fatalf("expected at least one reopen after the error, got %v", reopens)
 	}
-	// The first reopen after the error must resume from the committed cursor c01,
-	// not from "" (which for a real journal is the tail = silent loss).
+	// The first reopen must resume from c01, not from "", which for a real journal is
+	// the tail and loses entries.
 	if reopens[1] != "c01" {
 		t.Fatalf("reopen[1] resumed from %q, want the committed cursor c01", reopens[1])
 	}
 }
 
-// TestAuditShutdownFlushesPendingBatch: on ctx cancel, Run's final flush exports
-// entries that were buffered but never hit a size/interval/byte flush.
 func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", "one", "6"),
@@ -272,7 +244,7 @@ func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
 		mkEntry("c02", "a.service", "three", "6"),
 	}
 	exp := &captureExporter{}
-	// Nothing flushes on its own (huge size + interval); only the shutdown flush can.
+	// Only the shutdown flush can export.
 	r := New(Config{Exporter: exp, BatchSize: 1000, FlushInterval: time.Hour, RestartBackoff: 5 * time.Millisecond})
 	src := &drainedSource{entries: entries, drained: make(chan struct{})}
 	r.open = func(_ Config, from position) (source, position, error) { return src, from, nil }
@@ -280,9 +252,8 @@ func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
 
-	// Cancel once the loop has RECEIVED every entry, not after a guessed delay:
-	// an entry still in the source when ctx ends is never read, and the final
-	// flush would be blamed for it.
+	// Cancel once the loop has received every entry: one still in the source is never
+	// read, and the final flush would be blamed for it.
 	select {
 	case <-src.drained:
 	case <-time.After(5 * time.Second):
@@ -298,21 +269,16 @@ func TestAuditShutdownFlushesPendingBatch(t *testing.T) {
 	}
 }
 
-// TestAuditTruncationCountedOncePerDelivery pins the fix for the per-read
-// double-count: a batch whose first export fails is re-read from the committed
-// cursor and re-sanitized, so counting truncations at read time would tally
-// them twice. Counting at flush (after a successful export, like JournalEntries)
-// makes the metric reflect delivered records exactly once.
+// A batch whose export fails must not have its truncations counted again on the retry.
 func TestAuditTruncationCountedOncePerDelivery(t *testing.T) {
 	before := obs.JournalTruncated.Value()
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", strings.Repeat("x", 200), "6"), // > MaxEntryBytes
 	}
-	// failures:1 → the first export fails, the batch is re-read and re-sanitized,
-	// then the retry succeeds.
+	// The first export fails, then the retry succeeds.
 	exp, _ := startReader(t, Config{MaxEntryBytes: 20}, entries, false, 1)
 	waitFor(t, "record delivered after retry", func() bool { return len(exp.records()) == 1 })
-	// A short settle so any erroneous second count would have landed.
+	// Leave time for an erroneous second count to land.
 	time.Sleep(40 * time.Millisecond)
 	if got := obs.JournalTruncated.Value(); got != before+1 {
 		t.Fatalf("JournalTruncated rose by %v across a failed-then-retried export, want 1 "+

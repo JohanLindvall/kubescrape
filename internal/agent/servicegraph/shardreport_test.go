@@ -10,10 +10,8 @@ import (
 	"time"
 )
 
-// A shard client narrates its destination's health like every OTLP client, and
-// the line must name what it is talking to: a sibling SHARD, by name. Called
-// "the OTLP collector" (otlpexport's default), a failing internal hop sent the
-// operator to the collector's workload while the shard was the one down.
+// The health line must name the shard: otlpexport's default wording, "the OTLP
+// collector", would send the operator to the wrong workload.
 func TestShardClientHealthLinesNameTheShard(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

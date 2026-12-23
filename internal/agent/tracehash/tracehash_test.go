@@ -10,11 +10,10 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// The two adopters' OLD threshold spellings, verbatim. Threshold must be
-// bit-identical to both for every input they could pass — the nesting contract
-// is an equality of uint64s, so "close" is not equal.
+// Threshold must be bit-identical to both formulas below for every input: that
+// the samplers nest rests on equal uint64s.
 func TestThresholdMatchesBothOldSpellings(t *testing.T) {
-	// tracesample.New: p in (0,1] after clamping; p == 1 was MaxUint64.
+	// tracesample's formula: p in (0,1], p == 1 is MaxUint64.
 	for _, p := range []float64{1e-9, 0.0001, 0.1, 0.25, 1.0 / 3, 0.5, 0.75, 0.9999999999999999, 1} {
 		var old uint64
 		if p == 1 {
@@ -26,9 +25,8 @@ func TestThresholdMatchesBothOldSpellings(t *testing.T) {
 			t.Errorf("Threshold(%v) = %d, tracesample's old computation = %d", p, got, old)
 		}
 	}
-	// tailsample.compileProbabilistic: pct in [0,100]; pct >= 100 was MaxUint64,
-	// else uint64(pct/100*float64(math.MaxUint64)). The caller now passes
-	// pct/100, so the division happens at the call site exactly as before.
+	// tailsample's formula: pct in [0,100], pct >= 100 is MaxUint64. The caller
+	// passes pct/100.
 	for _, pct := range []float64{0, 1e-7, 0.01, 10, 100.0 / 3, 50, 99, 99.99999999999999, 100} {
 		var old uint64
 		if pct >= 100 {
@@ -50,22 +48,17 @@ func TestThresholdSaturates(t *testing.T) {
 	}
 }
 
-// The keep-all guard is the micro-drift this package closed: without it a trace
-// whose hash is exactly MaxUint64 fails the strict comparison and a sampler
-// configured to keep everything drops one trace in 2^64. That hash is the ONLY
-// input on which the guard is observable, and no id a test can write is known
-// to produce it — a Keep-level test with an arbitrary id passes with the guard
-// deleted, which is what this one used to be. So the guard lives in keepHash,
-// and this hands keepHash the hash itself.
+// Without the keep-all guard, a trace whose hash is exactly MaxUint64 fails the
+// strict comparison. No known trace id has that hash, so the test hands it to
+// keepHash directly.
 func TestKeepHashKeepsEveryHashAtTheKeepAllThreshold(t *testing.T) {
 	for _, h := range []uint64{0, 1, 1 << 63, math.MaxUint64 - 1, math.MaxUint64} {
 		if !keepHash(h, math.MaxUint64) {
 			t.Errorf("keepHash(%#x, MaxUint64) = false: the keep-all threshold dropped a trace", h)
 		}
 	}
-	// Below the keep-all threshold it is the strict comparison — including at
-	// MaxUint64-1, the largest threshold Threshold can return short of
-	// saturating.
+	// Below the keep-all threshold it is the strict comparison, including at
+	// MaxUint64-1.
 	for _, tc := range []struct {
 		h, threshold uint64
 		want         bool
@@ -84,9 +77,8 @@ func TestKeepHashKeepsEveryHashAtTheKeepAllThreshold(t *testing.T) {
 	}
 }
 
-// Keep at the two extreme thresholds. This CANNOT see the keep-all guard (see
-// TestKeepHashKeepsEveryHashAtTheKeepAllThreshold); it pins Keep's own early
-// return and the zero threshold, over ids spread across the hash space.
+// Pins Keep's early return and the zero threshold. It cannot see the keep-all guard,
+// which TestKeepHashKeepsEveryHashAtTheKeepAllThreshold covers.
 func TestKeepAtTheExtremeThresholds(t *testing.T) {
 	for i := range 256 {
 		var id pcommon.TraceID
@@ -100,8 +92,7 @@ func TestKeepAtTheExtremeThresholds(t *testing.T) {
 	}
 }
 
-// Keep is the strict hash comparison for every non-saturated threshold — the
-// other half of what both adopters spelled out.
+// Keep is the strict hash comparison for every non-saturated threshold.
 func TestKeepIsTheHashComparison(t *testing.T) {
 	thr := Threshold(0.5)
 	for i := range 5000 {

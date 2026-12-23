@@ -1,11 +1,11 @@
 ---
 # Source: kubescrape/templates/agent.yaml
-# Agent ingress. The selector must be the AGENT's label: this policy used to
-# select `app: <release>` — the metadata SERVICE's pods — so enabling it left
-# the DaemonSet with no policy at all while silently narrowing the service to a
-# single port. Every port declared on the container belongs here, or the chart
-# would firewall off an endpoint it opened in the same file; the metrics port in
-# particular is the one metrics.scrapeAnnotations tells Prometheus to scrape.
+# Agent ingress. The selector must be the AGENT's label: `app: <release>` is the
+# metadata SERVICE's pods, so selecting it would leave the DaemonSet with no
+# policy at all while silently narrowing the service to a single port. Every
+# port declared on the container belongs here, or the chart would firewall off
+# an endpoint it opened in the same file; the metrics port in particular is the
+# one metrics.scrapeAnnotations tells Prometheus to scrape.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -363,9 +363,9 @@ spec:
                   fieldPath: status.hostIP
           securityContext:
             # UID 0 because container log files under /var/log/pods are
-            # root-readable only. Reading them needs no CAPABILITIES, though,
-            # and the default set was being carried on the one workload that
-            # runs on every node — the siblings all drop ALL already.
+            # root-readable only. Reading them needs no CAPABILITIES, though, so
+            # ALL are dropped here as on the sibling workloads, rather than carrying
+            # the default set on the one workload that runs on every node.
             runAsUser: 0
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

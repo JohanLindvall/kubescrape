@@ -13,10 +13,10 @@ set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 need_cluster
 
-# The fault is ours to undo. Interrupted mid-outage (Ctrl-C, a failed wait)
-# this used to remove only the writers, leaving the harness with NO collector —
-# and the next scenario then failed in gap_report's grab with "is the reader
-# sidecar present?", pointing at the wrong cause. The scale is idempotent, so
+# The fault is ours to undo, on an interruption mid-outage (Ctrl-C, a failed
+# wait) too. Removing only the writers would leave the harness with NO
+# collector, and the next scenario would fail in gap_report's grab with "is the
+# reader sidecar present?", pointing at the wrong cause. The scale is idempotent, so
 # the success path runs it harmlessly too (apiserver-blackhole.sh unpauses its
 # control plane the same way).
 cleanup() {
@@ -28,10 +28,9 @@ trap cleanup EXIT
 MARK="CHAOSCOL$(date +%s)"
 NODE="${NODE:-$("${KCTL[@]}" get nodes -o jsonpath='{.items[1].metadata.name}')}"
 OUTAGE="${OUTAGE:-90}"
-# One line per second for exactly the outage, so "every line is produced while
-# there is nowhere to deliver it" is TRUE rather than nearly-half true: at the
-# old default of 200 the writer outlived the outage by 110s and most lines took
-# the ordinary path.
+# One line per second for exactly the outage, so every line is produced while
+# there is nowhere to deliver it: with a larger count the writer outlives the
+# outage and the later lines take the ordinary path.
 COUNT="${COUNT:-$OUTAGE}"
 
 # The loss counters the agents keep (a batch the collector REJECTED rather than

@@ -3,9 +3,9 @@
 
 # End-to-end smoke test against a kind cluster (`make e2e`).
 #
-# AGENTS.md has always said informer/store/API changes should be verified
-# against a real cluster; this script is that checklist as code. It builds the
-# image, loads it into the kind cluster (created if absent — cluster-up.sh is
+# Informer, store and HTTP API changes should be verified against a real
+# cluster; this script is that checklist as code. It builds the image, loads it
+# into the kind cluster (created if absent — cluster-up.sh is
 # idempotent), deploys two of the SHIPPED manifests (deploy/kubernetes.yaml
 # and deploy/agent.yaml, the metadata service and the DaemonSet) plus the debug
 # collector, and then asserts the pipeline actually works. deploy/events.yaml
@@ -79,11 +79,10 @@ trap cleanup EXIT
 # turns a port already held by something else into a silent misdirection: every
 # later curl reaches the SQUATTER instead of the pod, and an assertion whose
 # endpoint the squatter happens to answer PASSES against the wrong process.
-# That is not hypothetical — a stray agent left on 18081 by another test made
-# ">>> ok: agent /readyz answers 200" pass while the pod was never contacted,
-# and only the next assertion (a 404 on /debug/targets) exposed it. An e2e that
-# can pass vacuously is worse than one that fails, so a collision dies here,
-# loudly, naming the port.
+# A stray agent left on 18081 is enough: ">>> ok: agent /readyz answers 200"
+# then passes while the pod is never contacted. An e2e that can pass vacuously
+# is worse than one that fails, so a collision dies here, loudly, naming the
+# port.
 # have_ss records whether ss(8) can be used to prove a port-forward bound the
 # port we asked for. Resolved once: it is the difference between a real check
 # and a degraded one, not something to re-probe per call.
@@ -126,8 +125,8 @@ port_forward() {
       # No ss: this check cannot prove the listener is ours, and failing the run
       # over a MISSING TOOL would be this guard breaking the thing it protects.
       # Fall back to what is still knowable — the process is alive and wrote no
-      # bind error — which is no weaker than the unchecked original, and say so
-      # once so a silent misdirection is at least an expected one.
+      # bind error — and say so once, so a silent misdirection is at least an
+      # expected one.
       if [ "$warned_no_ss" != 1 ]; then
         echo "note: ss(8) not found; port-forward bind checking is degraded" >&2
         warned_no_ss=1
@@ -361,9 +360,9 @@ native_converted() {
   # there (the same trap documented for `grep -q` in collector_got). The
   # reader below also consumes all of stdin for the same reason.
   # Bounded read. The capture grows for the whole run and reaches the
-  # exporter's rotation threshold, so `cat` streamed ~97 MB per attempt through
-  # the exec channel — and wait_until retries every 2s for up to 180s, i.e.
-  # gigabytes per `make e2e`. The answer only needs the RECENT tail: the
+  # exporter's rotation threshold, so `cat` would stream ~97 MB per attempt
+  # through the exec channel — and wait_until retries every 2s for up to 180s,
+  # i.e. gigabytes per `make e2e`. The answer only needs the RECENT tail: the
   # conversion under test is re-exported every scrape interval.
   out="$("${KCTL[@]}" -n monitoring exec "$pod" -c reader -- \
     sh -c 'tail -c 8000000 /data/metrics.json' 2>/dev/null)" || return 1

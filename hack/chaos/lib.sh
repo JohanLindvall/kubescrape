@@ -49,7 +49,7 @@ collector_pod() {
 #
 # It concatenates the ROTATED siblings too, oldest first. The file exporter
 # rotates at max_megabytes, renaming the old file to <sig>-<timestamp>.json, and
-# reading only the live file made every line written before a rotation
+# reading only the live file would make every line written before a rotation
 # unreadable — which gap_report then reports as MISSING, i.e. it accuses
 # kubescrape of losing data the harness itself discarded. That is most likely
 # exactly when `make chaos` is used as intended: four scenarios in a row on a
@@ -133,10 +133,9 @@ raise SystemExit(1 if missing else 0)
 PY
 }
 
-# The captured self-metrics are read by ONE walk, hack/chaos/otlpcap.py. The
-# two helpers below used to carry their own copies of it, which had already
-# drifted (a missing value read as None in one and 0 in the other); see that
-# file for what a SERIES is and why an agent is keyed by service.instance.id.
+# The captured self-metrics are read by ONE walk, hack/chaos/otlpcap.py, so that
+# two helpers cannot disagree about whether a counter moved; see that file for
+# what a SERIES is and why an agent is keyed by service.instance.id.
 OTLPCAP=(python3 "$CHAOS_DIR/otlpcap.py")
 
 # metrics_capture [capture] — the path of the metrics capture to read: the one
@@ -154,10 +153,9 @@ metrics_capture() {
 # counters <substring> [capture] — latest value of each matching kubescrape_*
 # self-metric.
 #
-# It PROPAGATES a failed capture. It used to `return 0`, so a scenario whose
-# collector could not be read printed nothing and read as "the counter did not
-# move" — indistinguishable from the counter genuinely staying flat, on the
-# scripts whose whole job is to notice a signal.
+# It PROPAGATES a failed capture. Returning 0 instead would print nothing and
+# read as "the counter did not move" — indistinguishable from the counter
+# genuinely staying flat, on the scripts whose whole job is to notice a signal.
 counters() {
   local cap
   cap=$(metrics_capture "${2:-}") || return 1
@@ -218,12 +216,12 @@ assert_losses_flat() {
 # BEFORE the fault and hand it to assert_no_restarts afterwards.
 #
 # A BASELINE and not an absolute check: the lifetime restartCount of a pod says
-# nothing about THIS run. An absolute "every count is 0" false-failed on any
-# cluster whose pods ever restarted (a kind node restart is enough) and could
-# never be applied to the agents at all once agent-kill.sh — which raises their
-# count on purpose — had run earlier in `make chaos`; it also passed vacuously
-# for a pod REPLACED during the run, whose fresh count starts at 0. Comparing
-# the whole snapshot catches all three: a count that moved, and a name set that
+# nothing about THIS run. An absolute "every count is 0" false-fails on any
+# cluster whose pods ever restarted (a kind node restart is enough) and cannot
+# be applied to the agents at all once agent-kill.sh — which raises their count
+# on purpose — has run in the same `make chaos`; it also passes vacuously for a
+# pod REPLACED during the run, whose fresh count starts at 0. Comparing the
+# whole snapshot catches all three: a count that moved, and a name set that
 # changed.
 #
 # Returns non-zero (message on stderr) when nothing matches or a pod has no
@@ -236,8 +234,8 @@ restart_snapshot() {
     2>/dev/null) || { echo "could not read restart counts for '$sel'" >&2; return 1; }
   # A pod with no containerStatuses renders as its bare name, and an empty
   # field compared as a number reads as 0 — so the non-numeric case is spelled
-  # out rather than left to awk's coercion (the trap an earlier absolute check
-  # here fell into, where a Pending pod read as a restart).
+  # out rather than left to awk's coercion (which reads a Pending pod as a
+  # restart).
   snap=$(printf '%s\n' "$out" | awk 'NF {
       ok = NF > 1; n = 0
       for (i = 2; i <= NF; i++) { if ($i !~ /^[0-9]+$/) ok = 0; n += $i }

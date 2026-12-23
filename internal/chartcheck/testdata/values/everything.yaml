@@ -6,21 +6,21 @@
 # singleton sharing one Deployment.
 agent:
   bufferDir: /var/lib/kubescrape-agent/buffer
-  # A DURATION here, deliberately: -logs-idle-close is a flag.Duration, and the
-  # schema typed it integer-only — "30s" failed helm validation while a bare 30
-  # passed helm and crashed the agent at flag parse. This pins the string form
+  # A DURATION here, deliberately: -logs-idle-close is a flag.Duration, so the
+  # schema must accept "30s" (an integer-only type would refuse it and admit a
+  # bare 30, which crashes the agent at flag parse). This pins the string form
   # rendering verbatim into the flag.
   logsIdleClose: "30s"
   logsExcludeNamespaces: [kube-system, monitoring]
   # FRACTIONAL, deliberately: both -logs-rate-* are flag.Float64 and a rate
-  # below one line/second is a supported throttle, but values.schema.json typed
-  # them integer-only, so helm refused the value before rendering anything.
+  # below one line/second is a supported throttle, so values.schema.json must
+  # not type them integer-only: helm would refuse the value before rendering.
   logsRateLimit: 0.5
   logsRateBurst: 1.5
-  # NON-EMPTY scheduling maps, deliberately: the schema declared these as an
-  # object with empty `properties` and additionalProperties:false, which rejects
-  # EVERY key — the four values the templates render verbatim were unusable and
-  # no fixture rendered one. These are what fails if the schema re-tightens.
+  # NON-EMPTY scheduling maps, deliberately: a schema declaring these as an
+  # object with empty `properties` and additionalProperties:false rejects EVERY
+  # key and makes the four values the templates render verbatim unusable. These
+  # are what fails if the schema re-tightens.
   nodeSelector:
     kubernetes.io/os: linux
   affinity:
@@ -33,7 +33,7 @@ agent:
                 values: [amd64, arm64]
   # Agent-WIDE log-metrics knobs: they must reach the events/Azure singleton
   # too, which runs the same logMetrics set over the same mounted config — the
-  # prefix rendering on the DaemonSet alone split one rule into two names.
+  # prefix rendering on the DaemonSet alone splits one rule into two names.
   logsMetrics:
     interval: 10s
     maxBytes: "1048576"
@@ -47,15 +47,10 @@ agent:
   # this is what pins that the chart actually emits both. A non-default interval
   # and an explicit root, so the two optional args are covered too.
   #
-  # The explicit root is the interesting half: it is the ONE value that used to
-  # render a flag the mount contradicted (-cgroup-stats-root=/host/sys/fs/cgroup
-  # against a mountPath hardcoded to /sys/fs/cgroup), so the shipped chart
-  # CrashLooped on it and this fixture froze the contradiction into a golden
-  # file. The golden now has the mount and the flag naming the same path.
-  # (/host/sys/fs/cgroup has since become the DEFAULT as well — mounting the
-  # node's hierarchy over the container's own /sys/fs/cgroup hid the agent's
-  # memory limit — so non-default roots are covered by
-  # TestCgroupStatsRootDrivesItsMount rather than here.)
+  # The explicit root pins that the flag and the mountPath name the same path: a
+  # flag the mount contradicts CrashLoops the DaemonSet. This is also the
+  # DEFAULT root, so non-default roots are covered by
+  # TestCgroupStatsRootDrivesItsMount rather than here.
   cgroupStats:
     enabled: true
     interval: 500ms
@@ -74,19 +69,17 @@ agent:
     enabled: true
     grpcMaxRecvBytes: 41943040
     peerIpFallback: true
-    # The `from` half of the ingest NetworkPolicy rule. The agent policy used to
-    # be ONE from-less rule covering probes, metrics and these unauthenticated
-    # receivers together, so there was nothing to scope and nothing to pin; this
-    # is what freezes the three-rule split — a regression that merged them would
-    # silently re-scope the probe port with this selector.
+    # The `from` half of the ingest NetworkPolicy rule. This is what freezes the
+    # three-rule split — a regression that merged the probe, metrics and ingest
+    # rules would silently re-scope the probe port with this selector.
     allowFrom:
       - namespaceSelector: {matchLabels: {shipping-telemetry: "true"}}
   # The -debug-token-file gate, on all THREE workloads that run the agent
   # binary. /debug/otlp streams every record the process exports, so with no
   # token those routes answer only a local connection; naming a Secret here is
-  # what makes the golden cover the flag, the mount and the volume at all —
-  # they rendered in no fixture while this was empty, and the flag's path comes
-  # from a helper whose whole job is not to drift from the mount.
+  # what makes the golden cover the flag, the mount and the volume at all, and
+  # the flag's path comes from a helper whose whole job is not to drift from
+  # the mount.
   #
   # allowFrom is deliberately set too: it must land on the -listen rule ONLY,
   # never on the metrics or ingest ports beside it.
@@ -124,7 +117,7 @@ serviceGraph:
   # Required: the template refuses to render an unauthenticated internal span
   # receiver (servicegraph.yaml), which is also what the binary refuses. Naming
   # it here is what makes the golden cover the token Secret's volume and mount
-  # at all — they rendered in no fixture while this was empty.
+  # at all.
   tokenSecret:
     name: kubescrape-service-graph
   nodeSelector:

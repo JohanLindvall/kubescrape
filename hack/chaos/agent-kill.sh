@@ -33,21 +33,18 @@ info "SIGKILLing $AGENT on $NODE (restartCount=$RESTARTS_BEFORE)"
 # sandbox, restartCount+1) rather than scheduling a replacement.
 #
 # The PID is resolved through the node's CRI, from THIS pod's `agent` container,
-# and killed by number. Two name-based spellings got this wrong, in opposite
-# directions, and both are worth remembering:
+# and killed by number. The two name-based spellings are both wrong, in opposite
+# directions:
 #
 #   - `sh -c "pkill -9 -f kubescrape-agent"`: kind's node image is Debian-based,
 #     so /bin/sh is dash, and dash does NOT exec-optimize `sh -c` — the forked
-#     shell's own command line matched `-f`, pkill (which exempts only ITSELF)
-#     killed the agent and then its own parent, `$CRI exec` returned 137, the
-#     `||` fallback force-deleted the pod, and every run took the REPLACEMENT-POD
-#     path instead of the in-place restart claimed above (both re-read the
-#     hostPath positions file, so the no-gap verdict passed either way and hid
-#     it).
+#     shell's own command line matches `-f`, so pkill (which exempts only ITSELF)
+#     kills the agent and then its own parent, and `$CRI exec` returns 137 for a
+#     kill that worked.
 #   - `pkill -9 -x kubescrape-agent`: `-x` matches the kernel's `comm`, which is
 #     cut to 15 bytes (TASK_COMM_LEN) — the agent's reads `kubescrape-agen` —
-#     so a 16-byte name can never match (procps-ng says so and exits 1), and the
-#     scenario failed on every run before it killed anything.
+#     so a 16-byte name can never match (procps-ng says so and exits 1), and
+#     nothing is killed.
 #
 # A name cannot say WHICH agent either: an events singleton or a trace-tier
 # shard scheduled on this node runs the same binary, and a kill that also took

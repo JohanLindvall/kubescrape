@@ -42,7 +42,7 @@ metadata:
        and a namespaced Role + RoleBinding in THAT namespace when
        events.namespace narrows the reader to one (-events-namespace). Every
        events call the reader makes is CoreV1().Events(<that namespace>), so a
-       ClusterRole there granted every other namespace's events to a pod that
+       ClusterRole there would grant every other namespace's events to a pod that
        never asks for them. The Role lives in the WATCHED namespace (a Role
        grants only within its own) and binds the ServiceAccount from the
        release namespace. */}}
@@ -90,11 +90,10 @@ rules:
   # (`CoreV1().Events(...)`), and it only ever List+Watches: the initial LIST
   # (which the relist path re-runs, paginated) plus one WATCH. There is no
   # single-object Get anywhere in internal/agent/events, and no EventsV1()
-  # call, so `get` and the `events.k8s.io` mirror were grants nothing
-  # exercises. They read the same underlying objects, so removing them changes
-  # no behaviour — but an operator hand-managing RBAC should be told the truth
-  # about which representation the code reads, and a least-privilege review
-  # should be able to see it from here.
+  # call, so `get` and an `events.k8s.io` mirror rule would be grants nothing
+  # exercises. The mirror reads the same underlying objects, but an operator
+  # hand-managing RBAC should be told the truth about which representation the
+  # code reads, and a least-privilege review should be able to see it from here.
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["list", "watch"]
@@ -127,7 +126,7 @@ rules:
   # costs nothing: create alone cannot touch an object that already exists.
   # get/update are the verbs that CAN reach a foreign object, and the code only
   # ever names ONE Lease and ONE ConfigMap, both rendered from the same values
-  # into the flags below, so scoping them is free. Unscoped, this Role let
+  # into the flags below, so scoping them is free. Unscoped, this Role would let
   # anything running in the events pod rewrite the {{ .Release.Name }}-agent-config
   # ConfigMap this chart puts in the same namespace — pointing every agent's
   # `export:` at another collector on its next restart. Keep the two halves in
@@ -408,9 +407,8 @@ spec:
     # exports — so there is no third.
     #
     # 1. The -listen port: /healthz and /readyz, which the kubelet probes, the
-    #    /debug index, and — this is what the comment here used to deny by
-    #    saying "nothing else is served" — /debug/otlp and /debug/otlp/ui,
-    #    which stream what THIS replica exports: every Kubernetes Event in the
+    #    /debug index, and /debug/otlp and /debug/otlp/ui, which stream what
+    #    THIS replica exports: every Kubernetes Event in the
     #    cluster, and with azure.enabled every Azure diagnostic record it
     #    consumes. /debug/tailer is genuinely absent (no tailer runs here).
     #

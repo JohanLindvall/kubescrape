@@ -1,9 +1,9 @@
 # The two ways the chart gives an application an address for "the agent on MY
 # node" (values.yaml, agent.ingest): the internalTrafficPolicy: Local Service
-# and the hostPort binding. Both used to be rendered by no fixture, so a
-# template edit that dropped internalTrafficPolicy — turning the Service into
-# the round-robin ClusterIP the docs warn against — or lost a hostPort line
-# would have changed nothing any test could see.
+# and the hostPort binding. No other fixture renders them, so this is what
+# catches a template edit that drops internalTrafficPolicy — turning the
+# Service into the round-robin ClusterIP the docs warn against — or loses a
+# hostPort line.
 agent:
   ingest:
     enabled: true

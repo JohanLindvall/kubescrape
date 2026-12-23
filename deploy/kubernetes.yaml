@@ -68,11 +68,11 @@ spec:
     metadata:
       labels:
         app: kubescrape
-      # The chart stamps these (metrics.scrapeAnnotations); these manifests did
-      # not, so a raw `kubectl apply -f deploy/` install opened :9090 and
-      # nothing ever scraped it — no go_*/process_* runtime metrics at all, and
-      # with -self-metrics-interval=0 no kubescrape_* either. kubescrape's own
-      # annotation discovery picks them up, so the agents scrape the service.
+      # The same annotations the chart stamps (metrics.scrapeAnnotations).
+      # Without them nothing scrapes :9090 — no go_*/process_* runtime metrics
+      # at all, and with -self-metrics-interval=0 no kubescrape_* either.
+      # kubescrape's own annotation discovery picks them up, so the agents
+      # scrape the service.
       # The sibling manifests (agent, events, servicegraph) carry the same set.
       annotations:
         prometheus.io/scrape: "true"

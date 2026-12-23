@@ -12,10 +12,9 @@
 # journald), or `make image` with any TAGS lacking journald, which picks this
 # file itself. The default image is untouched — see Dockerfile.
 #
-# The trade this image makes is exactly the one AGENTS.md and the README name:
-# no systemd-unit logs (kubelet, containerd), which on many distros are the
-# only place a node's Kubernetes plane can be debugged. Take it when the node's
-# journal is collected some other way, or not at all.
+# The trade this image makes: no systemd-unit logs (kubelet, containerd), which
+# on many distros are the only place a node's Kubernetes plane can be debugged.
+# Take it when the node's journal is collected some other way, or not at all.
 FROM golang:1.27.5-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -43,7 +42,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 # No glibc, no shared libraries, no shell. The agent still needs root to read
 # container logs, so this is the root variant (not :nonroot); the metadata
-# service drops privileges through its securityContext as before.
+# service drops privileges through its securityContext.
 FROM gcr.io/distroless/static-debian12
 COPY --from=build /kubescrape /kubescrape
 COPY --from=build /kubescrape-agent /kubescrape-agent

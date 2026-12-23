@@ -124,7 +124,7 @@ bench-compare:
 vet:
 	go vet $(TAGFLAGS) ./...
 
-# The reachable-advisory scan behind go.mod's toolchain floor (AGENTS.md), over
+# The reachable-advisory scan behind go.mod's toolchain floor (its `go` line), over
 # the TAGS set — the shipped pipelines' dependencies, not the stubs'. It needs
 # the network (it fetches govulncheck and the vulnerability database), so it is
 # a daily workflow and a pre-bump check rather than part of `make check`.

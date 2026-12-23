@@ -72,19 +72,20 @@ type reqCache struct {
 	// time, not requested waits — a lookup that resolves fast spends only
 	// what it waited.
 	waitSpent time.Duration
+	// sendersResolved marks that every resource's own id has been attributed
+	// (resolveSenders).
+	sendersResolved bool
 
-	// tokBuf renders a kind-tagged token for a MAP LOOKUP without allocating
-	// (map[string(buf)] reads do not copy). The auto-mode point walk
-	// (foreignPointID) and the token interner (token) use it, each only within
-	// one call — a token that has to be STORED is materialised as a string
-	// first.
+	// tokBuf is the token interner's scratch (token): it renders a kind-tagged
+	// token for a MAP LOOKUP without allocating (map[string(buf)] reads do not
+	// copy).
 	tokBuf []byte
-	// tokens interns the kind-tagged tokens the split path resolves per DATA
-	// POINT (token), so each distinct id is materialised once per push rather
-	// than once per point. Bounded by maxInternedTokens: past it a token is
+	// tokens interns the kind-tagged tokens resolved per DATA POINT (token), so
+	// each distinct id is materialised once per push rather than once per point.
+	// Bounded by maxInternedTokens: past it a token is
 	// allocated plainly, so a push naming a quarter-million distinct fabricated
 	// ids cannot grow a second unbounded map beside the memos the lookup
-	// budgets already bound. Lazily allocated — only the split path writes it.
+	// budgets already bound. Lazily allocated: an id-less push writes none.
 	tokens map[string]string
 
 	// peer memoises the peer-IP attribution: the peer is a property of the

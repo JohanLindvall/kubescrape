@@ -293,27 +293,23 @@ func valueUnder(a pcommon.Map, keys []string) (string, bool) {
 	return "", false
 }
 
-// idValue returns the first id in a, container keys first, in PARTS: the kind
-// prefix and the raw id value, with no token built. The auto-mode decision
-// visits every data point of a push, and building the concatenated token there
-// was one heap allocation each — the largest non-pdata allocator on the default
-// mode's default path. It does not decide BETWEEN the two kinds (that needs a
-// lookup: resolvableToken); the point walk only asks whether a point names an
-// id, and which one it names first.
-func (e *Enricher) idValue(a pcommon.Map) (prefix, val string, ok bool) {
-	if v, ok := valueUnder(a, e.containerIDKeys); ok {
-		return tokContainer, v, true
-	}
-	if v, ok := valueUnder(a, e.podUIDKeys); ok {
-		return tokPodUID, v, true
-	}
-	return "", "", false
-}
-
 // hasID reports whether a carries a container id or pod uid.
 func (e *Enricher) hasID(a pcommon.Map) bool {
-	_, _, ok := e.idValue(a)
+	if _, ok := valueUnder(a, e.containerIDKeys); ok {
+		return true
+	}
+	_, ok := valueUnder(a, e.podUIDKeys)
 	return ok
+}
+
+// hasBothIDs reports whether a carries an id of each kind.
+func (e *Enricher) hasBothIDs(a pcommon.Map) bool {
+	_, cOK := valueUnder(a, e.containerIDKeys)
+	if !cOK {
+		return false
+	}
+	_, uOK := valueUnder(a, e.podUIDKeys)
+	return uOK
 }
 
 // resolvableToken picks the id token to attribute a resource (or data point)
@@ -324,10 +320,9 @@ func (e *Enricher) hasID(a pcommon.Map) bool {
 // are present, so the common single-id case costs nothing extra.
 //
 // It is the ONE token chooser: resource enrichment (enrichAttrs), the auto-mode
-// decision's resource id (resourceModeSuffices) and the split path's per-point
-// and resource-level ids all call it, because each used to choose its own way
-// and the same payload was attributed differently by mode. The last of those
-// splits was the LOOKUP: resource enrichment asked the waited attribution
+// decision and the split path, each for its per-point and resource-level ids,
+// all call it, because each used to choose its own way and the same payload was
+// attributed differently by mode. One of those splits was the LOOKUP: resource enrichment asked the waited attribution
 // lookup whether the container id resolved while the split path asked a
 // wait-free probe, so with -ingest-metadata-wait set, a container id the kubelet
 // had not yet posted named the container in resource/auto mode and only the pod
@@ -336,9 +331,10 @@ func (e *Enricher) hasID(a pcommon.Map) bool {
 // and the very lookup the chosen container token is then attributed with, so it
 // costs nothing extra when the container id resolves.
 //
-// It runs per DATA POINT on the split path, so its tokens come from the
-// request's interner (reqCache.token) rather than a concatenation, and the
-// pod-uid token is not built at all when the container id resolves.
+// It runs per DATA POINT in the auto-mode decision and on the split path, so its
+// tokens come from the request's interner (reqCache.token) rather than a
+// concatenation, and the pod-uid token is not built at all when the container id
+// resolves.
 func (e *Enricher) resolvableToken(ctx context.Context, cache *reqCache, a pcommon.Map) string {
 	cVal, cOK := valueUnder(a, e.containerIDKeys)
 	uVal, uOK := valueUnder(a, e.podUIDKeys)
@@ -665,8 +661,7 @@ func (e *Enricher) sameObject(ctx context.Context, cache *reqCache, a, b string)
 }
 
 // sameResolved is sameObject's rule applied to two lookup OUTCOMES, for callers
-// that already hold one (foreignPointID reads its side out of the memo rather
-// than re-keying it with a materialised token).
+// that already hold them (metricGrouper.canonical).
 func sameResolved(ra, rb idResult) bool {
 	if !ra.resolved || !rb.resolved {
 		return false // at least one did not resolve: no evidence they match

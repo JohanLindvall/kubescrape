@@ -47,9 +47,8 @@ func autoDecisionPush(points int) pmetric.Metrics {
 // The auto-mode decision walks EVERY data point of the default mode's default
 // path, and it built a kind-tagged token per point purely to compare it against
 // the resource's — one heap allocation each, the largest non-pdata allocator
-// there (a 4 MiB gRPC push is ~67k points, a 16 MiB HTTP push ~270k). The
-// comparison and the memo lookups are in-place now; a token is materialised
-// only when one has to be STORED, i.e. once per distinct id.
+// there (a 4 MiB gRPC push is ~67k points, a 16 MiB HTTP push ~270k). Tokens are
+// interned per request (reqCache.token), so each is built once per distinct id.
 func TestAutoDecisionWalkAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")

@@ -2,18 +2,9 @@
 
 package debugtap
 
-// The HTTP half: GET /debug/otlp (the stream) and GET /debug/otlp/ui (a
-// self-contained page driving it). Served on the agent's -listen port but NOT
-// with the exposure of the ungated /debug surfaces beside it (the homepage,
-// /debug/targets, /debug/transforms): the stream is, verbatim, every record
-// the process exports — on the DaemonSet every container log line on the
-// node — and that port is reachable from every pod in the cluster. So
-// cmd/kubescrape-agent's debugauth.go gates both routes (debugMux wraps them
-// in guard.protect): a local connection carrying a loopback Host, which is
-// what `kubectl port-forward` arrives as, or the -debug-token-file bearer
-// token. Nothing in this package checks it; the gate is the caller's, and
-// the bounds here (subscribers, filters, queue bytes) hold for whoever passes
-// it.
+// The HTTP half: GET /debug/otlp (the stream) and GET /debug/otlp/ui. The stream is
+// every record the process exports, so the caller must gate both routes
+// (cmd/kubescrape-agent's debugauth.go does); nothing in this package checks.
 
 import (
 	"fmt"
@@ -29,35 +20,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/peerip"
 )
 
-// The two throttles this endpoint needs, and they are SEPARATE on purpose: a
-// refusal and an attach are independent conditions, and one gate shared between
-// them would let the flood of whichever fires first suppress the other — which
-// is the pair an operator most needs to read together (who is holding the slots
-// versus who is being turned away).
-//
-// Both conditions are per REQUEST and neither is rate-limited by anything else:
-// nothing stops a client from retrying `GET /debug/otlp` in a loop, and once
-// the four slots are taken every one of those retries is refused. A refusal is
-// a STATE — someone left a session open — so one line per window carrying the
-// oldest session's age is the whole story, and repeating it per retry only
-// buries it.
-// Pointers, like marshalWarns: a Throttle holds an atomic, so a test that wants
-// a fresh gate has to replace the value rather than assign over it.
+// Separate throttles, so that a flood of one condition cannot suppress another: who
+// holds the slots and who is refused are read together. Pointers, because a
+// Throttle holds an atomic and tests replace it.
 var (
 	streamRefusals = &logdedupe.Throttle{}
 	streamAttaches = &logdedupe.Throttle{}
-	// A third condition, and a third gate for the same reason: a request
-	// refused for asking too much MATCHING — too many filters, or one filter
-	// too large — is somebody probing the render cost, which must not be
-	// suppressed by (or suppress) the two above. The two ceilings share this
-	// one gate deliberately, unlike the pair above: they are one condition
-	// with two spellings (count and bytes), both refused with a 400 to the
-	// same caller, and the line names which ceiling bound — so neither can
-	// hide anything from the operator that the other does not already say.
+	// filterRefusals covers both filter ceilings, count and bytes.
 	filterRefusals = &logdedupe.Throttle{}
 )
 
-// streamLogEvery is how often either condition may speak again.
 const streamLogEvery = time.Minute
 
 // ServeHTTP streams matching payloads as OTLP JSON Lines until the client
@@ -94,10 +66,8 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sample := 100.0
 	if v := q.Get("sample"); v != "" {
 		f, err := strconv.ParseFloat(v, 64)
-		// The explicit NaN check matters: ParseFloat accepts "NaN", every
-		// comparison against it is false, and a NaN sample would stream
-		// silence indistinguishable from "no traffic" — the exact failure
-		// mode the glob validation below exists to prevent.
+		// ParseFloat accepts "NaN" and every comparison against it is false: the
+		// stream would be silent, indistinguishable from no traffic.
 		if err != nil || math.IsNaN(f) || f < 0 || f > 100 {
 			http.Error(w, fmt.Sprintf("sample %q is not a percentage (0-100)", v), http.StatusBadRequest)
 			return
@@ -105,16 +75,7 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sample = f
 	}
 
-	// Refuse an over-long filter list BEFORE validating any of it: every filter
-	// is ANDed, and matchAll short-circuits only on a filter that does NOT
-	// match — so a list of filters chosen to all match (`attr=*/*=*`) walks the
-	// resource's whole attribute map once PER FILTER, on the EXPORTING
-	// goroutine, which for logs is the tailer's single sweep goroutine serving
-	// every log file on the node. Measured over a 60-resource batch with the
-	// stdlib's own ceiling of 10,000 query parameters: 3.2 s of CPU per export
-	// per stream against the ~23 ms this endpoint's subscriber cap was sized
-	// for — a 140x multiplier that maxSubscribers=4 does not bound, since it
-	// bounds the number of streams and not the work each one asks for.
+	// Both ceilings are checked before anything parses the filters.
 	if n := len(q["attr"]); n > maxAttrFilters {
 		if filterRefusals.Allow(streamLogEvery) {
 			slog.Warn("refusing a /debug/otlp stream: more resource-attribute filters than this endpoint "+
@@ -128,17 +89,7 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var filters []attrFilter
 	for _, a := range q["attr"] {
-		// The SIZE half of the ceiling above, checked BEFORE anything parses,
-		// validates or echoes the value: a glob's cost is linear in its length
-		// (path.Match is O(pattern x name), and a `*` glob's substring scans are
-		// linear in the pattern) and it is paid per resource attribute per
-		// resource per export, on the exporting goroutine. The count bound
-		// alone left one glob bounded only by net/http's 1 MiB request line —
-		// the caller's choice, not this endpoint's.
-		//
-		// The refusal names the LENGTH and never the glob: the caller gets its
-		// own bytes back in the 400, but a log line carrying a megabyte the
-		// caller chose is the same flood in a different shape.
+		// Log the length, never the glob: the caller chose those bytes.
 		if len(a) > maxAttrFilterBytes {
 			if filterRefusals.Allow(streamLogEvery) {
 				slog.Warn("refusing a /debug/otlp stream: a resource-attribute filter is larger than this "+
@@ -155,10 +106,8 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf("attr %q is not key=value", a), http.StatusBadRequest)
 			return
 		}
-		// Validate the globs now: a malformed pattern reads as silent no-match
-		// at match time, and a filter that matches nothing would stream
-		// silence indistinguishable from "no traffic" (config.Glob carries
-		// the rationale).
+		// A malformed pattern never matches, which would stream silence
+		// indistinguishable from no traffic.
 		for _, g := range []string{key, val} {
 			if err := config.Glob(g); err != nil {
 				http.Error(w, fmt.Sprintf("attr %q: bad pattern %q: %v", a, g, err), http.StatusBadRequest)
@@ -168,18 +117,12 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		filters = append(filters, newAttrFilter(key, val))
 	}
 
-	// Subscribe BEFORE the response header goes out: a refusal must still be
-	// able to answer 503, and headers are one-shot.
+	// Subscribe before the response header goes out, so a refusal can still
+	// answer 503.
 	sub, unsubscribe := t.subscribe(sig, filters, sample)
 	if sub == nil {
-		// The refusal reaches the caller as a 503, but the reason it happened
-		// is on the OTHER streams, which this caller cannot see: someone left
-		// a session open, and every open session costs a render per export on
-		// the exporting goroutine — for the tailer, the single sweep goroutine
-		// serving every log file on the node. So the refusal goes in the
-		// agent's own log — throttled, and carrying the count and the oldest
-		// session's age, because one line per window has to say who is holding
-		// the slots without relying on the (also throttled) attach lines below.
+		// The caller cannot see who holds the slots, so the line carries the
+		// count and the oldest session's age.
 		if streamRefusals.Allow(streamLogEvery) {
 			oldest, streams := t.oldestStream()
 			slog.Warn("refusing a /debug/otlp stream: every stream slot is taken, and each one costs a render "+
@@ -191,17 +134,9 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.StatusServiceUnavailable)
 		return
 	}
-	// Attach and detach are logged at Info because they are a LIFECYCLE event
-	// with a standing cost, not a per-request one: a forgotten `curl` against
-	// this endpoint keeps rendering (and deep-copying) every payload this agent
-	// exports for as long as it is connected, on the goroutine doing the
-	// exporting. The cap bounds how many may be attached AT ONCE; it bounds
-	// nothing about the RATE, so a client reconnecting in a loop would emit an
-	// Info pair per request forever. Hence the throttle.
-	//
-	// The decision is taken ONCE, at attach, and carried to the detach: a lone
-	// "detached" whose "attached" was suppressed reads as a stream that was
-	// never there, so the pair is logged or suppressed together.
+	// Info, because an attached stream has a standing cost; throttled, because the
+	// cap does not bound how often a client reconnects. Decided once, so that the
+	// attach and detach lines are logged or suppressed together.
 	started := time.Now()
 	announced := streamAttaches.Allow(streamLogEvery)
 	if announced {
@@ -218,8 +153,7 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	// The -listen server's WriteTimeout would kill this stream after 30s;
-	// streams own their deadline (none — the client's disconnect ends it).
+	// The -listen server's WriteTimeout would kill this stream after 30s.
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})
 	_ = rc.SetReadDeadline(time.Time{})
@@ -230,9 +164,8 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = fmt.Fprintf(w, "# streaming; signals=%s sample=%g%% filters=%d — one OTLP JSON payload per line\n",
 		sigNames(sig), sample, len(filters))
 	_ = rc.Flush()
-	// The drop report runs after every delivery AND on a timer: a stream whose
-	// every payload is dropped delivers nothing, and a report that waited for a
-	// delivery never came — the reader saw its banner and then silence.
+	// Drops are also reported on a timer: a stream whose every payload is dropped
+	// delivers nothing to report after.
 	tick := time.NewTicker(t.reportEvery)
 	defer tick.Stop()
 	for {
@@ -258,11 +191,9 @@ func (t *Tap) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// reportDrops tells the stream's reader about payloads it did not get since
-// the last report, one line per cause, since the two have opposite remedies:
-// a slow reader should read faster (or filter more), while a render over the
-// whole queue budget will never be delivered at any speed and can only be
-// narrowed away. It reports false when the connection is gone.
+// reportDrops tells the stream's reader about payloads it did not get since the
+// last report, one line per cause, since the remedies differ. It reports false when
+// the connection is gone.
 func (t *Tap) reportDrops(w http.ResponseWriter, rc *http.ResponseController, sub *subscriber) bool {
 	wrote := false
 	if d := sub.dropped.Swap(0); d > 0 {
@@ -298,10 +229,9 @@ func sigNames(s signal) string {
 	return strings.Join(names, ",")
 }
 
-// ServeUI serves the built-in page. Self-contained (inline CSS/JS, no
-// external assets): it is usually reached through a port-forward from a
-// machine that may have no route out, and nothing third-party belongs in a
-// page reading the node's telemetry.
+// ServeUI serves the built-in page. It must stay self-contained: it is usually
+// reached through a port-forward from a machine that may have no route out, and it
+// reads the node's telemetry.
 func (t *Tap) ServeUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(uiHTML))

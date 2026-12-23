@@ -4,11 +4,8 @@ package otlpexport
 
 import "github.com/JohanLindvall/kubescrape/internal/cli"
 
-// ConfigFromFlags is the shared exporter flag block (cli.RegisterOTLPFlags) as
-// a Config. Both binaries start from it and add only what is theirs — the
-// agent its retry and send-size fields, the service its headers — so a flag
-// added to the block reaches both exporters by construction instead of by two
-// hand-written mappings agreeing.
+// ConfigFromFlags maps the shared exporter flag block (cli.RegisterOTLPFlags) for both
+// binaries, so a flag added to the block reaches both exporters.
 func ConfigFromFlags(f *cli.OTLPFlags) Config {
 	return Config{
 		Endpoint:           *f.Endpoint,

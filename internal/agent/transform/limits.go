@@ -2,31 +2,25 @@
 
 package transform
 
-// What bounds one Starlark invocation. The step limit does not: starlark-go
-// counts bytecode instructions, so `list(range(1<<26))` is eleven steps and
-// about 1 GB. The transforms file hot-reloads and its module body runs at
-// startup, so one such line can crash-loop every agent in a cluster.
+// What bounds one Starlark invocation. The step limit alone does not:
+// `list(range(1<<26))` is eleven bytecode steps and about 1 GB. The transforms file's
+// module body runs at startup, so one such line can crash-loop every agent.
 //
-// Each limit refuses with an ordinary script error, which the hooks (fail open)
-// and the reloader (keep the last good program) already handle:
+// Each limit refuses with an ordinary script error:
 //
-//   - PER VALUE: maxStringBytes, maxSeqElems and maxIntBits. Checked before the
-//     value is built, since one instruction can allocate it whole; `*` and `+`
-//     are rewritten into guarded calls for that (rewrite.go). Exceptions: a
-//     slice, set(), dict() and bytes() are charged once built, as they hold no
-//     more elements than their operand, and an iterable without a length is read
-//     until it passes the limit (boundRows).
-//   - PER INVOCATION: budget.alloc, which every guarded allocation is charged to.
-//   - WALL CLOCK: budget.start, checked between steps and on entry to every
-//     builtin here except the slice guard, whose work the allocation budget
-//     bounds. The script runs on the exporting goroutine; on the tailer that is
-//     the one goroutine serving every log file on the node.
+// - PER VALUE: maxStringBytes, maxSeqElems and maxIntBits, checked before the value is
+//   built, since one instruction can allocate it whole. Exceptions: a slice, set(),
+//   dict() and bytes() are charged once built, as they hold no more elements than their
+//   operand, and an iterable without a length is read until it passes the limit
+//   (boundRows).
+// - PER INVOCATION: budget.alloc, which every guarded allocation is charged to.
+// - WALL CLOCK: budget.start, checked between steps and on entry to every builtin here
+//   except the slice guard, whose work the allocation budget bounds. The script runs on
+//   the exporting goroutine, which for the tailer serves every log file on the node.
 //
-// Not bounded: the string methods and `%`, the dict and list methods, and
-// unpacking a call's arguments (`f(*s.codepoints())`, like `l.extend(...)`,
-// reads an iterable without a length to its end). That would take rewriting
-// every attribute access and call, and these limits exist to survive an
-// operator's accident, not to sandbox a script.
+// Not bounded: the string methods and `%`, the dict and list methods, and unpacking a
+// call's arguments. That would take rewriting every attribute access and call, and
+// these limits exist to survive an operator's accident, not to sandbox a script.
 
 import (
 	"bytes"
@@ -42,115 +36,62 @@ import (
 )
 
 const (
-	// maxSteps bounds one invocation's interpreter instructions. NOT "a few ms
-	// of work", as this said for as long as nobody measured it: a pure
-	// `while True: n = n + 1` spends the whole budget in 130.04 ms, and that is
-	// the CHEAPEST possible step. 130 ms is what one runaway batch costs the
-	// exporting goroutine — on the tailer, the single sweep goroutine serving
-	// every log file on the node, which ships nothing while it waits. A step
-	// that does real work costs arbitrarily more, which is what the wall-clock
-	// budget below is for.
+	// maxSteps bounds one invocation's interpreter instructions: about 130 ms of the
+	// cheapest possible steps. The wall clock bounds expensive ones.
 	maxSteps = 10_000_000
 
-	// stepsPerCheck is how often the wall clock is consulted between steps
-	// (OnMaxSteps raises the limit rather than cancelling). ~50µs of pure
-	// interpretation at 13ns/step, i.e. ~0.1% overhead, and fine-grained
-	// enough that a cheap-step runaway overshoots its deadline by microseconds.
-	// Expensive steps are covered from the other side: every guard below
-	// checks the deadline itself.
+	// stepsPerCheck is how often the wall clock is consulted between steps: ~50µs of
+	// pure interpretation, ~0.1% overhead.
 	stepsPerCheck = 4096
 
-	// maxSeqElems bounds the elements of any list/tuple/set/dict a script
-	// builds in one operation, and the length of a range(). 1Mi elements is
-	// 16 MiB of interface words before any payload — 100x the largest batch a
-	// script ever sees (a 10k-point promscrape chunk) — while a script wanting
-	// to iterate more than that would exhaust maxSteps anyway.
+	// maxSeqElems bounds the elements of any list/tuple/set/dict a script builds in one
+	// operation, and the length of a range(). 1Mi elements is 16 MiB before any
+	// payload, 100x the largest batch.
 	maxSeqElems = 1 << 20
 
-	// maxStringBytes bounds one string/bytes value a script builds. It matches
-	// the 16 MiB OTLP body cap the ingest receiver accepts as a WHOLE payload,
-	// so no legitimate script — one joining the bodies of a batch, say — can
-	// reach it, while `s = s + s` stops at 16 MiB instead of 2 GiB.
+	// maxStringBytes bounds one string/bytes value a script builds. It matches the
+	// ingest receiver's 16 MiB body cap.
 	maxStringBytes = 16 << 20
 
-	// maxIntBits bounds bignum arithmetic: `a = a * a` DOUBLES the bit length
-	// per step, so 34 steps reach 137 GB. 1Mi bits (128 KiB) is far past any
-	// arithmetic a transform has business doing (machine-word ints are free —
-	// they never reach this check).
+	// maxIntBits bounds bignum arithmetic: `a = a * a` DOUBLES the bit length per step.
 	maxIntBits = 1 << 20
 
-	// maxIntStringLen bounds the STRING an int() call parses. Go's big.Int
-	// decimal parse is O(len²), and it happens inside a single Starlark step —
-	// so the step and clock guards cannot interrupt it: one int() over a long
-	// attacker-influenced string (a log body a script does int() on) spends
-	// seconds on the single export goroutine before OnMaxSteps ever runs
-	// (measured: a 1 MiB string ≈ 3s, superlinear). A real number in a log line
-	// is a handful of digits; 4096 is astronomically larger and keeps one
-	// int() call in the microseconds.
+	// maxIntStringLen bounds the STRING an int() call parses. The parse is quadratic (a
+	// 1 MiB string takes ~3s) and runs inside one step, where no other guard can
+	// interrupt it.
 	maxIntStringLen = 4096
 
-	// maxAllocBytes bounds what ONE invocation may build in total. Per-value
-	// caps cannot bound a loop that keeps appending bounded values: 500
-	// iterations of `l.append("x" * (16<<20))` is 8 GiB and costs ~2500 steps.
-	// Only the guarded amplifiers are charged (concat, repeat, a copying
-	// slice, the materialising builtins, a re.replace that matched) — never the batch
-	// itself. What that does NOT make it is independent of the batch: an
-	// invocation is one BATCH, so a script rewriting every record's body spends
-	// (rewrites per record) x (the batch's body bytes), and 128 MiB is eight
-	// full rewrites of a 16 MiB ingest push. A re.replace that matches nothing
-	// builds nothing and is not charged (builtins.go), which is what keeps the
-	// ordinary redaction list — a dozen patterns, most missing most records —
-	// far inside it.
+	// maxAllocBytes bounds what ONE invocation may build in total: per-value caps
+	// cannot bound a loop that keeps appending bounded values. The batch itself is
+	// never charged, but an invocation is one BATCH, so a script rewriting every body
+	// spends (rewrites per record) x (the batch's body bytes): eight full rewrites of a
+	// 16 MiB push.
 	maxAllocBytes = 128 << 20
 
-	// bytesPerValue is what one element of a materialised sequence costs
-	// before its payload: a starlark.Value is a 16-byte interface word pair.
+	// bytesPerValue is what one element of a sequence costs before its payload: a
+	// starlark.Value is a 16-byte interface.
 	bytesPerValue = 16
 
-	// maxRenderDepth is how deeply nested a value renderSize will walk before
-	// it REFUSES the render rather than guessing at the rest. Fail-closed on
-	// purpose: an earlier version stopped descending at depth 4 and charged
-	// everything below it a byte, so `str([[[[[s] * 200]]]])` projected a few
-	// hundred bytes and built 200 MiB. The walk has to follow a value all the
-	// way down to be a bound, and following it all the way down is exactly
-	// what starlark-go's own render does — recursively, with an O(depth) cycle
-	// check per level, so a deep chain is also a CPU amplifier inside one
-	// interpreter step. No transform renders anything a tenth this deep. A
-	// CYCLE is not depth: it renders as `[...]`, and the walk stops there the
-	// way the render does.
+	// maxRenderDepth is how deeply nested a value renderSize walks before it REFUSES
+	// the render. Guessing at the rest would be no bound, and starlark-go's own render
+	// has an O(depth) cycle check per level. A CYCLE is not depth: it renders as
+	// `[...]`.
 	maxRenderDepth = 64
 )
 
-// wallClock bounds one invocation's elapsed time. Generous — a no-op pass over
-// a 1024-record batch is ~13µs and the heaviest realistic script is
-// milliseconds — but small enough that a runaway is a failed export rather
-// than a node whose logs stop moving: the measured pathology held
-// Wrapper.ExportLogs for 31.3s, and extrapolating the step budget gave ~45
-// minutes ending in SUCCESS.
-//
-// A var, not a const, only so the tests can lower it: proving the bound fires
-// otherwise costs two real seconds of spinning per case.
+// wallClock bounds one invocation's elapsed time. Realistic scripts take milliseconds;
+// a runaway must be a failed export, not a node whose logs stop moving. A var only so
+// the tests can lower it.
 var wallClock = 2 * time.Second
 
-// now is the budget's clock, injectable for the same reason store.now and
-// series.now are: a test that asserts the wall-clock bound FIRES must not be a
-// race between the interpreter and the machine.
-//
-// TestWallClockBudgetFiresInAPureLoop used to bet that 1,000,000 interpreter
-// steps outrun a lowered 25ms budget. That is a property of the hardware, not
-// of this package: on a fast CPU the loop finishes first and the test fails
-// with "no error", on a slow one it passes, and on a loaded one it flaps.
-// Advancing a fake clock instead makes the assertion exact — the checkpoint
-// either consults the clock and cancels, or it does not.
+// now is the budget's clock, injectable so tests do not depend on the machine's speed.
 var now = time.Now
 
-// budgetKey names the thread-local the guards read. It has to be thread-local:
-// the guard builtins are created ONCE per compiled program (predeclared is
-// bound at compile time) and shared by every concurrent invocation of it, so
-// the per-invocation state can only travel on the thread.
+// budgetKey names the thread-local the guards read. The guard builtins are created once
+// per compiled program and shared by concurrent invocations, so per-invocation state
+// can only travel on the thread.
 const budgetKey = "kubescrape.transform.budget"
 
-// budget is one invocation's spend.
 type budget struct {
 	start time.Time
 	alloc int64
@@ -176,10 +117,8 @@ func (b *budget) spend(n int64) error {
 	return b.overBudget(b.alloc)
 }
 
-// project reports whether building an n-byte value WOULD blow the invocation
-// budget, without charging it. It is what the predictive guards ask before
-// allocating; spend charges the value once it exists, so the two never
-// double-count.
+// project reports whether building an n-byte value WOULD blow the invocation budget. It
+// does not charge: spend does, once the value exists.
 func (b *budget) project(n int64) error {
 	if b == nil {
 		return nil
@@ -187,9 +126,7 @@ func (b *budget) project(n int64) error {
 	return b.overBudget(satAdd(b.alloc, n))
 }
 
-// remaining is what this invocation may still build. It is the ceiling the
-// predictive guards short-circuit against, so a probe never costs more than
-// the value it is deciding about.
+// remaining is what this invocation may still build.
 func (b *budget) remaining() int64 {
 	if b == nil {
 		return maxAllocBytes
@@ -200,27 +137,19 @@ func (b *budget) remaining() int64 {
 	return maxAllocBytes - b.alloc
 }
 
-// valueCeiling is the most one value may still cost: the per-value limit, or
-// what is left of the invocation budget once pending — bytes the caller has
-// committed but not yet charged — is set aside, whichever is smaller. It is the
-// ceiling every predictive walk stops at, so a projection never costs more
-// than the value it is deciding about.
+// valueCeiling is the most one value may still cost: the per-value limit, or what is
+// left of the budget once pending (committed but not yet charged) is set aside. Every
+// predictive walk stops there, so a projection never costs more than the value.
 func (b *budget) valueCeiling(pending int64) int64 {
 	return max(0, min(int64(maxStringBytes), b.remaining()-pending))
 }
 
-// checkRender is the one refusal every RENDER goes through before it is built
-// — str(), repr(), log(), print(), fail() and an emit_metric label — given the
-// size renderSize projected at valueCeiling(pending) and whether the value was
-// too deep to walk. It refuses a value over the per-value limit, and one that
-// would take the invocation past its budget once pending is added.
+// checkRender refuses a render before it is built, given the size renderSize projected
+// at valueCeiling(pending) and whether the value was too deep to walk.
 //
-// Both halves are needed, and one copy of this dropped the second: renderSize
-// stops walking at the ceiling, so once less than a per-value limit of budget
-// is left it returns a TRUNCATED figure that passes the per-value check — and
-// the whole value was then rendered and refused only afterwards (measured at
-// 923 MiB allocated for an emit_metric label). The error names no subject;
-// callers prefix their own.
+// Both checks are needed: renderSize stops at the ceiling, so with little budget left
+// it returns a TRUNCATED size that passes the per-value limit. The error names no
+// subject; callers prefix their own.
 func (b *budget) checkRender(sz int64, tooDeep bool, pending int64) error {
 	if tooDeep {
 		return fmt.Errorf("nests containers more than %d deep, past what a render is allowed to walk — flatten the value",
@@ -241,9 +170,8 @@ func (b *budget) overBudget(total int64) error {
 	return nil
 }
 
-// overtime reports the wall-clock deadline. Every builtin this package defines
-// calls it on entry: OnMaxSteps checks the clock every stepsPerCheck steps,
-// which is useless when a single step spends a second inside Go code.
+// overtime reports the wall-clock deadline. Every builtin in this package must call it
+// on entry: onMaxSteps cannot see a single step that spends a second inside Go code.
 func (b *budget) overtime() error {
 	if b == nil {
 		return nil
@@ -255,10 +183,9 @@ func (b *budget) overtime() error {
 	return nil
 }
 
-// onMaxSteps is the interpreter's periodic callback: the library calls it once
-// the step limit is reached, and the limit is deliberately set to a small
-// SLICE of the budget so this runs as a checkpoint rather than as the end.
-// Raising the limit resumes; cancelling ends the invocation with the reason.
+// onMaxSteps is the interpreter's periodic callback. The step limit is set to a small
+// SLICE of the budget, so this is a checkpoint: raising the limit resumes, cancelling
+// ends the invocation.
 func (b *budget) onMaxSteps(th *starlark.Thread) {
 	if th.Steps >= maxSteps {
 		th.Cancel(fmt.Sprintf("script exceeded its %d-step budget", int64(maxSteps)))
@@ -271,11 +198,9 @@ func (b *budget) onMaxSteps(th *starlark.Thread) {
 	th.SetMaxExecutionSteps(th.Steps + stepsPerCheck)
 }
 
-// positioned prefixes a refusal with the SCRIPT position that caused it.
-// starlark-go's EvalError renders as its message alone (the backtrace is a
-// separate accessor nothing in this package reads), so without this a bound
-// reports what was too big but not which of a hundred lines to change. Frame 0
-// is the guard builtin itself; frame 1 is the operator or call in the script.
+// positioned prefixes a refusal with the SCRIPT position that caused it, which
+// EvalError's text lacks. Frame 0 is the guard builtin; frame 1 is the operator or call
+// in the script.
 func positioned(th *starlark.Thread, err error) error {
 	if err == nil || th.CallStackDepth() < 2 {
 		return err
@@ -305,9 +230,8 @@ func seqLen(v starlark.Value) (int64, bool) {
 	return 0, false
 }
 
-// intBits is an Int's magnitude in bits, and whether it is a BIGNUM: a
-// machine-word Int is stored inline and allocates nothing, so it is never
-// worth charging or capping.
+// intBits is an Int's magnitude in bits, and whether it is a BIGNUM. A machine-word Int
+// allocates nothing, so it is never charged or capped.
 func intBits(v starlark.Value) (int64, bool) {
 	i, ok := v.(starlark.Int)
 	if !ok {
@@ -319,9 +243,8 @@ func intBits(v starlark.Value) (int64, bool) {
 	return int64(i.BigInt().BitLen()), true
 }
 
-// satAdd is a + b saturated at MaxInt64, for the same reason as satMul: a
-// projection sums terms that are themselves saturated, and a wrapped negative
-// would read as "small". Both operands are non-negative sizes.
+// satAdd is a + b saturated at MaxInt64: a wrapped negative would read as "small". Both
+// operands are non-negative sizes.
 func satAdd(a, b int64) int64 {
 	if a > math.MaxInt64-b {
 		return math.MaxInt64
@@ -329,9 +252,7 @@ func satAdd(a, b int64) int64 {
 	return a + b
 }
 
-// satMul is a * b saturated at MaxInt64: the product of a repeat count and an
-// operand length overflows long before it becomes allocatable, and a wrapped
-// negative would read as "small".
+// satMul is a * b saturated at MaxInt64, for the same reason.
 func satMul(a, b int64) int64 {
 	if a == 0 || b == 0 {
 		return 0
@@ -342,8 +263,7 @@ func satMul(a, b int64) int64 {
 	return a * b
 }
 
-// repeatCount is the Int operand of a repeat, saturated: a bignum count is
-// definitively over every limit.
+// repeatCount is the Int operand of a repeat, saturated.
 func repeatCount(v starlark.Value) (int64, bool) {
 	i, ok := v.(starlark.Int)
 	if !ok {
@@ -359,9 +279,8 @@ func repeatCount(v starlark.Value) (int64, bool) {
 	return n, true
 }
 
-// starSize is what `x * y` will allocate, refusing the shapes that would blow
-// a per-value limit. It reports 0 for the shapes that allocate nothing worth
-// bounding (float and machine-word int arithmetic).
+// starSize is what `x * y` will allocate, refusing what would blow a per-value limit. 0
+// means nothing worth bounding.
 func starSize(x, y starlark.Value) (int64, error) {
 	if n, ok := repeatCount(y); ok {
 		if sz, matched, err := repeatSize(x, n); matched {
@@ -378,8 +297,7 @@ func starSize(x, y starlark.Value) (int64, error) {
 	if !xbig && !ybig {
 		return 0, nil
 	}
-	// A bignum product's bit length is the SUM of the operands', so `a = a * a`
-	// doubles it every step: 34 steps from a machine word is 137 GB.
+	// A bignum product's bit length is the SUM of the operands'.
 	bits := xb + yb
 	if bits > maxIntBits {
 		return 0, fmt.Errorf("* would build a %d-bit integer, over the %d-bit limit for one value", bits, int64(maxIntBits))
@@ -387,8 +305,8 @@ func starSize(x, y starlark.Value) (int64, error) {
 	return bits / 8, nil
 }
 
-// repeatSize is the cost of repeating v n times; matched reports whether v is
-// a repeatable operand at all.
+// repeatSize is the cost of repeating v n times; matched reports whether v is a
+// repeatable operand at all.
 func repeatSize(v starlark.Value, n int64) (sz int64, matched bool, err error) {
 	if l, ok := textLen(v); ok {
 		total := satMul(l, n)
@@ -409,9 +327,7 @@ func repeatSize(v starlark.Value, n int64) (sz int64, matched bool, err error) {
 	return 0, false, nil
 }
 
-// plusSize is what `x + y` will allocate, refusing the shapes that would blow
-// a per-value limit. Concatenation is the DOUBLING amplifier: `s = s + s`
-// reaches 2 GiB in 74 steps, each of which is one interpreter instruction.
+// plusSize is what `x + y` will allocate, refusing what would blow a per-value limit.
 func plusSize(x, y starlark.Value) (int64, error) {
 	if xl, ok := textLen(x); ok {
 		if yl, ok := textLen(y); ok {
@@ -437,9 +353,8 @@ func plusSize(x, y starlark.Value) (int64, error) {
 	if !xbig && !ybig {
 		return 0, nil
 	}
-	// Addition grows a bignum by at most one bit, so there is nothing to
-	// refuse here — only the copy to charge, which is what stops a loop from
-	// accumulating them.
+	// Addition grows a bignum by at most one bit: nothing to refuse, only the copy to
+	// charge.
 	return max(xb, yb) / 8, nil
 }
 
@@ -468,10 +383,7 @@ func guardBinary(th *starlark.Thread, op syntax.Token, x, y starlark.Value) (sta
 	return starlark.Binary(op, x, y)
 }
 
-// guardArgs refuses the argument counts the rewriter cannot produce, so a
-// script that reaches these names some other way (it cannot: rewrite.go
-// refuses a source that uses one AS A NAME — an attribute or a keyword label
-// spelled the same way reaches no builtin) still gets a clean error.
+// guardArgs refuses argument counts the rewriter cannot produce.
 func guardArgs(b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) error {
 	if len(args) != 2 || len(kwargs) != 0 {
 		return fmt.Errorf("%s: internal operator helper takes exactly 2 positional arguments", b.Name())
@@ -497,9 +409,8 @@ func addBuiltin() *starlark.Builtin {
 	})
 }
 
-// iaddBuiltin is `x += y`, which is NOT `x = x + y` for a list: starlark-go's
-// INPLACE_ADD extends the receiver in place, so an aliased list sees the
-// append. Reproducing that here is what keeps the rewrite semantics-preserving.
+// iaddBuiltin is `x += y`, which for a list is NOT `x = x + y`: it extends the receiver
+// in place, so an aliased list sees the append.
 func iaddBuiltin() *starlark.Builtin {
 	return starlark.NewBuiltin(iaddGuard, func(th *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		if err := guardArgs(b, args, kwargs); err != nil {
@@ -509,17 +420,15 @@ func iaddBuiltin() *starlark.Builtin {
 		xl, isList := x.(*starlark.List)
 		_, isIterable := y.(starlark.Iterable)
 		if !isList || !isIterable {
-			// Not the in-place shape: `x += y` is `x = x + y` for everything
-			// else, INCLUDING a list plus a non-iterable, which must produce
-			// the library's own type error.
+			// Not the in-place shape. This INCLUDES a list plus a non-iterable, which
+			// must produce the library's own type error.
 			return guardBinary(th, syntax.PLUS, x, y)
 		}
 		bud := budgetOf(th)
 		if err := bud.overtime(); err != nil {
 			return nil, positioned(th, err)
 		}
-		// The added length is known up front for a Sequence; a lazy iterable is
-		// bounded per element by extend below.
+		// A lazy iterable's length is unknown; extend bounds it per element.
 		if yl, ok := y.(starlark.Sequence); ok {
 			if total := int64(xl.Len()) + int64(yl.Len()); total > maxSeqElems {
 				return nil, positioned(th, fmt.Errorf("+= would build a %d-element list, over the %d-element limit for one value", total, int64(maxSeqElems)))
@@ -536,8 +445,8 @@ func iaddBuiltin() *starlark.Builtin {
 	})
 }
 
-// sliceBuiltin charges the copy a slice made. It never reads the clock: the work
-// is proportional to the charge.
+// sliceBuiltin charges the copy a slice made. It never reads the clock: the work is
+// proportional to the charge.
 func sliceBuiltin(name string, stepped bool) *starlark.Builtin {
 	return starlark.NewBuiltin(name, func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
 		if n := sliceBytes(args[0], stepped); n > 0 {
@@ -549,9 +458,8 @@ func sliceBuiltin(name string, stepped bool) *starlark.Builtin {
 	})
 }
 
-// sliceBytes is what building the slice v copied: a list always, a string,
-// bytes or a tuple only when stepped, a range never. A written step of 1 is
-// charged as a copy although it shares.
+// sliceBytes is what building the slice v copied: a list always, a string, bytes or a
+// tuple only when stepped, a range never.
 func sliceBytes(v starlark.Value, stepped bool) int64 {
 	if l, ok := v.(*starlark.List); ok {
 		return satMul(int64(l.Len()), bytesPerValue)
@@ -568,18 +476,9 @@ func sliceBytes(v starlark.Value, stepped bool) int64 {
 
 // extend appends y's elements to xl, reporting how many.
 //
-// An INDEXABLE y (list, tuple) is read by position rather than through an
-// iterator for two reasons that both bite on `x += x`: starlark's iterator
-// marks its receiver temporarily immutable, so appending to it would fail
-// where the library's own INPLACE_ADD succeeds, and an iterator over a list
-// being appended to chases its own growth to the cardinality cap. The length
-// is snapshotted first, which is what the library's `append(x.elems,
-// y.elems...)` does implicitly.
-//
-// One divergence, unobservable in practice: a FROZEN receiver only errors once
-// there is an element to append, where INPLACE_ADD checks first. Reaching it
-// needs a frozen list on the left of `+=`, and the only frozen lists a script
-// can see are module globals, which `+=` inside a function cannot name.
+// An INDEXABLE y is read by position, with its length taken first, because of `x += x`:
+// starlark's iterator makes its receiver immutable, and would chase the list's own
+// growth.
 func extend(xl *starlark.List, y starlark.Value) (int64, error) {
 	room := func() error {
 		if int64(xl.Len()) >= maxSeqElems {
@@ -617,11 +516,9 @@ func extend(xl *starlark.List, y starlark.Value) (int64, error) {
 
 // --- the bounded universe builtins ---
 
-// boundedRange caps the LENGTH of a range. range is the one lazy unbounded
-// source in the universe — it allocates nothing itself, which is exactly why
-// `list(range(1<<26))` is eleven steps and a gigabyte — so capping it here
-// bounds every materialiser that could be pointed at it, and reports the
-// operator's actual mistake (the range) rather than the materialising call.
+// boundedRange caps the LENGTH of a range, the one lazy unbounded source in the
+// universe. That bounds every materialiser pointed at it, and reports the actual
+// mistake.
 func boundedRange() *starlark.Builtin {
 	inner := starlark.Universe["range"].(*starlark.Builtin)
 	return starlark.NewBuiltin("range", func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -640,23 +537,15 @@ func boundedRange() *starlark.Builtin {
 	})
 }
 
-// boundedInt shadows the universe `int`. Unlike the materialisers, its danger
-// is not the result size but the PARSE: int(<long decimal string>) is O(len²)
-// in Go's big.Int and runs as one uninterruptible Starlark step, so a script
-// doing int() on an attacker-influenced value (a log body/attribute) stalls the
-// export goroutine for seconds before any step/clock guard can fire. Refuse an
-// over-length string argument up front; every non-string form (and short
-// strings) falls straight through to the library.
+// boundedInt shadows the universe `int` and refuses an over-length string (see
+// maxIntStringLen).
 func boundedInt() *starlark.Builtin {
 	inner := starlark.Universe["int"].(*starlark.Builtin)
 	return starlark.NewBuiltin("int", func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		if err := budgetOf(th).overtime(); err != nil {
 			return nil, positioned(th, err)
 		}
-		// BOTH argument forms: the builtin is int(x, base=10), so checking
-		// args[0] alone left `int(x = "…")` free to spend seconds in one
-		// uninterruptible step — the guard closed nothing for a script that
-		// used the keyword form.
+		// BOTH argument forms: int(x = "…") must be bounded too.
 		check := func(v starlark.Value) error {
 			if s, ok := v.(starlark.String); ok && len(s) > maxIntStringLen {
 				return fmt.Errorf("int() of a %d-character string is over the %d-character limit (the parse is quadratic and uninterruptible)", len(s), maxIntStringLen)
@@ -682,42 +571,25 @@ func boundedInt() *starlark.Builtin {
 	})
 }
 
-// renderSize projects how many bytes v.String() will build — the render that
-// str() of a container, repr(), log() and an emit_metric label of a non-string
-// value, and print()/fail() of one, all write — WITHOUT building anything. It
-// is the missing half of the materialiser bound: the element-COUNT check below
-// bounds the references a materialiser copies, which is the whole cost of
-// list()/tuple()/sorted() and friends, but a render writes out each element's
-// CONTENTS, so a legal small sequence of large strings (`str([body] * 1024)`)
-// renders to a multiple of the batch with every count and per-value bound
-// respected.
+// renderSize projects how many bytes v.String() will build WITHOUT building anything: a
+// render writes out each element's CONTENTS, so a small list of large strings passes
+// every count and per-value bound.
 //
-// It mirrors starlark-go's writeValue case for case, so it is EXACT — never
-// below the real render and never above it, which is what both sides of a
-// refusal need: a value whose projection fits is never refused, and one whose
-// projection is over the ceiling really is over it. Two earlier shortcuts were
-// neither: a string was charged len(s) where the render QUOTES it (a control
-// or invalid byte is written \xNN, four bytes for one), and a scalar was
-// charged one byte whatever it held (a million-bit integer renders ~315k
-// digits). The single inexact case is a bignum, whose digit count is a LOWER
-// bound derived from its bit length — the decimal conversion is the O(n²)
-// cost being avoided.
+// It mirrors starlark-go's writeValue case for case, so it is exact except for a
+// bignum, whose digit count is a LOWER bound (the decimal conversion is quadratic).
+// Keep it so: a low estimate lets an oversized render through, a high one refuses a
+// legal value.
 //
-// The walk stops once it passes limit (children get what is left of it, so a
-// value already over the ceiling is refused after a handful of elements), and
-// a value nested more than maxRenderDepth containers deep reports tooDeep
-// instead of a size — the render is refused, not guessed at. A cycle renders
-// as `[...]`/`{...}` exactly where writeValue detects it (lists and dicts on
-// the current path), so a self-referential value terminates the same way.
+// The walk stops once it passes limit. A value nested more than maxRenderDepth deep
+// reports tooDeep instead of a size.
 func renderSize(v starlark.Value, limit int64) (size int64, tooDeep bool) {
 	var w renderWalk
 	size = w.size(v, 0, limit)
 	return size, w.deep
 }
 
-// renderWalk carries writeValue's cycle path — the lists and dicts currently
-// being rendered, and only those, since writeValue appends nothing else — and
-// the too-deep verdict, which ends the walk wherever it is found.
+// renderWalk carries writeValue's cycle path (the lists and dicts being rendered, and
+// only those) and the too-deep verdict, which ends the walk.
 type renderWalk struct {
 	path []starlark.Value
 	deep bool
@@ -796,9 +668,8 @@ func (w *renderWalk) size(v starlark.Value, depth int, limit int64) int64 {
 			if !first {
 				total = satAdd(total, int64(len(", ")))
 			}
-			// writeValue renders a KEY on the dict's parent path and the VALUE
-			// with the dict pushed; keys are hashable, so only the value can
-			// lead back to it.
+			// writeValue renders a KEY on the dict's parent path and the VALUE with the
+			// dict pushed.
 			total = satAdd(total, w.size(k, depth+1, limit-total))
 			total = satAdd(total, int64(len(": ")))
 			if val, found, err := x.Get(k); found && err == nil {
@@ -825,20 +696,13 @@ func (w *renderWalk) size(v starlark.Value, depth int, limit int64) int64 {
 		}
 		return total
 	}
-	// Everything else renders through its own String(), which is what
-	// writeValue's default arm calls — the host objects' constant names,
-	// functions, builtins, range, a module. Measuring it by calling it is
-	// exact, and the walk stops at the limit after the first one that is
-	// large.
+	// Everything else renders through its own String(), as writeValue's default arm
+	// does.
 	return int64(len(v.String()))
 }
 
-// quotedLen is len(syntax.Quote(s, isBytes)) — the form a string takes inside
-// every render but str()'s top level — computed without building it, and
-// abandoned once it passes limit. It mirrors Quote's escape table exactly: a
-// printable rune as itself, `"` and `\` backslashed, the seven C escapes as
-// two bytes, other control bytes, DEL and every INVALID byte as \xNN, and a
-// non-printable rune as \uNNNN or \UNNNNNNNN.
+// quotedLen is len(syntax.Quote(s, isBytes)) computed without building it, and
+// abandoned once it passes limit. It must mirror Quote's escape table.
 func quotedLen(s string, isBytes bool, limit int64) int64 {
 	n := int64(len(`""`))
 	if isBytes {
@@ -863,7 +727,7 @@ func quotedLen(s string, isBytes bool, limit int64) int64 {
 		r, width := utf8.DecodeRuneInString(s[i:])
 		i += width
 		switch {
-		case width == 1: // an invalid byte (Quote's `width == 1 && r == RuneError`)
+		case width == 1: // an invalid byte
 			n += 4
 		case strconv.IsPrint(r):
 			n += int64(width)
@@ -876,9 +740,8 @@ func quotedLen(s string, isBytes bool, limit int64) int64 {
 	return n
 }
 
-// transcodedLen is the length of what str() of a bytes value returns: the
-// bytes themselves when they are valid UTF-8, and otherwise each byte of an
-// invalid sequence replaced by U+FFFD — three bytes for one.
+// transcodedLen is the length of str() of a bytes value: each invalid UTF-8 byte
+// becomes U+FFFD, three bytes for one.
 func transcodedLen(s string, limit int64) int64 {
 	var n int64
 	for i := 0; i < len(s) && n <= limit; {
@@ -893,11 +756,9 @@ func transcodedLen(s string, limit int64) int64 {
 	return n
 }
 
-// intRenderLen is how many bytes an Int renders to: exact for a machine word,
-// and for a bignum a lower bound read off its bit length — |x| >= 2^(bits-1),
-// which has floor((bits-1)*log10(2))+1 digits. The constant is log10(2)
-// truncated, so float rounding can only make the bound lower, never above
-// the real digit count.
+// intRenderLen is how many bytes an Int renders to: exact for a machine word, a lower
+// bound for a bignum. The constant is log10(2) truncated, so rounding can only lower
+// the bound.
 func intRenderLen(x starlark.Int) int64 {
 	if v, ok := x.Int64(); ok {
 		n := int64(1)
@@ -919,9 +780,9 @@ func intRenderLen(x starlark.Int) int64 {
 	return n
 }
 
-// floatRenderLen is how many bytes a Float renders to, formatted exactly as
-// starlark-go's %g does — shortest round-trip digits, plus ".0" when that
-// leaves neither a point nor an exponent — into a stack buffer.
+// floatRenderLen is how many bytes a Float renders to, formatted as starlark-go's %g
+// does: shortest round-trip digits, plus ".0" when that leaves neither a point nor an
+// exponent.
 func floatRenderLen(x starlark.Float) int64 {
 	f := float64(x)
 	switch {
@@ -939,24 +800,16 @@ func floatRenderLen(x starlark.Float) int64 {
 	return n
 }
 
-// materialisers are the universe builtins whose result grows with their input:
-// each is shadowed by a wrapper that charges what it built. Name resolution
-// consults predeclared BEFORE the universe (resolve.useToplevel), so these
-// wrappers are what a script's `list(...)` actually calls —
-// TestBoundedBuiltinsShadowTheUniverse proves it.
+// materialisers are the universe builtins whose result grows with their input. Each is
+// shadowed by a charging wrapper: predeclared resolves BEFORE the universe.
 var materialisers = []string{"bytes", "dict", "enumerate", "list", "repr", "reversed", "set", "sorted", "str", "tuple", "zip"}
 
-// renderers are the materialisers whose output is a STRING built from its
-// input's contents rather than a sequence of references to it, i.e. the ones
-// whose result is not bounded by the element-count check. bytes() is not one:
-// its result is either its string argument or one byte per element, both
-// already inside maxStringBytes/maxSeqElems.
+// renderers are the materialisers whose output is a STRING built from its input's
+// contents, which the element-count check does not bound.
 var renderers = map[string]bool{"repr": true, "str": true}
 
-// materialisedRenderSize is what str(v) or repr(v) builds. repr is the render
-// itself. str differs only at the TOP level: a string comes back as the operand
-// it is (charged at its length, as before, though nothing is copied), and
-// bytes are transcoded to UTF-8 with each invalid byte widened to U+FFFD.
+// materialisedRenderSize is what str(v) or repr(v) builds. str differs from the render
+// only at the TOP level: a string comes back as is, and bytes are transcoded.
 func materialisedRenderSize(name string, v starlark.Value, limit int64) (int64, bool) {
 	if name == "str" {
 		switch x := v.(type) {
@@ -974,24 +827,21 @@ func boundedMaterialiser(name string) *starlark.Builtin {
 	if !ok {
 		panic("transform: no universe builtin named " + name) // a starlark-go upgrade removed it
 	}
-	// Resolved once per program, not per call.
 	renders, buildsRows := renderers[name], rowBuilders[name]
 	return starlark.NewBuiltin(name, func(th *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 		bud := budgetOf(th)
 		if err := bud.overtime(); err != nil {
 			return nil, positioned(th, err)
 		}
-		// Refuse an over-limit input before it is copied. Reachable only
-		// through a host sequence (a span's or a metric's), since range is capped.
+		// Refuse an over-limit input before it is copied. Only a host sequence can
+		// reach this, since range is capped.
 		for _, a := range args {
 			if s, ok := a.(starlark.Sequence); ok && int64(s.Len()) > maxSeqElems {
 				return nil, positioned(th, fmt.Errorf("%s() of %d elements is over the %d-element limit", name, s.Len(), int64(maxSeqElems)))
 			}
 		}
-		// A RENDER is bounded by what it will build, not by what it is given:
-		// the count check above bounds a copy of references, which is the
-		// whole cost of the other materialisers, but str()/repr() write out
-		// every element's contents.
+		// The count check bounds a copy of references, but str()/repr() write out every
+		// element's contents.
 		if renders && len(args) == 1 {
 			sz, deep := materialisedRenderSize(name, args[0], bud.valueCeiling(0))
 			if err := bud.checkRender(sz, deep, 0); err != nil {
@@ -1022,12 +872,12 @@ func boundedMaterialiser(name string) *starlark.Builtin {
 	})
 }
 
-// rowBuilders are the materialisers whose result is a sequence with one row per
-// element of what they are given, duplicates included.
+// rowBuilders are the materialisers whose result has one row per element they are
+// given, duplicates included.
 var rowBuilders = map[string]bool{"enumerate": true, "list": true, "reversed": true, "sorted": true, "tuple": true, "zip": true}
 
-// rowSources is the arguments a row builder iterates: every one for zip(), the
-// first for the rest. Only sorted() takes its source by keyword.
+// rowSources is the arguments a row builder iterates: every one for zip(), the first
+// for the rest. Only sorted() takes its source by keyword.
 func rowSources(name string, args starlark.Tuple, kwargs []starlark.Tuple) starlark.Tuple {
 	if name == "zip" {
 		return args
@@ -1043,10 +893,10 @@ func rowSources(name string, args starlark.Tuple, kwargs []starlark.Tuple) starl
 	return nil
 }
 
-// boundRows holds a row builder to what the invocation may still allocate. It
-// refuses outright when every source has a length. Otherwise it returns
-// arguments whose lengthless sources end one element past maxRows, so that a
-// result longer than maxRows is one the caller must refuse.
+// boundRows holds a row builder to what the invocation may still allocate. It refuses
+// outright when every source has a length. Otherwise it returns arguments whose
+// lengthless sources end one element past maxRows, so the caller must refuse a result
+// longer than maxRows.
 func boundRows(name string, bud *budget, args starlark.Tuple, kwargs []starlark.Tuple) (_ starlark.Tuple, _ []starlark.Tuple, maxRows int64, _ error) {
 	sources := rowSources(name, args, kwargs)
 	perRow := rowBytes(name, len(sources))
@@ -1080,8 +930,8 @@ func boundRows(name string, bud *budget, args starlark.Tuple, kwargs []starlark.
 	return args, kwargs, maxRows, nil
 }
 
-// cutLengthless copies vs with every iterable that has no length ending after
-// n elements.
+// cutLengthless copies vs with every iterable that has no length ending after n
+// elements.
 func cutLengthless(vs starlark.Tuple, n int64) starlark.Tuple {
 	vs = slices.Clone(vs)
 	for i, v := range vs {
@@ -1115,8 +965,8 @@ func (c *cutIterator) Next(p *starlark.Value) bool {
 	return c.Iterator.Next(p)
 }
 
-// rowBytes is what one row of a row builder's result costs: a list word and,
-// for enumerate() and zip(), the row's own tuple.
+// rowBytes is what one row of a row builder's result costs: a list word and, for
+// enumerate() and zip(), the row's own tuple.
 func rowBytes(name string, sources int) int64 {
 	switch name {
 	case "enumerate":
@@ -1128,19 +978,12 @@ func rowBytes(name string, sources int) int64 {
 	return bytesPerValue + satMul(int64(sources), bytesPerValue) + boxedSliceBytes
 }
 
-// boxedSliceBytes is the heap header a slice-typed value costs once it is
-// stored in an interface: a starlark.Tuple element of a list is boxed.
+// boxedSliceBytes is the heap header a starlark.Tuple costs once stored in an
+// interface.
 const boxedSliceBytes = 24
 
-// materialisedBytes is what the named materialiser BUILT, which for two of
-// them is more than the references valueBytes charges: enumerate() and zip()
-// return a list of FRESH tuples, each one list word, its slots in a shared
-// backing array, and a boxed slice header (starlark-go's library.go builds
-// exactly that). Charging them as a plain list of len words was 4.5x short —
-// seven retained `enumerate(range(1<<20))` allocated 504 MiB in one
-// invocation against the 128 MiB budget, where a plain list() loop is refused
-// well before it. Small ints need no charge: starlark-go stores them in the
-// interface word itself.
+// materialisedBytes is what the named materialiser BUILT: enumerate() and zip() return
+// a list of FRESH tuples, which cost far more than the references valueBytes charges.
 func materialisedBytes(name string, v starlark.Value) int64 {
 	if name == "enumerate" || name == "zip" {
 		if l, ok := v.(*starlark.List); ok && l.Len() > 0 {
@@ -1152,16 +995,8 @@ func materialisedBytes(name string, v starlark.Value) int64 {
 	return valueBytes(v)
 }
 
-// valueBytes is what a materialised value costs, charged AFTER it is built.
-//
-// This used to claim these builtins "cannot exceed a per-value limit without
-// an over-limit input (which is refused above)", and that was false for the
-// two whose result is a RENDER: `str([body] * 1024)` passes the element-count
-// check on a 1024-element sequence and builds a thousand copies of the body,
-// so the charge arrived after ~1.5 GiB had already been allocated. What the
-// input check bounds is the number of references a materialiser COPIES;
-// renderSize bounds what a render WRITES, before the call. The charge here
-// still exists to bound REPETITION — a loop of individually legal calls.
+// valueBytes is what a materialised value costs, charged AFTER it is built to bound a
+// loop of individually legal calls.
 func valueBytes(v starlark.Value) int64 {
 	switch v := v.(type) {
 	case starlark.String:

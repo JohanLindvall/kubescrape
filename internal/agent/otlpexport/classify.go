@@ -2,9 +2,6 @@
 
 package otlpexport
 
-// The export-failure classification every producer's retry path takes:
-// permanent (a verdict on the payload, retrying cannot help) or transient.
-
 import (
 	"errors"
 	"strconv"
@@ -17,42 +14,26 @@ import (
 	"github.com/JohanLindvall/diskqueue"
 )
 
-// errUnmarshalable marks a payload that cannot serialize for the disk buffer:
-// permanent by definition — retrying cannot change the payload's own
-// encodability.
+// errUnmarshalable marks a payload that cannot serialize for the disk buffer.
+// Permanent: retrying cannot change it.
 var errUnmarshalable = errors.New("payload does not marshal")
 
-// IsPermanent reports whether err is a definitive collector rejection that
-// retrying cannot fix (bad payload, unimplemented signal). Everything
-// ambiguous is transient. Deliberately transient despite the OTLP spec
-// listing them non-retryable: auth failures (401/403, Unauthenticated,
-// PermissionDenied) and 404 — a rotating bearer token, a collector rolling
-// out behind an ingress, or a route being reprogrammed produces them for
-// windows the disk buffer exists to survive; the bounded requeue path caps
-// their cost, whereas classifying them permanent drains the whole backlog
-// into drops. OutOfRange is retryable per the OTLP failure table.
+// IsPermanent reports whether err is a definitive rejection that retrying cannot fix.
+// Everything ambiguous is transient. Deliberately transient although the OTLP spec
+// lists them non-retryable: auth failures (401/403, Unauthenticated, PermissionDenied)
+// and 404, which a rotating token or a collector rollout produces for a while;
+// permanent would drain the whole backlog into drops.
 //
-// ErrRecordTooLarge is the one NON-collector error classified permanent:
-// with -buffer-dir the producer's Export returns the enqueue error rather
-// than any collector verdict, and a batch larger than the whole buffer cap
-// can never fit however often it is retried. Left transient, the tailer
-// rewound and rebuilt the identical batch every sweep - wedging its single
-// sweep goroutine, and with it log shipping for every file on the node -
-// while the counter added for exactly this class stayed at 0. ErrFull is
-// deliberately NOT here: that one drains.
+// ErrRecordTooLarge comes from the disk buffer, not the collector: a batch larger than
+// the buffer cap never fits, and as transient it would wedge the tailer rebuilding the
+// same batch. ErrFull is not here, because it drains.
 func IsPermanent(err error) bool {
 	if errors.Is(err, diskqueue.ErrRecordTooLarge) || errors.Is(err, errUnmarshalable) {
 		return true
 	}
 	if he, ok := errors.AsType[*HTTPStatusError](err); ok {
 		switch he.Code {
-		// 501 is the HTTP spelling of gRPC Unimplemented, which is permanent
-		// below: without it the same collector-serves-no-such-signal mistake
-		// was a counted drop over gRPC and an unbounded rewind-and-rebuild
-		// loop over OTLP/HTTP. (404 stays transient DELIBERATELY: a
-		// collector's routes reprogram during a rollout, and draining a
-		// backlog into drops for a path that returns tomorrow is the wrong
-		// trade.)
+		// 501 is the HTTP spelling of gRPC Unimplemented, permanent below.
 		case 400, 405, 413, 414, 415, 422, 431, 501:
 			return true
 		}
@@ -61,7 +42,7 @@ func IsPermanent(err error) bool {
 	if st, ok := status.FromError(err); ok {
 		switch st.Code() {
 		case codes.Unimplemented:
-			// Unless the collector never said it: see grpcHTTP404.
+			// Unless the collector never said it.
 			return !grpcHTTP404(err)
 		case codes.InvalidArgument, codes.FailedPrecondition:
 			return true
@@ -70,37 +51,30 @@ func IsPermanent(err error) bool {
 	return false
 }
 
-// grpcHTTP404Prefix is how grpc-go words the status it SYNTHESIZES when the
-// peer answers a gRPC request with a plain HTTP response instead of a gRPC one
-// (internal/transport/http2_client.go, operateHeaders: "unexpected HTTP status
-// code received from server: %d (%s)"), which is what a proxy that is not
-// gRPC-aware sends on a route miss — the ingress-nginx default backend, a
-// host or path that does not match yet during a Helm upgrade.
+// grpcHTTP404Prefix is how grpc-go words the status it SYNTHESIZES when the peer
+// answers with plain HTTP (internal/transport/http2_client.go, operateHeaders), as a
+// proxy that is not gRPC-aware does on a route miss.
 const grpcHTTP404Prefix = "unexpected HTTP status code received from server: 404"
 
-// grpcHTTP404 reports whether err is, or wraps, grpc-go's translation of an HTTP
-// 404 from a peer that is not a gRPC server. grpc-go maps it to
-// codes.Unimplemented; IsPermanent keeps every 404 transient.
+// grpcHTTP404 reports whether err is, or wraps, grpc-go's translation of an HTTP 404
+// from a peer that is not a gRPC server. grpc-go maps it to codes.Unimplemented;
+// IsPermanent keeps every 404 transient.
 //
-// The synthesized status is recognisable only by its message
-// (TestGRPC404FromANonGRPCProxyIsTransient pins the wording). Known residual: an
-// Envoy-based gateway answers a gRPC route miss with a real grpc-status 12, which
-// looks like a collector's own verdict and stays permanent.
+// Only the message identifies it (TestGRPC404FromANonGRPCProxyIsTransient pins the
+// wording). Known residual: an Envoy-based gateway answers a gRPC route miss with a
+// real grpc-status 12, which stays permanent.
 //
-// The status is read off the wrapped error itself: status.FromError prepends
-// the wrapping text to the message, where the prefix would never match.
+// The status is read off the wrapped error itself, because status.FromError prepends
+// the wrapping text to the message.
 func grpcHTTP404(err error) bool {
 	var st interface{ GRPCStatus() *status.Status }
 	return errors.As(err, &st) && strings.HasPrefix(st.GRPCStatus().Message(), grpcHTTP404Prefix)
 }
 
-// JoinErrs combines the per-destination results of one fanned-out export, for
-// the router and the trace tier alike; nil results are ignored.
-//
-// The result is permanent only when EVERY failure is. A single failure is
-// returned as it is. IsPermanent reads the first matching leaf of a joined
-// error, so with errors.Join one destination's 400 would make its sender drop
-// what a retry delivers to the others.
+// JoinErrs combines the per-destination results of one fanned-out export; nil results
+// are ignored. The result is permanent only when EVERY failure is: IsPermanent reads
+// the first matching leaf, so with errors.Join one destination's 400 would make its
+// sender drop what a retry delivers to the others.
 func JoinErrs(errs []error) error {
 	var failed []error
 	for _, err := range errs {
@@ -162,12 +136,8 @@ func flattenErrs(count string, errs []error) string {
 	return sb.String()
 }
 
-// Class is how an export failure is classified for the payload's sake:
-// "permanent" means the collector rejected THIS payload and retrying it cannot
-// help (the producer drops it, or the disk buffer eventually does), "transient"
-// means it is coming back. It is IsPermanent's answer, named — the same
-// classification every producer's retry path already takes, made visible so an
-// operator does not have to infer it from a drop counter.
+// Class names IsPermanent's verdict: "permanent" means the collector rejected THIS
+// payload, "transient" that a retry may deliver it.
 func Class(err error) string {
 	if err == nil {
 		return "ok"
@@ -178,20 +148,13 @@ func Class(err error) string {
 	return "transient"
 }
 
-// RetryableStatus reports whether an OTLP sender retries a batch that came back
-// with this gRPC status, per the OTLP specification's list: Canceled,
-// DeadlineExceeded, Aborted, OutOfRange, Unavailable, DataLoss — and
-// ResourceExhausted ONLY when it carries RetryInfo (without the detail both the
-// OTel SDK and the Collector drop the batch; grpc-go's own over-limit refusal
-// is a bare one).
+// RetryableStatus reports whether an OTLP sender retries a batch that came back with
+// this gRPC status, per the OTLP specification's list. ResourceExhausted counts ONLY
+// when it carries RetryInfo: without it both the OTel SDK and the Collector drop the
+// batch, and grpc-go's own over-limit refusal is a bare one.
 //
-// ONE list for the two places that ask: otlpingest relays such a status to its
-// pushing application instead of rewriting it, and respondedError treats one
-// from the collector as back-pressure rather than poison evidence. The two
-// questions are the same question — "is this the collector telling me to come
-// back later?" — and while each package had its own list, a throttling
-// collector's ResourceExhausted+RetryInfo counted toward the poison budget
-// here although the HTTP arm's 429 never did.
+// Shared by otlpingest, which relays such a status to its pushing application, and
+// respondedError, which treats one as back-pressure rather than poison evidence.
 func RetryableStatus(st *status.Status) bool {
 	switch st.Code() {
 	case codes.Canceled, codes.DeadlineExceeded, codes.Aborted,

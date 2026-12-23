@@ -9,7 +9,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/clip"
 
@@ -45,75 +47,46 @@ func clipMessage(s string) string {
 // Fatal must not exit: grpclog calls os.Exit itself after the logger returns.
 type grpcLogger struct{ log *slog.Logger }
 
-// enabled guards every method below, so nothing is formatted only to be dropped.
-// grpc has usually rendered the message already, so what bounds that cost is the
-// servers' header limit (otlpingest.MaxHeaderListSizeOption).
 func (g grpcLogger) enabled(l slog.Level) bool {
 	return g.log.Enabled(context.Background(), l)
 }
 
-func (g grpcLogger) Info(args ...any) {
-	if g.enabled(slog.LevelDebug) {
-		g.log.Debug(clipMessage(fmt.Sprint(args...)))
+// emit logs one message for the method that called it, which becomes the record's
+// source. It renders only when the level is enabled. grpc has usually rendered the
+// message already, so what bounds that cost is the servers' header limit
+// (otlpingest.MaxHeaderListSizeOption).
+func (g grpcLogger) emit(l slog.Level, render func(...any) string, args []any) {
+	if !g.enabled(l) {
+		return
 	}
+	var pc [1]uintptr
+	runtime.Callers(2, pc[:]) // skips Callers and emit
+	r := slog.NewRecord(time.Now(), l, clipMessage(render(args...)), pc[0])
+	_ = g.log.Handler().Handle(context.Background(), r)
 }
 
-func (g grpcLogger) Infoln(args ...any) {
-	if g.enabled(slog.LevelDebug) {
-		g.log.Debug(clipMessage(sprintln(args...)))
-	}
-}
-
+func (g grpcLogger) Info(args ...any)   { g.emit(slog.LevelDebug, fmt.Sprint, args) }
+func (g grpcLogger) Infoln(args ...any) { g.emit(slog.LevelDebug, sprintln, args) }
 func (g grpcLogger) Infof(format string, args ...any) {
-	if g.enabled(slog.LevelDebug) {
-		g.log.Debug(clipMessage(fmt.Sprintf(format, args...)))
-	}
+	g.emit(slog.LevelDebug, sprintf(format), args)
 }
 
-func (g grpcLogger) Warning(args ...any) {
-	if g.enabled(slog.LevelDebug) {
-		g.log.Debug(clipMessage(fmt.Sprint(args...)))
-	}
-}
-
-func (g grpcLogger) Warningln(args ...any) {
-	if g.enabled(slog.LevelDebug) {
-		g.log.Debug(clipMessage(sprintln(args...)))
-	}
-}
-
+func (g grpcLogger) Warning(args ...any)   { g.emit(slog.LevelDebug, fmt.Sprint, args) }
+func (g grpcLogger) Warningln(args ...any) { g.emit(slog.LevelDebug, sprintln, args) }
 func (g grpcLogger) Warningf(format string, args ...any) {
-	if g.enabled(slog.LevelDebug) {
-		g.log.Debug(clipMessage(fmt.Sprintf(format, args...)))
-	}
+	g.emit(slog.LevelDebug, sprintf(format), args)
 }
 
-func (g grpcLogger) Error(args ...any) {
-	if g.enabled(slog.LevelError) {
-		g.log.Error(clipMessage(fmt.Sprint(args...)))
-	}
-}
-
-func (g grpcLogger) Errorln(args ...any) {
-	if g.enabled(slog.LevelError) {
-		g.log.Error(clipMessage(sprintln(args...)))
-	}
-}
-
+func (g grpcLogger) Error(args ...any)   { g.emit(slog.LevelError, fmt.Sprint, args) }
+func (g grpcLogger) Errorln(args ...any) { g.emit(slog.LevelError, sprintln, args) }
 func (g grpcLogger) Errorf(format string, args ...any) {
-	if g.enabled(slog.LevelError) {
-		g.log.Error(clipMessage(fmt.Sprintf(format, args...)))
-	}
+	g.emit(slog.LevelError, sprintf(format), args)
 }
 
-// The Fatal trio ignores the level: it is the process's last line before grpclog
-// exits it.
-func (g grpcLogger) Fatal(args ...any) { g.log.Error(clipMessage(fmt.Sprint(args...))) }
-
-func (g grpcLogger) Fatalln(args ...any) { g.log.Error(clipMessage(sprintln(args...))) }
-
+func (g grpcLogger) Fatal(args ...any)   { g.emit(slog.LevelError, fmt.Sprint, args) }
+func (g grpcLogger) Fatalln(args ...any) { g.emit(slog.LevelError, sprintln, args) }
 func (g grpcLogger) Fatalf(format string, args ...any) {
-	g.log.Error(clipMessage(fmt.Sprintf(format, args...)))
+	g.emit(slog.LevelError, sprintf(format), args)
 }
 
 // V answers grpc's `if logger.V(n)` guards, so verbose sites are not formatted when
@@ -129,6 +102,11 @@ func (g grpcLogger) V(l int) bool {
 // into the record.
 func sprintln(args ...any) string {
 	return strings.TrimSuffix(fmt.Sprintln(args...), "\n")
+}
+
+// sprintf is fmt.Sprintf with its format bound.
+func sprintf(format string) func(...any) string {
+	return func(args ...any) string { return fmt.Sprintf(format, args...) }
 }
 
 // setGRPCLogger routes grpc-go's package-level logger into log. SetLoggerV2 writes

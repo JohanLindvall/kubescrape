@@ -264,3 +264,44 @@ func TestRunNarratesAnExportOutageAsARun(t *testing.T) {
 		t.Errorf("want one recovery line carrying failures=3, got %d:\n%s", n, out)
 	}
 }
+
+// untilCanceled holds its first export until the context ends, as a slow
+// collector does, and accepts the rest.
+type untilCanceled struct {
+	entered  chan struct{}
+	attempts atomic.Int32
+}
+
+func (u *untilCanceled) ExportMetrics(ctx context.Context, _ pmetric.Metrics) error {
+	if u.attempts.Add(1) > 1 {
+		return nil
+	}
+	close(u.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The final export carries what a shutdown interrupted, so the interruption is
+// not an outage.
+func TestShutdownDuringAnExportIsNotAnOutage(t *testing.T) {
+	log, dump := capturedLog()
+	h := newHarness(10, 0)
+	h.observe("a")
+	exp := &untilCanceled{entered: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.store.Run(ctx, exp, time.Millisecond, pcommon.NewResource(), log)
+	}()
+	<-exp.entered
+	cancel()
+	<-done
+
+	if out := dump(); out != "" {
+		t.Errorf("a clean shutdown logged:\n%s", out)
+	}
+	if n := exp.attempts.Load(); n < 2 {
+		t.Errorf("%d exports, want one after the interrupted one", n)
+	}
+}

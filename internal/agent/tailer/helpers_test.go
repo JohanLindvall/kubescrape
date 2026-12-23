@@ -146,8 +146,8 @@ func newTestTailer(dir, checkpoint string, exp *fakeExporter) *Tailer {
 	tl.retryBackoff = 10 * time.Millisecond
 	// A vanished file is drained on the sweep that finds it gone, not after
 	// defaultGoneGrace: the gone-drain tests assert per sweep, and the grace
-	// is a wall-clock hold that its own tests exercise (TestGoneGrace*), as do
-	// the Run-driven rotation tests built on newMultilineTailer.
+	// is a wall-clock hold that its own tests exercise (TestGoneGrace*). A
+	// Run-driven rotation test needs holdAcrossRotation.
 	tl.goneGrace = 0
 	return tl
 }
@@ -249,6 +249,15 @@ func newMultilineTailer(dir, checkpoint string, exp *fakeExporter, pos *position
 	})
 	tl.retryBackoff = 10 * time.Millisecond
 	return tl
+}
+
+// holdAcrossRotation lifts the wall-clock limits on carrying a file across a
+// rename rotation. A Run-driven test needs it: a sweep may land in the gap
+// between the rename and the new file, where a zero goneGrace finalizes and
+// releases the old one, and a stalled machine can outlast any short limit.
+func holdAcrossRotation(tl *Tailer) {
+	tl.goneGrace = time.Hour
+	tl.cfg.MultilineTimeout = time.Hour
 }
 
 func writeLines(t *testing.T, path string, lines ...string) {

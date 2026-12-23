@@ -23,6 +23,7 @@ func TestMultilineJoinsAcrossRotation(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
 	tl := newMultilineTailer(dir, "", exp, nil)
+	holdAcrossRotation(tl)
 	stop := startTailer(t, tl)
 	defer stop()
 
@@ -38,7 +39,7 @@ func TestMultilineJoinsAcrossRotation(t *testing.T) {
 	rotateAway(t, dir, 1)
 	writeLines(t, path, rest...)
 
-	waitFor(t, func() bool { j, _ := panicRecords(exp); return j == 1 }, "trace joined across rotation")
+	waitFor(t, func() bool { return hasRecord(exp.get(), "normal line") }, "the line after the trace")
 	if j, n := panicRecords(exp); j != 1 || n != 1 {
 		t.Fatalf("panic joined=%d count=%d (want 1/1 — not split): %q", j, n, exp.get())
 	}
@@ -100,6 +101,8 @@ func TestMultilineJoinsAcrossDoubleRotation(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
 	tl := newMultilineTailer(dir, "", exp, nil)
+	holdAcrossRotation(tl)
+	tl.statusEvery = 0 // publish every sweep: the test waits on ReadPos
 	stop := startTailer(t, tl)
 	defer stop()
 
@@ -116,16 +119,21 @@ func TestMultilineJoinsAcrossDoubleRotation(t *testing.T) {
 	writeLines(t, path, b...)
 	// The join only works across rotations the tailer actually observes (it
 	// follows the symlink, not every intermediate rotated file). Wait until it
-	// has processed the first rotation, then let it read B from inode1 before
-	// rotating again, so the group genuinely spans two hops. (Reading B into
-	// the still-open group can't be observed via an emitted record, so settle
-	// briefly — well under the 3s multiline timeout.)
+	// has processed the first rotation and read B from inode1 before rotating
+	// again, so the group genuinely spans two hops.
 	waitFor(t, func() bool { return obs.LogRotations.Value() >= base+1 }, "first rotation observed")
-	time.Sleep(300 * time.Millisecond)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		fs := tl.Status()
+		return len(fs) == 1 && fs[0].ReadPos == st.Size()
+	}, "part B read from the second inode")
 	rotateAway(t, dir, 2)
 	writeLines(t, path, c...)
 
-	waitFor(t, func() bool { j, _ := panicRecords(exp); return j == 1 }, "trace joined across two rotations")
+	waitFor(t, func() bool { return hasRecord(exp.get(), "normal line") }, "the line after the trace")
 	if j, n := panicRecords(exp); j != 1 || n != 1 {
 		t.Fatalf("panic joined=%d count=%d (want 1/1 across two rotations): %q", j, n, exp.get())
 	}
@@ -221,6 +229,7 @@ func TestRotationDrainsOldFile(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
 	tl := newTestTailer(dir, "", exp)
+	holdAcrossRotation(tl)
 	stop := startTailer(t, tl)
 	defer stop()
 

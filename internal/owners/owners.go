@@ -121,18 +121,14 @@ const MaxOwners = 8
 const ownersCapWarnEvery = 5 * time.Minute
 
 // Changes is the change token for the owner and namespace metadata a Resolver
-// reads from informer caches. Whoever registers the informers calls Bump on
-// every event; whoever holds a derived answer compares Generation. Bump AFTER
-// the informer has applied the event, and load Generation BEFORE reading what
-// it describes, or a stale answer is kept.
+// reads from informer caches. Bump AFTER the informer has applied the event, and
+// load Generation BEFORE reading what it describes, or a stale answer is kept.
 //
-// Node events are deliberately not fed into it (cmd/kubescrape's
-// ownerTokenFor): no targets derivation reads Node metadata. A consumer that
-// derives from Resolver.Node needs its own token.
+// Node events are not fed into it (cmd/kubescrape's ownerTokenFor), so a consumer
+// that derives from Resolver.Node needs its own token.
 //
-// A nil *Changes accepts Bump and always reports 0, which looks like a source
-// that never changes; callers must check that every source is wired before
-// trusting the token.
+// A nil *Changes always reports 0, like a source that never changes; callers must
+// check that every source is wired before trusting the token.
 type Changes struct{ gen atomic.Uint64 }
 
 // Bump records that owner or namespace metadata changed.

@@ -216,17 +216,14 @@ func preservedAnnotation(k string) bool {
 }
 
 // budgetAnnotations is FilterAnnotations' slow path, for an object over a
-// ceiling. Admission is preserved prefixes first, then lexicographic. It must
-// be deterministic: a varying subset would change the served ETag on every
-// request. A key over the budget is skipped, so a small one behind it is still
-// served.
-//
+// ceiling. Admission must be deterministic (preserved prefixes first, then
+// lexicographic): a varying subset would change the served ETag on every request.
+// A key over the budget is skipped, so a smaller one behind it is still served.
 // The note names the refused keys in the same order, which AnnotationWasOmitted
 // depends on.
 //
 // Keys are partitioned and sorted per group rather than with one comparator,
-// because a tenant chooses how many there are and this runs per owner per
-// request.
+// because a tenant chooses how many there are and this runs per owner per request.
 func budgetAnnotations(m map[string]string) map[string]string {
 	keys := make([]string, len(m))
 	np, nr := 0, len(m)

@@ -134,16 +134,12 @@ const (
 const stuckAfterAttempts = 5
 
 // accountableLap reports whether a failure of THIS payload now would count toward its
-// poison budget. It is the predicate stuckTooLong applies after the send, so only laps
-// the drop rule is already spending are cut short, and a first sighting always gets its
-// full stuckAfterAttempts.
+// poison budget. It must stay the predicate stuckTooLong applies after the send, so that
+// only laps the drop rule is already spending are cut short.
 //
-// The evidence must be about the PAYLOAD, not "the collector delivered something":
-// respondedError is true for a rotating token's 401 and a rollout's 404, and such a
-// gate would cut the retry depth of good data in exactly those events.
-//
-// Each short lap must be earned by a fresh delivery of something else, so a queue with
-// one record left falls back to the backed-off cycle instead of spinning.
+// Do not gate on respondedError: a rotating token's 401 and a rollout's 404 satisfy it,
+// and good data would lose its retry depth. Requiring a fresh delivery of something else
+// keeps a queue with one record left on the backed-off cycle instead of spinning.
 func (s *sink[T]) accountableLap(data []byte) bool {
 	if len(s.stuck) == 0 {
 		return false

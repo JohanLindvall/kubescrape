@@ -80,15 +80,9 @@ type Store struct {
 	// ipContested counts pod-IP claims decided between two live records; see
 	// noteContested.
 	ipContested atomic.Int64
-	// gen is the store-wide change token. nodeGen is minted from it, and
-	// callers use the tokens to prove a derived answer is still current. Two
-	// ordering rules bind both:
-	//
-	//   - The WRITER bumps AFTER the mutation is visible. Bumping first lets a
-	//     reader memoise old data under the new token, and serve it until the
-	//     next change.
-	//   - The READER loads the token BEFORE the data, so that a change during
-	//     the derivation forces a rebuild.
+	// gen is the store-wide change token; nodeGen is minted from it. Bump it AFTER
+	// the mutation is visible and load it BEFORE the data, or a reader memoises old
+	// data under the new token and serves it until the next change.
 	//
 	// It must advance only on a real change: bumping for a resync re-delivery
 	// would invalidate every memo on a timer.

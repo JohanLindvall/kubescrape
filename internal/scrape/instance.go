@@ -15,13 +15,9 @@ import (
 // hostNetwork replicas of one workload annotated with one port, arrive as one
 // (job, instance), and `up` and every shared metric name conflict.
 //
-// Both targets are still served and the collision reported: two paths are two
-// GETs, so merging would mean silently dropping one. The scan covers the whole
-// node because hostNetwork replicas collide across pods: a target's port comes
-// from an annotation, not from an observed bind.
-//
-// Different workloads sharing host:port are not reported: their jobs differ, so
-// no series collide.
+// Both targets are still served and the collision reported: merging two paths would
+// silently drop one. The scan must cover the whole node, because hostNetwork
+// replicas collide across pods.
 //
 // The job must come from attrs.ServiceName, which the agent exports under; a
 // second derivation could drift. A resourceAttributes template overriding

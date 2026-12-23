@@ -8,15 +8,14 @@ import "github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 // /v1/nodes/{node}/targets document. Every target embeds the whole pod document,
 // so without it one pod with large labels and 16 ports makes this service
 // marshal megabytes on every rebuild. It is enforced where targets accumulate
-// (server.targetDedup.add), so it covers every door, and it charges the whole
-// target, so a new per-target field is covered too.
+// (server.targetDedup.add), so it covers every source of targets. A new target field
+// must be charged in TargetOwnBytes, or it escapes the budget.
 //
 // A pod's first target is unconditional: refusing it would stop scraping a
-// workload with large but honest metadata. A pod thus contributes at most
-// max(one target, this budget), plus the growth of held targets by merges, which
-// is charged but not refused.
+// workload with large but honest metadata. Merges into a held target are charged
+// but not refused, except that an oversized Service view is reduced to its identity.
 //
-// A refused target is not scraped, so it is counted (obs.ScrapeTargetsCapped)
+// A refused target is not scraped, so it must be counted (obs.ScrapeTargetsCapped)
 // and named by /v1/explain (SizeCeilingNote).
 const MaxTargetBytesPerPod = 256 << 10
 

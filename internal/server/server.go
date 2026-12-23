@@ -286,18 +286,13 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// maxHeaderBytes bounds the wire size of a request head, request line included.
-// net/http answers 431 itself above it, before any handler runs, so
-// kubescrape_http_requests_total cannot show those refusals.
+// maxHeaderBytes bounds the wire size of a request head. net/http answers 431
+// above it before any handler runs, so kubescrape_http_requests_total cannot show
+// those refusals. The real admission is about 16 KB, with net/http's own slack.
 //
-// The real admission is about 16 KB: net/http adds 4 KiB, and on a reused
-// connection up to another 4 KiB may already sit in its read buffer.
-//
-// This bounds the wire, not the memory. Parsing expands a head 20-30 times, and
-// no arithmetic over the request can price that: net/http deletes Host,
-// Transfer-Encoding and Trailer from r.Header while still retaining what they
-// expanded to. releaseParkedHead bounds the cost of a parked request instead, by
-// not holding the head.
+// It does not bound the memory: parsing expands a head 20-30 times, partly into
+// fields net/http deletes from r.Header but still retains. releaseParkedHead bounds
+// that for parked requests.
 const maxHeaderBytes = 8 << 10
 
 // releaseParkedHead drops the sender-chosen parse products before a handler

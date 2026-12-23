@@ -734,17 +734,13 @@ func tracesPartialSuccess(raw []byte) (int64, string) {
 	return resp.PartialSuccess().RejectedSpans(), resp.PartialSuccess().ErrorMessage()
 }
 
-// pooledBody hands a pooled buffer to net/http without letting net/http decide when it
-// goes back to the pool.
-//
-// net/http closes a request body TWICE on a redirect, before CheckRedirect is
-// consulted, and that close can land while the transport's writeLoop is still reading.
-// bufpool's Close IS Release, so it would hand memory still being streamed to another
+// pooledBody hands a pooled buffer to net/http, whose Close must not release it: on a
+// redirect net/http closes the body twice, even when CheckRedirect refuses to follow it
+// and possibly while the writeLoop still reads it, and the memory would go to another
 // export.
 //
-// So Close is a no-op, and the buffer is released only once it has been read to EOF,
-// which proves the writeLoop is done with it. A body that never reached EOF is left to
-// the GC.
+// The buffer is released only once read to EOF, which proves the writeLoop is done with
+// it. A body that never reached EOF is left to the GC.
 type pooledBody struct {
 	buf      *bufpool.Buffer
 	consumed atomic.Bool

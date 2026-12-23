@@ -11,13 +11,10 @@ import (
 )
 
 // obsKey identifies one emitted entry: its segment-qualified byte range plus a
-// hash of its body. The hash is required, because a range alone repeats:
-//
-// - Dropping or admitting an interior line changes which lines a group joined
-// over the same range (TestObservedIdentityIsPerEntryNotPerRange).
-//
-// - After a rewind to offset 0, a same-length truncate-and-rewrite goes
-// undetected and is read at the old offsets under the old tail id
+// hash of its body. A range alone repeats: dropping or admitting an interior line
+// changes which lines a group joined over it
+// (TestObservedIdentityIsPerEntryNotPerRange), and after a rewind to 0 an undetected
+// same-length rewrite is read at the old offsets
 // (TestTruncatedFileIsObservedAgainAtTheSameOffsets).
 //
 // Accepted residual: replaced content with the same range and an identical body, or

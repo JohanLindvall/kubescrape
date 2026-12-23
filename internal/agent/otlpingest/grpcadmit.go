@@ -175,19 +175,16 @@ func (s *Server) limitUnary(ctx context.Context, req any, _ *grpc.UnaryServerInf
 	return handler(ctx, req)
 }
 
-// decodedClaims carries each gRPC push's decoded charge from the codec, which takes
-// it before the decode, to the interceptor, which releases it when the handler
-// returns or answers the refusal. It is keyed by the message's identity, the only
-// thing the two share: the codec gets no context.
+// decodedClaims carries each gRPC push's decoded charge from the codec to the
+// interceptor, keyed by the message's identity: the codec gets no context.
 //
-// The codec never refuses itself: grpc-go turns its errors into codes.Internal,
-// which senders read as permanent. An over-budget message is left undecoded and
-// filed as claimRefused, and the interceptor answers retryably.
+// The codec must not refuse by itself, because grpc-go turns its errors into
+// codes.Internal, which senders read as permanent. An over-budget message is left
+// undecoded and filed as claimRefused, and the interceptor answers retryably.
 //
-// The interceptor may never run (a peer that cancels after its message, or sends
-// a second one), so claimReaper returns whatever is left when the RPC ends, and a
-// failed decode returns its own claim (abandonDecode). A leaked claim would hold
-// its budget and the decoded request for the process' life.
+// The interceptor may never run, so claimReaper and abandonDecode return what is
+// left. A leaked claim holds its budget and the decoded request for the process'
+// life.
 type decodedClaims struct {
 	mu sync.Mutex
 	m  map[any]int64

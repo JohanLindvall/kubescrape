@@ -650,14 +650,18 @@ func predeclared(signal string) starlark.StringDict {
 		"log":   logBuiltin(signal),
 		"print": printBuiltin(signal),
 		"fail":  failBuiltin(),
-		// The `*` and `+` rewrite targets. Named, not anonymous, because the
+		// The `*`, `+` and slice rewrite targets. Named, not anonymous, because the
 		// resolver only binds names — checkReservedNames keeps a script from
 		// binding them itself.
 		mulGuard:  mulBuiltin(),
 		addGuard:  addBuiltin(),
 		iaddGuard: iaddBuiltin(),
-		"range":   boundedRange(),
-		"int":     boundedInt(),
+
+		sliceGuard: sliceBuiltin(sliceGuard, false),
+		stepGuard:  sliceBuiltin(stepGuard, true),
+
+		"range": boundedRange(),
+		"int":   boundedInt(),
 	}
 	for _, name := range materialisers {
 		d[name] = boundedMaterialiser(name)

@@ -83,6 +83,23 @@ func TestValidateConfigRefusesWhatARealStartCannotHonour(t *testing.T) {
 	}
 }
 
+// An address that parses as host:port can still fail at bind, whose error does not
+// name the flag.
+func TestValidateConfigRefusesAddressesThatCannotBeBound(t *testing.T) {
+	for name, addr := range map[string]*string{"-listen": listen, "-metrics-listen": metricsListen, "-pprof-listen": pprofListen} {
+		for _, bad := range []string{" :9099", ":9099 ", " ", ":99999", ":-1", ":abc"} {
+			t.Run(name+"="+bad, func(t *testing.T) {
+				restoreFlags(t)
+				*addr = bad
+				err := validateConfig(discardLog())
+				if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%s %q", name, bad)) {
+					t.Fatalf("err = %v, want a refusal naming the flag and its value", err)
+				}
+			})
+		}
+	}
+}
+
 // The token file's readability is not checked: a dry run may run where the Secret
 // is not mounted.
 func TestValidateConfigAcceptsTheShippedShapes(t *testing.T) {

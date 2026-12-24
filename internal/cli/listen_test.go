@@ -22,7 +22,6 @@ func TestSameListenAddr(t *testing.T) {
 		{"127.0.0.1:4317", ":4317", true},   // the wildcard covers loopback
 		{":04317", ":4317", true},           // one port, two spellings
 		{":09090", ":9090", true},
-		{" :9090", ":9090", true},
 		{"127.0.0.1:4317", "10.0.0.1:4317", false},
 		{":4317", ":4318", false},
 		{"", ":4317", false},     // empty disables the listener
@@ -50,6 +49,14 @@ func TestCheckListenersRefusesByFlagName(t *testing.T) {
 		{"different hosts, one port", []Listener{{Flag: "-a", Addr: "127.0.0.1:9090"}, {Flag: "-b", Addr: "10.0.0.1:9090"}}, nil},
 		{"unparseable", []Listener{{Flag: "-listen", Addr: ":8080"}, {Flag: "-pprof-listen", Addr: "nonsense"}},
 			[]string{"-pprof-listen", `"nonsense"`, "not a listen address"}},
+		{"leading space", []Listener{{Flag: "-metrics-listen", Addr: " :9090"}}, []string{"-metrics-listen", `" :9090"`, "whitespace"}},
+		{"trailing space", []Listener{{Flag: "-metrics-listen", Addr: ":9090 "}}, []string{"-metrics-listen", `":9090 "`, "whitespace"}},
+		{"only a space", []Listener{{Flag: "-metrics-listen", Addr: " "}}, []string{"-metrics-listen", `" "`, "whitespace"}},
+		{"port out of range", []Listener{{Flag: "-metrics-listen", Addr: ":99999"}}, []string{"-metrics-listen", `":99999"`, "invalid port"}},
+		{"negative port", []Listener{{Flag: "-metrics-listen", Addr: ":-1"}}, []string{"-metrics-listen", `":-1"`, "invalid port"}},
+		{"unknown port name", []Listener{{Flag: "-metrics-listen", Addr: ":abc"}}, []string{"-metrics-listen", `":abc"`, "unknown port"}},
+		{"known port name", []Listener{{Flag: "-metrics-listen", Addr: ":http"}}, nil},
+		{"ephemeral port", []Listener{{Flag: "-metrics-listen", Addr: "127.0.0.1:0"}}, nil},
 		{"one address twice", []Listener{{Flag: "-metrics-listen", Addr: ":9090"}, {Flag: "-pprof-listen", Addr: ":9090", Note: PprofNote}},
 			[]string{"-metrics-listen", "-pprof-listen", `are both ":9090"`, "address already in use", "goroutine stacks"}},
 		{"one socket spelled two ways", []Listener{{Flag: "-listen", Addr: ":9090"}, {Flag: "-metrics-listen", Addr: "0.0.0.0:9090"}},

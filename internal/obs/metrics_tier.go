@@ -76,7 +76,10 @@ type ServiceGraphStat struct {
 // RegisterServiceGraphResharder publishes the tier's internal hop: how a shard
 // distributed pushed spans to the shards that own their traces. In
 // kubescrape_export_requests_total a failed hop looks like a collector failure.
+//
+// stats is sampled once per export or scrape (metrics.PerPass).
 func RegisterServiceGraphResharder(stats func() ServiceGraphReshardStat) {
+	stats = metrics.PerPass(Registry, stats)
 	Registry.CounterFunc("kubescrape_service_graph_spans_forwarded_total",
 		"Spans this shard handed to ANOTHER shard because that shard owns their trace, and which it accepted. Roughly (N-1)/N of everything pushed to this pod on an N-shard tier: the remainder is kubescrape_service_graph_spans_local_total. This is the tier's internal bandwidth.",
 		func() float64 { return float64(stats().SpansForwarded) })

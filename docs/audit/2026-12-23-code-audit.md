@@ -95,7 +95,7 @@ reviewer's. Line counts in section 5 are the reviewers' estimates.
 | # | Where | Defect | Evidence |
 |---|---|---|---|
 | **Fixed** C1 | `internal/agent/attrs/builder.go:449-481` `validateTemplate` | Any regex syntax error in the dry run is treated as a configuration error. A pattern composed around a value that is empty in the dry run does not compile, so a template that works in production is refused at startup. | test: `printf "^[%s]+$" (index .Pod.Annotations "chars")` refused with "missing closing ]"; `printf "%s{2}"` likewise. **Recheck:** The reverse also holds: a bad literal pattern in a branch the dry run does not take is accepted. |
-| C2 | `cmd/kubescrape-agent/servicegraph.go:619-623` | `-service-graph-endpoint` with no shard count is refused even when the section names explicit endpoints, which the other arms exempt. | test: refused with "has no shard count"; the section alone validates and is enabled. **Recheck:** Exempt explicit endpoints; do not delete the check (section 5.2), because a test requires its message. |
+| **Fixed** C2 | `cmd/kubescrape-agent/servicegraph.go:619-623` | `-service-graph-endpoint` with no shard count is refused even when the section names explicit endpoints, which the other arms exempt. | test: refused with "has no shard count"; the section alone validates and is enabled. **Recheck:** Exempt explicit endpoints; do not delete the check (section 5.2), because a test requires its message. |
 | **Fixed** C3 | `internal/agent/promscrape/failures.go:109-120` `failureReason` | For a plaintext HTTP server net/http replaces the `RecordHeaderError` with `http.ErrSchemeMismatch`, which no arm matches. The scrape is counted `other` and gets no hint. | test: reason `other`, note empty, through a real `http.Client` |
 | **Fixed** C4 | `internal/server/scrapeauth.go:215-249` | The secret lookup runs on the request context and every error other than not-found becomes a 502 with a counter and a warning, including the caller's own cancellation. | read. **Recheck:** Reproduced. Ignoring cancellations would hide a hung API server, where the caller's give-up is what ends the read. The read needs its own timeout. **Fixed:** The read runs apart from the request with a 5 s timeout, one at a time per ref, and shutdown cancels it. A timeout is counted, warned about and cached, also when every caller left first; a caller that leaves is recorded only as status 499. |
 | C5 | `internal/services/services.go` | A Service's selector is honoured whatever its type. Kubernetes ignores the selector of an ExternalName Service. | read (no reference to the Service type in `services` or `scrape`). **Recheck:** Reproduced. Kubernetes' endpoint controllers return early for ExternalName. |
@@ -104,7 +104,7 @@ reviewer's. Line counts in section 5 are the reviewers' estimates.
 | **Fixed** C8 | `internal/agent/promscrape/scraper.go:544`, `schedule.go:149-181` | A new target's `due` is set from a clock read after the first fetch, and the slack is a tenth of the interval. A slow first fetch makes the next tick "not due": one doubled gap. | read. **Recheck:** Reproduced: scrapes at 0.4, 4, 6 and 8 s for a 2 s interval. **Fixed** for a fetch shorter than the interval; one that outlasts it by more than the slack still costs a tick. |
 | **Fixed** C9 | `internal/agent/servicegraph/reshard.go:717-719, 753` | `failing[name]` is set on any error, permanent ones included. The next push probes that shard first and returns before the healthy shares are sent. | read |
 | C10 | `pkg/otlpsplit/otlpsplit.go:124-140` `abandonUnless` | The give-up latch never clears within a resource, so one scope with over-cap framing makes the remaining scopes of that resource accumulate into one over-cap part. | read. **Recheck:** Reproduced, and worse: scopes before the bad one are lost too. Clearing the latch per scope is unsafe (401 parts from one push). Send the good scopes first, then the bad ones. |
-| C11 | `internal/cli/listen.go:41-47` `CheckListeners` | Trims the address before checking it; the bind uses the raw flag value. `-metrics-listen=" :9090"` passes `-check-config` and fails at bind. | read. **Recheck:** Reproduced. Ports such as `:99999` and `:abc` pass as well. |
+| **Fixed** C11 | `internal/cli/listen.go:41-47` `CheckListeners` | Trims the address before checking it; the bind uses the raw flag value. `-metrics-listen=" :9090"` passes `-check-config` and fails at bind. | read. **Recheck:** Reproduced. Ports such as `:99999` and `:abc` pass as well. |
 
 ## 2. Diagnostics only
 
@@ -114,18 +114,18 @@ Confirmed by reading. None changes what is collected or delivered, except where 
 | Where | What |
 |---|---|
 | **Fixed** `internal/agent/promscrape/scraper.go:350`, `report.go:60` | `reportTargetSet` runs after the transform hook, so a hook that drops every target logs "the metadata service returned NO scrape targets". |
-| `cmd/kubescrape-agent/summary.go:197-199` | Logs `shards` from `Replicas`, which is 0 for an explicit-endpoints ring. |
-| `cmd/kubescrape-agent/main.go:1353` `startNodeInfo` | Omits `PollConfig.What`, so the warning names the Go type. |
+| **Fixed** `cmd/kubescrape-agent/summary.go:197-199` | Logs `shards` from `Replicas`, which is 0 for an explicit-endpoints ring. |
+| **Fixed** `cmd/kubescrape-agent/main.go:1353` `startNodeInfo` | Omits `PollConfig.What`, so the warning names the Go type. |
 | **Fixed** `internal/agent/promscrape/failures.go:262` `failureNote` | The `tls` note ignores the pipeline and names a monitor's `tlsConfig` for a kubelet scrape. |
 | **Fixed** `internal/agent/otlpingest/lookup.go:237` `noteLookupFailed` | A sender's own cancellation is reported as a metadata-service outage. **Fixed:** Still reported, worded separately with the elapsed time and with its own throttle, because the sender may have given up on a hung service. |
 | `internal/scrape/targets.go:216-240` `ServiceDoor.podPorts` | Tests the ceiling before the duplicate check, unlike `podPorts`, so `/v1/explain` calls a duplicate 17th port "capped". |
-| `internal/agent/debugtap/http.go:90-92` | No ticked signal box means no `signal` parameter, which the server reads as all three. |
+| **Fixed** `internal/agent/debugtap/http.go:90-92` | No ticked signal box means no `signal` parameter, which the server reads as all three. |
 | **Fixed** `internal/agent/journald/convert.go:131` | `SYSLOG_IDENTIFIER` is exported without the UTF-8 repair `sanitize` gives MESSAGE. **Recheck:** it also becomes `service.name` for entries without a unit. |
 | **Fixed** `internal/agent/events/events.go:541-568` | The comment says clearing the retained batch "loses nothing". After the resume revision is compacted the re-list holds only each Event's latest state. **Recheck:** the loss itself is D22. **Fixed** in the comment only; D22 stays open. |
 | **Fixed** `internal/agent/azurediag/azurediag.go:195` | The commit runs on the cancelled context at shutdown; the failure is suppressed and the successor re-reads the poll. Duplicates only. |
 | **Fixed** `internal/agent/azurediag/kafka.go:434`, `kgolog.go:25` | Comments call v1.22.0 "the go.mod pin". `go.mod` pins v1.22.5. **Recheck:** `kgolog.go` says only "re-checked on v1.22.0". Check both claims against v1.22.5 before changing them. **Fixed:** the SASL logging claim holds. The other was wrong: v1.22.5 reports a rejected SASL credential as an unscoped fetch error after about 5 s of refusals, so the consumer is rebuilt. `docs/CONFIGURATION.md` said it never was. |
-| `internal/cli/gates.go:36-40` | The comment says the warning carries `waited`; the code logs `elapsed`. |
-| `internal/obs/metrics_tier.go:82` | Says every struct-shaped hook is sampled once through `PerPass`; `RegisterServiceGraphResharder` is not. |
+| **Fixed** `internal/cli/gates.go:36-40` | The comment says the warning carries `waited`; the code logs `elapsed`. **Fixed** by the comment sweep in #68, which removed that comment. |
+| **Fixed** `internal/obs/metrics_tier.go:82` | Says every struct-shaped hook is sampled once through `PerPass`; `RegisterServiceGraphResharder` is not. **Fixed:** the hook is now sampled once per pass. |
 
 ## 3. Rejected claims
 

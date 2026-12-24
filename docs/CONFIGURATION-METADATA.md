@@ -138,12 +138,14 @@ without it, so the next request finds the value cached.
 
 On pods, or on Services whose selector matches the pod (service ports
 translate through `targetPort`; duplicates across both sources are reported
-once, pod source wins):
+once, pod source wins). An `ExternalName` Service selects no pods, for
+annotations and monitors alike: Kubernetes ignores its selector, including one
+left over from before the Service changed to that type.
 
 | Annotation | Meaning |
 |---|---|
 | `prometheus.io/scrape` | `"true"` to generate targets |
-| `prometheus.io/port` | comma-separated port numbers and/or names; absent = every declared port. A NAME resolves to exactly one port, and identically on every path (this annotation, a Service's named `targetPort`, a monitor endpoint): a **regular container's** declaration is preferred over an init/sidecar or ephemeral one — matching `podutil.FindPort` and the EndpointSlice controller, so a native sidecar sharing the app's port name cannot win — and a name only a sidecar declares still resolves, since Kubernetes has no answer for that case at all. `/v1/explain` reports which case applied |
+| `prometheus.io/port` | comma-separated port numbers and/or names; absent = every declared **TCP** port. A UDP or SCTP port is used only when this annotation names it. A NAME resolves to exactly one port, and identically on every path (this annotation, a Service's named `targetPort`, a monitor endpoint): a **TCP** declaration is preferred over a UDP or SCTP one, then a **regular container's** over an init/sidecar or ephemeral one. For a TCP Service port that matches `podutil.FindPort` and the EndpointSlice controller, which require the protocol to match and, since Kubernetes v1.32, search native sidecars after the regular containers. A name that only an ordinary init or ephemeral container declares, or that no container declares as TCP, still resolves here although Kubernetes has no answer for it. `/v1/explain` reports which case applied |
 | `prometheus.io/path` | default `/metrics` |
 | `prometheus.io/scheme` | `http` (default) or `https` |
 

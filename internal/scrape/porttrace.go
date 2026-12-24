@@ -11,6 +11,7 @@ type portOutcome uint8
 const (
 	portServed     portOutcome = iota // resolves to port, which becomes a target
 	portUnresolved                    // names a port no container of the pod declares
+	portNotTCP                        // not named by an annotation, and not declared as TCP
 	portOutOfRange                    // port is outside 1-65535
 	portDuplicate                     // port was already served by an earlier step
 	portCapped                        // the door already produced MaxPortsPerPod targets
@@ -28,6 +29,7 @@ type portStep struct {
 	portName string // the container port's name, when a name was declared or resolved
 	svcPort  services.Port
 	port     int32
+	protocol string // the declared port's
 	outcome  portOutcome
 	repeats  int // how many later, identical entries were folded into this one
 }

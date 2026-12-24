@@ -68,7 +68,7 @@ func (p *pipelines) startServiceGraph(ctx context.Context) error {
 	}
 	// Tokens() re-reads only when called, so without Run a rotation goes unnoticed
 	// on a quiet listener and the revoked token stays accepted. Run is also the
-	// only thing that refreshes the set the gRPC auth tap reads (sgReceiver.cached).
+	// only thing that refreshes the set the gRPC auth tap reads (Rotating.Cached).
 	//
 	// Outside the lifecycle: it holds nothing, and a read on a wedged mount must not
 	// delay the shutdown.
@@ -118,15 +118,7 @@ func (p *pipelines) startServiceGraph(ctx context.Context) error {
 		}
 	}
 
-	rcv := &sgReceiver{
-		grpcAddr: *serviceGraphListen,
-		httpAddr: *serviceGraphHTTPListen,
-		tokens:   tok.Tokens,
-		cached:   tok.Cached,
-		consume:  ownerReceive(owner),
-		ready:    p.ready.gate(gateServiceGraph),
-		log:      p.log,
-	}
+	rcv := p.newInternalReceiver(tok, owner)
 	p.spawn("service-graph receiver", func(ctx context.Context) {
 		if err := rcv.Run(ctx); err != nil {
 			// Fatal: a shard with a dead internal receiver would look healthy while

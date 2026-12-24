@@ -364,7 +364,7 @@ func retryInfoStatus(c codes.Code, msg string) error {
 	return st.Err()
 }
 
-// GRPCForwardStatus must return retryable codes for transient forwarding
+// grpcForwardStatus must return retryable codes for transient forwarding
 // failures and permanent codes only for definitive upstream rejections.
 func TestGRPCForwardStatus(t *testing.T) {
 	cases := []struct {
@@ -394,9 +394,9 @@ func TestGRPCForwardStatus(t *testing.T) {
 		{status.Error(codes.Internal, "upstream bug"), codes.Unavailable},
 	}
 	for _, c := range cases {
-		got := status.Code(GRPCForwardStatus(c.err))
+		got := status.Code(grpcForwardStatus(c.err))
 		if got != c.want {
-			t.Errorf("GRPCForwardStatus(%v) = %v, want %v", c.err, got, c.want)
+			t.Errorf("grpcForwardStatus(%v) = %v, want %v", c.err, got, c.want)
 		}
 	}
 }

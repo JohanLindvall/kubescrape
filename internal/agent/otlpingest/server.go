@@ -105,7 +105,7 @@ type ServerConfig struct {
 	// and the byte budgets scale with it. The HTTP body cap is unaffected. Values
 	// past what gRPC can frame are clamped.
 	MaxRecvBytes int
-	// Ready is called once every configured listener is bound (Listeners.Ready).
+	// Ready is called once every configured listener is bound (listeners.Ready).
 	Ready  func()
 	Logger *slog.Logger
 }
@@ -134,7 +134,7 @@ type Server struct {
 	grpcMaxRecv int
 	// stampPeer: the enricher reads the peer address, so stamp it (peer.go).
 	stampPeer bool
-	body      *BodyReader
+	body      *bodyReader
 	// reservedWarns is keyed by stripped key: the operator-wired ReservedAttrs,
 	// never sender-chosen, so the table is sized to exactly that.
 	reservedWarns *logdedupe.Table
@@ -187,44 +187,48 @@ func NewServer(cfg ServerConfig) *Server {
 
 // Run serves until ctx is cancelled, then shuts both listeners down.
 func (s *Server) Run(ctx context.Context) error {
-	l := Listeners{Name: "otlp ingest", Logger: s.log, Ready: s.cfg.Ready}
-
+	l := listeners{Name: "otlp ingest", Logger: s.log, Ready: s.cfg.Ready}
 	if s.cfg.GRPCAddr != "" {
 		l.GRPCAddr = s.cfg.GRPCAddr
-		l.GRPC = grpc.NewServer(append([]grpc.ServerOption{
-			KeepaliveOption(),
-			// MaxRecvMsgSize caps one message, and MaxConcurrentStreams the RPCs
-			// per connection; connections are not capped, so neither is a
-			// server-wide bound. Those are the tap's budget, which bounds
-			// concurrent buffering before grpc-go reads a message, and the
-			// interceptor's semaphore, which runs only after the decode.
-			grpc.MaxRecvMsgSize(s.grpcMaxRecv),
-			// grpc-go decodes the headers before the tap runs.
-			MaxHeaderListSizeOption(),
-			grpc.MaxConcurrentStreams(uint32(s.maxInFlight)),
-		}, s.admissionOptions()...)...)
-		if s.cfg.Exporter != nil {
-			plogotlp.RegisterGRPCServer(l.GRPC, &logsGRPC{s: s})
-			pmetricotlp.RegisterGRPCServer(l.GRPC, &metricsGRPC{s: s})
-		}
-		if s.cfg.Traces != nil {
-			ptraceotlp.RegisterGRPCServer(l.GRPC, &tracesGRPC{s: s})
-		}
+		l.GRPC = s.grpcServer()
 	}
-
 	if s.cfg.HTTPAddr != "" {
-		mux := http.NewServeMux()
-		if s.cfg.Exporter != nil {
-			mux.HandleFunc("POST /v1/logs", s.handleHTTPLogs)
-			mux.HandleFunc("POST /v1/metrics", s.handleHTTPMetrics)
-		}
-		if s.cfg.Traces != nil {
-			mux.HandleFunc("POST /v1/traces", s.handleHTTPTraces)
-		}
-		l.HTTP = NewPushHTTPServer(s.cfg.HTTPAddr, mux)
+		l.HTTP = s.httpServer()
 	}
-
 	return l.Run(ctx)
+}
+
+// grpcServer builds the gRPC arm. The codec, the tap, the interceptor and the claim
+// reaper share per-RPC state, so wiring a subset leaks charges.
+//
+// The tap's budget bounds concurrent buffering before grpc-go reads a message; the
+// interceptor's semaphore runs only after the decode.
+func (s *Server) grpcServer() *grpc.Server {
+	srv := newPushGRPCServer(s.grpcMaxRecv, uint32(s.maxInFlight), newDepthGuardCodec(s.noteTooDeep, s),
+		grpc.InTapHandle(s.tapAdmit),
+		grpc.UnaryInterceptor(s.limitUnary),
+		grpc.StatsHandler(claimReaper{s: s}),
+	)
+	if s.cfg.Exporter != nil {
+		plogotlp.RegisterGRPCServer(srv, &logsGRPC{s: s})
+		pmetricotlp.RegisterGRPCServer(srv, &metricsGRPC{s: s})
+	}
+	if s.cfg.Traces != nil {
+		ptraceotlp.RegisterGRPCServer(srv, &tracesGRPC{s: s})
+	}
+	return srv
+}
+
+func (s *Server) httpServer() *http.Server {
+	mux := http.NewServeMux()
+	if s.cfg.Exporter != nil {
+		mux.HandleFunc("POST /v1/logs", s.handleHTTPLogs)
+		mux.HandleFunc("POST /v1/metrics", s.handleHTTPMetrics)
+	}
+	if s.cfg.Traces != nil {
+		mux.HandleFunc("POST /v1/traces", s.handleHTTPTraces)
+	}
+	return newPushHTTPServer(s.cfg.HTTPAddr, mux)
 }
 
 // forwardLogs is the enrich-and-forward step for a decoded logs push, shared by

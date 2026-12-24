@@ -171,7 +171,7 @@ Each has callers in tests only, or none.
 | **Partly fixed** `internal/servicemonitors` | `Index.Upsert`, `Index.UpsertPodMonitor`, `Index.Endpoints`, `AuthRefs.Len`. **Partly fixed** in #79: `Endpoints` and `AuthRefs.Len` are removed. **Rejected** for `Upsert` and `UpsertPodMonitor`: they are three-line wrappers with about 90 test uses across packages |
 | **Fixed** `internal/agent/otlpexport/buffer.go:107`, `route/route.go:145` | `Buffer.Bytes`, `partialFailure.Errors` (the latter was named in the transport guide, since removed). `partialFailure.Errors` is removed; `Buffer.Bytes` remains. **Fixed** in #79: `Buffer.Bytes` is removed too |
 | **Fixed** `internal/leader/leader.go:79` | `Namespace` is a one-line pass-through to `selfmeta.Namespace` with one caller. **Fixed** in #79: inlined into its caller, with the warning that a wrong namespace elects a second leader |
-| **Fixed** `internal/agent/otlpingest/forwardstatus.go:23` | `GRPCForwardStatus` wraps its unexported twin. **Fixed** in #79: the twin is removed and the exported name stays, because the invariants page lists it |
+| **Fixed** `internal/agent/otlpingest/forwardstatus.go:23` | `GRPCForwardStatus` wraps its unexported twin. **Fixed** in #79: the twin is removed. The name stayed exported until #105 moved its only outside caller into the package |
 
 ### 5.2 Simplifications that also fix a defect above
 

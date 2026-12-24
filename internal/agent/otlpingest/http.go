@@ -40,7 +40,7 @@ func (s *Server) servePush(w http.ResponseWriter, r *http.Request,
 		if errors.Is(err, errBufferBudget) {
 			s.noteShed(shedBuffer, r.RemoteAddr)
 		}
-		WriteBodyError(w, err)
+		writeBodyError(w, err)
 		return
 	}
 	defer s.body.Release(charged)
@@ -72,13 +72,13 @@ func (s *Server) servePush(w http.ResponseWriter, r *http.Request,
 		// names the collector and tenant destinations, so it goes only to the log
 		// (see forwardFailureText).
 		if r, ok := errors.AsType[receiveRefusal](err); ok {
-			http.Error(w, r.err.Error(), HTTPForwardStatus(r.err))
+			http.Error(w, r.err.Error(), httpForwardStatus(r.err))
 			return
 		}
-		http.Error(w, s.noteForwardFailure(signal, r.RemoteAddr, err), HTTPForwardStatus(err))
+		http.Error(w, s.noteForwardFailure(signal, r.RemoteAddr, err), httpForwardStatus(err))
 		return
 	}
-	WriteProto(w, resp)
+	writeProto(w, resp)
 }
 
 func (s *Server) handleHTTPLogs(w http.ResponseWriter, r *http.Request) {

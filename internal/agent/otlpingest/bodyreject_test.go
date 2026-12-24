@@ -217,7 +217,7 @@ func TestBudgetRefusalKeepsItsClassWhenTheUploadAlsoAborted(t *testing.T) {
 		t.Errorf("status = %d, want 429", got)
 	}
 	w := httptest.NewRecorder()
-	WriteBodyError(w, err)
+	writeBodyError(w, err)
 	if got := w.Header().Get("Retry-After"); got != "1" {
 		t.Errorf("Retry-After = %q, want \"1\": the sender still holds an intact payload", got)
 	}
@@ -279,7 +279,7 @@ func TestDoorRefusalWarnsOncePerReasonAndNamesThePeer(t *testing.T) {
 	}
 }
 
-// The shared BodyReader's counting must reach the ingest server's own HTTP
+// The shared bodyReader's counting must reach the ingest server's own HTTP
 // door.
 func TestServerDoorRefusalIsCounted(t *testing.T) {
 	srv := httpTestServer(t, &captureExporter{})
@@ -711,7 +711,7 @@ func TestDecodablePayloadCountsNothing(t *testing.T) {
 // hop in one process. The counter means "refused at an unauthenticated
 // listener", so sibling-shard traffic must not move it.
 func TestInternalHopBodyReaderIsNotOnTheApplicationCounter(t *testing.T) {
-	br := NewBodyReader(64) // what cmd/kubescrape-agent/sgreceiver.go builds
+	br := newBodyReader(64) // what InternalReceiver builds
 	cases := []func() *http.Request{
 		func() *http.Request {
 			r := httptest.NewRequest("POST", "/v1/traces", strings.NewReader("{}"))
@@ -752,7 +752,7 @@ func TestInternalHopBodyReaderIsNotOnTheApplicationCounter(t *testing.T) {
 // Only the observation differs on the internal hop, not the statuses.
 func TestInternalHopKeepsItsStatuses(t *testing.T) {
 	const limit = 64
-	br := NewBodyReader(limit)
+	br := newBodyReader(limit)
 	r := httptest.NewRequest("POST", "/v1/traces", bytes.NewReader(compressedOnlyOverCap(t, limit)))
 	r.Header.Set("Content-Type", "application/x-protobuf")
 	r.Header.Set("Content-Encoding", "gzip")

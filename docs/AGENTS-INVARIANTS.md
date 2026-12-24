@@ -26,7 +26,7 @@ refusal policies stay with the caller.
 | Per-record log processing | `internal/agent/logchain` |
 | Permanent or transient export error | `otlpexport`: `IsPermanent`, `JoinErrs` for several destinations, `MarkPartlyDelivered` when one accepted its share; `logchain.SettlePermanent` |
 | Start time of a cumulative point | `metrics.StartBefore` |
-| OTLP receive and relay | `otlpingest`: `BodyReader`, `WriteBodyError`, `WriteProto`, `GRPCForwardStatus`, `HTTPForwardStatus` |
+| OTLP receive and relay | `otlpingest`: `Server` for applications, `InternalReceiver` for the internal hop; `newPushGRPCServer`, `newPushHTTPServer` and `bodyReader` hold the guards both need |
 | Cumulative trace-derived series | `internal/agent/cumagg.Store` |
 | Trace-id sampling, rate buckets | `internal/agent/tracehash` |
 | Test polling, free listen address, log buffer and record handler | `internal/testsupport`; tests of public packages keep their own |

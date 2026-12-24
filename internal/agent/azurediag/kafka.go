@@ -82,8 +82,8 @@ func (k *KafkaConfig) Resolve(log *slog.Logger) error {
 		k.applyEntityPath(parsed.EntityPath, log)
 		k.Mechanism = connectionStringMechanism(k.ConnectionStringFile)
 	} else {
-		if host == "" {
-			return errors.New("azure event hubs: set -azure-eventhub-namespace or -azure-eventhub-connection-string-file")
+		if err := ValidateNamespaces([]string{k.Namespace}, nil); err != nil {
+			return err
 		}
 		ts := managedIdentitySource(hostOnly(host), k.ClientID, k.TenantID, nil, log)
 		k.Mechanism, k.Invalidate = ts.mechanism(), ts.invalidate

@@ -75,9 +75,11 @@ func TestAzureNamespaceRefusalsAgree(t *testing.T) {
 	defer func(on bool, ns, conn string) { *azureOn, *azureNamespace, *azureConnFile = on, ns, conn }(*azureOn, *azureNamespace, *azureConnFile)
 	*azureOn = true
 	for name, tc := range map[string]struct{ namespaces, files, want string }{
-		"ambiguous": {"a.example,b.example", "/does/not/exist", "at most one namespace"},
-		"neither":   {"", "", "-azure-eventhub-connection-string-file"},
-		"blank":     {" , ", ",", "-azure-eventhub-connection-string-file"},
+		"ambiguous":                 {"a.example,b.example", "/does/not/exist", "at most one namespace"},
+		"neither":                   {"", "", "-azure-eventhub-connection-string-file"},
+		"blank":                     {" , ", ",", "-azure-eventhub-connection-string-file"},
+		"no host":                   {"sb://", "", "-azure-eventhub-connection-string-file"},
+		"one of two without a host": {"a.example,sb://", "", "-azure-eventhub-connection-string-file"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			*azureNamespace, *azureConnFile = tc.namespaces, tc.files

@@ -337,7 +337,7 @@ func TestCheckpointBeyondSizeWithMatchingHeadRestarts(t *testing.T) {
 	tl.flush(ctx)
 	tl.saveCheckpoints()
 
-	// Below the committed offset, head intact.
+	// Below the commit frontier, head intact.
 	if err := os.Truncate(path, 16); err != nil {
 		t.Fatal(err)
 	}
@@ -624,7 +624,7 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	}
 	tailBefore := f.tail
 
-	// Below the committed offset with the head intact, so only the size shows the
+	// Below the commit frontier with the head intact, so only the size shows the
 	// truncation.
 	if err := os.Truncate(path, 16); err != nil {
 		t.Fatal(err)

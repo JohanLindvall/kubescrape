@@ -94,7 +94,7 @@ func TestFingerprintGuardsCheckpointResume(t *testing.T) {
 	testsupport.WaitFor(t, "first run record", func() bool { return len(exp1.get()) == 1 })
 	stop1()
 
-	// Different content, longer than the committed offset. The inode may be reused, so the
+	// Different content, longer than the commit frontier. The inode may be reused, so the
 	// fingerprint must catch the replacement.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)

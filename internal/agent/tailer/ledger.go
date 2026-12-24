@@ -33,8 +33,15 @@ type logItem struct {
 
 // ledger is one file's offset accounting across its two pipeline stages; it is
 // embedded in file. It owns the commit frontiers of the live file and of the segments:
-// lines are fed or skipped, claim and settle commit an export, and newIncarnation,
-// rotate and rewind say what happened to the rest. It does no I/O.
+//
+//   - restore resumes at a stored position;
+//   - lines are fed (streamState) or skipped, and absorbSkipped passes the frontier over
+//     the skipped ones;
+//   - claim and settle commit an export;
+//   - newIncarnation, rotate and rotateUnread say that the path has other content;
+//   - discardLive and rewindTail say that what is not committed is read again.
+//
+// It does no I/O.
 //
 // The checkpoint must never advance past watermark(), the lowest position still
 // buffered, or a crash skips un-exported lines. The multiline package hands the
@@ -44,7 +51,7 @@ type logItem struct {
 // A group straddling a rename rotation is carried into the new inode; its old
 // lines commit to their own segment, never to the new tail. segments (oldest
 // first, checkpointed) are the rotated-away incarnations still owed. While
-// segmentsFed is false their ranges are re-read before the new inode.
+// segmentsFed is false, the ranges of those not fed are re-read before the new inode.
 type ledger struct {
 	streams []*streamState
 
@@ -96,10 +103,10 @@ func (l *ledger) fedEnd() int64 {
 	return end
 }
 
-// rereadTail returns where to read the tail again: from its frontier. The lines
-// skipped past it are read again too, and a stale skipEnd would let absorbSkipped move
+// rewindTail forgets the lines skipped past the tail's frontier and returns the frontier,
+// from where the tail is to be read again. A stale skipEnd would let absorbSkipped move
 // committed over lines that are about to be fed.
-func (l *ledger) rereadTail() int64 {
+func (l *ledger) rewindTail() int64 {
 	l.skipEnd = 0
 	return l.committed
 }
@@ -168,10 +175,10 @@ func (l *ledger) state(key string) *streamState {
 // pointers.
 func (l *ledger) resetStreams() { l.streams = nil }
 
-// rewind records that the pipeline's lines were discarded unemitted, so that
+// discardLive records that the pipeline's lines were discarded unemitted, so that
 // everything past the frontiers is read again, the segments before the tail. Not for
 // a drained pipeline, whose lines are still live.
-func (l *ledger) rewind() {
+func (l *ledger) discardLive() {
 	l.resetStreams()
 	// The re-read claims these again. The tail id stays the same, so if the content
 	// were replaced in place now, a stale high would commit unexported bytes.
@@ -301,7 +308,7 @@ func (l *ledger) claim(c claims, start, end pos) {
 
 // settle commits what a delivered or permanently rejected export claimed, as far as
 // nothing before it is still buffered. It returns the segments this completes, whose
-// files the caller must close.
+// files the caller must close. It adds the withheld positions of earlier exports to c.
 func (l *ledger) settle(c claims) (retired []*segment) {
 	for seg, off := range l.exportedHighs {
 		if off > c[seg] {
@@ -433,7 +440,7 @@ func (f *file) closeSegments() {
 }
 
 // watermark returns the lowest position still buffered in the pipeline;
-// committed offsets must not advance past it.
+// commit frontiers must not advance past it.
 func (l *ledger) watermark() (pos, bool) {
 	var wm pos
 	found := false

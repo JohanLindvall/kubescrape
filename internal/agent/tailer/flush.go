@@ -329,7 +329,7 @@ func (t *Tailer) advanceBatch(inf *batchInfo) {
 	}
 }
 
-// failBatch rewinds a failed batch's files to their committed offsets, to be
+// failBatch rewinds a failed batch's files to their commit frontiers, to be
 // re-read.
 func (t *Tailer) failBatch(inf *batchInfo, err error) {
 	obs.LogExportFailures.Inc()

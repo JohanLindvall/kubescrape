@@ -38,7 +38,7 @@ func (t *Tailer) boundGroup(ctx context.Context, f *file, st *streamState, key s
 // newPipeline (re)creates the file's aggregation stages, discarding what the old
 // ones buffered, to be read again.
 func (t *Tailer) newPipeline(f *file) {
-	f.rewind()
+	f.discardLive()
 	t.rebuildPipeline(f)
 }
 

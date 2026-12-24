@@ -91,7 +91,7 @@ offset accounting entirely (a crash loses buffered groups).
    silence. Their issue trackers are full of precisely the bugs the audit
    rounds fixed here: inode-reuse duplicates, registry growth, torn records
    after in-place rewrites, fd exhaustion during outages. The
-   `restartAt`/fingerprint-extension/quarantine code is the shape correctness
+   `restart`/fingerprint-extension/quarantine code is the shape correctness
    takes when those are *not* accepted as known limitations.
 
 The test suite runs about twice the production line count — an

@@ -252,7 +252,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 		}
 		f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 		f.archiveEOF = false
-		// readPos is the committed offset after a rewind, and the early end of an
+		// readPos is the commit frontier after a rewind, and the early end of an
 		// archive that has grown since.
 		gz, err := gzipAt(f.f, f.path, f.readPos)
 		if err != nil {

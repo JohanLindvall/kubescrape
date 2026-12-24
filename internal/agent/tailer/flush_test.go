@@ -835,8 +835,8 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 			"checkpoint jump to %d", high)
 	}
 
-	// The file is truncated and rewritten shorter. readPos is 0, so nothing detects the
-	// swap.
+	// The file is truncated and rewritten shorter, and lines of the new content are fed
+	// before anything notices.
 	repl := timeNowCRI() + " stderr F replacement"
 	replEnd := int64(len(repl) + 1)
 	tl.feedLine(ctx, f, repl, 0, replEnd, time.Now())

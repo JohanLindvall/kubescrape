@@ -3,7 +3,7 @@
 package tailer
 
 // Rotation and rewind: draining a rotated-away inode, closing the tail into a
-// segment, saving the hop, and rewinding to the committed offset after a failed
+// segment, saving the hop, and rewinding to the commit frontier after a failed
 // export.
 
 import (
@@ -161,7 +161,7 @@ func (t *Tailer) identitySaveDue() bool {
 	return t.identitiesUnsaved && !t.positionsOutage.Failing()
 }
 
-// rewind returns a file to its committed offset, discarding the pipeline: its lines
+// rewind returns a file to its commit frontier, discarding the pipeline: its lines
 // will be re-fed.
 func (t *Tailer) rewind(f *file) {
 	f.rewindGen++

@@ -215,7 +215,7 @@ type entry struct {
 // restart returns the byte-consumption state to the commit frontier, with everything
 // whose lifetime is bound to pending. Every restart and rewind path must use it.
 func (f *file) restart() {
-	off := f.rereadTail()
+	off := f.rewindTail()
 	f.readPos = off
 	f.lineStart = off
 	// From pendingBase, not pending, which may have been re-sliced forward.

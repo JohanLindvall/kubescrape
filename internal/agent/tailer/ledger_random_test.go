@@ -107,7 +107,7 @@ func (s *ledgerSim) step() {
 		what = "truncate"
 		s.emitAll()
 		s.l.newIncarnation()
-		s.live, s.readPos = &simFile{inode: s.live.inode}, s.l.rereadTail()
+		s.live, s.readPos = &simFile{inode: s.live.inode}, s.l.rewindTail()
 	default:
 		what = "restart"
 		s.restart()
@@ -245,8 +245,8 @@ func (s *ledgerSim) forget() {
 
 func (s *ledgerSim) rewind() {
 	s.forget()
-	s.l.rewind()
-	s.readPos = s.l.rereadTail()
+	s.l.discardLive()
+	s.readPos = s.l.rewindTail()
 }
 
 func (s *ledgerSim) restart() {
@@ -258,7 +258,7 @@ func (s *ledgerSim) restart() {
 	off := s.l.frontier()
 	s.l = ledger{}
 	s.l.restore(off, pending)
-	s.readPos = s.l.rereadTail()
+	s.readPos = s.l.rewindTail()
 }
 
 // rename stands in for the drain and reopen.
@@ -272,7 +272,7 @@ func (s *ledgerSim) rename(drained bool) {
 	}
 	s.rotated = append(s.rotated, s.live)
 	s.live = &simFile{inode: uint64(len(s.rotated))}
-	s.readPos = s.l.rereadTail()
+	s.readPos = s.l.rewindTail()
 }
 
 func (s *ledgerSim) fileOf(sg *segment) *simFile { return s.rotated[sg.inode] }

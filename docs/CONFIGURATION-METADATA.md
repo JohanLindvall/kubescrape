@@ -130,7 +130,9 @@ INDEXED monitor endpoint — the monitor failed to parse, was refused by
 `-monitor-namespaces`, or the ref is a typo) and `bad_request`. Each logs once
 per ref, or once per process for the flag-level ones, and never the token.
 Every one of them becomes `up=0` on a target whose agent sees only a status
-code.
+code. An agent that leaves before the Secret is read is none of these: it shows
+only as code `499` in `kubescrape_http_requests_total`. The read continues
+without it, so the next request finds the value cached.
 
 ## Scrape annotations
 

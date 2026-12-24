@@ -49,10 +49,10 @@ func TestStartRefusesAnUnusableResource(t *testing.T) {
 			if err == nil {
 				t.Fatalf("started with %v:\n%s", tc.args, out)
 			}
-			// The child prints run()'s error last, on a line of its own.
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if got := lines[len(lines)-1]; !strings.HasPrefix(got, tc.want) {
-				t.Errorf("error = %q, want it to start with %q:\n%s", got, tc.want, out)
+			// The child prints run()'s error on a line of its own. A warning of a
+			// background pipeline can follow it.
+			if !strings.Contains("\n"+string(out), "\n"+tc.want) {
+				t.Errorf("no line starts with %q:\n%s", tc.want, out)
 			}
 		})
 	}

@@ -4,6 +4,7 @@ package debugtap
 
 import (
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -34,6 +35,9 @@ func startUI(t *testing.T, signals ...string) string {
 	t.Helper()
 	node, err := exec.LookPath("node")
 	if err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal(err) // a skip there would be read as coverage
+		}
 		t.Skip("node is not installed, and the page's script needs a JavaScript engine")
 	}
 	rec := httptest.NewRecorder()

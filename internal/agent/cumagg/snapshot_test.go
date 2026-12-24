@@ -11,6 +11,8 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+
+	"github.com/JohanLindvall/kubescrape/internal/metrics"
 )
 
 // histSeries and histSlot are a minimal aggregator in the shape both real ones
@@ -99,7 +101,7 @@ func (h *snapHarness) render(sm pmetric.ScopeMetrics, now time.Time) {
 	ts := pcommon.NewTimestampFromTime(now)
 	dps := HistMetric(sm, "latency", "")
 	for i := range snap {
-		PutHistPoint(dps.AppendEmpty(), &snap[i].lat, h.bounds, StartBefore(pcommon.NewTimestampFromTime(snap[i].start), ts), ts)
+		PutHistPoint(dps.AppendEmpty(), &snap[i].lat, h.bounds, metrics.StartBefore(pcommon.NewTimestampFromTime(snap[i].start), ts), ts)
 	}
 }
 

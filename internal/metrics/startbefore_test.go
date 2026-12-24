@@ -2,13 +2,9 @@
 
 package metrics
 
-// A point's StartTimeUnixNano must be before its TimeUnixNano, or be omitted. An
-// export reads its clock once, before the first snapshot, so a sample admitted after
-// that carries a LATER start (see startOf, and cumagg's StartBefore).
-//
-// Every kind is pinned: a counter's start is backdated three minutes
-// (counterBaselineSeconds), which hides the inversion. The window is reproduced by
-// pinning the series clock AHEAD of the wall clock the exports read.
+// Every point written goes through StartBefore. A start later than the point is produced
+// by pinning the series clock AHEAD of the wall clock the exports read. Every kind is
+// covered, because a counter's backdated start (counterBaselineSeconds) can hide it.
 
 import (
 	"context"
@@ -57,8 +53,19 @@ func forEachPointStart(exp *capExporter, fn func(name string, start, ts pcommon.
 	}
 }
 
-// A consumer may reject a start after the point's time, and reads one equal to it as a
-// reset. While the clock is stepped back, that would be a reset on every export.
+func TestStartBefore(t *testing.T) {
+	ts := pcommon.Timestamp(1_000)
+	for _, tc := range []struct{ start, want pcommon.Timestamp }{
+		{500, 500},
+		{1_000, 0}, // equal reads as a reset
+		{1_500, 0},
+	} {
+		if got := StartBefore(tc.start, ts); got != tc.want {
+			t.Errorf("StartBefore(%v, %v) = %v, want %v", tc.start, ts, got, tc.want)
+		}
+	}
+}
+
 func TestStartIsBeforeThePointTimestampOrOmitted(t *testing.T) {
 	// The series clock runs an hour ahead of the wall clock Export reads.
 	setTimeForTest(time.Now().Add(time.Hour))

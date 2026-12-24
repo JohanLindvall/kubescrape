@@ -162,7 +162,7 @@ func TestTemplateValidation(t *testing.T) {
 		"owner": `{{ (index .Pod.Owners 0).Name }}`,                  // nil slice at dry-run; every owned pod has index 0
 		"short": `{{ slice .Pod.Name 0 5 }}`,                         // empty name at dry-run
 		"svc":   `{{ .Service.Name }}`,                               // nil .Service at runtime is the not-applicable case
-		"pat":   `{{ regexMatch (index .Pod.Labels "p") "x" }}`,      // data-derived pattern: "" at dry-run, compiles
+		"pat":   `{{ regexMatch (index .Pod.Labels "p") "x" }}`,      // data-derived pattern: compiled only at runtime
 		"env":   `{{ regexMatch (env "KUBESCRAPE_UNSET_PAT") "x" }}`, // unset env -> "" pattern
 	}
 	b, err := NewBuilder(&Config{Attributes: ok}, nil)

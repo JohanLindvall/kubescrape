@@ -189,3 +189,36 @@ func TestBaselineGivenBackAfterALongOutageStaysAfterTheFinalPoint(t *testing.T) 
 		f.wantValues(fresh, 0, 1)
 	})
 }
+
+// While the clock is stepped back, a stream's start is later than its points and is
+// omitted. Its values go out all the same, so no zero may follow them once the clock has
+// caught up.
+func TestNoBaselineAfterValuesSentWithoutAStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ahead := time.Hour
+		set, err := NewDynamicMetricSet([]Dynamic{{
+			Name: "lines_total", Type: CounterType, Value: "1", Match: []string{"m=1"},
+		}}, withClock(func() int64 { return time.Now().Add(ahead).Unix() }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &baselineFixture{t: t, set: set}
+		f.observe()
+		ahead = 0 // the clock steps back
+		for want := 1.0; want <= 3; want++ {
+			time.Sleep(time.Minute)
+			points := f.export(nil)
+			f.wantValues(points, want)
+			if points[0].start != 0 {
+				t.Fatalf("start = %v, want it omitted", points[0].start.AsTime())
+			}
+			f.observe()
+		}
+		time.Sleep(time.Hour)
+		points := f.export(nil)
+		f.wantValues(points, 4)
+		if points[0].start == 0 {
+			t.Error("the start is still omitted after the clock caught up")
+		}
+	})
+}

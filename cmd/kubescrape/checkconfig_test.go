@@ -83,8 +83,6 @@ func TestValidateConfigRefusesWhatARealStartCannotHonour(t *testing.T) {
 	}
 }
 
-// An address that parses as host:port can still fail at bind, whose error does not
-// name the flag.
 func TestValidateConfigRefusesAddressesThatCannotBeBound(t *testing.T) {
 	for name, addr := range map[string]*string{"-listen": listen, "-metrics-listen": metricsListen, "-pprof-listen": pprofListen} {
 		for _, bad := range []string{" :9099", ":9099 ", " ", ":99999", ":-1", ":abc"} {

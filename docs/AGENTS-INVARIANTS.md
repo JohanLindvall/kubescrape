@@ -24,7 +24,8 @@ refusal policies stay with the caller.
 | Peer addresses, forwarding headers | `internal/peerip` |
 | Resource attributes | `internal/agent/attrs`: `Builder`, `Identity`, `Merge` |
 | Per-record log processing | `internal/agent/logchain` |
-| Permanent or transient export error | `otlpexport`: `IsPermanent`, `JoinErrs` for several destinations; `logchain.SettlePermanent` |
+| Permanent or transient export error | `otlpexport`: `IsPermanent`, `JoinErrs` for several destinations, `MarkPartlyDelivered` when one accepted its share; `logchain.SettlePermanent` |
+| Start time of a cumulative point | `metrics.StartBefore` |
 | OTLP receive and relay | `otlpingest`: `BodyReader`, `WriteBodyError`, `WriteProto`, `GRPCForwardStatus`, `HTTPForwardStatus` |
 | Cumulative trace-derived series | `internal/agent/cumagg.Store` |
 | Trace-id sampling, rate buckets | `internal/agent/tracehash` |

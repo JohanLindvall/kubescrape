@@ -252,16 +252,3 @@ func HistMetric(sm pmetric.ScopeMetrics, name, desc string) pmetric.HistogramDat
 	h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	return h.DataPoints()
 }
-
-// StartBefore is the start timestamp for a cumulative point at ts: start when it is
-// earlier, otherwise 0, which omits it. Call it wherever a start is written, because a
-// start can be later than ts: a series can be admitted after its export read the clock,
-// and a scraped sample can predate the agent.
-//
-// Do not clamp to ts instead: some backends read start == ts as a reset.
-func StartBefore(start, ts pcommon.Timestamp) pcommon.Timestamp {
-	if start < ts {
-		return start
-	}
-	return 0
-}

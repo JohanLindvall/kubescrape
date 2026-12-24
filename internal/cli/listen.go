@@ -21,8 +21,10 @@ type Listener struct {
 const PprofNote = " -pprof-listen is its own port on purpose: profiles expose goroutine stacks and heap contents, so it is the port to firewall or bind to localhost."
 
 // CheckListeners refuses, by flag name, a non-empty address that is not host:port
-// with a valid port, and two listeners that would contend for one socket. An empty address disables
-// its listener; whether that is legal for a flag is the caller's to decide.
+// with a valid port, and two listeners that would contend for one socket. An address
+// that parses can still fail at bind, whose error does not name the flag. An empty
+// address disables its listener; whether that is legal for a flag is the caller's to
+// decide.
 func CheckListeners(ls []Listener) error {
 	for _, l := range ls {
 		if l.Addr == "" {

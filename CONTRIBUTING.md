@@ -48,6 +48,9 @@ make test
 unless you are deliberately testing a
 [build variant](docs/REFERENCE.md#build-variants-optional-pipelines).
 
+The test of the debug page's script runs it with `node` (Node.js), and is skipped
+without it. In CI, a missing `node` fails the test.
+
 For the local cluster demo, also install Docker, Python 3 and curl. `make e2e`
 downloads pinned `kind` and `kubectl` binaries as needed, builds the image and
 checks logs and metrics end to end. It leaves the cluster running;

@@ -15,7 +15,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
-	"github.com/JohanLindvall/kubescrape/internal/agent/cumagg"
+	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
@@ -165,14 +165,14 @@ func pointTS(tsMs int64, scrapeTS pcommon.Timestamp) pcommon.Timestamp {
 }
 
 // numberDataPoint appends a data point of m's kind at ts; a Sum's also carries
-// startTS, subject to cumagg.StartBefore. ok is false, counted as a name collision,
+// startTS, subject to metrics.StartBefore. ok is false, counted as a name collision,
 // when m has another shape: a family name reused across incompatible kinds. The
 // siblings below do the same for the other kinds.
 func numberDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.NumberDataPoint, bool) {
 	switch m.Type() {
 	case pmetric.MetricTypeSum:
 		dp := m.Sum().DataPoints().AppendEmpty()
-		dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+		dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
 		dp.SetTimestamp(ts)
 		return dp, true
 	case pmetric.MetricTypeGauge:
@@ -191,7 +191,7 @@ func histogramDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetri
 		return pmetric.HistogramDataPoint{}, false
 	}
 	dp := m.Histogram().DataPoints().AppendEmpty()
-	dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+	dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
 	dp.SetTimestamp(ts)
 	return dp, true
 }
@@ -202,7 +202,7 @@ func exponentialDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmet
 		return pmetric.ExponentialHistogramDataPoint{}, false
 	}
 	dp := m.ExponentialHistogram().DataPoints().AppendEmpty()
-	dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+	dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
 	dp.SetTimestamp(ts)
 	return dp, true
 }
@@ -213,7 +213,7 @@ func summaryDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.
 		return pmetric.SummaryDataPoint{}, false
 	}
 	dp := m.Summary().DataPoints().AppendEmpty()
-	dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+	dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
 	dp.SetTimestamp(ts)
 	return dp, true
 }

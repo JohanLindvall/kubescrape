@@ -5,6 +5,7 @@ package metrics
 import (
 	"cmp"
 	"context"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -134,7 +135,7 @@ func (s *DynamicMetricSet) export(ctx context.Context, exp Exporter, maxBytes in
 			if firstErr == nil {
 				firstErr = err
 			}
-			rearmChunk(byResource, chunk)
+			rearmChunk(byResource, chunk, !partlyDelivered(err))
 			if s.permanent != nil && s.permanent(err) {
 				// It cannot become deliverable, so retaining it would re-send it
 				// forever.
@@ -191,12 +192,20 @@ func (s *DynamicMetricSet) export(ctx context.Context, exp Exporter, maxBytes in
 
 // rearmChunk re-arms the live series of a failed chunk, whichever way it failed: the
 // store still holds their values, so the next export re-reads them (series.rearm).
-func rearmChunk(byResource map[string][]seriesSamples, chunk []string) {
+func rearmChunk(byResource map[string][]seriesSamples, chunk []string, baseline bool) {
 	for _, resStr := range chunk {
 		for _, ss := range byResource[resStr] {
-			ss.series.rearm(ss.samples)
+			ss.series.rearm(ss.samples, baseline)
 		}
 	}
+}
+
+// partlyDelivered reports whether a failed export delivered some of its payload; the
+// error does not say which part. The interface is otlpexport's MarkPartlyDelivered, whose
+// package cannot be imported here.
+func partlyDelivered(err error) bool {
+	var mark interface{ PartlyDelivered() }
+	return errors.As(err, &mark)
 }
 
 // chunkSamples counts the samples a chunk's resources carry, the unit of

@@ -13,8 +13,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// A point carries the agent's start only when that is earlier than its own time, in every
-// batcher and for every cumulative kind.
+// In every batcher and for every cumulative kind.
 func TestStartIsOmittedUnlessEarlierThanThePoint(t *testing.T) {
 	agentStart, scrape := time.Unix(100, 0), time.Unix(200, 0)
 	s := New(Config{

@@ -139,10 +139,8 @@ type Scraper struct {
 	// is made once per process.
 	failWarned *logdedupe.Table
 	// emptyTargets latches the "no scrape targets" state, so the transition and
-	// the recovery are each reported once. emptyByHook is its cause: TargetHook
-	// dropped what was discovered.
-	emptyTargets    bool
-	emptyByHook     bool
+	// the recovery are each reported once.
+	emptyTargets    emptyCause
 	emptyTargetWarn logdedupe.Throttle
 	// The previous cycle's target count. Cycle goroutine only.
 	lastTargets    int

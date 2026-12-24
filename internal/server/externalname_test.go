@@ -16,8 +16,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// Kubernetes' endpoint controllers skip ExternalName Services, and the API server
-// keeps the selector when a Service is changed to that type.
+// Also after an update changed the Service's type and kept its selector.
 func TestExternalNameServiceYieldsNoTargets(t *testing.T) {
 	service := func(rv string, typ corev1.ServiceType, annotated bool) *corev1.Service {
 		svc := &corev1.Service{

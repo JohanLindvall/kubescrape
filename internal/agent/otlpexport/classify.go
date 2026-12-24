@@ -4,6 +4,7 @@ package otlpexport
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -88,10 +89,14 @@ func JoinErrs(errs []error) error {
 	case 1:
 		return failed[0]
 	}
-	if AnyTransient(failed) {
-		return &partialFailure{errs: failed}
+	if !AnyTransient(failed) {
+		return &allPermanent{errs: failed}
 	}
-	return &allPermanent{errs: failed}
+	err := error(&partialFailure{errs: failed})
+	if slices.ContainsFunc(failed, isPartlyDelivered) {
+		return MarkPartlyDelivered(err) // partialFailure hides the mark
+	}
+	return err
 }
 
 // AnyTransient reports whether any of errs is a failure a retry could clear; nil
@@ -134,6 +139,27 @@ func flattenErrs(count string, errs []error) string {
 		sb.WriteString(strings.ReplaceAll(err.Error(), "\n", " "))
 	}
 	return sb.String()
+}
+
+// partlyDelivered marks a failed export of which a destination accepted a part.
+// internal/metrics recognizes it by its method, because it cannot import this package.
+type partlyDelivered struct{ error }
+
+func (e *partlyDelivered) Unwrap() error    { return e.error }
+func (e *partlyDelivered) PartlyDelivered() {}
+
+// MarkPartlyDelivered wraps a failure of an export of which a part was accepted. The
+// text and the classification stay the same.
+func MarkPartlyDelivered(err error) error {
+	if isPartlyDelivered(err) {
+		return err
+	}
+	return &partlyDelivered{err}
+}
+
+func isPartlyDelivered(err error) bool {
+	_, ok := errors.AsType[*partlyDelivered](err)
+	return ok
 }
 
 // Class names IsPermanent's verdict: "permanent" means the collector rejected THIS

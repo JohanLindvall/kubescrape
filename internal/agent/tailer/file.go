@@ -153,9 +153,11 @@ type file struct {
 	// dropped before, and a range would suppress its first observation
 	// (TestRateDroppedLineAdmittedLaterIsStillObserved).
 	observed map[obsKey]struct{}
-	// hopUnsaved: a recorded segment or a rotated-in file's identity is not persisted
-	// yet (see noteHop and markHopUnsaved).
+	// hopUnsaved: a recorded segment is not persisted yet (see noteHop).
 	hopUnsaved bool
+	// identityUnsaved: a rotated-in file's identity is not persisted yet (see
+	// noteIdentity).
+	identityUnsaved bool
 	// discarding: the prefix of an oversized line was dropped, and the bytes up
 	// to its newline belong to it.
 	discarding bool

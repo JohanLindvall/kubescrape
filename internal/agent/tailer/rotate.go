@@ -131,9 +131,9 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 }
 
 // noteHop records that f gained a segment that is not yet persisted, and saves first
-// if it already had one: after a crash initFile can reconstruct one missing hop, but
-// nothing on disk names the inode between two. The sweep's closing save covers the
-// first, because each save fsyncs the whole positions file.
+// if f's previous change of file is not either: after a crash initFile can reconstruct
+// one missing hop, but nothing on disk names the inode between two. The sweep's closing
+// save covers the first, because each save fsyncs the whole positions file.
 //
 // Call it only when f is consistent (new identity, committed reset, segment
 // appended), because the save writes what it sees.
@@ -141,20 +141,25 @@ func (t *Tailer) noteHop(f *file) {
 	if !t.checkpointing() {
 		return
 	}
-	if f.hopUnsaved {
+	if f.hopUnsaved || f.identityUnsaved && t.identitySaveDue() {
 		t.saveCheckpoints()
 	}
-	t.markHopUnsaved(f)
+	f.hopUnsaved, t.hopsUnsaved = true, true
 }
 
-// markHopUnsaved has the sweep's closing save persist f's new identity, also when the
-// rotation left nothing owed: until then a crash and one more rotation lose the new file
-// uncounted. The cost is at most one save per sweep, and most rotations of a busy file owe
-// something and are saved anyway.
-func (t *Tailer) markHopUnsaved(f *file) {
+// noteIdentity has the sweep's closing save persist the identity of a file rotated in
+// after one that owed nothing.
+func (t *Tailer) noteIdentity(f *file) {
 	if t.checkpointing() {
-		f.hopUnsaved, t.hopsUnsaved = true, true
+		f.identityUnsaved, t.identitiesUnsaved = true, true
 	}
+}
+
+// identitySaveDue reports whether an identity is to be saved now. While the store is
+// failing it waits for the periodic save, as a discovery does (discoverySaveDue): clean
+// rotations are frequent, and each would cost every sweep a failing save.
+func (t *Tailer) identitySaveDue() bool {
+	return t.identitiesUnsaved && !t.positionsOutage.Failing()
 }
 
 // rewind returns a file to its committed offset, discarding the pipeline: its lines

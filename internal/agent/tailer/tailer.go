@@ -206,6 +206,9 @@ type Tailer struct {
 	// hopsUnsaved: a rotation hop is not persisted yet; the sweep saves once at
 	// its end (see noteHop).
 	hopsUnsaved bool
+	// identitiesUnsaved is the same for the identity of a rotated-in file (see
+	// noteIdentity).
+	identitiesUnsaved bool
 
 	// goneDrains lists the vanished files drained this sweep, settled together
 	// after ONE flush.
@@ -604,7 +607,7 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 				"files", budgetSkipped, "budget", t.resolveBudget, "wait", t.cfg.MetadataWait)
 		}
 	}
-	if t.hopsUnsaved {
+	if t.hopsUnsaved || t.identitySaveDue() {
 		t.saveCheckpoints()
 	}
 }

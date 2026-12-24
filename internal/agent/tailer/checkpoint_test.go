@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
@@ -324,5 +325,86 @@ func TestRotationWithNothingOwedIsPersistedBySweep(t *testing.T) {
 				t.Fatalf("exported %q, want %q", got, want)
 			}
 		})
+	}
+}
+
+// A save fsyncs on the one sweep goroutine, so while the positions file cannot be written
+// an identity left to save must not cause a save per sweep, let alone one per file.
+func TestUnsavedIdentitiesDoNotRetryAFailingStore(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root: permissions cannot make a write fail")
+	}
+	const files = 20
+	dir, posDir, ctx := t.TempDir(), t.TempDir(), context.Background()
+	path := func(i int) string {
+		return filepath.Join(dir, fmt.Sprintf("web-%d_prod_app-%064d.log", i, i))
+	}
+	line := func(i int, body string) { writeLines(t, path(i), timeNowCRI()+" stdout F "+body) }
+	seq := 0
+	rotateAll := func() {
+		seq++
+		for i := range files {
+			if err := os.Rename(path(i), fmt.Sprintf("%s.%d", path(i), seq)); err != nil {
+				t.Fatal(err)
+			}
+			line(i, "fresh")
+		}
+	}
+
+	tl := driveTailer(dir, &fakeExporter{})
+	tl.cfg.Positions = mustOpenPositions(t, filepath.Join(posDir, "pos.json"))
+	tl.scanDir(tl.loadCheckpoints(), true)
+	for i := range files {
+		line(i, "first")
+	}
+	tl.scanDir(nil, false)
+	settle := func() {
+		tl.sweep(ctx, true)
+		tl.flush(ctx)
+	}
+	settle()
+	tl.saveCheckpoints()
+	if err := os.Chmod(posDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(posDir, 0o755) })
+	failedSaves := func(what string, atMost int, do func()) {
+		t.Helper()
+		before := obs.PositionsSaveErrors.Value()
+		do()
+		if got := obs.PositionsSaveErrors.Value() - before; got > float64(atMost) {
+			t.Errorf("%s tried %v saves, want at most %d", what, got, atMost)
+		}
+	}
+
+	failedSaves("a sweep with clean rotations", 1, func() { rotateAll(); settle() })
+	if len(tl.files) != files || !tl.positionsOutage.Failing() {
+		t.Fatalf("setup: %d files, failing=%v", len(tl.files), tl.positionsOutage.Failing())
+	}
+	failedSaves("ten quiet sweeps", 0, func() {
+		for range 10 {
+			settle()
+		}
+	})
+	failedSaves("a second sweep with clean rotations", 0, func() { rotateAll(); settle() })
+	failedSaves("a sweep whose rotations owe lines", 1, func() {
+		for i := range files {
+			line(i, "owed")
+		}
+		rotateAll()
+		settle()
+	})
+
+	// The identities are still to be saved, and the next save that works does it.
+	if err := os.Chmod(posDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tl.lastCheckpoint = time.Time{}
+	tl.housekeeping(ctx)
+	stored := mustOpenPositions(t, filepath.Join(posDir, "pos.json")).Logs()
+	for i := range files {
+		if got, want := stored[path(i)].Inode, inodeOfPath(t, path(i)); got != want {
+			t.Errorf("file %d is stored with inode %d, want %d", i, got, want)
+		}
 	}
 }

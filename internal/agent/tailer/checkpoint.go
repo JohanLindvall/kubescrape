@@ -78,10 +78,10 @@ func (t *Tailer) saveCheckpoints() {
 	if failures, lasted, ok := t.positionsOutage.Recover(time.Now()); ok {
 		t.log.Info("positions file write recovered", "failures", failures, "outage", lasted)
 	}
-	t.hopsUnsaved = false
+	t.hopsUnsaved, t.identitiesUnsaved = false, false
 	t.discoveryUnsaved = false
 	for _, f := range t.files {
-		f.hopUnsaved = false
+		f.hopUnsaved, f.identityUnsaved = false, false
 	}
 }
 

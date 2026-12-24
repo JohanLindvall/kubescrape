@@ -19,6 +19,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // rawTraceProto passes pre-built bytes through pdata's codec unchanged, so a
@@ -61,7 +63,7 @@ func deepTraceRequest(levels int) []byte {
 func TestServiceGraphInternalReceiverRefusesADeeplyNestedPush(t *testing.T) {
 	var consumed int
 	rcv := &sgReceiver{
-		grpcAddr: freeAddr(t),
+		grpcAddr: testsupport.FreeAddr(t),
 		tokens:   func() []string { return []string{"s3cr3t"} },
 		cached:   func() []string { return []string{"s3cr3t"} },
 		consume:  func(_ context.Context, td ptrace.Traces) error { consumed += td.SpanCount(); return nil },

@@ -10,7 +10,6 @@ package otlpingest
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -23,6 +22,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // n reads the lookup count under its lock: a handler goroutine writes it.
@@ -126,12 +127,7 @@ func TestRejectTracesRefusesBeforeEnrichmentHTTP(t *testing.T) {
 
 // The gRPC arm, wired through Server.Run, refuses with InvalidArgument.
 func TestRejectTracesRefusesBeforeEnrichmentGRPC(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	s, meta, texp := guardedServer(ServerConfig{GRPCAddr: addr})
 	ctx, cancel := context.WithCancel(context.Background())

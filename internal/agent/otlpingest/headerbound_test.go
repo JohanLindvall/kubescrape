@@ -5,7 +5,6 @@ package otlpingest
 import (
 	"bytes"
 	"context"
-	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -16,18 +15,15 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // By default grpc-go lets a peer send a 16 MiB header block, decoded per
 // stream before the tap, the interceptor or the codec runs.
 // MaxHeaderListSizeOption must refuse it at the protocol level.
 func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	exp := &captureExporter{}
 	srv := NewServer(ServerConfig{
@@ -90,12 +86,7 @@ func TestIngestHTTPBoundsTheHeaderBlock(t *testing.T) {
 		t.Fatalf("NewPushHTTPServer MaxHeaderBytes = %d, want maxHeaderListBytes (%d): both arms of one receiver share one header bound", got, maxHeaderListBytes)
 	}
 
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	exp := &captureExporter{}
 	srv := NewServer(ServerConfig{

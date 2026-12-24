@@ -4,10 +4,8 @@ package obs
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"strings"
@@ -55,7 +53,7 @@ func TestListenersReturnTheirBindFailure(t *testing.T) {
 func TestListenersServeUntilStopped(t *testing.T) {
 	for name, path := range map[string]string{"metrics": "/metrics", "pprof": "/debug/pprof/"} {
 		t.Run(name, func(t *testing.T) {
-			addr := freeLoopbackAddr(t)
+			addr := testsupport.FreeAddr(t)
 			failures := &testsupport.LogRecords{Level: slog.LevelError}
 			stop, err := listenerStarters(addr, slog.New(failures))[name]()
 			if err != nil {
@@ -92,7 +90,7 @@ func TestListenersStoppedImmediatelyRefuseConnections(t *testing.T) {
 	for _, name := range []string{"metrics", "pprof"} {
 		t.Run(name, func(t *testing.T) {
 			for i := range 100 {
-				addr := freeLoopbackAddr(t)
+				addr := testsupport.FreeAddr(t)
 				failures := &testsupport.LogRecords{Level: slog.LevelError}
 				stop, err := listenerStarters(addr, slog.New(failures))[name]()
 				if err != nil {
@@ -118,7 +116,7 @@ func TestListenersStoppedImmediatelyRefuseConnections(t *testing.T) {
 // throughout the stop.
 func TestStopperLetsRequestsInProgressFinish(t *testing.T) {
 	entered, stopping := make(chan struct{}), make(chan struct{})
-	srv := newServer(freeLoopbackAddr(t), http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	srv := newServer(testsupport.FreeAddr(t), http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		close(entered)
 		select {
 		case <-stopping:
@@ -142,25 +140,4 @@ func TestStopperLetsRequestsInProgressFinish(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	stop() // waits for the one above
-}
-
-// freeLoopbackAddr returns a loopback address that was free a moment ago: the
-// listeners take an address, and a :0 bind would hide the port they got. The host is
-// random so that another process is unlikely to take the port. Where only 127.0.0.1 is
-// configured, as on macOS, that is more likely.
-func freeLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	octet := func() int { return 1 + rand.IntN(254) }
-	ln, err := net.Listen("tcp", fmt.Sprintf("127.%d.%d.%d:0", octet(), octet(), octet()))
-	if err != nil {
-		ln, err = net.Listen("tcp", "127.0.0.1:0")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
 }

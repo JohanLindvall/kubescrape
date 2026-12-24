@@ -35,6 +35,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 	"github.com/JohanLindvall/kubescrape/pkg/otlpsplit"
@@ -344,8 +345,8 @@ func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	*serviceGraphOn, *serviceGraphToken = true, tokenFile
-	*serviceGraphListen, *serviceGraphHTTPListen = freeAddr(t), ""
-	*serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP = true, freeAddr(t), ""
+	*serviceGraphListen, *serviceGraphHTTPListen = testsupport.FreeAddr(t), ""
+	*serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP = true, testsupport.FreeAddr(t), ""
 	// serviceGraphShardConfig refuses a URL; this drives the start path's refusal.
 	*serviceGraphShards, *serviceGraphEndpoint = 2, "http://sg.monitoring.svc:4319"
 
@@ -490,7 +491,7 @@ func TestServiceGraphReceiverAuthenticatesAndPairs(t *testing.T) {
 
 	var spans atomic.Int64
 	ready := make(chan struct{})
-	grpcAddr, httpAddr := freeAddr(t), freeAddr(t)
+	grpcAddr, httpAddr := testsupport.FreeAddr(t), testsupport.FreeAddr(t)
 	rcv := &sgReceiver{
 		grpcAddr: grpcAddr,
 		httpAddr: httpAddr,
@@ -742,21 +743,6 @@ func restoreServiceGraphFlags(t *testing.T) func() {
 	}
 }
 
-// freeAddr reserves a loopback port and releases it, because the listeners under
-// test bind their own addresses.
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return addr
-}
-
 // oneClientSpan is one CLIENT span, half of an edge.
 func oneClientSpan() ptrace.Traces {
 	td := ptrace.NewTraces()
@@ -995,7 +981,7 @@ func TestRefusedSharesAreCountedAndLoggedByShard(t *testing.T) {
 // the size limit to change (otlpexport.Diagnose).
 func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
 	rcv := &sgReceiver{
-		httpAddr: freeAddr(t),
+		httpAddr: testsupport.FreeAddr(t),
 		tokens:   func() []string { return []string{"s3cr3t"} },
 		cached:   func() []string { return []string{"s3cr3t"} },
 		consume:  func(context.Context, ptrace.Traces) error { return nil },
@@ -1185,7 +1171,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 		*serviceGraphShards, *serviceGraphEndpoint = shards, ep
 	}(*serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP, *serviceGraphShards, *serviceGraphEndpoint)
 	*serviceGraphIngest = true
-	*serviceGraphIngestGRPC, *serviceGraphIngestHTTP = freeAddr(t), freeAddr(t)
+	*serviceGraphIngestGRPC, *serviceGraphIngestHTTP = testsupport.FreeAddr(t), testsupport.FreeAddr(t)
 	*serviceGraphShards, *serviceGraphEndpoint = 0, "" // a single-shard tier
 
 	builders, err := buildAttrs(nil)
@@ -1301,8 +1287,8 @@ func TestInternalPortStripsTheMarkerAndAccepts(t *testing.T) {
 	owner := &captureTraces{}
 	ready := make(chan struct{})
 	rcv := &sgReceiver{
-		grpcAddr: freeAddr(t),
-		httpAddr: freeAddr(t),
+		grpcAddr: testsupport.FreeAddr(t),
+		httpAddr: testsupport.FreeAddr(t),
 		tokens:   tok.Tokens,
 		cached:   tok.Cached,
 		consume:  ownerReceive(owner), // the production callback

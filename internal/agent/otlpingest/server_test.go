@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 type captureExporter struct {
@@ -291,12 +292,7 @@ func TestHTTPGzipBody(t *testing.T) {
 }
 
 func TestServerGRPC(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	exp := &captureExporter{}
 	srv := NewServer(ServerConfig{
@@ -425,12 +421,7 @@ func TestRunReturnsListenerError(t *testing.T) {
 		t.Fatal("Run = nil with the HTTP port already bound, want error")
 	}
 
-	free, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := free.Addr().String()
-	_ = free.Close()
+	addr := testsupport.FreeAddr(t)
 	ready := make(chan struct{})
 	srv2 := NewServer(ServerConfig{
 		HTTPAddr: addr,
@@ -731,12 +722,7 @@ func TestPeerAddressIsStampedOnlyWhenTheFallbackReadsIt(t *testing.T) {
 }
 
 func TestServerGRPCTraces(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	texp := &captureTraces{}
 	srv := NewServer(ServerConfig{
@@ -836,12 +822,7 @@ func (f blockingExporter) ExportMetrics(context.Context, pmetric.Metrics) error 
 // Unimplemented or 404 for the other signals, not panic on the nil Exporter or
 // ack telemetry it drops.
 func TestTracesOnlyServerDoesNotServeLogsOrMetrics(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	traces := &captureTraces{}
 	ready := make(chan struct{})

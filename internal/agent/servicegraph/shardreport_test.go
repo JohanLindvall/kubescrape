@@ -4,21 +4,17 @@ package servicegraph
 
 import (
 	"context"
-	"net"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // The health line must name the shard: otlpexport's default wording, "the OTLP
 // collector", would send the operator to the wrong workload.
 func TestShardClientHealthLinesNameTheShard(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	down := ln.Addr().String()
-	_ = ln.Close() // nothing listens there now: every dial is refused
+	down := testsupport.FreeAddr(t)
 
 	log, dump := capturedLog()
 	base := otlpexportConfigForTest()

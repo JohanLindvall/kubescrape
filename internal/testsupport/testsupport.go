@@ -7,7 +7,10 @@ package testsupport
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +37,34 @@ func poll(cond func() bool) bool {
 		time.Sleep(2 * time.Millisecond)
 	}
 	return true
+}
+
+// usedAddrs holds the addresses FreeAddr has given to tests that are still running.
+var usedAddrs sync.Map
+
+// FreeAddr returns a loopback address where nothing listens, for code that binds its
+// own address or must find nobody there. No other running test of this process gets the
+// same one. The host is random so that another process is unlikely to take the port.
+// Where only 127.0.0.1 is configured, as on macOS, that is more likely.
+func FreeAddr(t testing.TB) string {
+	t.Helper()
+	octet := func() int { return 1 + rand.IntN(254) }
+	for {
+		ln, err := net.Listen("tcp", fmt.Sprintf("127.%d.%d.%d:0", octet(), octet(), octet()))
+		if err != nil {
+			ln, err = net.Listen("tcp", "127.0.0.1:0")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Held until the return, so that a used address is not offered again.
+		defer func() { _ = ln.Close() }()
+		addr := ln.Addr().String()
+		if _, used := usedAddrs.LoadOrStore(addr, nil); !used {
+			t.Cleanup(func() { usedAddrs.Delete(addr) })
+			return addr
+		}
+	}
 }
 
 // LogBuffer is a log destination that other goroutines may write while the test

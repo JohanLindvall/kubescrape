@@ -7,7 +7,8 @@
 //
 // A buffered span is acked before it is decided, because holding the sender's RPC open
 // would pin a receiver in-flight slot per push. So undecided spans are lost if the shard
-// is killed: at most maxSpans, about one decisionWait's worth, shown by
+// is killed: at most maxSpans, about one decisionWait's worth and more behind a slow
+// collector, because the loop decides nothing while it exports. The gauge is
 // kubescrape_tail_sampling_buffered_spans. A graceful stop calls Flush.
 //
 // Do not spool at buffer time instead: that puts an fsync in the ack path, and a FIFO

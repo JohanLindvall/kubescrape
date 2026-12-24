@@ -533,7 +533,8 @@ func (r *Resharder) Reshard(ctx context.Context, td ptrace.Traces) (ptrace.Trace
 }
 
 // sendShares sends each named owner its share, concurrently when there is more
-// than one, and returns each owner's result.
+// than one, and returns each owner's result. Concurrently, so that a push holds its
+// in-flight slot for the slowest round trip rather than the sum.
 func (r *Resharder) sendShares(ctx context.Context, remote map[string]ptrace.Traces, names []string) []error {
 	if len(names) == 0 {
 		return nil

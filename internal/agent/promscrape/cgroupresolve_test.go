@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 )
@@ -144,7 +145,8 @@ func TestFillContainerResourceDistinguishesA404FromAnUnreachableService(t *testi
 	}
 
 	// A service that is not there at all.
-	srv.Close()
+	mc = metaclient.New(metaclient.Config{Base: "http://" + testsupport.FreeAddr(t), Timeout: 5 * time.Second})
+	s = newKubeletScraper(t, "http://unused", mc, &captureExporter{}, false)
 	if ok, answered := s.objects.FillContainerResource(context.Background(), pcommon.NewResource(), fmt.Sprintf("%064x", 3), uid1); ok || answered {
 		t.Errorf("an unreachable metadata service reported (ok=%v, answered=%v), want (false, false)", ok, answered)
 	}

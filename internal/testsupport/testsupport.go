@@ -7,7 +7,10 @@ package testsupport
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -34,6 +37,26 @@ func poll(cond func() bool) bool {
 		time.Sleep(2 * time.Millisecond)
 	}
 	return true
+}
+
+// FreeAddr returns a loopback address that was free a moment ago. The host is random so
+// that another process, or a second call, is unlikely to get the same address. That is
+// likelier where only 127.0.0.1 is configured, as on macOS.
+func FreeAddr(t testing.TB) string {
+	t.Helper()
+	octet := func() int { return 1 + rand.IntN(254) }
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.%d.%d.%d:0", octet(), octet(), octet()))
+	if err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return addr
 }
 
 // LogBuffer is a log destination that other goroutines may write while the test

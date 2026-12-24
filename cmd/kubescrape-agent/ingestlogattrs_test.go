@@ -12,13 +12,14 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
 func TestStartIngestLiftsLogAttributesFromPushedLines(t *testing.T) {
 	on, grpcAddr, httpAddr := *ingestOn, *ingestGRPC, *ingestHTTP
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
-	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", freeAddr(t)
+	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", testsupport.FreeAddr(t)
 
 	ctx, p := testPipelines(t)
 	out := &capIngestOut{}

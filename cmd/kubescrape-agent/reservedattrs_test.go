@@ -23,6 +23,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/route"
 	"github.com/JohanLindvall/kubescrape/internal/agent/transform"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // The router reads its marker from resources only and the transform prune from
@@ -96,7 +97,7 @@ func (c *capIngestOut) got() []plog.Logs {
 func TestStartIngestStripsReservedPlumbingKeys(t *testing.T) {
 	on, grpcAddr, httpAddr := *ingestOn, *ingestGRPC, *ingestHTTP
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
-	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", freeAddr(t)
+	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", testsupport.FreeAddr(t)
 
 	ctx, p := testPipelines(t)
 	out := &capIngestOut{}
@@ -169,7 +170,7 @@ func TestStartIngestStripsReservedPlumbingKeys(t *testing.T) {
 func TestStartIngestStripsAForgedNamespaceClaim(t *testing.T) {
 	on, grpcAddr, httpAddr := *ingestOn, *ingestGRPC, *ingestHTTP
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
-	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", freeAddr(t)
+	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", testsupport.FreeAddr(t)
 
 	ctx, p := testPipelines(t)
 	out := &capIngestOut{}

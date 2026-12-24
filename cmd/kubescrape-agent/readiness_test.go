@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // /readyz gates the DaemonSet's rolling update, so it must stay not ready until
@@ -92,7 +94,7 @@ func TestIngestGatesReadinessOnItsListeners(t *testing.T) {
 	}
 	stop()
 
-	p, stop = start(t, freeAddr(t), "")
+	p, stop = start(t, testsupport.FreeAddr(t), "")
 	defer stop()
 	for deadline := time.Now().Add(5 * time.Second); slices.Contains(p.ready.pending(), gateIngest); {
 		if time.Now().After(deadline) {

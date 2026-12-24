@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func capturedLogger() (*slog.Logger, func() string) {
@@ -40,9 +41,7 @@ func oneRecord() plog.Logs {
 // A collector that is not up yet: the line must name the endpoint and the
 // reason, which the export counter does not.
 func TestUnreachableCollectorIsNamedOnceWithItsEndpointAndARemedy(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	endpoint := srv.URL
-	srv.Close()
+	endpoint := "http://" + testsupport.FreeAddr(t)
 
 	log, dump := capturedLogger()
 	c, err := New(Config{Endpoint: endpoint, Protocol: "http", Timeout: time.Second, Compression: "none"})

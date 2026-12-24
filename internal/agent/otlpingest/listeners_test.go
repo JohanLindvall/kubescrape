@@ -4,7 +4,6 @@ package otlpingest
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -13,6 +12,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // http.Server.Shutdown never interrupts an active handler, and ReadTimeout
@@ -23,12 +24,7 @@ import (
 // The handler is released only after Run returns, so Shutdown always times out
 // and Close is what unblocks the client.
 func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
+	addr := testsupport.FreeAddr(t)
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -101,23 +97,12 @@ func (b *blockingLogsService) Export(ctx context.Context, _ plogotlp.ExportReque
 	return plogotlp.NewExportResponse(), nil
 }
 
-func freeAddr(t *testing.T) string {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := lis.Addr().String()
-	_ = lis.Close()
-	return addr
-}
-
 // Both listeners stop together: if GracefulStop ran to completion first, the
 // HTTP listener would keep acking pushes that the final flushes no longer
 // cover. An RPC that outlives the grace is force-stopped, so Run returns on
 // the grace.
 func TestListenersStopBothDoorsTogetherUnderOneGrace(t *testing.T) {
-	grpcAddr, httpAddr := freeAddr(t), freeAddr(t)
+	grpcAddr, httpAddr := testsupport.FreeAddr(t), testsupport.FreeAddr(t)
 	svc := &blockingLogsService{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	defer close(svc.release)
 	gs := grpc.NewServer()

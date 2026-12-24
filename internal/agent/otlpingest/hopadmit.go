@@ -167,16 +167,6 @@ func (h *hopAdmission) claimDecode(v any, b []byte) bool {
 
 func (h *hopAdmission) abandonDecode(v any) { h.claims.abandon(v, h.budget) }
 
-// grpcOptions must be installed together with h as the codec's decodeAdmission, and
-// settle as the last interceptor: they share per-RPC state.
-func (h *hopAdmission) grpcOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{
-		grpc.StaticStreamWindowSize(internalStreamWindow),
-		grpc.StaticConnWindowSize(internalConnWindow),
-		grpc.StatsHandler(hopReceives{h}),
-	}
-}
-
 // settle answers a push the codec refused or hopReceives gave up on, and otherwise holds
 // its charge until the handler returns.
 func (h *hopAdmission) settle(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {

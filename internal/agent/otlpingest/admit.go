@@ -95,7 +95,7 @@ func (b *byteBudget) release(n int64) {
 
 // budgetReader charges the budget for the bytes it reads, refusing mid-upload when
 // they no longer fit. A nil budget passes bytes through uncharged: the trace
-// tier's internal receiver has none.
+// tier's internal receiver bounds its uploads by receive slots (hopadmit.go).
 type budgetReader struct {
 	r    io.Reader
 	b    *byteBudget

@@ -65,13 +65,7 @@ func grpcHopPusher(t *testing.T, addr string) hopPusher {
 
 func httpHopPush(client *http.Client, addr string) func(context.Context, io.Reader) hopAnswer {
 	return func(ctx context.Context, body io.Reader) hopAnswer {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/traces", body)
-		if err != nil {
-			return hopAnswer{detail: err.Error()}
-		}
-		req.Header.Set("Content-Type", "application/x-protobuf")
-		req.Header.Set("Authorization", "Bearer s3cr3t")
-		resp, err := client.Do(req)
+		resp, err := client.Do(tracesPush(ctx, addr, body))
 		if err != nil {
 			return hopAnswer{detail: err.Error()}
 		}

@@ -74,8 +74,8 @@ func TestCorruptPositionsPrefersReReadOverSkip(t *testing.T) {
 	if f == nil {
 		t.Fatal("file not tracked")
 	}
-	if f.committed != 0 {
-		t.Fatalf("committed = %d, want 0: a corrupt store must re-read, not skip to EOF", f.committed)
+	if f.frontier() != 0 {
+		t.Fatalf("committed = %d, want 0: a corrupt store must re-read, not skip to EOF", f.frontier())
 	}
 }
 
@@ -128,8 +128,8 @@ func TestFailedStartupListingStillResumesFromCheckpoints(t *testing.T) {
 	if f == nil {
 		t.Fatal("file not discovered by the successful listing")
 	}
-	if f.committed != shipped {
-		t.Fatalf("committed = %d, want %d: a file discovered after a failed startup listing re-ingests from byte 0", f.committed, shipped)
+	if f.frontier() != shipped {
+		t.Fatalf("committed = %d, want %d: a file discovered after a failed startup listing re-ingests from byte 0", f.frontier(), shipped)
 	}
 	if len(f.segments) != 1 || f.segments[0].inode != 4242 {
 		t.Fatalf("segments = %+v, want the checkpoint's one Pending prefix restored", f.segments)
@@ -168,8 +168,8 @@ func TestUnknownFilesPolicySurvivesAFailedStartupListing(t *testing.T) {
 	if f == nil {
 		t.Fatal("file not discovered by the successful listing")
 	}
-	if f.committed != st.Size() {
-		t.Fatalf("committed = %d, want %d: the startup file skipped by -logs-unknown-files=end was re-read instead", f.committed, st.Size())
+	if f.frontier() != st.Size() {
+		t.Fatalf("committed = %d, want %d: the startup file skipped by -logs-unknown-files=end was re-read instead", f.frontier(), st.Size())
 	}
 
 	// Created after a successful listing, so "end" must not skip its first lines.
@@ -178,8 +178,8 @@ func TestUnknownFilesPolicySurvivesAFailedStartupListing(t *testing.T) {
 	tl.scanDir(nil, false)
 	if nf := tl.files[fresh]; nf == nil {
 		t.Fatal("newly created file not discovered")
-	} else if nf.committed != 0 {
-		t.Fatalf("committed = %d, want 0: a file created while running is new, not history", nf.committed)
+	} else if nf.frontier() != 0 {
+		t.Fatalf("committed = %d, want 0: a file created while running is new, not history", nf.frontier())
 	}
 }
 
@@ -232,8 +232,8 @@ func TestHealthySourceLeavesStartupWhileSiblingGlobFails(t *testing.T) {
 	if f == nil {
 		t.Fatal("newly created file not discovered")
 	}
-	if f.committed != 0 {
-		t.Fatalf("committed = %d, want 0: a file created while running was treated as startup history because a SIBLING source's glob is failing", f.committed)
+	if f.frontier() != 0 {
+		t.Fatalf("committed = %d, want 0: a file created while running was treated as startup history because a SIBLING source's glob is failing", f.frontier())
 	}
 }
 
@@ -290,13 +290,13 @@ func TestFailedSourceKeepsItsOwnStartupPolicy(t *testing.T) {
 
 	if f := tl.files[resumed]; f == nil {
 		t.Fatal("checkpointed file not discovered by the recovered listing")
-	} else if f.committed != shipped {
-		t.Fatalf("committed = %d, want %d: a stored offset was not applied after the source's listing recovered", f.committed, shipped)
+	} else if f.frontier() != shipped {
+		t.Fatalf("committed = %d, want %d: a stored offset was not applied after the source's listing recovered", f.frontier(), shipped)
 	}
 	if f := tl.files[history]; f == nil {
 		t.Fatal("checkpoint-less file not discovered by the recovered listing")
-	} else if f.committed != histSize {
-		t.Fatalf("committed = %d, want %d: the failed source's startup set was re-read instead of skipped by -logs-unknown-files=end", f.committed, histSize)
+	} else if f.frontier() != histSize {
+		t.Fatalf("committed = %d, want %d: the failed source's startup set was re-read instead of skipped by -logs-unknown-files=end", f.frontier(), histSize)
 	}
 }
 

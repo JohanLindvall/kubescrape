@@ -245,8 +245,8 @@ func TestIdleCloseGuards(t *testing.T) {
 	tl.flush(ctx) // fails and rewinds to committed=0
 	f := tl.files[path]
 	tl.sweep(ctx, true) // re-reads: readPos > committed
-	if f.readPos == f.committed {
-		t.Fatalf("precondition: want uncommitted data (readPos=%d committed=%d)", f.readPos, f.committed)
+	if f.readPos == f.frontier() {
+		t.Fatalf("precondition: want uncommitted data (readPos=%d committed=%d)", f.readPos, f.frontier())
 	}
 	time.Sleep(5 * time.Millisecond)
 	tl.lastIdleScan = time.Time{}
@@ -259,8 +259,8 @@ func TestIdleCloseGuards(t *testing.T) {
 	exp.fail = 0
 	exp.mu.Unlock()
 	tl.flush(ctx)
-	if f.readPos != f.committed {
-		t.Fatalf("file not caught up (readPos=%d committed=%d)", f.readPos, f.committed)
+	if f.readPos != f.frontier() {
+		t.Fatalf("file not caught up (readPos=%d committed=%d)", f.readPos, f.frontier())
 	}
 
 	// (b) bytes written after the last sweep: closeIdleFiles stats the file again.
@@ -461,9 +461,9 @@ func TestInPlaceRewriteFoundAtRestartIsStillCountedLost(t *testing.T) {
 	if got := obs.LogRotations.Value() - rotations; got != 1 {
 		t.Fatalf("kubescrape_log_rotations_total moved by %v, want 1", got)
 	}
-	if len(f.segments) != 0 || f.committed != 0 || f.readPos != 0 {
+	if len(f.segments) != 0 || f.frontier() != 0 || f.readPos != 0 {
 		t.Fatalf("segments=%d committed=%d readPos=%d, want no segment and a restart at zero",
-			len(f.segments), f.committed, f.readPos)
+			len(f.segments), f.frontier(), f.readPos)
 	}
 	driveUntil(t, ctx, tl, func() bool { return slices.Contains(exp.get(), "rewritten") },
 		"the rewritten file's content delivered")
@@ -496,9 +496,9 @@ func TestIdleCloseWithNeverFedTrailingBytes(t *testing.T) {
 	if !f.discarding {
 		t.Fatal("precondition: the oversized prefix was not discarded")
 	}
-	if f.readPos == f.committed {
+	if f.readPos == f.frontier() {
 		t.Fatalf("precondition: want never-fed trailing bytes (readPos=%d committed=%d)",
-			f.readPos, f.committed)
+			f.readPos, f.frontier())
 	}
 
 	old := time.Now().Add(-time.Minute)
@@ -635,8 +635,8 @@ func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 	if len(f.segments) == 0 || f.segmentsFed {
 		t.Fatalf("setup: want an unfinished replay (segments=%d fed=%v)", len(f.segments), f.segmentsFed)
 	}
-	if f.readPos != f.committed || f.readPos != tst.Size() {
-		t.Fatalf("setup: tail not caught up (readPos=%d committed=%d size=%d)", f.readPos, f.committed, tst.Size())
+	if f.readPos != f.frontier() || f.readPos != tst.Size() {
+		t.Fatalf("setup: tail not caught up (readPos=%d committed=%d size=%d)", f.readPos, f.frontier(), tst.Size())
 	}
 
 	// Clear every other idle-close guard.

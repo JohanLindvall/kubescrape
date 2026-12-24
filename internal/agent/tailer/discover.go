@@ -333,13 +333,13 @@ func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 		obs.LogRotations.Inc()
 		obs.LogPrefixLost.Inc()
 		t.log.Warn("archive replaced before it was opened; its content is lost",
-			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.committed)
+			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.frontier())
 	default:
 		obs.LogRotations.Inc()
 		t.log.Debug("log file rotated before it was opened; recording it for replay",
-			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.committed)
+			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.frontier())
 		f.segments = append(f.segments, &segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed, to: -1,
+			id: f.tail, inode: f.inode, fp: f.fp, committed: f.frontier(), to: -1,
 		})
 		f.segmentsFed = false
 		// Resolve now: the replay may run after the path is gone.

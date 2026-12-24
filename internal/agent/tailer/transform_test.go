@@ -87,8 +87,8 @@ func TestTransformDropsAllCommitsWithoutSend(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := tl.files[path]
-	if f == nil || f.committed != st.Size() {
-		t.Fatalf("committed = %v, want %d — dropped records must still advance offsets", f.committed, st.Size())
+	if f == nil || f.frontier() != st.Size() {
+		t.Fatalf("committed = %v, want %d — dropped records must still advance offsets", f.frontier(), st.Size())
 	}
 }
 
@@ -112,8 +112,8 @@ func TestTransformErrorRewindsAndRerunsReloadedScript(t *testing.T) {
 		t.Fatalf("export attempts = %d; a transform error must fail the batch before any send", exp.attempts)
 	}
 	path := filepath.Join(dir, logName)
-	if f := tl.files[path]; f == nil || f.committed != 0 {
-		t.Fatalf("committed = %v after a transform error, want 0 (rewind)", f.committed)
+	if f := tl.files[path]; f == nil || f.frontier() != 0 {
+		t.Fatalf("committed = %v after a transform error, want 0 (rewind)", f.frontier())
 	}
 	if got := obs.LogExportFailures.Value() - failuresBefore; got < 1 {
 		t.Fatalf("kubescrape_log_export_failures_total moved by %v; a transform error is a failed export", got)
@@ -165,7 +165,7 @@ func TestTransformDropsAreCountedOncePerSettledBatch(t *testing.T) {
 		for time.Now().Before(deadline) {
 			tl.sweep(ctx, true)
 			tl.flush(ctx)
-			if f := tl.files[path]; f != nil && f.committed == st.Size() {
+			if f := tl.files[path]; f != nil && f.frontier() == st.Size() {
 				return
 			}
 			time.Sleep(10 * time.Millisecond)

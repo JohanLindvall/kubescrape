@@ -252,7 +252,7 @@ func TestReplacedWhileClosedHopSavePersistsTheResetOffset(t *testing.T) {
 	tl.scanDir(nil, false)
 	driveUntil(t, ctx, tl, func() bool { return len(exp.get()) == 1 }, "the first line exported")
 	f := tl.files[path]
-	if f.committed == 0 {
+	if f.frontier() == 0 {
 		t.Fatal("setup: nothing committed")
 	}
 	oldInode := f.inode

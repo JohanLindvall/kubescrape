@@ -64,6 +64,9 @@ func (l *ledger) curSeg() int {
 	return l.tail
 }
 
+// frontier returns the tail's commit frontier.
+func (f *file) frontier() int64 { return f.committed }
+
 // fedEnd returns the last fed line boundary of the tail, floored at committed.
 // Skipped bytes past it (a torn fragment, blank, rate-dropped or oversized
 // lines) never commit through an entry, so completion conditions (segment `to`,

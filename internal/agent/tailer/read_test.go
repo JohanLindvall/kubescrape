@@ -146,7 +146,7 @@ func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 	tl.flush(ctx) // the three old lines are committed
 
 	f := tl.files[path]
-	if f.committed == 0 {
+	if f.frontier() == 0 {
 		t.Fatal("setup: nothing committed")
 	}
 
@@ -158,8 +158,8 @@ func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 		lines = append(lines, "2026-07-05T10:00:0"+string(rune('0'+i%10))+"Z stdout F new-"+string(rune('0'+i/10))+string(rune('0'+i%10)))
 	}
 	writeLog(t, dir, lines...)
-	if st, err := os.Stat(path); err != nil || st.Size() <= f.committed {
-		t.Fatalf("setup: refilled size must exceed the committed offset (%d)", f.committed)
+	if st, err := os.Stat(path); err != nil || st.Size() <= f.frontier() {
+		t.Fatalf("setup: refilled size must exceed the committed offset (%d)", f.frontier())
 	}
 
 	for range 3 {
@@ -629,9 +629,9 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if f.committed != 0 || f.readPos != 0 {
+	if f.frontier() != 0 || f.readPos != 0 {
 		t.Fatalf("committed=%d readPos=%d, want 0/0 after an in-place truncation below the commit frontier",
-			f.committed, f.readPos)
+			f.frontier(), f.readPos)
 	}
 	if f.tail == tailBefore {
 		t.Fatalf("tail id %d reused across a truncation: the replacement's bytes are attributed to the "+

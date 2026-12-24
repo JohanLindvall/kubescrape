@@ -1324,9 +1324,9 @@ func TestGoneDrainAccountsUnterminatedLineAtRealEOF(t *testing.T) {
 	tl.sweep(ctx, true)    // drain, flush, settle
 
 	size := int64(len(content))
-	if f.readPos != size || f.committed != size || f.goneEnd != size {
+	if f.readPos != size || f.frontier() != size || f.goneEnd != size {
 		t.Fatalf("readPos=%d committed=%d goneEnd=%d, want all %d: a synthetic byte leaked into the offsets",
-			f.readPos, f.committed, f.goneEnd, size)
+			f.readPos, f.frontier(), f.goneEnd, size)
 	}
 	if got := exp.get(); !slices.Contains(got, "two") {
 		t.Fatalf("unterminated final line not delivered: %q", got)
@@ -1575,7 +1575,7 @@ func TestGoneDrainRegressingErrorBoundaryGivesUp(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx) // "one" is committed
 	f := tl.files[path]
-	if f == nil || f.committed == 0 {
+	if f == nil || f.frontier() == 0 {
 		t.Fatal("setup: first line not committed")
 	}
 
@@ -1587,8 +1587,8 @@ func TestGoneDrainRegressingErrorBoundaryGivesUp(t *testing.T) {
 	tl.sweep(ctx, true) // reads "two"; the stat after it marks the file gone
 	tl.flush(ctx)       // fails and rewinds
 	tl.sweep(ctx, true) // the gone drain re-reads "two" and pins goneEnd; its flush fails
-	if f.goneEnd <= f.committed {
-		t.Fatalf("setup: goneEnd=%d not pinned above committed=%d", f.goneEnd, f.committed)
+	if f.goneEnd <= f.frontier() {
+		t.Fatalf("setup: goneEnd=%d not pinned above committed=%d", f.goneEnd, f.frontier())
 	}
 
 	// Reads now fail for good, as on bad sectors, so the boundary is below goneEnd.

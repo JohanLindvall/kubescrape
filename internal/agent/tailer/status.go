@@ -80,7 +80,7 @@ func (t *Tailer) publishStatus() {
 			Path:        f.path,
 			ContainerID: f.containerID,
 			ReadPos:     f.readPos,
-			Committed:   f.committed,
+			Committed:   f.frontier(),
 			Resolved:    f.resolved,
 			Compressed:  f.compressed,
 			Segments:    len(f.segments),

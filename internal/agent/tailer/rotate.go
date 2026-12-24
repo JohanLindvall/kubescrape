@@ -121,14 +121,14 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 		// delivering twice what a drain stopped by the cap has fed. After a flush
 		// failure fedEnd is back at committed.
 		f.segments = append(f.segments, keep(&segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed,
+			id: f.tail, inode: f.inode, fp: f.fp, committed: f.frontier(),
 			fedTo: fedEnd, to: -1, fed: false,
 		}))
 		hopAdded = true
-	} else if renamed && fedEnd > f.committed {
+	} else if renamed && fedEnd > f.frontier() {
 		// The rotated file is the only copy of [committed, fedEnd) if the export fails.
 		f.segments = append(f.segments, keep(&segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed, to: fedEnd, fed: true,
+			id: f.tail, inode: f.inode, fp: f.fp, committed: f.frontier(), to: fedEnd, fed: true,
 		}))
 		hopAdded = true
 	}
@@ -196,18 +196,18 @@ func (t *Tailer) rewind(f *file) {
 		// archive may be unlinked.
 		f.gz = nil
 		f.archiveEOF = false
-		f.restartAt(f.committed)
+		f.restartAt(f.frontier())
 		t.newPipeline(f)
 		return
 	}
 	// Even without an fd the pipeline must be reset: that re-arms the replay of
 	// segments whose lines were just discarded.
 	if f.f != nil {
-		if _, err := f.f.Seek(f.committed, 0); err != nil {
+		if _, err := f.f.Seek(f.frontier(), 0); err != nil {
 			_ = f.f.Close()
 			f.f = nil // the next ensureOpen reopens and re-verifies identity
 		}
 	}
-	f.restartAt(f.committed)
+	f.restartAt(f.frontier())
 	t.newPipeline(f)
 }

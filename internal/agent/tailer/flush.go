@@ -375,7 +375,7 @@ func (t *Tailer) advanceBatch(inf *batchInfo) {
 	for f, c := range inf.cands {
 		for seg, off := range c {
 			if seg == f.tail {
-				if off > f.committed {
+				if off > f.frontier() {
 					f.committed = off
 				}
 				continue

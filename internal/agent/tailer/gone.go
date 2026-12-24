@@ -51,7 +51,7 @@ func (t *Tailer) countNeverOpened(f *file) {
 	}
 	obs.LogPrefixLost.Inc()
 	t.log.Warn("log file deleted before it was opened; its content is lost",
-		"path", f.path, "inode", f.inode, "committed", f.committed)
+		"path", f.path, "inode", f.inode, "committed", f.frontier())
 }
 
 // drainGone reads what the vanished file still holds into the batch. The fd stays
@@ -146,13 +146,13 @@ func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 // rewind resets the clock: there the export failed, not the drain.
 func (t *Tailer) chargeGoneStall(f *file, gen int, progressBefore int64) bool {
 	stalled, spent := t.stallSpent(&f.goneStalledSince,
-		f.rewindGen != gen || !f.drainErred || f.committed > progressBefore || (f.goneDrained && f.committed >= f.goneEnd))
+		f.rewindGen != gen || !f.drainErred || f.frontier() > progressBefore || (f.goneDrained && f.frontier() >= f.goneEnd))
 	if !spent {
 		return false
 	}
 	obs.LogPrefixLost.Inc()
 	t.log.Error("a vanished file's drain has been erring without progress for too long; giving up on its unread remainder",
-		"path", f.path, "committed", f.committed, "goneEnd", f.goneEnd, "stalled", stalled)
+		"path", f.path, "committed", f.frontier(), "goneEnd", f.goneEnd, "stalled", stalled)
 	return true
 }
 
@@ -170,7 +170,7 @@ func (t *Tailer) settledGone(f *file) bool {
 	if _, buffered := f.watermark(); buffered {
 		return false
 	}
-	return f.committed >= f.goneEnd && len(f.pending) == 0
+	return f.frontier() >= f.goneEnd && len(f.pending) == 0
 }
 
 // resurrect withdraws a gone verdict for a path that is alive again. Clear the gone

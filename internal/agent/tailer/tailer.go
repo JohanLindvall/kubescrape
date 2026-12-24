@@ -482,7 +482,7 @@ func (t *Tailer) closeIdleFiles() {
 		}
 		// fedEnd, not readPos: bytes that were never fed never commit, and would
 		// keep the file open forever.
-		if len(f.pending) > 0 || f.fedEnd() > f.committed || len(f.segments) > 0 {
+		if len(f.pending) > 0 || f.fedEnd() > f.frontier() || len(f.segments) > 0 {
 			continue
 		}
 		if _, buffered := f.watermark(); buffered {
@@ -526,7 +526,7 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 				// The remaining bytes live only behind our fd, so keep it until the
 				// offsets commit (settleGone).
 				t.goneDrains = append(t.goneDrains, goneDrain{
-					path: path, f: f, gen: f.rewindGen, committedBefore: f.committed,
+					path: path, f: f, gen: f.rewindGen, committedBefore: f.frontier(),
 				})
 				t.drainGone(ctx, f)
 				continue

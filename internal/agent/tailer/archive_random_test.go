@@ -496,7 +496,7 @@ func (r *archiveRun) settle() {
 		r.pass(true, true, true)
 		now := fmt.Sprint(len(r.exp.records), len(r.tl.batch))
 		for _, f := range r.tl.files {
-			now += fmt.Sprint(" ", f.inode, f.readPos, f.committed, f.f != nil, f.gone, f.limited)
+			now += fmt.Sprint(" ", f.inode, f.readPos, f.frontier(), f.f != nil, f.gone, f.limited)
 		}
 		if now != before {
 			before, quiet = now, 0

@@ -131,9 +131,9 @@ func TestInPlaceRewrittenArchiveDoesNotCommitStaleOffsets(t *testing.T) {
 	if f == nil {
 		t.Fatal("file not tracked")
 	}
-	if f.committed > f.readPos {
+	if f.frontier() > f.readPos {
 		t.Fatalf("committed = %d > readPos = %d: the old stream's offsets were committed into the replacement's offset space",
-			f.committed, f.readPos)
+			f.frontier(), f.readPos)
 	}
 	got := exp.get()
 	for _, want := range []string{"new-1", "new-2"} {
@@ -244,8 +244,8 @@ func TestArchiveRewriteInPlaceDetected(t *testing.T) {
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true) // a partial read
 	tl.flush(ctx)       // commits mid-archive
-	if f := tl.files[path]; f.committed == 0 {
-		t.Fatalf("setup: expected a partial commit, committed=%d", f.committed)
+	if f := tl.files[path]; f.frontier() == 0 {
+		t.Fatalf("setup: expected a partial commit, committed=%d", f.frontier())
 	}
 
 	// Same inode, entirely new content.
@@ -801,7 +801,7 @@ func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T)
 	tl.sweep(ctx, true)    // pins goneEnd; its flush fails
 	oldEnd := f.goneEnd
 	if oldEnd == 0 {
-		t.Fatalf("setup: goneEnd not pinned (committed=%d readPos=%d gone=%v)", f.committed, f.readPos, f.gone)
+		t.Fatalf("setup: goneEnd not pinned (committed=%d readPos=%d gone=%v)", f.frontier(), f.readPos, f.gone)
 	}
 	if _, tracked := tl.files[path]; !tracked {
 		t.Fatal("setup: the gone archive was released before its data shipped")
@@ -837,11 +837,11 @@ func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T)
 	if _, tracked := tl.files[path]; tracked {
 		t.Fatalf("the deleted archive is still tracked (committed=%d goneEnd=%d, inherited from a stream that ended at %d): "+
 			"entry, fd and checkpoint pinned for the process lifetime with no counter moving",
-			f.committed, f.goneEnd, oldEnd)
+			f.frontier(), f.goneEnd, oldEnd)
 	}
 	if got := obs.LogArchiveErrors.Value(); got != errsBefore {
 		t.Fatalf("LogArchiveErrors = %v, want %v: every record was delivered, so the loss alarm is false "+
-			"(committed=%d measured against a previous stream's goneEnd=%d)", got, errsBefore, f.committed, oldEnd)
+			"(committed=%d measured against a previous stream's goneEnd=%d)", got, errsBefore, f.frontier(), oldEnd)
 	}
 }
 

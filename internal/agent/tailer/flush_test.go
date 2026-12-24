@@ -494,8 +494,8 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 		highs: map[*file]map[int]int64{f: {deadSeg: 100}},
 	}
 	tl.commitBatch(inf)
-	if f.committed != 7 {
-		t.Fatalf("dead-segment candidate applied to the tail: committed = %d, want 7", f.committed)
+	if f.frontier() != 7 {
+		t.Fatalf("dead-segment candidate applied to the tail: committed = %d, want 7", f.frontier())
 	}
 	if len(f.segments) != 0 {
 		t.Fatalf("dead-segment candidate materialized a segment: %v", f.segments)
@@ -505,8 +505,8 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 	// rewind is idempotent.
 	f.readPos = 99 // read ahead of committed
 	tl.failBatch(inf, errors.New("boom"))
-	if f.readPos != f.committed {
-		t.Fatalf("failBatch did not rewind the dead-segment file: readPos=%d committed=%d", f.readPos, f.committed)
+	if f.readPos != f.frontier() {
+		t.Fatalf("failBatch did not rewind the dead-segment file: readPos=%d committed=%d", f.readPos, f.frontier())
 	}
 }
 
@@ -535,14 +535,14 @@ func TestWithheldCommitReleasedOnceGroupResolves(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if f != nil && f.committed == st.Size() {
+		if f != nil && f.frontier() == st.Size() {
 			return // exported or accounted
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	f := tl.files[path]
 	t.Fatalf("checkpoint frozen below file size: committed=%d readPos=%d (withheld high never re-offered)",
-		f.committed, f.readPos)
+		f.frontier(), f.readPos)
 }
 
 func TestScrubRedactsExportedBodies(t *testing.T) {
@@ -774,9 +774,9 @@ func TestCandidateInANewerSegmentThanTheWatermarkIsWithheld(t *testing.T) {
 
 	tl.flush(ctx)
 
-	if f.committed != 0 {
+	if f.frontier() != 0 {
 		t.Fatalf("committed = %d, want 0: the checkpoint advanced past frag-b, still buffered at [0,%d) "+
-			"of the new inode — a crash here loses the middle of the joined record", f.committed, end2)
+			"of the new inode — a crash here loses the middle of the joined record", f.frontier(), end2)
 	}
 	if f.exportedHighs[f.tail] != end3 {
 		t.Fatalf("exportedHighs = %v, want the withheld high %d re-offered at the next flush "+
@@ -815,8 +815,8 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 		off = end
 	}
 	tl.flush(ctx)
-	if f.committed != 0 {
-		t.Fatalf("precondition: committed = %d, want 0 (the open P run should clamp every commit)", f.committed)
+	if f.frontier() != 0 {
+		t.Fatalf("precondition: committed = %d, want 0 (the open P run should clamp every commit)", f.frontier())
 	}
 	high := f.exportedHighs[f.tail]
 	if high != off {
@@ -847,13 +847,13 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 	tl.feedLine(ctx, f, repl, 0, replEnd, time.Now())
 	tl.flush(ctx)
 
-	if f.committed > replEnd {
+	if f.frontier() > replEnd {
 		t.Fatalf("committed = %d for a %d-byte replacement whose only exported line ends at %d: the withheld "+
 			"high %d survived the rewind and committed bytes nothing ever exported. A restart resumes past "+
 			"them — mid-line, so the next record is torn — and every loss counter stays flat",
-			f.committed, replEnd, replEnd, high)
+			f.frontier(), replEnd, replEnd, high)
 	}
-	if f.committed != replEnd {
-		t.Fatalf("committed = %d, want %d: the replacement's own delivered line did not commit", f.committed, replEnd)
+	if f.frontier() != replEnd {
+		t.Fatalf("committed = %d, want %d: the replacement's own delivered line did not commit", f.frontier(), replEnd)
 	}
 }

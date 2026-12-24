@@ -34,6 +34,7 @@ const (
 	// budget, so both fronts describe the same families (see protoMetaBudget).
 	maxExemplarLabelSetRunes = promparse.MaxExemplarLabelSetRunes
 	maxMetaBytes             = promparse.MaxMetaBytes
+	invalidUTF8Replacement   = promparse.InvalidUTF8Replacement
 )
 
 // ErrTooManySamples is returned when a scrape exceeds its sample budget.

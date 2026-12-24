@@ -37,3 +37,9 @@
 
 # Timestamp extremes.
 "m 1 9223372036854775807\nm 1 -9223372036854775808\nm 1 1e300\nm 1 0.0001\n"
+
+# Invalid UTF-8 in every place that carries text, quoted and bare names.
+"# HELP m caf\xe9 \\n\n# UNIT m \xb5s\nm{path=\"/caf\xe9\"} 1\nm{path=\"\\\\\xe9\"} 1\n{\"caf\xe9\"} 1\n{\"m\xc3\xa9.a\",\"\xc3\xa9.b\"=\"\xc3\xb6\"} 1 # {a=\"\xe9\"} 1\n"
+
+# Names and label blocks outside the grammar: an HTML page, stray commas, unquoted dots.
+"<p>Error 404\n1m 1\na-b 1\nm{a=\"1\",,b=\"2\"} 3\nm{,a=\"1\"} 3\nm{a=\"1\"b=\"2\"} 3\nm{a.b=\"1\"} 3\n"

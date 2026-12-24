@@ -1048,6 +1048,16 @@ secret-backed `tlsConfig` `ca`/`cert`/`keySecret` (resolved through
 service), and keep/drop `metricRelabelings` (applied per sample) — all honored
 by the agent.
 
+**Malformed exposition lines.** Prometheus fails the whole scrape at a line it
+cannot parse; the agent drops that line, counts it in
+`kubescrape_scrape_malformed_total` and keeps the rest. The grammar is
+Prometheus': an unquoted metric name is `[a-zA-Z_:][a-zA-Z0-9_:]*`, an unquoted
+label name the same without the colon, and any other name must use the quoted
+form (`{"my.metric","my.label"="v"} 1`). So an HTML error page served with status
+200 yields no metrics. Names and label values that are not valid UTF-8 are dropped
+too, in the protobuf exposition as well; invalid bytes in HELP or UNIT text are
+replaced by U+FFFD.
+
 **Native histograms** (`-scrape-native-histograms`, opt-in). The agent
 offers the Prometheus **protobuf exposition** to annotation- and
 monitor-discovered targets (the only format that carries native

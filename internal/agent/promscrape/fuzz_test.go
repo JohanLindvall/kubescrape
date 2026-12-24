@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/JohanLindvall/kubescrape/internal/pdatacheck"
 	"github.com/JohanLindvall/kubescrape/pkg/promparse"
@@ -207,6 +208,13 @@ func protoFuzzSeeds(tb testing.TB) [][]byte {
 		Metric: []*dto.Metric{{Label: []*dto.LabelPair{{Name: new("a"), Value: new("b")}}}},
 	}
 	nameless := &dto.MetricFamily{Metric: []*dto.Metric{{Counter: &dto.Counter{Value: new(1.0)}}}}
+	badUTF8 := &dto.MetricFamily{
+		Name: new("bad_utf8"), Help: new("caf\xe9"), Unit: new("\xb5s"), Type: dto.MetricType_GAUGE.Enum(),
+		Metric: []*dto.Metric{
+			{Gauge: &dto.Gauge{Value: new(1.0)}},
+			{Label: []*dto.LabelPair{{Name: new("path"), Value: new("/caf\xe9")}}, Gauge: &dto.Gauge{Value: new(2.0)}},
+		},
+	}
 	counter := &dto.MetricFamily{
 		Name: new("http_requests_total"), Type: dto.MetricType_COUNTER.Enum(),
 		Metric: []*dto.Metric{{Counter: &dto.Counter{Value: new(7.0), Exemplar: ex(1)}}},
@@ -221,7 +229,7 @@ func protoFuzzSeeds(tb testing.TB) [][]byte {
 		{0x80},       // a length prefix cut mid-varint
 		{0x05, 0x0a}, // a prefix promising more than the body holds
 	}
-	for _, fam := range []*dto.MetricFamily{intNative, floatNative, nhcb, classic, summary, gaugeHist, mixed, noSubmessage, nameless, counter, gauge} {
+	for _, fam := range []*dto.MetricFamily{intNative, floatNative, nhcb, classic, summary, gaugeHist, mixed, noSubmessage, nameless, badUTF8, counter, gauge} {
 		seeds = append(seeds, protoBody(tb, fam))
 	}
 	return append(seeds, protoBody(tb, counter, intNative, classic, noSubmessage, summary, nhcb, gaugeHist, gauge))
@@ -270,6 +278,9 @@ func FuzzProtoExposition(f *testing.F) {
 					m := ms.At(k)
 					if m.Name() == "" {
 						t.Fatalf("batch %d metric %d has an empty name", i, k)
+					}
+					if !utf8.ValidString(m.Name()) || !utf8.ValidString(m.Description()) || !utf8.ValidString(m.Unit()) {
+						t.Fatalf("batch %d metric %q: invalid UTF-8 in name, description %q or unit %q", i, m.Name(), m.Description(), m.Unit())
 					}
 					if m.Type() != pmetric.MetricTypeExponentialHistogram {
 						continue

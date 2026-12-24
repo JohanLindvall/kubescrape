@@ -1727,3 +1727,50 @@ func TestGoneGraceIsSkippedByTheFinalSweep(t *testing.T) {
 		t.Fatalf("exported %q, want [last]", got)
 	}
 }
+
+// rewriteInPlace is copytruncate. Every rewrite gets its own mtime, which the kernel's
+// clock does not promise.
+func rewriteInPlace(t *testing.T, dir string, lines ...string) {
+	t.Helper()
+	path := filepath.Join(dir, logName)
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	writeLog(t, dir, lines...)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := st.ModTime().Add(time.Second)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A file rewound to its start is read from offset 0 again, where the bytes read cannot
+// show that it was truncated meanwhile. If its old identity is kept, the next sweep takes
+// the new content for a rewrite and drops what was appended to it.
+func TestTruncationBeforeTheFirstReadIsNoticed(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{fail: 3}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(nil, true)
+
+	writeLog(t, dir, timeNowCRI()+" stdout F old")
+	tl.scanDir(nil, false)
+	tl.sweep(ctx, true)
+	tl.flush(ctx) // fails, and rewinds to 0
+
+	rewriteInPlace(t, dir, timeNowCRI()+" stdout F new-one")
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
+	writeLog(t, dir, timeNowCRI()+" stdout F new-two")
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F next")
+	pass(ctx, tl, 2)
+
+	if got, want := exp.get(), []string{"new-one", "new-two", "next"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+}

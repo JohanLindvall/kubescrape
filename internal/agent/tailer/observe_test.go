@@ -246,6 +246,7 @@ func TestTruncatedFileIsObservedAgainAtTheSameOffsets(t *testing.T) {
 	ctx := context.Background()
 	exp := &fakeExporter{fail: 4} // exhaust the retry budget: the file rewinds
 	tl, set := countingTailer(t, dir, exp)
+	tl.cfg.FingerprintBytes = 0 // or the truncation is noticed and starts a new segment
 
 	// Fixed width, unlike timeNowCRI, so the replacement lines land on exactly the same
 	// ranges.

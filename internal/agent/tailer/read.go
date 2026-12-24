@@ -62,7 +62,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 	//
 	// An fstat of our fd suffices for an in-place rewrite, and is about three
 	// times cheaper than a path stat through the symlink.
-	if f.readPos > 0 {
+	if f.fp.Len > 0 {
 		if st, err := f.f.Stat(); err == nil &&
 			st.Size() >= f.readPos &&
 			!st.ModTime().Equal(f.lastMod) && f.rewrittenInPlace() {

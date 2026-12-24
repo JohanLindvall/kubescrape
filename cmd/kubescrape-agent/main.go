@@ -455,12 +455,32 @@ func run() error {
 
 	var fatalErr atomic.Pointer[error]
 
-	p = newPipelines(fileCfg, cc)
-	p.wg, p.stop, p.log, p.fatalErr = &wg, stop, log, &fatalErr
-	p.out, p.selfOut = out, selfOut
-	p.transforms, p.debugTap = transforms, chain.debugTap
-	p.selfPod, p.nodeInfo, p.meta = selfPod, nodeInfo, meta
-	p.posStore, p.ready = posStore, ready
+	p = &pipelines{
+		wg:           &wg,
+		stop:         stop,
+		log:          log,
+		fatalErr:     &fatalErr,
+		out:          out,
+		selfOut:      selfOut,
+		selfPod:      selfPod,
+		meta:         meta,
+		nodeInfo:     nodeInfo,
+		posStore:     posStore,
+		ready:        ready,
+		transforms:   transforms,
+		debugTap:     chain.debugTap,
+		fileCfg:      fileCfg,
+		attrBuilders: cc.attrs,
+		logAttrs:     cc.logAttrs,
+		scrub:        cc.scrub,
+		logMetrics:   logMetrics,
+		logRules:     cc.logRules,
+		logSources:   cc.logSources,
+		ingestMode:   otlpingest.MetricsMode(*ingestMetrics), // vetted by checkFlagChoices
+		filters:      cc.metricFilters,
+		splitters:    cc.splitters,
+		kubeletBase:  cc.kubeletBase,
+	}
 
 	// Acquire before serving: the token read is fatal, and once the receivers ack,
 	// an early return risks spans the tail buffer has not decided.
@@ -674,24 +694,6 @@ func newExportChain(def otlpexport.Exporter, dests []route.Destination, prog *tr
 		log.Info("transforms enabled", "path", *transformsFile, "hash", prog.Hash)
 	}
 	return c
-}
-
-// newPipelines sets the configuration-derived half of pipelines; run() sets the
-// live half.
-func newPipelines(fileCfg agentConfig, cc *compiledConfig) *pipelines {
-	return &pipelines{
-		fileCfg:      fileCfg,
-		attrBuilders: cc.attrs,
-		logAttrs:     cc.logAttrs,
-		scrub:        cc.scrub,
-		logMetrics:   cc.logMetrics,
-		logRules:     cc.logRules,
-		logSources:   cc.logSources,
-		ingestMode:   otlpingest.MetricsMode(*ingestMetrics), // vetted by checkFlagChoices
-		filters:      cc.metricFilters,
-		splitters:    cc.splitters,
-		kubeletBase:  cc.kubeletBase,
-	}
 }
 
 // startLogs starts the log tailer. The returned Tailer (nil when -logs is off) is

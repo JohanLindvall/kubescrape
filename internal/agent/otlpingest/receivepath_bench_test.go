@@ -360,6 +360,64 @@ func BenchmarkStripIdentityResource(b *testing.B) {
 	}
 }
 
+// repeatedKeyAttrs is an attribute map width entries wide over keys distinct
+// keys, which repeat in order when there are fewer keys than entries. It is
+// decoded from OTLP/JSON because every pcommon.Map setter overwrites an existing
+// key.
+func repeatedKeyAttrs(tb testing.TB, width, keys int) pcommon.Map {
+	tb.Helper()
+	pairs := make([][2]string, width)
+	for i := range pairs {
+		pairs[i] = [2]string{fmt.Sprintf("app.attribute.%d", i%keys), fmt.Sprintf("value-%d", i)}
+	}
+	var um plog.JSONUnmarshaler
+	ld, err := um.UnmarshalLogs([]byte(`{"resourceLogs":[{"resource":{"attributes":[` + jsonAttrList(pairs) + `]}}]}`))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	m := ld.ResourceLogs().At(0).Resource().Attributes()
+	if m.Len() != width {
+		tb.Fatalf("fixture has %d attributes, want %d", m.Len(), width)
+	}
+	return m
+}
+
+// One operation dedupes 64 resources, so that restoring the repeated keys with
+// the timer stopped does not dominate the run.
+func BenchmarkDedupeResourceKeys(b *testing.B) {
+	for _, width := range []int{16, 128, 1024} {
+		for _, bc := range []struct {
+			name string
+			keys int
+		}{{"unique", width}, {"repeated", width / 2}} {
+			b.Run(fmt.Sprintf("%s/width=%d", bc.name, width), func(b *testing.B) {
+				src := repeatedKeyAttrs(b, width, bc.keys)
+				batch := make([]pcommon.Map, 64)
+				for i := range batch {
+					batch[i] = pcommon.NewMap()
+					src.CopyTo(batch[i])
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if bc.keys < width {
+						b.StopTimer()
+						for _, m := range batch {
+							src.CopyTo(m)
+						}
+						b.StartTimer()
+					}
+					for _, m := range batch {
+						dedupeResourceKeys(m)
+					}
+				}
+				if got := batch[0].Len(); got != bc.keys {
+					b.Fatalf("%d attributes left, want %d", got, bc.keys)
+				}
+			})
+		}
+	}
+}
+
 // The default log path: -enrich renders each body once and runs logenrich over
 // it.
 func BenchmarkApplyLogChainEnrich(b *testing.B) {

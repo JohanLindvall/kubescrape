@@ -4,15 +4,13 @@ package main
 
 import (
 	"context"
-	"log/slog"
 	"net"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/lifecycle"
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
@@ -54,48 +52,36 @@ func TestIngestGatesReadinessOnItsListeners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start := func(t *testing.T, grpcAddr, httpAddr string) (*pipelines, func()) {
+	start := func(t *testing.T, p *pipelines, grpcAddr string) {
 		t.Helper()
-		*ingestOn, *ingestGRPC, *ingestHTTP = true, grpcAddr, httpAddr
-		ctx, cancel := context.WithCancel(context.Background())
-		var wg sync.WaitGroup
-		p := &pipelines{
-			wg: &wg, stop: cancel, log: slog.New(slog.DiscardHandler),
-			ready: newReadiness(), attrBuilders: builders,
-			fatalErr: &atomic.Pointer[error]{},
-		}
-		if err := p.startIngest(ctx); err != nil {
-			cancel()
+		*ingestOn, *ingestGRPC, *ingestHTTP = true, grpcAddr, ""
+		p.attrBuilders = builders
+		if err := p.startIngest(); err != nil {
 			t.Fatalf("startIngest: %v", err)
 		}
-		return p, func() { cancel(); wg.Wait() }
 	}
 
-	// The gate must stay pending after a failed bind. The address is really held and
-	// the assertion waits for p.fatal to record the bind error; asserting earlier
-	// would also pass for a listener that fires Ready before binding.
+	// The gate must stay pending after a failed bind. The address is really held.
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = held.Close() }()
-	p, stop := start(t, held.Addr().String(), "")
-	for deadline := time.Now().Add(5 * time.Second); p.fatalErr.Load() == nil; {
-		if time.Now().After(deadline) {
-			stop()
-			t.Fatalf("binding the held address %s never failed; the refusal half of this test cannot be exercised", held.Addr())
-		}
-		time.Sleep(5 * time.Millisecond)
+	ctx, stop := context.WithCancel(t.Context())
+	p := testPipelines(t)
+	p.lc = lifecycle.New(ctx, stop, p.log)
+	start(t, p, held.Addr().String())
+	bindErr := p.lc.End(nil) // waits for the failure, which is all that stops this agent
+	if bindErr == nil {
+		t.Fatalf("binding the held address %s did not fail; the refusal half of this test cannot be exercised", held.Addr())
 	}
 	if !slices.Contains(p.ready.pending(), gateIngest) {
-		stop()
 		t.Fatalf("pending = %v after the ingest listener failed to bind (%v); want %q: a rolling update would advance past a node whose receiver is a void",
-			p.ready.pending(), *p.fatalErr.Load(), gateIngest)
+			p.ready.pending(), bindErr, gateIngest)
 	}
-	stop()
 
-	p, stop = start(t, testsupport.FreeAddr(t), "")
-	defer stop()
+	p = testPipelines(t)
+	start(t, p, testsupport.FreeAddr(t))
 	for deadline := time.Now().Add(5 * time.Second); slices.Contains(p.ready.pending(), gateIngest); {
 		if time.Now().After(deadline) {
 			t.Fatalf("gate %q still pending after the listener bound", gateIngest)

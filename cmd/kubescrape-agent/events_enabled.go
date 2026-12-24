@@ -29,7 +29,7 @@ func validateEventsFlags() error { return events.ValidateStartMode(*eventsStart)
 
 // startEvents starts the Kubernetes events reader under a leader election: N
 // watchers would emit N copies of every event.
-func (p *pipelines) startEvents(ctx context.Context) error {
+func (p *pipelines) startEvents() error {
 	if !*eventsOn {
 		return nil
 	}
@@ -70,9 +70,9 @@ func (p *pipelines) startEvents(ctx context.Context) error {
 		Exporter: p.out,
 		Logger:   p.log,
 	})
-	p.spawn(func() {
-		// In the WaitGroup: ReleaseOnCancel hands the lease back only if Run returns
-		// before the process exits.
+	p.spawn("kubernetes events", func(ctx context.Context) {
+		// Waited for: ReleaseOnCancel hands the lease back only if Run returns before
+		// the process exits.
 		err := leader.Run(ctx, leader.Config{
 			Client:        client,
 			Namespace:     ns,
@@ -89,7 +89,7 @@ func (p *pipelines) startEvents(ctx context.Context) error {
 			Log: p.log,
 		})
 		if err != nil {
-			p.fatal("events leader election", err)
+			p.lc.Fail("events leader election", err)
 		}
 	})
 	p.log.Info("kubernetes events enabled", "lease", *eventsLease, "namespace", ns,

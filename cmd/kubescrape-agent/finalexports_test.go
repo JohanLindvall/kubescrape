@@ -152,8 +152,20 @@ func fakeCgroupRoot(t *testing.T, containerID string) string {
 // service-graph edge. The agent has counted both once this returns.
 func pushClientServerCall(t *testing.T, addr string) {
 	t.Helper()
+	pushSpans(t, addr, func(span spanFunc) {
+		span("client", 1, 0, ptrace.SpanKindClient)
+		span("server", 2, 1, ptrace.SpanKindServer)
+	})
+}
+
+// spanFunc adds the span id of service, a second long, to the pushed trace.
+type spanFunc func(service string, id, parent byte, kind ptrace.SpanKind) ptrace.Span
+
+// pushSpans pushes the spans that add makes, in one request over OTLP/HTTP.
+func pushSpans(t *testing.T, addr string, add func(spanFunc)) {
+	t.Helper()
 	td := ptrace.NewTraces()
-	span := func(service string, id, parent byte, kind ptrace.SpanKind) {
+	add(func(service string, id, parent byte, kind ptrace.SpanKind) ptrace.Span {
 		rs := td.ResourceSpans().AppendEmpty()
 		rs.Resource().Attributes().PutStr("service.name", service)
 		s := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
@@ -165,10 +177,8 @@ func pushClientServerCall(t *testing.T, addr string) {
 		now := time.Now()
 		s.SetStartTimestamp(pcommon.NewTimestampFromTime(now.Add(-time.Second)))
 		s.SetEndTimestamp(pcommon.NewTimestampFromTime(now))
-	}
-	span("client", 1, 0, ptrace.SpanKindClient)
-	span("server", 2, 1, ptrace.SpanKindServer)
-
+		return s
+	})
 	pushOTLP(t, addr, "/v1/traces", ptraceotlp.NewExportRequestFromTraces(td))
 }
 

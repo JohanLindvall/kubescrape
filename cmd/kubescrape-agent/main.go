@@ -27,8 +27,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -36,6 +34,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
 	"github.com/JohanLindvall/kubescrape/internal/agent/cgroupstats"
 	"github.com/JohanLindvall/kubescrape/internal/agent/debugtap"
+	"github.com/JohanLindvall/kubescrape/internal/agent/lifecycle"
 	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 	"github.com/JohanLindvall/kubescrape/internal/agent/logscrub"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
@@ -43,9 +42,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/agent/promscrape"
 	"github.com/JohanLindvall/kubescrape/internal/agent/route"
-	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
-	"github.com/JohanLindvall/kubescrape/internal/agent/spanmetrics"
-	"github.com/JohanLindvall/kubescrape/internal/agent/tailbuffer"
 	"github.com/JohanLindvall/kubescrape/internal/agent/tailer"
 	"github.com/JohanLindvall/kubescrape/internal/agent/transform"
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
@@ -128,12 +124,10 @@ func singletonRole() bool {
 // pipelines bundles what the per-pipeline start functions share. A start function
 // must take a value compileConfig derived from here, not re-read its flag.
 type pipelines struct {
-	// The process lifetime is a parameter of every start function, not a field;
-	// stop is the handle a pipeline uses to end the process.
-	wg   *sync.WaitGroup
-	stop context.CancelFunc
-	log  *slog.Logger
-	out  otlpexport.Exporter
+	// lc runs what the start functions start, and stops it in the order of its stages.
+	lc  *lifecycle.Lifecycle
+	log *slog.Logger
+	out otlpexport.Exporter
 	// selfOut is out for the agent's own metrics, with this pod's Kubernetes
 	// resource attributes filled in (see selfattrs.go).
 	selfOut selfmeta.Exporter
@@ -157,54 +151,18 @@ type pipelines struct {
 	// logSources is the validated logs.sources list; nil means the default
 	// containerd source over -log-dir.
 	logSources []tailer.Source
-	// cgroupSampler is set by startCgroupStats so run() can export the last
-	// window: Sampler.Run does not export on cancel.
-	cgroupSampler *cgroupstats.Sampler
-	// spanMetricsGen is set by buildOwnerChain so run() can export the last
-	// window after every producer has joined.
-	spanMetricsGen *spanmetrics.Generator
-	spanMetricsRes pcommon.Resource
-	// Set by startServiceGraph so run() can sweep and export one last time once
-	// the receiver has stopped.
-	serviceGraphProc *servicegraph.Processor
-	serviceGraphReg  *servicegraph.Registry
-	serviceGraphRes  pcommon.Resource
-	// sgResharder is the tier's internal hop, nil on a single-shard tier. run()
-	// closes it.
-	sgResharder *servicegraph.Resharder
-	// tailBuffer holds spans whose trace is undecided, nil unless tailSampling is
-	// configured. run() must flush it: the senders were acked and hold no copy.
-	tailBuffer *tailbuffer.Buffer
 	ingestMode otlpingest.MetricsMode
 	filters    *promscrape.MetricFilters
 	splitters  []*promscrape.Splitter
 	// kubeletBase is the normalised -kubelet-endpoint; "" leaves the kubelet
 	// scrapes unscheduled.
 	kubeletBase string
-	// fatalErr receives a pipeline's fatal failure, first one wins. Atomic because
-	// the shutdown join is budgeted, so a straggler may write while run() reads.
-	fatalErr *atomic.Pointer[error]
 }
 
-func (p *pipelines) spawn(fn func()) { p.wg.Go(fn) }
-
-// fatal reports a pipeline's fatal failure, named by what, and shuts the agent
-// down, so that the process exits non-zero instead of looking healthy.
-func (p *pipelines) fatal(what string, err error) {
-	p.log.Error(what+" failed; shutting down", "error", err)
-	ferr := fmt.Errorf("%s: %w", what, err)
-	p.fatalErr.CompareAndSwap(nil, &ferr) // first fatal wins
-	p.stop()
+// spawn runs fn as one of the pipelines that take in telemetry, until its context ends.
+func (p *pipelines) spawn(name string, fn func(context.Context)) {
+	p.lc.Add(lifecycle.Producers, lifecycle.Part{Name: name, Run: fn})
 }
-
-// shutdownTotal bounds the whole shutdown sequence and shutdownStep any single
-// step of it. The total must stay below the terminationGracePeriodSeconds the
-// manifests set (60s), with room for the deferred closes, or the kubelet kills the
-// last steps.
-const (
-	shutdownTotal = 45 * time.Second
-	shutdownStep  = 10 * time.Second
-)
 
 func run() error {
 	flag.Parse()
@@ -213,7 +171,6 @@ func run() error {
 		return errors.New("node name is required (set -node-name or $NODE_NAME)")
 	}
 
-	// stop is also what a pipeline's fatal failure calls (pipelines.fatal).
 	ctx, stop, releaseSignals := cli.ShutdownContext()
 	defer releaseSignals() // registered first, so it runs last: see cli.ShutdownContext
 	defer stop()
@@ -243,6 +200,16 @@ func run() error {
 		return runConfigTests(fileCfg, cc, *testConfig, log)
 	}
 
+	lc := lifecycle.New(ctx, stop, log)
+	return lc.End(start(ctx, lc, fileCfg, cc, log))
+}
+
+// start builds and starts everything, and adds to lc what has to stop in an orderly way.
+// A start that fails returns at once: lc stops what was added until then.
+//
+// ctx ends when the agent is to stop. A goroutine started on it outside lc is not waited
+// for, so it must hold no data and use nothing that lc closes.
+func start(ctx context.Context, lc *lifecycle.Lifecycle, fileCfg agentConfig, cc *compiledConfig, log *slog.Logger) error {
 	posStore, err := openPositions()
 	if err != nil {
 		return err
@@ -275,12 +242,12 @@ func run() error {
 		// Fatal: with the OTLP push off this is the only path for kubescrape_*.
 		return err
 	}
-	defer stopMetrics()
+	lc.Add(lifecycle.Listeners, listener("metrics", stopMetrics))
 	stopPprof, err := obs.ServePprof(*pprofListen, log)
 	if err != nil {
 		return err
 	}
-	defer stopPprof()
+	lc.Add(lifecycle.Listeners, listener("pprof", stopPprof))
 
 	ready := newReadiness()
 	// Makes a stuck gate visible without reaching the pod.
@@ -291,6 +258,8 @@ func run() error {
 		// there is nothing to gate on.
 		metaReady = ready.gate(gateMetadata)
 	}
+	// The two pollers run outside lc: they hold nothing, and a lookup under way must not
+	// delay the shutdown.
 	nodeInfo := startNodeInfo(ctx, meta, *nodeName, *nodeRefresh, log, metaReady)
 
 	selfPod := startSelfPod(ctx, metaTransport, log)
@@ -299,41 +268,23 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("creating OTLP exporter: %w", err)
 	}
-	defer func() {
-		if err := exporter.Close(); err != nil {
-			log.Warn("closing the OTLP exporter", "error", err)
-		}
-	}()
-
-	var wg sync.WaitGroup
+	lc.Add(lifecycle.Closers, closer("OTLP exporter", exporter.Close))
 
 	// Every consumer exports through out. With -buffer-dir, a collector outage
 	// spools to disk (bounded per signal) instead of holding the tailer at old
 	// offsets or dropping scraped metrics.
 	var out otlpexport.Exporter = exporter
-	// finalDrain empties the spools once every producer has stopped.
-	var finalDrain func(context.Context)
-	// startBuffered is Buffered.Run, held until the drain defer below exists.
-	var startBuffered func(context.Context)
 	if *bufferDir != "" {
 		logBuf, err := openSpool("log")
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if err := logBuf.Close(); err != nil {
-				log.Warn("closing the log buffer", "error", err)
-			}
-		}()
+		lc.Add(lifecycle.Closers, closer("log buffer", logBuf.Close))
 		metricBuf, err := openSpool("metric")
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if err := metricBuf.Close(); err != nil {
-				log.Warn("closing the metric buffer", "error", err)
-			}
-		}()
+		lc.Add(lifecycle.Closers, closer("metric buffer", metricBuf.Close))
 		// Only for payloads the tail sampler owns. A forwarded trace must stay
 		// pass-through: its sender holds it and retries.
 		var traceBuf *otlpexport.Buffer
@@ -341,18 +292,18 @@ func run() error {
 			if traceBuf, err = openSpool("trace"); err != nil {
 				return err
 			}
-			defer func() {
-				if err := traceBuf.Close(); err != nil {
-					log.Warn("closing the trace buffer", "error", err)
-				}
-			}()
+			lc.Add(lifecycle.Closers, closer("trace buffer", traceBuf.Close))
 		}
 		buffered := otlpexport.NewBuffered(exporter, logBuf, metricBuf, traceBuf, *otlpBackoff, log)
-		// Started below the drain defer: until then an early return would close the
-		// spools and the exporter under a live drain goroutine.
-		startBuffered = buffered.Run
+		lc.Add(lifecycle.Spool, lifecycle.Part{
+			Name: "disk buffer",
+			Run:  buffered.Run,
+			Final: func(ctx context.Context) error {
+				buffered.FinalDrain(ctx)
+				return nil
+			},
+		})
 		out = buffered
-		finalDrain = buffered.FinalDrain
 		// Shows a filling buffer before it starts refusing writes.
 		obs.RegisterBufferStats(buffered.Stats)
 		log.Info("disk buffer enabled", "dir", *bufferDir, "maxBytesPerSignal", *bufferMax,
@@ -367,11 +318,7 @@ func run() error {
 			if err != nil {
 				return err
 			}
-			defer func() {
-				if err := rc.Close(); err != nil {
-					log.Warn("closing a routing destination", "error", err, "route", rt.Name)
-				}
-			}()
+			lc.Add(lifecycle.Closers, closer("route "+rt.Name, rc.Close))
 			dests = append(dests, route.Destination{Name: rt.Name, Namespaces: rt.Namespaces, Exporter: rc})
 		}
 		log.Info("routing enabled", "routes", len(dests))
@@ -379,59 +326,29 @@ func run() error {
 	chain := newExportChain(out, dests, cc.transforms, log)
 	out, transforms := chain.out, chain.transforms
 
-	// Registered after the exporter and spool closes (LIFO), so that an early
-	// return drains every goroutine before what it uses is closed. Nothing the
-	// producer WaitGroup joins may be started above this point.
-	//
-	// For an early return only. The normal path joins inline, and waiting again for
-	// a wedged producer would spend the rest of the deadline after "shutdown
-	// complete" was logged.
-	shutdown := cli.NewShutdown(shutdownTotal, log)
-	// Registered here so that LIFO closes the sibling-shard clients after the drain.
-	// p is nil until it is built below.
-	var p *pipelines
-	defer func() {
-		if p != nil {
-			_ = p.sgResharder.Close() // nil-receiver safe
-		}
-	}()
-	defer func() {
-		if shutdown.Begun() {
-			return // joined inline
-		}
-		stop()
-		if !cli.WaitFor(&wg, shutdownDrain) {
-			log.Warn("producers did not stop within the shutdown budget; closing anyway",
-				"budget", shutdownDrain)
-		}
-		// A start that fails after the tier's receivers are up has acked spans no
-		// sender still holds. Flush before the exporter and spools close.
-		if p != nil && p.tailBuffer != nil {
-			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownStep)
-			p.tailBuffer.Flush(fctx)
-			cancel()
-		}
-	}()
-
-	if startBuffered != nil {
-		wg.Go(func() { startBuffered(ctx) })
-	}
 	if transforms != nil {
-		wg.Go(func() { transform.Reload(ctx, transforms, *transformsFile, 0, log) })
+		lc.Add(lifecycle.Producers, lifecycle.Part{Name: "transforms reload", Run: func(ctx context.Context) {
+			transform.Reload(ctx, transforms, *transformsFile, 0, log)
+		}})
 	}
 
 	// The sink for the metrics the agent generates about itself.
 	selfOut := selfmeta.Wrap(selfSink(chain.preRoute, transforms), selfPod,
 		selfBuild(cc.attrs.Self, nodeInfo))
 
-	var selfRes pcommon.Resource
 	if *selfMetricsIntv > 0 {
-		selfRes = agentSelfResource(*nodeName)
-		wg.Go(func() {
-			// Consumed: the Registry renders fresh pdata per export and never re-offers
-			// a failed payload. Marked here because internal/metrics cannot import the
-			// transform package.
-			obs.Registry.ExportEvery(transform.Consumed(ctx), selfOut, *selfMetricsIntv, selfRes, log)
+		selfRes := agentSelfResource(*nodeName)
+		// Consumed: the Registry renders fresh pdata per export and never re-offers
+		// a failed payload. Marked here because internal/metrics cannot import the
+		// transform package.
+		lc.Add(lifecycle.SelfMetrics, lifecycle.Part{
+			Name: "self-metrics",
+			Run: func(ctx context.Context) {
+				obs.Registry.ExportEvery(transform.Consumed(ctx), selfOut, *selfMetricsIntv, selfRes, log)
+			},
+			Final: func(ctx context.Context) error {
+				return obs.Registry.Export(transform.Consumed(ctx), selfOut, selfRes)
+			},
 		})
 		log.Info("self-metrics export started", "interval", *selfMetricsIntv)
 	}
@@ -444,22 +361,24 @@ func run() error {
 	}
 	if logMetrics != nil {
 		obs.RegisterLogMetricsDrops(logMetrics)
-		wg.Go(func() {
-			// Handoff, not Consumed: a failed chunk's samples are retained and come back
-			// as the same points, so its script drops are counted on delivery. The pdata
-			// itself is never re-offered.
-			logMetrics.Run(transform.Handoff(ctx), out, *logsMetricsEvery, *logsMetricsBytes)
+		// Handoff, not Consumed: a failed chunk's samples are retained and come back
+		// as the same points, so its script drops are counted on delivery. The pdata
+		// itself is never re-offered.
+		lc.Add(lifecycle.LogMetrics, lifecycle.Part{
+			Name: "log metrics",
+			Run: func(ctx context.Context) {
+				logMetrics.Run(transform.Handoff(ctx), out, *logsMetricsEvery, *logsMetricsBytes)
+			},
+			Final: func(ctx context.Context) error {
+				return logMetrics.Export(transform.Handoff(ctx), out, *logsMetricsBytes)
+			},
 		})
 		log.Info("log-derived metrics started", "metrics", logMetrics.Count, "interval", *logsMetricsEvery)
 	}
 
-	var fatalErr atomic.Pointer[error]
-
-	p = &pipelines{
-		wg:           &wg,
-		stop:         stop,
+	p := &pipelines{
+		lc:           lc,
 		log:          log,
-		fatalErr:     &fatalErr,
 		out:          out,
 		selfOut:      selfOut,
 		selfPod:      selfPod,
@@ -482,121 +401,49 @@ func run() error {
 		kubeletBase:  cc.kubeletBase,
 	}
 
-	// Acquire before serving: the token read is fatal, and once the receivers ack,
-	// an early return risks spans the tail buffer has not decided.
+	// Acquire before serving: the token read is fatal, and a start that is going to fail
+	// must not acknowledge pushes first.
 	var guard *debugGuard
 	if *listen != "" {
 		if guard, err = newDebugGuard(ctx, *debugToken, log); err != nil {
 			return fmt.Errorf("-debug-token-file: %w", err)
 		}
 	}
-	tl := p.startLogs(ctx)
-	if err := p.startJournald(ctx); err != nil {
+	tl := p.startLogs()
+	if err := p.startJournald(); err != nil {
 		return err
 	}
-	if err := p.startIngest(ctx); err != nil {
+	if err := p.startIngest(); err != nil {
 		return err
 	}
 	if err := p.startServiceGraph(ctx); err != nil {
 		return err
 	}
-	if err := p.startEvents(ctx); err != nil {
+	if err := p.startEvents(); err != nil {
 		return err
 	}
-	if err := p.startAzure(ctx); err != nil {
+	if err := p.startAzure(); err != nil {
 		return err
 	}
-	sc := p.startScraper(ctx)
-	if err := p.startCgroupStats(ctx, sc); err != nil {
+	sc := p.startScraper()
+	if err := p.startCgroupStats(sc); err != nil {
 		return err
 	}
-	p.startDebugServer(ctx, guard, tl, sc)
+	p.startDebugServer(guard, tl, sc)
 
 	// Every gate is registered by now.
-	p.spawn(func() { ready.watch(ctx, log) })
-
-	<-ctx.Done()
-	// Before the producer join, which can itself spend shutdownDrain: on top of the
-	// total it would use up the termination grace.
-	shutdown.Begin()
-	// Bounded: a producer stuck on a dead collector would otherwise hold up every
-	// final export below. One that misses the deadline loses nothing it owns: log
-	// offsets, the journal cursor and the events position are re-read.
-	if drain := shutdown.Budget(shutdownDrain); !cli.WaitFor(&wg, drain) {
-		log.Warn("producers did not stop within the shutdown budget; continuing with the final exports",
-			"budget", drain)
-	}
-	// step runs one shutdown step within the shared deadline, on a context detached
-	// from the cancellation. WithoutCancel, never Background: the tail-sampling
-	// flush needs otlpexport.Own's marker, which rides on the context, to reach the
-	// buffer.
-	step := func(limit time.Duration, fn func(context.Context)) {
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdown.Budget(min(limit, shutdownStep)))
-		defer cancel()
-		fn(sctx)
-	}
-	if p.tailBuffer != nil {
-		// First, because these spans were acked and nothing else holds a copy. The
-		// receivers may still deliver a straggler: Flush latches the buffer, so a
-		// later push is decided at once instead of waiting for another flush.
-		step(shutdownStep, p.tailBuffer.Flush)
-	}
-	if p.cgroupSampler != nil {
-		// The last window holds the final seconds of an OOM-killed container.
-		// Sampler.Run does not export on cancel.
-		step(shutdownStep, func(sctx context.Context) {
-			if err := p.cgroupSampler.FinalExport(transform.Consumed(sctx), p.out); err != nil {
-				log.Warn("final cgroup-stats export failed", "error", err)
-			}
-		})
-	}
-	if p.spanMetricsGen != nil {
-		// Generator.Run does not export on cancel.
-		step(shutdownStep, func(sctx context.Context) {
-			if err := p.spanMetricsGen.Export(sctx, p.selfOut, p.spanMetricsRes); err != nil {
-				log.Warn("final span-metrics export failed", "error", err)
-			}
-		})
-	}
-	if p.serviceGraphReg != nil {
-		// As above, after one last sweep: a half-edge that came due during the
-		// shutdown is an edge. Those not yet due are lost, by design.
-		if p.serviceGraphProc != nil {
-			p.serviceGraphProc.Sweep()
-		}
-		step(shutdownStep, func(sctx context.Context) {
-			if err := p.serviceGraphReg.Export(sctx, p.selfOut, p.serviceGraphRes); err != nil {
-				log.Warn("final service-graph export failed", "error", err)
-			}
-		})
-	}
-	if logMetrics != nil {
-		// After everything that feeds the set: the tailer's final flush, and the exports
-		// above, on which a transform script may emit_metric. Before the self-metrics,
-		// which carry this export's counters, so what a script emits on those is lost.
-		// DynamicMetricSet.Run does not export on cancel.
-		step(shutdownStep, func(sctx context.Context) {
-			if err := logMetrics.Export(transform.Handoff(sctx), out, *logsMetricsBytes); err != nil {
-				log.Warn("final log-metrics export failed", "error", err)
-			}
-		})
-	}
-	if *selfMetricsIntv > 0 {
-		// After the exports above, whose counters this carries.
-		step(metrics.FinalExportTimeout, func(sctx context.Context) {
-			obs.Registry.FinalExport(transform.Consumed(sctx), selfOut, selfRes, log)
-		})
-	}
-	if finalDrain != nil {
-		// Last: everything above reached only the spool, whose drain stopped with ctx.
-		// Left there it waits for this pod's next start on this node, if any.
-		step(shutdownStep, finalDrain)
-	}
-	shutdown.Complete()
-	if ferr := fatalErr.Load(); ferr != nil {
-		return *ferr
-	}
+	p.spawn("readiness report", func(ctx context.Context) { ready.watch(ctx, log) })
 	return nil
+}
+
+// closer is the part of the shutdown that releases one resource.
+func closer(name string, release func() error) lifecycle.Part {
+	return lifecycle.Part{Name: name, Final: func(context.Context) error { return release() }}
+}
+
+// listener is closer for obs.ServeMetrics and obs.ServePprof.
+func listener(name string, stop func()) lifecycle.Part {
+	return closer(name, func() error { stop(); return nil })
 }
 
 // loadConfig reads -config, every section of which is optional, and compiles it
@@ -698,7 +545,7 @@ func newExportChain(def otlpexport.Exporter, dests []route.Destination, prog *tr
 
 // startLogs starts the log tailer. The returned Tailer (nil when -logs is off) is
 // exposed on /debug/tailer.
-func (p *pipelines) startLogs(ctx context.Context) *tailer.Tailer {
+func (p *pipelines) startLogs() *tailer.Tailer {
 	if !*logsOn {
 		return nil
 	}
@@ -744,9 +591,7 @@ func (p *pipelines) startLogs(ctx context.Context) *tailer.Tailer {
 		}
 	}
 	tl := tailer.New(cfg)
-	p.spawn(func() {
-		tl.Run(ctx)
-	})
+	p.spawn("log tailer", tl.Run)
 	p.log.Info("log tailer started", "dir", *logDir, "positionsFile", *positionsFile)
 	return tl
 }
@@ -762,7 +607,7 @@ const gateIngest = "otlp-ingest"
 //
 // Not traces: they need every span of a trace in one process, and a node holds an
 // arbitrary subset. The -service-graph tier receives them.
-func (p *pipelines) startIngest(ctx context.Context) error {
+func (p *pipelines) startIngest() error {
 	if !*ingestOn {
 		return nil
 	}
@@ -793,10 +638,10 @@ func (p *pipelines) startIngest(ctx context.Context) error {
 		scfg.Ready = p.ready.gate(gateIngest)
 	}
 	srv := p.newAppIngestServer(ecfg, scfg)
-	p.spawn(func() {
+	p.spawn("otlp ingest server", func(ctx context.Context) {
 		if err := srv.Run(ctx); err != nil {
 			// Fatal: the agent must not look healthy while apps push into a void.
-			p.fatal("otlp ingest server", err)
+			p.lc.Fail("otlp ingest server", err)
 		}
 	})
 	p.log.Info("otlp ingest started", "ingestGRPC", *ingestGRPC, "ingestHTTP", *ingestHTTP, "metricsMode", *ingestMetrics)
@@ -870,7 +715,7 @@ func (p *pipelines) enricherBase() otlpingest.Config {
 
 // startScraper starts the Prometheus scraper. The returned Scraper (nil when
 // scraping is off) is exposed on /debug/targets.
-func (p *pipelines) startScraper(ctx context.Context) *promscrape.Scraper {
+func (p *pipelines) startScraper() *promscrape.Scraper {
 	// Normalised by compileConfig; never re-read the flag here. Empty means the
 	// kubelet scrapes are never scheduled, which only configWarnings reports.
 	kubeletEP := p.kubeletBase
@@ -914,9 +759,7 @@ func (p *pipelines) startScraper(ctx context.Context) *promscrape.Scraper {
 			Exporter:         p.out,
 			StartTime:        time.Now(),
 		})
-		p.spawn(func() {
-			sc.Run(ctx)
-		})
+		p.spawn("prometheus scraper", sc.Run)
 		p.log.Info("prometheus scraper started", "node", *nodeName, "interval", *scrapeInterval,
 			"targets", *metricsOn, "cadvisor", kubeletScrapes && *cadvisorOn, "nodeMetrics", kubeletScrapes && *nodeOn,
 			"summary", kubeletScrapes && *summaryOn)
@@ -930,7 +773,7 @@ func (p *pipelines) startScraper(ctx context.Context) *promscrape.Scraper {
 // It must build resources as the cadvisor scrape does, so it uses the Scraper's
 // resolver and metadata cache. With every scrape off, sc is nil and it gets a
 // resolver of its own.
-func (p *pipelines) startCgroupStats(ctx context.Context, sc *promscrape.Scraper) error {
+func (p *pipelines) startCgroupStats(sc *promscrape.Scraper) error {
 	if !*cgroupStatsOn {
 		return nil
 	}
@@ -962,11 +805,17 @@ func (p *pipelines) startCgroupStats(ctx context.Context, sc *promscrape.Scraper
 	}
 	// Only now, so that 0 means "running and finding nothing" rather than "off".
 	obs.RegisterCgroupStats(s.Containers, s.Unresolved)
-	p.cgroupSampler = s
-	p.spawn(func() {
-		// Consumed: a window is reset as it is rendered and a failed payload is never
-		// re-offered, so its script drops are counted now or never.
-		s.Run(transform.Consumed(ctx), p.out, *scrapeInterval)
+	// Consumed: a window is reset as it is rendered and a failed payload is never
+	// re-offered, so its script drops are counted now or never.
+	p.lc.Add(lifecycle.Aggregators, lifecycle.Part{
+		Name: "cgroup stats",
+		Run: func(ctx context.Context) {
+			s.Run(transform.Consumed(ctx), p.out, *scrapeInterval)
+		},
+		// The last window holds the final seconds of an OOM-killed container.
+		Final: func(ctx context.Context) error {
+			return s.FinalExport(transform.Consumed(ctx), p.out)
+		},
 	})
 	// The effective periods: New clamps one below the floor.
 	p.log.Info("cgroup sampler started", "root", s.Root(), "interval", s.Interval(),
@@ -998,10 +847,6 @@ func startNodeInfo(ctx context.Context, meta *metaclient.Client, nodeName string
 		Log: log,
 	})
 }
-
-// shutdownDrain bounds the producer join. During the shutdown sequence it is
-// clamped to the shared deadline; on an early return it applies in full.
-const shutdownDrain = 15 * time.Second
 
 // metaTimeout is every metadata client's HTTP timeout. It must exceed the longest
 // server-side wait a lookup can ask for.

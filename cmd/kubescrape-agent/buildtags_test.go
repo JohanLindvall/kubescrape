@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"flag"
 	"strings"
 	"testing"
@@ -111,7 +110,7 @@ func TestOptionalPipelineFlagsExist(t *testing.T) {
 // that silently succeeded would collect nothing.
 func TestExcludedPipelinesRefusedAtStart(t *testing.T) {
 	p := &pipelines{}
-	starts := map[string]func(context.Context) error{
+	starts := map[string]func() error{
 		"journald":          p.startJournald,
 		"azure-diagnostics": p.startAzure,
 		"events":            p.startEvents,
@@ -122,7 +121,7 @@ func TestExcludedPipelinesRefusedAtStart(t *testing.T) {
 		}
 		old := *op.on
 		*op.on = true
-		err := starts[op.flag](context.Background())
+		err := starts[op.flag]()
 		*op.on = old
 		if err == nil {
 			t.Errorf("start%s succeeded in a build without it", op.what)
@@ -136,13 +135,13 @@ func TestUnsetExcludedPipelinesAreFine(t *testing.T) {
 		t.Fatalf("a default config must validate in every build variant: %v", err)
 	}
 	p := &pipelines{}
-	if err := p.startJournald(context.Background()); err != nil {
+	if err := p.startJournald(); err != nil {
 		t.Fatalf("startJournald with -journald=false: %v", err)
 	}
-	if err := p.startAzure(context.Background()); err != nil {
+	if err := p.startAzure(); err != nil {
 		t.Fatalf("startAzure with -azure-diagnostics=false: %v", err)
 	}
-	if err := p.startEvents(context.Background()); err != nil {
+	if err := p.startEvents(); err != nil {
 		t.Fatalf("startEvents with -events=false: %v", err)
 	}
 }

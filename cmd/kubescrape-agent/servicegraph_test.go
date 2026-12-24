@@ -31,6 +31,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/lifecycle"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
@@ -77,12 +78,9 @@ func TestServiceGraphIsOffByDefault(t *testing.T) {
 		}
 	}
 
-	ctx, p := testPipelines(t)
-	if err := p.startServiceGraph(ctx); err != nil {
+	p := testPipelines(t)
+	if err := p.startServiceGraph(t.Context()); err != nil {
 		t.Fatalf("startServiceGraph with the feature off: %v", err)
-	}
-	if p.serviceGraphProc != nil || p.serviceGraphReg != nil {
-		t.Error("the tier started with -service-graph off")
 	}
 	if pending := p.ready.pending(); len(pending) != 0 {
 		t.Errorf("registered readiness gates with the feature off: %v", pending)
@@ -327,18 +325,14 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 	// A start must refuse an unreadable token file, not listen with no accepted
 	// token.
 	*serviceGraphToken = filepath.Join(t.TempDir(), "not-there")
-	ctx, p := testPipelines(t)
-	if err := p.startServiceGraph(ctx); err == nil {
+	p := testPipelines(t)
+	if err := p.startServiceGraph(t.Context()); err == nil {
 		t.Fatal("the shard started with an unreadable token file")
-	}
-	if p.serviceGraphReg != nil {
-		t.Error("the shard wired its registry before the token check")
 	}
 }
 
 // The internal receiver acks spans before the tail buffer decides them, so every
-// step that can fail must run before it is served. A later failure would skip the
-// shutdown Flush and lose spans already acked.
+// step that can fail must run before it is served.
 func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	tokenFile := filepath.Join(t.TempDir(), "token")
@@ -351,14 +345,14 @@ func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	// serviceGraphShardConfig refuses a URL; this drives the start path's refusal.
 	*serviceGraphShards, *serviceGraphEndpoint = 2, "http://sg.monitoring.svc:4319"
 
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	p.out = nopExporter{}
-	err := p.startServiceGraph(ctx)
+	err := p.startServiceGraph(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "service-graph shards") {
 		t.Fatalf("startServiceGraph = %v, want the resharder's refusal", err)
 	}
 	if _, wired := p.ready.states()[gateServiceGraph]; wired {
-		t.Fatal("the internal receiver was wired (its readiness gate is registered) before the resharder failed: it can ack sibling pushes that the early return then drops")
+		t.Fatal("the internal receiver was wired (its readiness gate is registered) before the resharder failed: it can ack sibling pushes to a shard that never starts")
 	}
 	if c, err := net.DialTimeout("tcp", *serviceGraphListen, 200*time.Millisecond); err == nil {
 		_ = c.Close()
@@ -724,20 +718,26 @@ func TestPeerIsOurOwnWorkload(t *testing.T) {
 	}
 }
 
-// testPipelines is the minimum a start function needs.
-func testPipelines(t *testing.T) (context.Context, *pipelines) {
+// testPipelines is the minimum a start function needs. What it starts stops with the
+// test.
+func testPipelines(t *testing.T) *pipelines {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	var fatal atomic.Pointer[error]
-	t.Cleanup(func() {
-		cancel()
-		wg.Wait()
+	log := slog.New(slog.DiscardHandler)
+	lc, _ := testLifecycle(t, log)
+	return &pipelines{lc: lc, ready: newReadiness(), log: log}
+}
+
+// testLifecycle returns a lifecycle and what shuts it down, at the latest when the test
+// ends.
+func testLifecycle(t *testing.T, log *slog.Logger) (*lifecycle.Lifecycle, func() error) {
+	ctx, stop := context.WithCancel(context.Background())
+	lc := lifecycle.New(ctx, stop, log)
+	end := sync.OnceValue(func() error {
+		stop()
+		return lc.End(nil)
 	})
-	return ctx, &pipelines{
-		wg: &wg, stop: cancel, ready: newReadiness(),
-		log: slog.New(slog.DiscardHandler), fatalErr: &fatal,
-	}
+	t.Cleanup(func() { _ = end() })
+	return lc, end
 }
 
 // restoreServiceGraphFlags snapshots the process-global flags this feature reads
@@ -1189,7 +1189,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	p.meta = metaclient.New(metaclient.Config{Base: metaSrv.URL, Timeout: 5 * time.Second})
 	p.attrBuilders = builders
 
@@ -1198,7 +1198,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startResharder: %v", err)
 	}
-	p.startServiceGraphIngest(ctx, owner, resharder)
+	p.startServiceGraphIngest(owner, resharder)
 
 	conn, err := grpc.NewClient(*serviceGraphIngestGRPC, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {

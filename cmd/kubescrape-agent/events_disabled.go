@@ -4,8 +4,6 @@
 
 package main
 
-import "context"
-
 // eventsBuilt is false without the `events` build tag. This file must not import
 // internal/agent/events or internal/leader, which would link the Kubernetes
 // client.
@@ -17,7 +15,7 @@ func validateEventsFlags() error { return nil }
 
 // startEvents is unreachable in practice: validateConfig raises the same error
 // first.
-func (p *pipelines) startEvents(context.Context) error {
+func (p *pipelines) startEvents() error {
 	if !*eventsOn {
 		return nil
 	}

@@ -9,10 +9,12 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/plog/plogotlp"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
@@ -59,13 +61,14 @@ func (a shutdownAgent) push(t *testing.T) {
 }
 
 // expectPushed checks that c received what push gave to an agent: the spans, and every
-// metric derived from the two pushes.
+// metric derived from the two pushes, exported once.
 func (c *stubCollector) expectPushed(t *testing.T) {
 	t.Helper()
 	if got, want := c.spanNames(), []string{"client call", "server call"}; !slices.Equal(got, want) {
 		t.Errorf("the collector got the spans %q, want %q", got, want)
 	}
-	got := c.lastValues()
+	got, exports := c.lastValues(), map[string]int{}
+	c.eachMetric(func(_ int, m pmetric.Metric) { exports[m.Name()]++ })
 	for name, want := range map[string]float64{
 		"traces.span.metrics.calls":            2,
 		"traces_service_graph_request_total":   1,
@@ -74,6 +77,9 @@ func (c *stubCollector) expectPushed(t *testing.T) {
 	} {
 		if got[name] != want {
 			t.Errorf("the collector got %s = %v, want %v", name, got[name], want)
+		}
+		if exports[name] != 1 {
+			t.Errorf("the collector got %s %d times, want once", name, exports[name])
 		}
 	}
 }
@@ -194,9 +200,7 @@ func TestFailedStartDeliversWhatWasAcceptedBeforeIt(t *testing.T) {
 	if !strings.Contains(agent.log.String(), "without the memory controller") {
 		t.Error("the agent did not fail for the reason the test arranged")
 	}
-	if got, want := collector.spanNames(), []string{"client call", "server call"}; !slices.Equal(got, want) {
-		t.Errorf("the collector got the spans %q, want %q", got, want)
-	}
+	collector.expectPushed(t)
 }
 
 func TestFailedStartWithAnUnreachableCollector(t *testing.T) {
@@ -211,5 +215,45 @@ func TestFailedStartWithAnUnreachableCollector(t *testing.T) {
 	}
 	if !strings.Contains(agent.log.String(), "without the memory controller") {
 		t.Error("the agent did not fail for the reason the test arranged")
+	}
+}
+
+// Reading the debug token can fail, so it must come before any pipeline starts: a
+// receiver would acknowledge pushes for an agent that never runs.
+func TestNothingServesBeforeAFatalRead(t *testing.T) {
+	t.Parallel()
+	a := newShutdownAgent(t, "-listen="+testsupport.FreeAddr(t), "-debug-token-file="+filepath.Join(t.TempDir(), "missing"))
+	agent := launchAgent(t, a.args...)
+	if err := agent.wait(); err == nil {
+		t.Fatal("the agent started without its debug token")
+	}
+	out := agent.log.String()
+	if !strings.Contains(out, "-debug-token-file: ") {
+		t.Error("the agent did not fail for the reason the test arranged")
+	}
+	for _, started := range []string{"otlp ingest started", "trace tier started"} {
+		if strings.Contains(out, started) {
+			t.Errorf("%q was logged before the debug token was read", started)
+		}
+	}
+}
+
+// A half-edge whose window closed is an edge, also if no sweep came by before the
+// shutdown.
+func TestShutdownExportsTheEdgesThatCameDue(t *testing.T) {
+	t.Parallel()
+	collector := newStubCollector(t)
+	a := newShutdownAgent(t, append(collector.agentArgs(),
+		"-config="+writeFile(t, t.TempDir(), "config.yaml", "serviceGraph: {wait: 1ms}\n"))...)
+	agent := startAgent(t, a.args...)
+	pushSpans(t, a.traces, func(span spanFunc) {
+		span("client", 1, 0, ptrace.SpanKindClient).Attributes().PutStr("peer.service", "database")
+	})
+	time.Sleep(2 * time.Millisecond) // the window, on the clock of the agent
+	if err := agent.terminate(t); err != nil {
+		t.Fatalf("the agent did not exit cleanly: %v", err)
+	}
+	if got := collector.lastValues()["traces_service_graph_request_total"]; got != 1 {
+		t.Errorf("the collector got %v edges, want 1", got)
 	}
 }

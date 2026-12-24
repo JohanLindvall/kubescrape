@@ -21,7 +21,7 @@ func TestStartIngestLiftsLogAttributesFromPushedLines(t *testing.T) {
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
 	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", testsupport.FreeAddr(t)
 
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	out := &capIngestOut{}
 	p.out = out
 	p.attrBuilders = &attrs.Builders{}
@@ -30,7 +30,7 @@ func TestStartIngestLiftsLogAttributesFromPushedLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.logAttrs = ext
-	if err := p.startIngest(ctx); err != nil {
+	if err := p.startIngest(); err != nil {
 		t.Fatal(err)
 	}
 

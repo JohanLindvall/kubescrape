@@ -7,16 +7,12 @@ package main
 // agent has to do the bracketing.
 
 import (
-	"context"
-	"io"
-	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -131,17 +127,11 @@ func TestKubeletScrapeReachesAnIPv6KubeletEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compileConfig refused the manifest-shaped IPv6 endpoint %q: %v", endpoint, err)
 	}
-	var wg sync.WaitGroup
-	p := &pipelines{wg: &wg, log: slog.New(slog.NewTextHandler(io.Discard, nil)), kubeletBase: cc.kubeletBase}
-	ctx, cancel := context.WithCancel(context.Background())
-	if sc := p.startScraper(ctx); sc == nil {
-		cancel()
+	p := testPipelines(t)
+	p.kubeletBase = cc.kubeletBase
+	if sc := p.startScraper(); sc == nil {
 		t.Fatal("no Scraper was built for an agent whose only pipeline is -cadvisor")
 	}
-	defer func() {
-		cancel()
-		wg.Wait()
-	}()
 
 	select {
 	case got := <-paths:

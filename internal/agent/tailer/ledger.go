@@ -260,23 +260,28 @@ func (f *file) retainedFds() int {
 	return n
 }
 
-// retire closes a segment's fd and drops it from the list. Only for a segment
-// that is fully committed or given up on: the fd may be the last handle to an
-// unlinked inode.
-func (f *file) retire(s *segment) {
+func (l *ledger) drop(s *segment) {
+	l.segments = slices.DeleteFunc(l.segments, func(x *segment) bool { return x == s })
+}
+
+// closeFd is only for a segment that is fully committed or given up on: the fd may
+// be the last handle to an unlinked inode.
+func (s *segment) closeFd() {
 	if s.fd != nil {
 		_ = s.fd.Close()
 		s.fd = nil
 	}
-	f.segments = slices.DeleteFunc(f.segments, func(x *segment) bool { return x == s })
+}
+
+// retire gives up on a segment.
+func (f *file) retire(s *segment) {
+	f.drop(s)
+	s.closeFd()
 }
 
 func (f *file) closeSegments() {
 	for _, s := range f.segments {
-		if s.fd != nil {
-			_ = s.fd.Close()
-			s.fd = nil
-		}
+		s.closeFd()
 	}
 	f.segments = nil
 }

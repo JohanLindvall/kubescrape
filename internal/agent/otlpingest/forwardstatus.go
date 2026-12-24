@@ -17,10 +17,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/peerip"
 )
 
-// GRPCForwardStatus maps a forwarding failure onto a gRPC status the sender's SDK
+// grpcForwardStatus maps a forwarding failure onto a gRPC status the sender's SDK
 // retries correctly. A bare error would surface as codes.Unknown, which is
 // non-retryable, so senders would drop batches on transient conditions.
-func GRPCForwardStatus(err error) error {
+func grpcForwardStatus(err error) error {
 	code := grpcForwardCode(err)
 	// Already that status: relay it verbatim. Re-wrapping would bury its message
 	// and drop its details, RetryInfo included.
@@ -45,9 +45,9 @@ func grpcForwardCode(err error) codes.Code {
 	return codes.Unavailable
 }
 
-// HTTPForwardStatus is the HTTP counterpart of GRPCForwardStatus: 400 for a
+// httpForwardStatus is the HTTP counterpart of grpcForwardStatus: 400 for a
 // permanent failure, else a retryable 503.
-func HTTPForwardStatus(err error) int {
+func httpForwardStatus(err error) int {
 	if otlpexport.IsPermanent(err) {
 		return http.StatusBadRequest
 	}
@@ -75,7 +75,7 @@ func forwardFailureText(err error) string {
 	return "could not forward the payload; retry"
 }
 
-// redactedForwardStatus is GRPCForwardStatus with the fixed sender-facing message
+// redactedForwardStatus is grpcForwardStatus with the fixed sender-facing message
 // and every upstream status detail dropped except RetryInfo. The other details are
 // the destination's own text. RetryInfo must survive, or the sender treats a
 // ResourceExhausted as permanent and drops the batch.

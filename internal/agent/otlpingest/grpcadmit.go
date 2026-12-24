@@ -273,14 +273,3 @@ func (h claimReaper) HandleRPC(ctx context.Context, rs stats.RPCStats) {
 		}
 	}
 }
-
-// admissionOptions wires the tap, the interceptor, the codec and the claim reaper
-// as one unit. They share per-RPC state, so wiring a subset leaks charges.
-func (s *Server) admissionOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{
-		grpc.InTapHandle(s.tapAdmit),
-		grpc.UnaryInterceptor(s.limitUnary),
-		s.codecOption(),
-		grpc.StatsHandler(claimReaper{s: s}),
-	}
-}

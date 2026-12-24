@@ -54,7 +54,7 @@ func (g grpcLogger) enabled(l slog.Level) bool {
 // emit logs one message for the method that called it, which becomes the record's
 // source. It renders only when the level is enabled. grpc has usually rendered the
 // message already, so what bounds that cost is the servers' header limit
-// (otlpingest.MaxHeaderListSizeOption).
+// (otlpingest's maxHeaderListBytes).
 func (g grpcLogger) emit(l slog.Level, render func(...any) string, args []any) {
 	if !g.enabled(l) {
 		return

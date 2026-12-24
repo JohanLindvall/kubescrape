@@ -2,8 +2,7 @@
 
 package otlpingest
 
-// The OTLP/HTTP request seam, shared by the ingest server and the trace tier's
-// internal receiver (cmd/kubescrape-agent/sgreceiver.go). The receivers differ in
+// The OTLP/HTTP request seam, shared by Server and InternalReceiver. They differ in
 // cap, byte budget and observation. What is refused, and with which status, is
 // shared: the internal hop's sender reads 400 as permanent and drops the batch.
 
@@ -46,36 +45,36 @@ var (
 	errClientAborted = errors.New("the sender's upload did not complete")
 )
 
-// BodyReader reads one OTLP/HTTP protobuf request body — media type checked,
+// bodyReader reads one OTLP/HTTP protobuf request body — media type checked,
 // gzip decompressed, capped in both the compressed and decompressed direction —
 // optionally charging a byte budget for what it accumulates.
-type BodyReader struct {
+type bodyReader struct {
 	// max caps both the compressed upload and the decompressed result.
 	max int64
 	// budget, when non-nil, is charged for the bytes held while reading; the
 	// caller releases the returned charge once the body is no longer referenced.
 	budget *byteBudget
-	// observe gates the counter and the warning together (see NewBodyReader).
+	// observe gates the counter and the warning together (see newBodyReader).
 	observe bool
 	log     *slog.Logger
 	warns   *logdedupe.Table
 }
 
-// NewBodyReader returns a reader capping bodies at max bytes with no byte budget
+// newBodyReader returns a reader capping bodies at max bytes with no byte budget
 // and no observation, for the trace tier's authenticated internal hop.
 //
 // It must stay out of kubescrape_ingest_body_rejected_total, which means an
 // application push was refused at an unauthenticated listener; the trace tier runs
 // both kinds of listener in one process. The sending shard counts a failed hop.
-func NewBodyReader(limit int64) *BodyReader { return &BodyReader{max: limit} }
+func newBodyReader(limit int64) *bodyReader { return &bodyReader{max: limit} }
 
 // newIngestBodyReader returns the application-facing reader: charged to the ingest
 // byte budget and observed.
-func newIngestBodyReader(limit int64, budget *byteBudget, log *slog.Logger) *BodyReader {
+func newIngestBodyReader(limit int64, budget *byteBudget, log *slog.Logger) *bodyReader {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &BodyReader{
+	return &bodyReader{
 		max:     limit,
 		budget:  budget,
 		observe: true,
@@ -127,7 +126,7 @@ func bodyRejectReason(err error) string {
 //
 // An aborted upload is counted but not warned about: every rolling deployment
 // produces some, and there is nothing to fix.
-func (br *BodyReader) noteRejected(r *http.Request, err error) {
+func (br *bodyReader) noteRejected(r *http.Request, err error) {
 	if !br.observe {
 		return
 	}
@@ -158,16 +157,16 @@ const maxLoggedValueBytes = 96
 func clipForLog(v string) string { return clip.Ellipsis(v, maxLoggedValueBytes) }
 
 // noteMalformed counts a body that read cleanly and then did not decode as OTLP.
-func (br *BodyReader) noteMalformed(r *http.Request, err error) {
+func (br *bodyReader) noteMalformed(r *http.Request, err error) {
 	br.noteRejected(r, err) // no sentinel matches: bodyRejectReason's default arm
 }
 
-func (br *BodyReader) tooLarge() error {
+func (br *bodyReader) tooLarge() error {
 	return fmt.Errorf("%w of %d bytes", ErrBodyTooLarge, br.max)
 }
 
 // Release returns a charge taken by Read to the budget (a no-op without one).
-func (br *BodyReader) Release(charged int64) {
+func (br *bodyReader) Release(charged int64) {
 	if br.budget != nil {
 		br.budget.release(charged)
 	}
@@ -176,7 +175,7 @@ func (br *BodyReader) Release(charged int64) {
 // Read reads and decompresses one request body, charging the byte budget for what
 // it accumulates. It returns the bytes charged, which the caller releases once the
 // body is no longer referenced; on error it releases them itself and returns 0.
-func (br *BodyReader) Read(r *http.Request) ([]byte, int64, error) {
+func (br *bodyReader) Read(r *http.Request) ([]byte, int64, error) {
 	// Charge as the body is read, never from Content-Length: that is the sender's
 	// claim, and a few sockets declaring 16 MiB each could take the whole budget
 	// without sending a byte.
@@ -367,10 +366,10 @@ func BodyErrorStatus(err error) int {
 	return http.StatusBadRequest
 }
 
-// WriteBodyError answers a failed read. Only the budget refusal carries
+// writeBodyError answers a failed read. Only the budget refusal carries
 // Retry-After; for an aborted upload the receiver cannot know when to retry, and
 // the sender falls back to its own backoff.
-func WriteBodyError(w http.ResponseWriter, err error) {
+func writeBodyError(w http.ResponseWriter, err error) {
 	if errors.Is(err, errBufferBudget) {
 		writeShed(w, err)
 		return
@@ -380,7 +379,7 @@ func WriteBodyError(w http.ResponseWriter, err error) {
 
 type ProtoMarshaler interface{ MarshalProto() ([]byte, error) }
 
-func WriteProto(w http.ResponseWriter, m ProtoMarshaler) {
+func writeProto(w http.ResponseWriter, m ProtoMarshaler) {
 	b, err := m.MarshalProto()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

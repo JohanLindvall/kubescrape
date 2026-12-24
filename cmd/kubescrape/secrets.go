@@ -58,9 +58,10 @@ func (r *k8sSecretReader) Get(ctx context.Context, namespace, name, key string) 
 	r.mu.Unlock()
 	sec, err := r.client.CoreV1().Secrets(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		// ctx is the inbound request's: caching a failure caused by one caller
-		// disconnecting would give every other agent a 502 for the failure TTL.
-		if ctx.Err() == nil {
+		// A cancellation says nothing about the cluster. A deadline does: it is
+		// server.SecretReader's own, and a hung API server must cost one read per
+		// failure TTL, not one per agent.
+		if !errors.Is(ctx.Err(), context.Canceled) {
 			r.remember(ck, secretCacheEntry{err: err, fetched: time.Now()})
 		}
 		return "", err

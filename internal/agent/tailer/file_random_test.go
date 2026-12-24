@@ -748,6 +748,7 @@ func (r *fileRun) pass(scan, flush bool) {
 	if in != nil {
 		in.seen = true
 	}
+	caughtUp := r.caughtUp()
 	if !r.hidden {
 		if in != nil { // without the path, goneGrace may hold the replay back
 			r.stalledFrom = time.Time{}
@@ -761,10 +762,10 @@ func (r *fileRun) pass(scan, flush bool) {
 	r.tl.sweep(ctx, true)
 	if in != nil {
 		r.opened = true
-		if failures == r.failedAttempts && r.plan.bytesPerSweep == 1<<20 && r.plan.rateLimit == 0 && !r.hidden {
+		if failures == r.failedAttempts && r.plan.rateLimit == 0 && !r.hidden {
 			// The first one may only finish with what was there before.
-			if in.cleanSweeps++; in.cleanSweeps > 1 {
-				in.readTo = int64(len(in.data))
+			if in.cleanSweeps++; in.cleanSweeps > 1 && (r.plan.bytesPerSweep == 1<<20 || caughtUp) {
+				in.readTo = min(in.readTo+int64(r.plan.bytesPerSweep), int64(len(in.data)))
 			}
 		}
 	}
@@ -786,6 +787,17 @@ func (r *fileRun) pass(scan, flush bool) {
 	if r.plan.saveOften {
 		r.savePositions()
 	}
+}
+
+// caughtUp reports whether no replay of an earlier file can take a sweep's byte budget from
+// the one at the path.
+func (r *fileRun) caughtUp() bool {
+	for _, in := range r.incarnations {
+		if in != r.at && slices.ContainsFunc(in.lines, func(l *fileLine) bool { return !l.settled }) {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *fileRun) savePositions() {

@@ -40,40 +40,12 @@ type MetricFilters struct {
 }
 
 // MetricsConfig is the `metrics` section of the agent config: per-pipeline
-// series filters plus target splitters.
+// series filters plus target splitters. The first matching rule decides, the
+// "all" list before the pipeline's own; a series no rule matches is kept.
 //
-// Pipelines declares which scraped series are exported:
-//
-//	pipelines:
-//	  all:                    # prepended to every pipeline's rules
-//	    - action: keep        # exceptions go before the drop they punch through
-//	      metrics: 'envoy_cluster_upstream_rq_total|envoy_requests_total'
-//	    - action: drop
-//	      metrics: '(envoy_|otelcol_|prometheus_).+'
-//	  cadvisor:
-//	    - action: keep
-//	      metrics: 'container_network_(receive|transmit)_bytes_total'
-//	      labels:
-//	        interface: 'eth0'
-//	    - action: drop
-//	      metrics: 'container_network_.+'
-//
-// Rules are evaluated in order (the "all" list first, then the pipeline's
-// own list); the first matching rule decides. A series with no matching rule
-// is kept. Regexes are fully anchored; a rule matches when the series name
-// matches `metrics` (empty = any) and every `labels` entry matches the
-// series' label value (a missing label matches against "").
-//
-// Filtering happens on the scraped series names (e.g. `foo_bucket`), before
-// histogram/summary grouping — dropping only some component series of a
-// family yields a partial family, exactly as with Prometheus relabeling.
-//
-// Native histograms (the protobuf exposition, -scrape-native-histograms) are
-// the exception because they have no component series: a rule, a
-// metricRelabelings `__name__` match and a splitter rule's `metrics` all see
-// the FAMILY name (`foo`) once per point, as Prometheus' own relabeling does.
-// A `foo_bucket` rule therefore does not reach a native `foo`, and a rule
-// matching `foo` keeps or drops the whole point.
+// Rules see the scraped series name (`foo_bucket`), before histogram grouping. A
+// native histogram has no component series, so rules, metricRelabelings and
+// splitters see its family name (`foo`) once per point.
 type MetricsConfig struct {
 	Pipelines map[string][]FilterRule `json:"pipelines,omitempty"`
 	Splitters []SplitterConfig        `json:"splitters,omitempty"`

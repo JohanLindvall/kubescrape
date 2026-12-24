@@ -1,54 +1,26 @@
 // SPDX-License-Identifier: MIT
 
 // Package tailsample is the policy engine of tail sampling: it decides whether to
-// keep an assembled trace, and names the policy that decided. It holds no traces;
-// the assembling layer (agent/tailbuffer) calls Decide and acts on the verdict.
-//
-// # Vocabulary
+// keep an assembled trace, and names the policy that decided. It holds no traces and
+// counts nothing; the assembling layer (agent/tailbuffer) acts on the verdict.
 //
 // Policy types and semantics are those of the OpenTelemetry Collector's
-// tailsamplingprocessor, except as described below. Names are camelCase like the
-// rest of the agent config, so a snake_case key fails the strict decode.
-// Durations are strings because the config decoder cannot parse "500ms" into a
-// time.Duration.
+// tailsamplingprocessor, with two differences:
 //
-// # Aggregation: first match wins
+//   - The first policy with an opinion decides, where the Collector ORs them all: the
+//     metric label needs exactly one name.
+//   - An inverted policy that does not match abstains, where the Collector samples.
+//     Sampling would keep everything an exclusion does not name and make later
+//     policies unreachable.
 //
-// Policies are evaluated in configured order, and the first with an opinion ends
-// the evaluation:
-//
-//   - a policy that matches samples the trace;
-//   - an inverted policy that matches vetoes it (dropped);
-//   - a policy that does not match abstains, and the next one is consulted;
-//   - no opinion at all means not sampled, with an empty Decision.Policy.
-//
-// This differs from the Collector, which ORs all policies. Here exactly one policy
-// is named, which the metric label needs. An inverted policy that does not match
-// abstains, where the Collector samples the trace: that reading would keep
-// everything an exclusion does not name and make later policies unreachable.
-//
-// Everything that can fail does so in New. A policy that cannot form an opinion (a
-// missing attribute, a wrongly typed value, no timestamps) abstains.
-//
-// # Incomplete traces
+// A policy that cannot tell (a missing attribute, a wrongly typed value, no
+// timestamps) abstains, and a trace no policy has an opinion on is not sampled.
 //
 // All policies but probabilistic and alwaysSample judge the spans present, so an
-// incomplete trace skews them:
+// incomplete trace skews them: latency is a lower bound, the status and attribute
+// policies can miss a match or a veto, and the rate budgets are under-charged.
 //
-//   - latency is a lower bound, so slow traces can be missed;
-//   - statusCode and the attribute policies under-match, and an inverted
-//     stringAttribute can miss the span that would have vetoed;
-//   - rateLimiting and composite under-charge. Trace.Charged stops a trace that is
-//     decided twice from being charged twice.
-//
-// # Bounds and concurrency
-//
-// No state may grow with trace or attribute cardinality: the only state is a
-// bounded regex-result cache and token buckets. Decide is safe for concurrent use
-// and allocates nothing for the built-in policies.
-//
-// This package counts nothing: the layer that acts on the verdict knows the spans
-// and bytes it costs, and uses Evaluator.Names to create the label values up front.
+// State must not grow with trace or attribute cardinality: senders choose both.
 package tailsample
 
 import (

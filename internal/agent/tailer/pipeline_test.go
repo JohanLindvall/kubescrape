@@ -617,41 +617,43 @@ func TestOversizedLineTailNotSwallowedInRateDropMode(t *testing.T) {
 }
 
 func TestTruncatedEntryCarriesAttribute(t *testing.T) {
-	dir := t.TempDir()
-	ctx := context.Background()
-	exp := &fakeExporter{}
-	tl := driveMultilineTailer(dir, exp)
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		ctx := context.Background()
+		exp := &fakeExporter{}
+		tl := driveMultilineTailer(dir, exp)
 
-	tl.scanDir(tl.loadCheckpoints(), true)
-	// The joined panic exceeds the 64-byte cap, so the group is truncated and flagged.
-	start, rest := panicLines()
-	writeLog(t, dir, append(start, rest...)...)
-	tl.scanDir(nil, false)
-	tl.sweep(ctx, true)
-	time.Sleep(80 * time.Millisecond) // age the buffered group out
-	tl.sweep(ctx, true)               // FlushBefore emits it, truncated
-	tl.flush(ctx)
+		tl.scanDir(tl.loadCheckpoints(), true)
+		// The joined panic exceeds the 64-byte cap, so the group is truncated and flagged.
+		start, rest := panicLines()
+		writeLog(t, dir, append(start, rest...)...)
+		tl.scanDir(nil, false)
+		tl.sweep(ctx, true)
+		time.Sleep(80 * time.Millisecond) // age the buffered group out
+		tl.sweep(ctx, true)               // FlushBefore emits it, truncated
+		tl.flush(ctx)
 
-	got := exp.get()
-	if len(got) == 0 {
-		t.Fatal("nothing exported")
-	}
-	found := false
-	for i := range got {
-		rec, ok := exp.record(i)
-		if !ok {
-			break
+		got := exp.get()
+		if len(got) == 0 {
+			t.Fatal("nothing exported")
 		}
-		if v, ok := rec.Attributes().Get("log.truncated"); ok && v.Bool() {
-			found = true
-			if len(rec.Body().Str()) > 64 {
-				t.Fatalf("truncated record body is %d bytes, cap 64", len(rec.Body().Str()))
+		found := false
+		for i := range got {
+			rec, ok := exp.record(i)
+			if !ok {
+				break
+			}
+			if v, ok := rec.Attributes().Get("log.truncated"); ok && v.Bool() {
+				found = true
+				if len(rec.Body().Str()) > 64 {
+					t.Fatalf("truncated record body is %d bytes, cap 64", len(rec.Body().Str()))
+				}
 			}
 		}
-	}
-	if !found {
-		t.Fatalf("no record carries log.truncated (exports: %d records, first %q)", len(got), got[0])
-	}
+		if !found {
+			t.Fatalf("no record carries log.truncated (exports: %d records, first %q)", len(got), got[0])
+		}
+	})
 }
 
 // An unclosed run is flushed line by line, and each line's start is the position captured
@@ -710,45 +712,48 @@ func TestFlushedPRunKeepsFeedTimeSegment(t *testing.T) {
 // stamped too. On the wall clock, a run split across sweeps during a backlog would be torn
 // into fragments.
 func TestBackloggedPRunSurvivesSweepBoundaryWithMultilineOff(t *testing.T) {
-	dir := t.TempDir()
-	ctx := context.Background()
-	exp := &fakeExporter{}
-	tl := New(Config{
-		Dir:              dir,
-		PollInterval:     20 * time.Millisecond,
-		FlushInterval:    time.Millisecond,
-		BatchSize:        1 << 20,
-		MultilineTimeout: 300 * time.Millisecond,
-		MetadataWait:     time.Second,
-		Metadata:         fakeMeta{},
-		Exporter:         exp,
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		ctx := context.Background()
+		exp := &fakeExporter{}
+		tl := New(Config{
+			Dir:              dir,
+			PollInterval:     20 * time.Millisecond,
+			FlushInterval:    time.Millisecond,
+			BatchSize:        1 << 20,
+			MultilineTimeout: 300 * time.Millisecond,
+			MetadataWait:     time.Second,
+			Metadata:         fakeMeta{},
+			Exporter:         exp,
+		})
+		tl.retryBackoff = time.Millisecond
+		tl.scanDir(tl.loadCheckpoints(), true)
+
+		// The lines' own timestamps are far behind the wall clock.
+		old := time.Now().Add(-time.Hour).UTC()
+		l1 := old.Format(time.RFC3339) + " stdout P frag-a"
+		l2 := old.Add(time.Second).Format(time.RFC3339) + " stdout F frag-b"
+		writeLog(t, dir, l1, l2)
+		tl.scanDir(nil, false)
+
+		tl.cfg.MaxBytesPerSweep = len(l1) + 1
+		tl.sweep(ctx, true) // reads only the P fragment; the age-out must not tear its run
+		tl.cfg.MaxBytesPerSweep = 1 << 20
+		tl.sweep(ctx, true) // the F line closes the run
+
+		// Past the timeout the wall-clock fallback flushes it.
+		time.Sleep(350 * time.Millisecond)
+		tl.sweep(ctx, true)
+		tl.flush(ctx)
+
+		got := exp.get()
+		if slices.Contains(got, "frag-a") {
+			t.Fatalf("backlogged P-run torn at the sweep boundary: %q", got)
+		}
+		if !slices.Contains(got, "frag-afrag-b") {
+			t.Fatalf("joined record missing: %q", got)
+		}
 	})
-	tl.retryBackoff = time.Millisecond
-	tl.scanDir(tl.loadCheckpoints(), true)
-
-	// The lines' own timestamps are far behind the wall clock.
-	l1 := "2026-07-05T10:00:00Z stdout P frag-a"
-	l2 := "2026-07-05T10:00:01Z stdout F frag-b"
-	writeLog(t, dir, l1, l2)
-	tl.scanDir(nil, false)
-
-	tl.cfg.MaxBytesPerSweep = len(l1) + 1
-	tl.sweep(ctx, true) // reads only the P fragment; the age-out must not tear its run
-	tl.cfg.MaxBytesPerSweep = 1 << 20
-	tl.sweep(ctx, true) // the F line closes the run
-
-	// Past the timeout the wall-clock fallback flushes it.
-	time.Sleep(350 * time.Millisecond)
-	tl.sweep(ctx, true)
-	tl.flush(ctx)
-
-	got := exp.get()
-	if slices.Contains(got, "frag-a") {
-		t.Fatalf("backlogged P-run torn at the sweep boundary: %q", got)
-	}
-	if !slices.Contains(got, "frag-afrag-b") {
-		t.Fatalf("joined record missing: %q", got)
-	}
 }
 
 // The multiline library charges lines dropped by its caps to the last emitted entry's

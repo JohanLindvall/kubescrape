@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -983,11 +982,14 @@ func TestCacheTypeMismatchRefetches(t *testing.T) {
 }
 
 // An entry of the caller's type, stored between the mismatch and the write lock, survives.
+// The window has no hook, so each round races several lookups against one replacement; the
+// replacement must survive in whatever order they land.
 func TestCacheTypeMismatchKeepsConcurrentReplacement(t *testing.T) {
-	if testrace.Enabled {
-		t.Skip("replaces the entry under a read lock while the lookup waits for the write lock, which the race detector cannot order")
-	}
-	const key = "http://metadata.test/v1/pod-uids/u1"
+	const (
+		key     = "http://metadata.test/v1/pod-uids/u1"
+		lookups = 4
+		rounds  = 5000
+	)
 	c := New(Config{Base: "http://metadata.test"})
 	c.http.Transport = responseTransport(func(*http.Request) (*http.Response, error) {
 		// Not cacheable, so the response cannot replace a wrongly dropped entry.
@@ -995,31 +997,33 @@ func TestCacheTypeMismatchKeepsConcurrentReplacement(t *testing.T) {
 			Body: io.NopCloser(strings.NewReader(`{"name":"web"}`))}, nil
 	})
 	expires := time.Now().Add(time.Hour)
-	c.cache[key] = cacheEntry{decoded: &kubemeta.NodeMetadata{}, expires: expires, used: time.Now()}
-
-	c.mu.RLock()
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.PodByUID(context.Background(), "u1")
-		done <- err
-	}()
-	// TryRLock fails once the lookup is waiting for the write lock.
-	for deadline := time.Now().Add(10 * time.Second); c.mu.TryRLock(); time.Sleep(time.Millisecond) {
-		c.mu.RUnlock()
-		if time.Now().After(deadline) {
-			c.mu.RUnlock()
-			t.Fatal("the lookup never asked for the write lock")
+	store := func(decoded any) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.cache[key] = cacheEntry{decoded: decoded, expires: expires, used: time.Now()}
+	}
+	for round := range rounds {
+		store(&kubemeta.NodeMetadata{})
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range lookups {
+			wg.Go(func() {
+				<-start
+				if _, err := c.PodByUID(context.Background(), "u1"); err != nil {
+					t.Error(err)
+				}
+			})
 		}
-	}
-	replacement := &kubemeta.Pod{Name: "newer"}
-	c.cache[key] = cacheEntry{decoded: replacement, expires: expires, used: time.Now()}
-	c.mu.RUnlock()
-
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	if got := c.cache[key].decoded; got != replacement {
-		t.Fatalf("cached value = %v; the lookup dropped an entry of its own type", got)
+		replacement := &kubemeta.Pod{Name: "newer"}
+		wg.Go(func() {
+			<-start
+			store(replacement)
+		})
+		close(start)
+		wg.Wait()
+		if got := c.cache[key].decoded; got != replacement {
+			t.Fatalf("round %d: cached value = %v; the lookup dropped an entry of its own type", round, got)
+		}
 	}
 }
 

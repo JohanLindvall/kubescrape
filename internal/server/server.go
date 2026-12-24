@@ -296,24 +296,14 @@ func (s *Server) Handler() http.Handler {
 const maxHeaderBytes = 8 << 10
 
 // releaseParkedHead drops the sender-chosen parse products before a handler
-// parks, so a parked request costs a bounded amount and the store's waiter cap, a
-// count, bounds memory (store.WaiterCostBytes). wildcards names the route's path
-// wildcards.
-//
-// Every field cut from the request line must be cloned, not resliced: net/http
-// reads the line as one string, and even a three-byte r.Method pins all of it.
-// One copy survives on the connection (net/http's lastMethod) and is within the
-// budget.
-//
-// If-None-Match is kept whole, because dropping it would silently turn every
-// agent's 304 into a full document. It is the only part of a parked request the
-// sender still sizes, bounded by maxHeaderBytes.
+// parks, so that the store's waiter cap, a count, bounds memory
+// (store.WaiterCostBytes). wildcards names the route's path wildcards.
 //
 // Safe because net/http does not read these fields once a handler has started,
-// its one later write (body.Close merging trailers) accepts a nil r.Trailer, and
-// Header.Get on a nil map returns "". The URL stays populated, only
-// truncated, so logging middleware still prints a recognisable request.
+// and its one later write (body.Close merging trailers) accepts a nil r.Trailer.
 func releaseParkedHead(r *http.Request, wildcards ...string) {
+	// Kept whole: without it every agent's 304 silently becomes a full document.
+	// maxHeaderBytes bounds it.
 	if match := r.Header.Get("If-None-Match"); match != "" {
 		r.Header = http.Header{"If-None-Match": []string{match}}
 	} else {
@@ -321,6 +311,9 @@ func releaseParkedHead(r *http.Request, wildcards ...string) {
 	}
 	r.Trailer = nil
 
+	// Cloned, not resliced: net/http reads the request line as one string, and even
+	// a three-byte r.Method pins all of it. One copy survives on the connection
+	// (net/http's lastMethod) and is within the budget.
 	r.Method = strings.Clone(r.Method)
 	r.Proto = strings.Clone(r.Proto)
 	r.Host = clipParked(r.Host)

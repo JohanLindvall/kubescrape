@@ -14,25 +14,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// handleSelf serves GET /v1/self: full metadata for the pod the caller runs in,
-// attributed by the connection's source address, so an agent can stamp its own
-// pod's attributes on the telemetry it generates about itself.
+// handleSelf serves GET /v1/self: full metadata for the pod the caller runs in, so
+// an agent can stamp its own pod's attributes on the telemetry about itself.
 //
 // The address comes from the connection and never from a header, which the
-// caller controls. The lookup uses the live-only pod-IP index, so a caller on
+// caller controls. The pod-IP index holds live pods only, so a caller on
 // hostNetwork, behind SNAT or outside the cluster gets a 404 rather than someone
 // else's identity.
 //
-// A request carrying a forwarding header (peerip.ForwardingHeader) is refused:
-// the connection belongs to a hop, usually itself a pod, and answering would
-// silently stamp the hop's identity on everything the caller exports. This also
-// refuses a caller whose own mesh sidecar adds the header without rewriting the
-// address; that caller falls back to a lookup by name and resolves the same pod.
-//
-// Accepted residual: a hop that adds no such header cannot be told from the
+// Accepted residual: a hop that adds no forwarding header cannot be told from the
 // caller and is answered with the hop's own identity.
-//
-// The response is cached privately because it names the caller.
 func (s *Server) handleSelf(w http.ResponseWriter, r *http.Request) {
 	ip := peerip.From(r.RemoteAddr)
 	if ip == "" {
@@ -50,7 +41,9 @@ func (s *Server) handleSelf(w http.ResponseWriter, r *http.Request) {
 	}
 	via := peerip.ForwardingHeader(r.Header)
 	if via != "" {
-		// Counted and named: the caller's 404 alone looks like hostNetwork.
+		// The connection is a hop's, usually itself a pod, and answering would stamp
+		// its identity on everything the caller exports. Counted and named:
+		// the caller's 404 alone looks like hostNetwork.
 		obs.SelfLookupRefused.WithLabelValues("forwarded").Inc()
 		if s.warnSelfForwarded.Allow(selfWarnEvery) {
 			s.log().Warn("/v1/self refused: the request carries a forwarding header, so the connection is a "+

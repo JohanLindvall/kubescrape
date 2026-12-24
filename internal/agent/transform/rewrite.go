@@ -2,33 +2,17 @@
 
 package transform
 
-// Bounding the amplifiers that are OPERATORS.
+// Bounding the operators that amplify.
 //
-// A builtin is bounded by shadowing it (limits.go), but `*` and `+` compile to bytecode
-// that calls starlark.Binary directly, and one instruction can allocate gigabytes (`[0]
-// * ((1<<30)-1)`). A watchdog cannot help: thread.Cancel is only observed BETWEEN
-// steps.
+// `*` and `+` compile to bytecode that calls starlark.Binary directly, and one
+// instruction can allocate gigabytes. No watchdog helps: thread.Cancel is only observed
+// between steps. So the parse tree is rewritten before it is resolved, turning each of
+// them, their augmented forms and slices into a call to a guard that bounds the result.
 //
-// So the parse tree is rewritten before it is resolved: `x * y` becomes
-// __kubescrape_mul__(x, y), `x + y` becomes __kubescrape_add__(x, y), and the augmented
-// forms rewrite to the same kind of call. The guards bound the result and delegate to
-// starlark.Binary, so the semantics stay the library's. A slice copies at most its
-// operand, so it is charged once built.
-//
-// An augmented assignment's target appears TWICE in the rewritten tree, so it is
-// duplicated (dupTarget). That is faithful for names, fields and indexes because every
-// read of a host object is pure: no Attr, Get or Has in this package may mutate
-// anything. A target containing a CALL would run it twice and is refused.
-//
-// `x += y` has its own guard (iaddGuard) because for a list it EXTENDS the receiver,
-// which an aliasing script must keep seeing.
-//
-// One difference from the library remains: the target is evaluated again for the store,
-// so `d[a[0]] += f()` where f writes a[0] stores under the new key, as the hand-written
-// `d[a[0]] = d[a[0]] + f()` does (TestTargetIsReEvaluatedForTheStore).
-//
-// A node type the rewriter forgets would leave that operator unguarded, so
-// verifyRewritten re-walks the tree and refuses the script if one survived.
+// An augmented assignment's target is evaluated TWICE after the rewrite, so no Attr, Get
+// or Has in this package may mutate anything. `d[a[0]] += f()` where f writes a[0]
+// therefore stores under the new key, unlike in the library
+// (TestTargetIsReEvaluatedForTheStore).
 
 import (
 	"fmt"
@@ -39,7 +23,9 @@ import (
 // The guard names. Reserved: a script global of that name would shadow the predeclared
 // guard and redefine every operator it bounds.
 const (
-	addGuard  = "__kubescrape_add__"
+	addGuard = "__kubescrape_add__"
+	// iaddGuard is separate because `x += y` EXTENDS a list in place, which an aliasing
+	// script must keep seeing.
 	iaddGuard = "__kubescrape_iadd__"
 	mulGuard  = "__kubescrape_mul__"
 

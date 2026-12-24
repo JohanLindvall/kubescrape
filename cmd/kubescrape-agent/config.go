@@ -158,6 +158,9 @@ var flagWasSet = func(name string) bool {
 //
 // Only typed values, and regardless of whether the pipeline reading them is on: an
 // unrelated toggle must not make the same value legal or illegal.
+//
+// Row order matters: the first refusal wins, and a floor row relies on the <=0 row
+// before it.
 func checkFlagValues() error {
 	for _, r := range []struct {
 		flag    string
@@ -165,13 +168,10 @@ func checkFlagValues() error {
 		refused bool
 		reason  string
 	}{
-		// The value is each request's whole context budget, so a non-positive one
-		// expires before the request goes out.
 		{"scrape-timeout", *scrapeTimeout, *scrapeTimeout <= 0,
 			"does not mean 'no timeout': the value IS each request's context budget, so a non-positive one expires before the request goes out and every target plus both kubelet scrapes fail with 'context deadline exceeded'. " +
 				"Pass a positive duration (the default is 15s); this flag has no spelling for 'unbounded'"},
-		// A line costs one whole token, so a smaller bucket never grants. Zero is the
-		// sentinel for "derive it", and the chart always passes it.
+		// Zero is allowed: the chart always passes it.
 		{"logs-rate-burst", *logsRateBurst, *logsRateBurst != 0 && *logsRateBurst < 1,
 			"is a bucket that can never admit a line: a line spends one WHOLE token and the bucket never holds more than the burst, so pause mode stops reading every log file on this node forever (with -logs-rate-drop, every line is discarded instead). " +
 				"Pass a burst of 1 or more, or -logs-rate-burst=0 to derive it as 2x -logs-rate-limit"},
@@ -179,15 +179,11 @@ func checkFlagValues() error {
 		{"cgroup-stats-interval", *cgroupStatsIv, *cgroupStatsIv <= 0,
 			fmt.Sprintf("is not a sampling period: this flag has no spelling for 'as fast as possible' or for 'off' (-cgroup-stats=false is off). "+
 				"Pass a positive duration well below -scrape-interval, which is the window the distribution describes (the default is %s)", cgroupstats.DefaultInterval)},
-		// One sweep is three cgroup reads per container, so a very short period is a
-		// busy loop on the process that also tails every log file.
 		{"cgroup-stats-interval", *cgroupStatsIv, *cgroupStatsIv < cgroupstats.MinInterval,
 			fmt.Sprintf("is below the %s floor: one sweep is three cgroup file reads per container, so this asks the node agent for %.0f reads a second per 100 containers and buys no burst resolution that survives a %s export window. "+
 				"Pass %s or more (the default is %s)",
 				cgroupstats.MinInterval, 300*float64(time.Second)/float64(*cgroupStatsIv),
 				*scrapeInterval, cgroupstats.MinInterval, cgroupstats.DefaultInterval)},
-		// As above: a ticker panic, and below the floor every pass re-offers every
-		// unresolved cgroup to the metadata service.
 		{"cgroup-stats-discover-interval", *cgroupDiscoverIv, *cgroupDiscoverIv <= 0,
 			fmt.Sprintf("is not a discovery cadence: this flag has no spelling for 'never re-scan' or for 'off' (-cgroup-stats=false is off), and discovery is the ONLY way a container enters the sampled set. "+
 				"Pass a positive duration (the default is %s)", cgroupstats.DefaultDiscoverInterval)},
@@ -203,23 +199,14 @@ func checkFlagValues() error {
 		{"service-graph-interval", *serviceGraphIv, *serviceGraphIv <= 0,
 			"is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-service-graph=false is off). " +
 				"Pass a positive duration (the default is 1m)"},
-		// A non-positive period stops the scraper, while the cgroup sampler substitutes
-		// its own window and keeps exporting.
 		{"scrape-interval", *scrapeInterval, *scrapeInterval <= 0,
 			"is not a scrape period: a non-positive one stops the whole scrape loop — every annotation-discovered target and all three kubelet scrapes — while -cgroup-stats keeps exporting on a 30s window of its own; this flag has no spelling for 'off' " +
 				"(-metrics=false -cadvisor=false -node-metrics=false -kubelet-summary=false is off). Pass a positive duration (the default is 30s)"},
-		// metrics.DynamicMetricSet.Run reads a non-positive period as "never export"
-		// but still observes every line.
 		{"logs-metrics-interval", *logsMetricsEvery, *logsMetricsEvery <= 0,
 			"is not an export period: a non-positive one still matches and observes every log line and never exports the result (only the final flush at shutdown sends); this flag has no spelling for 'off' " +
 				"(removing the logMetrics section is off). Pass a positive duration (the default is 30s)"},
-		// A relative root resolves against the working directory and finds nothing,
-		// without an error.
 		{"cgroup-stats-root", strconv.Quote(*cgroupRoot), *cgroupRoot != "" && !filepath.IsAbs(*cgroupRoot),
 			fmt.Sprintf("must be an absolute path (empty autodetects %s): a relative one resolves against the container's working directory and would find no cgroups while reporting no error", cgroupstats.DefaultRoot)},
-		// otlpingest.NewServer turns a negative into the default, but the neighbouring
-		// -otlp-max-send-bytes documents "negative disables", so -1 would be typed for
-		// "no bound". There is none to offer: it protects an unauthenticated listener.
 		{"ingest-max-in-flight", *ingestMaxInFlight, *ingestMaxInFlight < 0,
 			"is not 'unbounded': a negative value is normalised to the built-in default (32), so the concurrency bound runs at the default while the flag reads as unbounded. " +
 				"Pass a positive bound, or 0 for the default; this flag has no spelling for 'no bound' — it is what keeps an unauthenticated listener from being an OOM the process cannot defend against (the neighbouring -otlp-max-send-bytes is the flag where a negative disables)"},

@@ -4,7 +4,6 @@ package cli
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"log/slog"
 	"runtime"
@@ -14,6 +13,8 @@ import (
 
 	"github.com/JohanLindvall/logfmt"
 	"google.golang.org/grpc/grpclog"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // grpc-go's default logger writes plain text to stderr, which would break the
@@ -243,20 +244,6 @@ func TestGRPCMessageClipCutsOnARuneBoundary(t *testing.T) {
 	}
 }
 
-// recordHandler keeps the records at or above level.
-type recordHandler struct {
-	slog.Handler
-	level   slog.Level
-	records []slog.Record
-}
-
-func (h *recordHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= h.level }
-
-func (h *recordHandler) Handle(_ context.Context, r slog.Record) error {
-	h.records = append(h.records, r)
-	return nil
-}
-
 // Every method's level, spacing rules and source, which is the method itself.
 func TestGRPCLoggerMethods(t *testing.T) {
 	args := []any{"a", "b", 1, 2, "c\n"}
@@ -286,12 +273,13 @@ func TestGRPCLoggerMethods(t *testing.T) {
 		{"Fatalf", func(g grpcLogger) { g.Fatalf(format, args...) }, slog.LevelError, printf},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
-			h := &recordHandler{level: tc.level}
+			h := &testsupport.LogRecords{Level: tc.level}
 			tc.call(grpcLogger{slog.New(h)})
-			if len(h.records) != 1 {
-				t.Fatalf("got %d records at the method's own level, want 1", len(h.records))
+			records := h.Take()
+			if len(records) != 1 {
+				t.Fatalf("got %d records at the method's own level, want 1", len(records))
 			}
-			r := h.records[0]
+			r := records[0]
 			if r.Level != tc.level || r.Message != tc.msg || r.NumAttrs() != 0 || r.Time.IsZero() {
 				t.Errorf("record = %v %q with %d attrs at %v, want %v %q with none, timestamped",
 					r.Level, r.Message, r.NumAttrs(), r.Time, tc.level, tc.msg)
@@ -301,10 +289,10 @@ func TestGRPCLoggerMethods(t *testing.T) {
 				t.Errorf("source function = %q, want grpcLogger.%s", frame.Function, tc.method)
 			}
 
-			h = &recordHandler{level: tc.level + 1}
+			h = &testsupport.LogRecords{Level: tc.level + 1}
 			tc.call(grpcLogger{slog.New(h)})
-			if len(h.records) != 0 {
-				t.Errorf("logged above the enabled level: %v", h.records)
+			if records := h.Take(); len(records) != 0 {
+				t.Errorf("logged above the enabled level: %v", records)
 			}
 		})
 	}

@@ -479,33 +479,21 @@ func (r *Resharder) Close() error {
 }
 
 // Reshard sends every span in td to the shard owning its trace and returns the share
-// this shard owns. It can return spans beside an error: the caller must export them
-// regardless, and answer its sender with both results combined by
-// otlpexport.JoinErrs.
+// this shard owns. It takes ownership of td: splitting leaves zeroed spans behind, so
+// the caller must use only the return value.
 //
-// It takes ownership of td: the caller must use only the return value, because
-// splitting moves the spans out and leaves zeroed ones behind.
+// The returned spans can come beside an error. The caller must export them regardless,
+// and answer its sender with both results combined by otlpexport.JoinErrs. A permanent
+// error means only that the rejecting shards' shares are lost: a retry would re-deliver
+// what the others accepted.
 //
-// Remote shares are sent concurrently, so a push holds its in-flight slot for the
-// slowest round trip rather than the sum.
-//
-// # Failure
-//
-// A permanent error (otlpexport.IsPermanent) means every failure was a shard
-// rejecting its payload. Only those shares are lost; the sender must not retry,
-// which would re-deliver what the others accepted.
-//
-// Any transient failure makes the whole push retryable, and no local spans are
-// returned. The retry re-delivers, and re-counts, the shares healthy owners already
-// accepted. To limit that, a shard whose last send failed transiently is sent its
-// share first, and failing again refuses the push before anything else is sent. So
-// only the push that discovers a failure re-counts, or several shards down at once.
+// Any transient failure makes the whole push retryable, returns no local spans, and has
+// the retry re-deliver and re-count the shares already accepted. To limit that, shards
+// whose last send failed transiently are sent their share first, and failing again
+// refuses the push before anything else is sent.
 //
 // A dead shard's traces must not be handled here instead: that would pair halves on
 // the wrong shard and feed the tail sampler fragments (see Ring).
-//
-// The local share comes last because the likeliest failure, an unreachable
-// collector, fails every owner alike.
 func (r *Resharder) Reshard(ctx context.Context, td ptrace.Traces) (ptrace.Traces, error) {
 	// Before split, which leaves zeroed spans that would read as unkeyed.
 	r.countUnkeyed(td)

@@ -299,7 +299,7 @@ func forEachStart(t *testing.T, fn func(t *testing.T, f *fakeJournal)) {
 
 // startOn runs a reader of a.service over f and returns once it is positioned.
 // stop is a graceful stop and returns when the reader has.
-func startOn(t *testing.T, f *fakeJournal, store *positions.Store) (exp *captureExporter, stop func()) {
+func startOn(t *testing.T, f *fakeJournal, store *positions.Store, opts ...func(*Reader)) (exp *captureExporter, stop func()) {
 	t.Helper()
 	exp = &captureExporter{}
 	r := New(Config{
@@ -307,6 +307,9 @@ func startOn(t *testing.T, f *fakeJournal, store *positions.Store) (exp *capture
 		FlushInterval: 5 * time.Millisecond, RestartBackoff: time.Millisecond,
 	})
 	r.open = f.open
+	for _, opt := range opts {
+		opt(r)
+	}
 	opens := f.opened()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -430,7 +433,8 @@ func TestAJournalMountedLateDeliversNoOlderBacklog(t *testing.T) {
 	wantRecords(t, exp, "new 1", "new 2")
 }
 
-// A quiet unit settles no batch, so nothing else would retry the write.
+// A quiet unit settles no batch, so nothing else would retry the write. The clock stands
+// still, so a retry that waited for the rate limit would never come.
 func TestAFailedWriteOfTheStartIsRetried(t *testing.T) {
 	forEachStart(t, func(t *testing.T, f *fakeJournal) {
 		dir := filepath.Join(t.TempDir(), "positions")
@@ -443,7 +447,8 @@ func TestAFailedWriteOfTheStartIsRetried(t *testing.T) {
 			t.Fatal(err)
 		}
 		failed := obs.PositionsSaveErrors.Value()
-		startOn(t, f, store)
+		held := time.Now()
+		startOn(t, f, store, func(r *Reader) { r.now = func() time.Time { return held } })
 		testsupport.WaitFor(t, "a failed write", func() bool { return obs.PositionsSaveErrors.Value() > failed })
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)

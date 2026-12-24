@@ -79,30 +79,22 @@ type MergeReport struct {
 }
 
 // MergeMonitorEndpoint folds a monitor endpoint into the monitor-derived target
-// already holding its URL:
+// already holding its URL: its relabel chain is appended, the finer explicit
+// interval wins and brings its timeout, and its auth/TLS group is adopted whole
+// if the target has none.
 //
-//   - metricRelabelings: the endpoint's chain is appended to the holder's. For
-//     keep/drop rules that is the union, and duplicates are harmless. A chain
-//     identical to the holder's is skipped.
-//   - interval/scrapeTimeout: an explicit interval beats an empty one, the finer
-//     of two wins, and the timeout travels with its interval.
-//   - auth/TLS: adopted whole when only the endpoint carries any. If both do and
-//     they differ, the holder's is served and AuthConflict is set.
-//
-// A bare endpoint, the common case, must stay cheap: it returns before anything
-// is measured or allocated.
+// The caller must offer each endpoint to a URL at most once (internal/server's
+// monitorOffers): a second offer appends the chain again, and the target does not
+// record which endpoints were folded in, so it cannot be detected here.
 //
 // heldCost is the summed cost of the chain t already carries; the caller keeps it
 // because the target, being the wire type, cannot.
-//
-// The caller must offer each endpoint to a URL at most once (internal/server's
-// monitorOffers). This is a fold: a second offer appends the chain and reports
-// the conflict again, and it cannot be detected here, because the target does
-// not record which endpoints were folded in.
 func MergeMonitorEndpoint(t *kubemeta.ScrapeTarget, monitor string, ep *servicemonitors.Endpoint, heldCost int) MergeReport {
 	var rep MergeReport
 	// One arm per mergeable class of endpointMergeClass: an endpoint carrying
 	// only a field no arm reads would be dropped silently.
+	//
+	// A bare endpoint, the common case, returns before anything is measured.
 	if len(ep.MetricRelabelings) == 0 && ep.Interval == "" && ep.ScrapeTimeout == "" && ep.ScrapeAuth == (kubemeta.ScrapeAuth{}) {
 		return rep
 	}

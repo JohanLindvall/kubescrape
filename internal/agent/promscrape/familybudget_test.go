@@ -354,7 +354,7 @@ func TestOneLabelSetWithRunawayBucketsIsBounded(t *testing.T) {
 // retainedAfterFlush is the text the converter's REUSE buffers still reference once no
 // family is open: recycled accumulators' label and exemplar slices, the labelKey scratch
 // and memo, and the emit-order list, each across its whole backing array. None of it is
-// charged to accBytes any more.
+// charged to accBytes.
 func retainedAfterFlush(c *converter) int {
 	n := 0
 	labels := func(ls []Label) {

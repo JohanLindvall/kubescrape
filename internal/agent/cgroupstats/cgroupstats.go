@@ -2,27 +2,13 @@
 
 // Package cgroupstats samples container cgroups at about 1s and exports, per
 // scrape window, the DISTRIBUTION (stddev, max, min, mean, sample count) of the
-// CPU rate and of the memory working set. A burst that averages away inside one
-// scrape interval survives in _max.
+// CPU rate and of the memory working set, so that a burst shorter than the scrape
+// interval survives in _max. No recording rule can compute it: the samples never
+// leave the node.
 //
-// The statistics are computed here, unlike in internal/metrics, which leaves such
-// aggregation to recording rules: a recording rule can only re-aggregate samples
-// that reached the backend, and these never leave the node.
-//
-// A container's resource is rebuilt on every export through the code that builds
-// cadvisor's (Resolver), because the gauges are meant to be joined to the cadvisor
-// series; a cached resource would diverge on the first label edit. A container
-// the metadata service cannot place is not exported at all, since a series
-// without service.name has no Prometheus job and would change identity later.
-// That also keeps out every pod's sandbox cgroup.
-//
-// The metric names are Prometheus-style, not OTel-dotted, to sit beside
-// cadvisor's (names.go).
-//
-// At 200 containers this costs about 0.5% of one core and 5-7 MiB of RSS, nearly
-// all of the CPU spent by the kernel rendering memory.stat. Do not read
-// memory.stat on a slower cadence than memory.current: working set is their
-// difference, so a stale inactive_file biases exactly the peaks wanted here.
+// The gauges are joined to the cadvisor series, so a container's resource is
+// rebuilt on every export: a cached one would diverge on the first label edit.
+// A container the metadata service cannot place is not exported.
 package cgroupstats
 
 import (

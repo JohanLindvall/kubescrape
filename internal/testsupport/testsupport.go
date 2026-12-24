@@ -6,6 +6,8 @@ package testsupport
 
 import (
 	"bytes"
+	"context"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -67,5 +69,38 @@ func (b *LogBuffer) WaitFor(t testing.TB, what string, cond func(string) bool) s
 	if !poll(func() bool { out = b.String(); return cond(out) }) {
 		t.Fatalf("timed out waiting for %s; log so far:\n%s", what, out)
 	}
+	return out
+}
+
+// LogRecords is a slog handler that keeps every record at or above Level.
+type LogRecords struct {
+	Level slog.Level
+
+	mu      sync.Mutex
+	records []slog.Record
+}
+
+func (h *LogRecords) Enabled(_ context.Context, l slog.Level) bool { return l >= h.Level }
+
+func (h *LogRecords) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, r)
+	return nil
+}
+
+// WithAttrs panics rather than keep records without attributes the test expects.
+func (h *LogRecords) WithAttrs([]slog.Attr) slog.Handler {
+	panic("LogRecords does not keep logger attributes")
+}
+
+func (h *LogRecords) WithGroup(string) slog.Handler { panic("LogRecords does not keep groups") }
+
+// Take returns the records since the previous call.
+func (h *LogRecords) Take() []slog.Record {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := h.records
+	h.records = nil
 	return out
 }

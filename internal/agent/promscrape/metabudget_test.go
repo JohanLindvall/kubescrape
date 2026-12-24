@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -326,35 +327,37 @@ func TestASpentAllowanceIsNotNegativeCached(t *testing.T) {
 // The unresolved and request counters say that objects went unplaced; only this line says
 // why.
 func TestASpentAllowanceIsWarnedAbout(t *testing.T) {
-	var buf strings.Builder
-	s := New(Config{
-		Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{},
-		Logger: slog.New(slog.NewTextHandler(&buf, nil)),
-	})
-	ctx, cancel := s.scrapeContext(context.Background(), 20*time.Millisecond, pipelineSummary)
+	synctest.Test(t, func(t *testing.T) {
+		var buf strings.Builder
+		s := New(Config{
+			Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{},
+			Logger: slog.New(slog.NewTextHandler(&buf, nil)),
+		})
+		ctx, cancel := s.scrapeContext(context.Background(), 20*time.Millisecond, pipelineSummary)
 
-	_, spent, may := metaLookup(ctx, nil)
-	if !may {
-		t.Fatal("the first lookup of a scrape was refused")
-	}
-	time.Sleep(15 * time.Millisecond)
-	spent()
-	for range 3 {
-		if _, _, may := metaLookup(ctx, nil); may {
-			t.Fatal("a lookup was issued after the allowance was spent")
+		_, spent, may := metaLookup(ctx, nil)
+		if !may {
+			t.Fatal("the first lookup of a scrape was refused")
 		}
-	}
-	// The line lands when the SCRAPE ends, the only moment the shed count is final.
-	if strings.Contains(buf.String(), "metadata allowance") {
-		t.Errorf("the allowance was warned about mid-scrape, where the shed count is not yet final; log was %q", buf.String())
-	}
-	cancel()
-	got := buf.String()
-	for _, want := range []string{"metadata allowance", "pipeline=summary", "unattributed=3"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("the end-of-scrape warning is missing %q; log was %q", want, got)
+		time.Sleep(15 * time.Millisecond)
+		spent()
+		for range 3 {
+			if _, _, may := metaLookup(ctx, nil); may {
+				t.Fatal("a lookup was issued after the allowance was spent")
+			}
 		}
-	}
+		// The line lands when the SCRAPE ends, the only moment the shed count is final.
+		if strings.Contains(buf.String(), "metadata allowance") {
+			t.Errorf("the allowance was warned about mid-scrape, where the shed count is not yet final; log was %q", buf.String())
+		}
+		cancel()
+		got := buf.String()
+		for _, want := range []string{"metadata allowance", "pipeline=summary", "unattributed=3"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the end-of-scrape warning is missing %q; log was %q", want, got)
+			}
+		}
+	})
 }
 
 // A scrape that never exhausted its allowance says nothing.

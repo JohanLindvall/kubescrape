@@ -205,7 +205,7 @@ Each has callers in tests only, or none.
 | `internal/agent/route/route.go:456-567` | `ExportLogs`, `ExportMetrics` and `ExportTraces` differ only in pdata accessors (a generic helper must keep the uncopied fast path allocation-free) |
 | `internal/agent/otlpexport/otlpexport.go:658-870`, `rawsend.go:128-192` | Two send implementations per signal (benchmark before merging: hot path) |
 | route, transform, otlpingest, servicegraph, spanmetrics | The exporter interfaces are declared again in each package |
-| `internal/agent/otlpexport/report.go:98-203`, `azurediag/auth.go:169-256`, `promscrape/scraper.go:318-446` | Three hand-written copies of the first-loud, throttled, recovery-line shape `logdedupe.Outage` provides |
+| **Partly fixed** `internal/agent/otlpexport/report.go:98-203`, `azurediag/auth.go:169-256`, `promscrape/scraper.go:318-446` | Three hand-written copies of the first-loud, throttled, recovery-line shape `logdedupe.Outage` provides. **Partly fixed** in #68: `report.go` uses it; `auth.go` and `scraper.go` remain |
 | `internal/metrics/registry.go:640-660`, `internal/agent/cumagg/cumagg.go:507-523` | Outage narration around `logdedupe.Outage` written twice |
 | `internal/metrics/labels.go:45-89`, `internal/agent/cumagg/render.go:62-130` | Label truncation written twice |
 | `cmd/kubescrape-agent/main.go:108-150`, `cmd/kubescrape/main.go:83-104` | The self resource is built twice |
@@ -214,7 +214,7 @@ Each has callers in tests only, or none.
 | `internal/agent/azurediag/auth.go:82-86`, `kafka.go:164-170` | `readTrimmed` twice; `decode.go:143` `skipWS` is `bytes.TrimLeft` |
 | `internal/agent/transform/engine.go:279-374` | Seven near-identical `RemoveIf` closures across the three prune helpers |
 | `internal/agent/transform/hostobj.go`, `hooks.go` | Sixteen types each hand-write `Freeze`/`Truth`/`Hash`; an embedded base would supply them |
-| `internal/cli/grpclog.go:155-219` | Fourteen logger methods; the Info and Warning trios are identical |
+| **Fixed** `internal/cli/grpclog.go:155-219` | Fourteen logger methods; the Info and Warning trios are identical. **Fixed** in #68 |
 | `internal/obs/runtime.go:134, 227` | Two `http.Server` literals that differ in `WriteTimeout` |
 | `internal/manifestcheck/helpers.go:81`, `manifestcheck.go:162` | The same directory walk twice |
 | `internal/agent/logchain/resolver.go:126-237` | The record/lifted/resource rank order is spelled four times |
@@ -224,7 +224,7 @@ Each has callers in tests only, or none.
 | Where | Change | Cost |
 |---|---|---|
 | `internal/agent/otlpingest/decodedsize.go` | 27 hand-written size walkers → one table-driven walk, as `promscrape/protoparse.go` `protoSizeWalk` does (~200 lines) | Must keep S1's fix and the estimator's "never under-count" property |
-| `pkg/metaclient/cache.go:216-232`, `client.go:543, 564` | Replace reflection with generics | None found; the coding standards ask for it. `otlpingest/decodedsize.go` and `cmd/kubescrape-agent/config.go` also import `reflect` |
+| **Fixed** `pkg/metaclient/cache.go:216-232`, `client.go:543, 564` | Replace reflection with generics | None found; the coding standards ask for it. `otlpingest/decodedsize.go` and `cmd/kubescrape-agent/config.go` also import `reflect`. **Fixed** in #68, `config.go` included; `decodedsize.go` still imports it |
 | `internal/agent/transform/reload.go` | Drop fsnotify and keep the 30 s poll (~50 lines) | Pickup delayed to one poll interval; the transport guide, since removed, promised watching |
 | `internal/agent/transform/limits.go:838-936` | Upper bounds at the leaves instead of four exact render-length functions (~70 lines) | `str()` of a container near the ceiling is refused earlier than strictly needed |
 | `internal/agent/events/flush.go`, `events.go`, `replay.go` | Remove the bookmark machinery (~70 lines); the code's own comment says Event watches are not sent bookmarks | No position advance on an idle cluster if a server did send them; the optional-pipelines guide, since removed, stated a bookmark rule |
@@ -238,7 +238,7 @@ Each has callers in tests only, or none.
 | `pkg/kubemeta/annotations.go:354-420` | One sorted pass for the over-budget path, shared with labels (~40-50 lines) | Loses a speed-up on a path only over-budget objects reach |
 | `cmd/kubescrape/trim.go:92-155` | A keep-list instead of a drop-list (~25 lines) | New upstream fields are dropped by default, which is the safer direction |
 | `cmd/kubescrape/startup.go:147-180` | `HasSyncedChecker().Done()` (client-go v0.38) instead of a 100 ms poll | None found |
-| `cmd/kubescrape-agent/config.go:194-290` | A table for the seven "must be positive" checks, as `cmd/kubescrape/validate.go` has | Each message is long and distinct, so the saving is small |
+| **Fixed** `cmd/kubescrape-agent/config.go:194-290` | A table for the seven "must be positive" checks, as `cmd/kubescrape/validate.go` has | Each message is long and distinct, so the saving is small. **Fixed** in #68 |
 | `internal/config/duration.go:37-57` | Two functions instead of functional options for one boolean (~15 lines) | A few call sites change |
 
 ### 5.5 Small leftovers

@@ -37,6 +37,9 @@ volatile, so test those changes another way. It leaves the cluster running for
 
 ## Releases
 
+Release notes are the tag message; there is no changelog. Put the note for a change that
+operators or library users notice in its PR body, under "Release notes".
+
 Tag a commit with green CI as `.github/workflows/release.yml` describes. `main` stays on
 `latest` (chart `appVersion` and the `deploy/` images); packaging stamps the version.
 Afterwards bump the install URLs in the README.

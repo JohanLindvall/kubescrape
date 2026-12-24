@@ -139,16 +139,14 @@ func (w *Wrapper) TransformTargets(ts []kubemeta.ScrapeTarget) []kubemeta.Scrape
 
 // targetObj is one scrape target: identity read-only, path writable.
 type targetObj struct {
+	hostValue
 	t           *kubemeta.ScrapeTarget
 	dropped     bool
 	mutatedPath bool
 }
 
-func (o *targetObj) String() string        { return "target" }
-func (o *targetObj) Type() string          { return "target" }
-func (o *targetObj) Freeze()               {}
-func (o *targetObj) Truth() starlark.Bool  { return true }
-func (o *targetObj) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (o *targetObj) String() string { return "target" }
+func (o *targetObj) Type() string   { return "target" }
 
 func (o *targetObj) AttrNames() []string {
 	return []string{"drop", "labels", "monitor", "namespace", "path", "pod", "source", "url"}
@@ -192,13 +190,14 @@ func (o *targetObj) SetField(name string, v starlark.Value) error {
 	return nil
 }
 
-type stringMapView struct{ m map[string]string }
+type stringMapView struct {
+	hostValue
+	m map[string]string
+}
 
-func (s stringMapView) String() string        { return "labels" }
-func (s stringMapView) Type() string          { return "labels" }
-func (s stringMapView) Freeze()               {}
-func (s stringMapView) Truth() starlark.Bool  { return len(s.m) > 0 }
-func (s stringMapView) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (s stringMapView) String() string       { return "labels" }
+func (s stringMapView) Type() string         { return "labels" }
+func (s stringMapView) Truth() starlark.Bool { return len(s.m) > 0 }
 func (s stringMapView) Get(k starlark.Value) (starlark.Value, bool, error) {
 	key, ok := starlark.AsString(k)
 	if !ok {
@@ -260,13 +259,13 @@ func (w *Wrapper) SampleDecider() func(tailsample.Trace) (sample, abstain bool) 
 }
 
 // traceView is a whole buffered trace, read-only: the buffer still owns the spans.
-type traceView struct{ t tailsample.Trace }
+type traceView struct {
+	hostValue
+	t tailsample.Trace
+}
 
-func (v *traceView) String() string        { return "trace" }
-func (v *traceView) Type() string          { return "trace" }
-func (v *traceView) Freeze()               {}
-func (v *traceView) Truth() starlark.Bool  { return true }
-func (v *traceView) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (v *traceView) String() string { return "trace" }
+func (v *traceView) Type() string   { return "trace" }
 
 func (v *traceView) AttrNames() []string { return []string{"span_count", "spans", "trace_id"} }
 
@@ -282,14 +281,15 @@ func (v *traceView) Attr(name string) (starlark.Value, error) {
 	return nil, nil
 }
 
-type sampleSpans struct{ spans []tailsample.Span }
+type sampleSpans struct {
+	hostValue
+	spans []tailsample.Span
+}
 
-func (s *sampleSpans) String() string        { return "spans" }
-func (s *sampleSpans) Type() string          { return "spans" }
-func (s *sampleSpans) Freeze()               {}
-func (s *sampleSpans) Truth() starlark.Bool  { return len(s.spans) > 0 }
-func (s *sampleSpans) Hash() (uint32, error) { return 0, errors.New("unhashable") }
-func (s *sampleSpans) Len() int              { return len(s.spans) }
+func (s *sampleSpans) String() string       { return "spans" }
+func (s *sampleSpans) Type() string         { return "spans" }
+func (s *sampleSpans) Truth() starlark.Bool { return len(s.spans) > 0 }
+func (s *sampleSpans) Len() int             { return len(s.spans) }
 func (s *sampleSpans) Iterate() starlark.Iterator {
 	return &sampleSpanIter{spans: s.spans}
 }
@@ -311,13 +311,13 @@ func (it *sampleSpanIter) Done() {}
 
 // sampleSpanObj is one buffered span, READ-ONLY because the buffer still owns the
 // pdata. It reads every field a batch span can (spanReadAttr).
-type sampleSpanObj struct{ s tailsample.Span }
+type sampleSpanObj struct {
+	hostValue
+	s tailsample.Span
+}
 
-func (o *sampleSpanObj) String() string        { return "span" }
-func (o *sampleSpanObj) Type() string          { return "span" }
-func (o *sampleSpanObj) Freeze()               {}
-func (o *sampleSpanObj) Truth() starlark.Bool  { return true }
-func (o *sampleSpanObj) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (o *sampleSpanObj) String() string { return "span" }
+func (o *sampleSpanObj) Type() string   { return "span" }
 
 func (o *sampleSpanObj) AttrNames() []string { return slices.Clone(sampleSpanAttrNames) }
 

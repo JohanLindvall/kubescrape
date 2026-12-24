@@ -40,6 +40,14 @@ import (
 // (otlpingest.ServerConfig.ReservedAttrs), or a sender's element would be deleted.
 const DropMarker = "__kubescrape_drop__"
 
+// hostValue supplies the starlark.Value methods most host types share. A sized type
+// overrides Truth.
+type hostValue struct{}
+
+func (hostValue) Freeze()               {}
+func (hostValue) Truth() starlark.Bool  { return true }
+func (hostValue) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+
 // --- attribute map view ---
 
 // attrsView is a dict-like view over a pcommon.Map: get/set/delete of
@@ -166,14 +174,14 @@ func convertible(v starlark.Value) error {
 
 // --- shared element plumbing ---
 
-type dropFn struct{ mark func() }
+type dropFn struct {
+	hostValue
+	mark func()
+}
 
-func (d dropFn) Name() string          { return "drop" }
-func (d dropFn) String() string        { return "drop" }
-func (d dropFn) Type() string          { return "builtin_function_or_method" }
-func (d dropFn) Freeze()               {}
-func (d dropFn) Truth() starlark.Bool  { return true }
-func (d dropFn) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (d dropFn) Name() string   { return "drop" }
+func (d dropFn) String() string { return "drop" }
+func (d dropFn) Type() string   { return "builtin_function_or_method" }
 func (d dropFn) CallInternal(*starlark.Thread, starlark.Tuple, []starlark.Tuple) (starlark.Value, error) {
 	d.mark()
 	return starlark.None, nil
@@ -182,15 +190,13 @@ func (d dropFn) CallInternal(*starlark.Thread, starlark.Tuple, []starlark.Tuple)
 // --- log batch ---
 
 type logBatch struct {
+	hostValue
 	ld plog.Logs
 	em MetricEmitter
 }
 
-func (b *logBatch) String() string        { return "log_batch" }
-func (b *logBatch) Type() string          { return "log_batch" }
-func (b *logBatch) Freeze()               {}
-func (b *logBatch) Truth() starlark.Bool  { return true }
-func (b *logBatch) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (b *logBatch) String() string { return "log_batch" }
+func (b *logBatch) Type() string   { return "log_batch" }
 
 // Iterate walks the batch's (resource, scope, record) positions lazily, so a script
 // that breaks early pays only for what it visited.
@@ -229,17 +235,15 @@ func (it *logIter) Next(v *starlark.Value) bool {
 func (it *logIter) Done() {}
 
 type logRecord struct {
+	hostValue
 	lr    plog.LogRecord
 	res   pcommon.Resource
 	scope pcommon.InstrumentationScope
 	em    MetricEmitter
 }
 
-func (r *logRecord) String() string        { return "log_record" }
-func (r *logRecord) Type() string          { return "log_record" }
-func (r *logRecord) Freeze()               {}
-func (r *logRecord) Truth() starlark.Bool  { return true }
-func (r *logRecord) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (r *logRecord) String() string { return "log_record" }
+func (r *logRecord) Type() string   { return "log_record" }
 
 func (r *logRecord) AttrNames() []string {
 	return []string{
@@ -336,15 +340,13 @@ func hexID(hex string, empty bool) starlark.Value {
 // --- trace batch ---
 
 type traceBatch struct {
+	hostValue
 	td ptrace.Traces
 	em MetricEmitter
 }
 
-func (b *traceBatch) String() string        { return "trace_batch" }
-func (b *traceBatch) Type() string          { return "trace_batch" }
-func (b *traceBatch) Freeze()               {}
-func (b *traceBatch) Truth() starlark.Bool  { return true }
-func (b *traceBatch) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (b *traceBatch) String() string { return "trace_batch" }
+func (b *traceBatch) Type() string   { return "trace_batch" }
 
 func (b *traceBatch) Iterate() starlark.Iterator {
 	return &spanIter{rss: b.td.ResourceSpans(), em: b.em}
@@ -378,16 +380,14 @@ func (it *spanIter) Next(v *starlark.Value) bool {
 func (it *spanIter) Done() {}
 
 type spanObj struct {
+	hostValue
 	sp  ptrace.Span
 	res pcommon.Resource
 	em  MetricEmitter
 }
 
-func (s *spanObj) String() string        { return "span" }
-func (s *spanObj) Type() string          { return "span" }
-func (s *spanObj) Freeze()               {}
-func (s *spanObj) Truth() starlark.Bool  { return true }
-func (s *spanObj) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (s *spanObj) String() string { return "span" }
+func (s *spanObj) Type() string   { return "span" }
 
 func (s *spanObj) AttrNames() []string { return slices.Clone(spanObjAttrNames) }
 
@@ -490,15 +490,13 @@ func (s *spanObj) SetField(name string, v starlark.Value) error {
 // --- metric batch ---
 
 type metricBatch struct {
+	hostValue
 	md pmetric.Metrics
 	em MetricEmitter
 }
 
-func (b *metricBatch) String() string        { return "metric_batch" }
-func (b *metricBatch) Type() string          { return "metric_batch" }
-func (b *metricBatch) Freeze()               {}
-func (b *metricBatch) Truth() starlark.Bool  { return true }
-func (b *metricBatch) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (b *metricBatch) String() string { return "metric_batch" }
+func (b *metricBatch) Type() string   { return "metric_batch" }
 
 func (b *metricBatch) Iterate() starlark.Iterator {
 	return &metricIter{rms: b.md.ResourceMetrics(), em: b.em}
@@ -532,16 +530,14 @@ func (it *metricIter) Next(v *starlark.Value) bool {
 func (it *metricIter) Done() {}
 
 type metricObj struct {
+	hostValue
 	m   pmetric.Metric
 	res pcommon.Resource
 	em  MetricEmitter
 }
 
-func (m *metricObj) String() string        { return "metric" }
-func (m *metricObj) Type() string          { return "metric" }
-func (m *metricObj) Freeze()               {}
-func (m *metricObj) Truth() starlark.Bool  { return true }
-func (m *metricObj) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (m *metricObj) String() string { return "metric" }
+func (m *metricObj) Type() string   { return "metric" }
 
 func (m *metricObj) AttrNames() []string {
 	return []string{"datapoints", "description", "drop", "emit_metric", "name", "resource", "route", "type", "unit"}
@@ -611,13 +607,14 @@ func (m *metricObj) SetField(name string, v starlark.Value) error {
 
 // datapoints is the iterable view of a metric's data points, across all five pdata
 // types.
-type datapoints struct{ m pmetric.Metric }
+type datapoints struct {
+	hostValue
+	m pmetric.Metric
+}
 
-func (d *datapoints) String() string        { return "datapoints" }
-func (d *datapoints) Type() string          { return "datapoints" }
-func (d *datapoints) Freeze()               {}
-func (d *datapoints) Truth() starlark.Bool  { return d.Len() > 0 }
-func (d *datapoints) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (d *datapoints) String() string       { return "datapoints" }
+func (d *datapoints) Type() string         { return "datapoints" }
+func (d *datapoints) Truth() starlark.Bool { return d.Len() > 0 }
 
 func (d *datapoints) Len() int { return otlpsplit.DataPointCount(d.m) }
 
@@ -659,16 +656,14 @@ func (it *dpIter) Done() {}
 // dpObj is one data point. scalar is false for the bucketed kinds; num is then the zero
 // value and is never read.
 type dpObj struct {
+	hostValue
 	attrs  pcommon.Map
 	num    pmetric.NumberDataPoint
 	scalar bool
 }
 
-func (p *dpObj) String() string        { return "datapoint" }
-func (p *dpObj) Type() string          { return "datapoint" }
-func (p *dpObj) Freeze()               {}
-func (p *dpObj) Truth() starlark.Bool  { return true }
-func (p *dpObj) Hash() (uint32, error) { return 0, errors.New("unhashable") }
+func (p *dpObj) String() string { return "datapoint" }
+func (p *dpObj) Type() string   { return "datapoint" }
 
 func (p *dpObj) AttrNames() []string { return []string{"attributes", "drop", "value"} }
 

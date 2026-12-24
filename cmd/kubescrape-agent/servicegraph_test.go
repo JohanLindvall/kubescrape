@@ -35,6 +35,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
@@ -529,6 +530,7 @@ func TestServiceGraphReceiverAuthenticatesAndPairs(t *testing.T) {
 		return c.ExportTraces(ctx, oneClientSpan())
 	}
 
+	unauthorized := obs.ServiceGraphUnauthorized.Value()
 	if err := send(t, grpcAddr, "grpc", tokenPath); err != nil {
 		t.Fatalf("an authenticated gRPC forward failed: %v", err)
 	}
@@ -539,14 +541,23 @@ func TestServiceGraphReceiverAuthenticatesAndPairs(t *testing.T) {
 		t.Fatalf("pairing store saw %d spans, want 2 (one per transport)", got)
 	}
 
-	if err := send(t, grpcAddr, "grpc", wrongPath); err == nil {
-		t.Error("a gRPC push with the wrong token was accepted")
+	if d := obs.ServiceGraphUnauthorized.Value() - unauthorized; d != 0 {
+		t.Errorf("the authenticated pushes counted %v refusals, want 0", d)
 	}
-	if err := send(t, "http://"+httpAddr, "http", wrongPath); err == nil {
-		t.Error("an HTTP push with the wrong token was accepted")
-	}
-	if err := send(t, grpcAddr, "grpc", ""); err == nil {
-		t.Error("a gRPC push with no token at all was accepted")
+
+	for _, tc := range []struct{ name, endpoint, protocol, token string }{
+		{"gRPC, wrong token", grpcAddr, "grpc", wrongPath},
+		{"HTTP, wrong token", "http://" + httpAddr, "http", wrongPath},
+		{"gRPC, no token", grpcAddr, "grpc", ""},
+		{"HTTP, no token", "http://" + httpAddr, "http", ""},
+	} {
+		before := obs.ServiceGraphUnauthorized.Value()
+		if err := send(t, tc.endpoint, tc.protocol, tc.token); err == nil {
+			t.Errorf("%s: the push was accepted", tc.name)
+		}
+		if d := obs.ServiceGraphUnauthorized.Value() - before; d != 1 {
+			t.Errorf("%s: counted %v refusals, want 1", tc.name, d)
+		}
 	}
 	if got := spans.Load(); got != 2 {
 		t.Fatalf("a rejected push reached the pairing store (%d spans)", got)

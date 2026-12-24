@@ -21,6 +21,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/pkg/otlpsplit"
 )
 
@@ -164,7 +165,7 @@ func (r *sgReceiver) authTap(ctx context.Context, info *tap.Info) (context.Conte
 	if info != nil && authorized(info.Header, r.cached()) {
 		return ctx, nil
 	}
-	r.warnUnauthorized("grpc")
+	r.noteUnauthorized("grpc")
 	return nil, status.Error(codes.Unauthenticated, sgUnauthorizedMsg)
 }
 
@@ -175,13 +176,14 @@ func (r *sgReceiver) authUnary(ctx context.Context, req any, _ *grpc.UnaryServer
 	if authorized(md, r.tokens()) {
 		return handler(ctx, req)
 	}
-	r.warnUnauthorized("grpc")
+	r.noteUnauthorized("grpc")
 	return nil, status.Error(codes.Unauthenticated, sgUnauthorizedMsg)
 }
 
-// warnUnauthorized logs a rejected push at most once per sgWarnEvery. A token
-// mismatch has no other clear symptom: the graph is simply empty.
-func (r *sgReceiver) warnUnauthorized(transport string) {
+// noteUnauthorized counts a rejected push and logs it at most once per sgWarnEvery.
+// Call it once per push: grpc-go never runs the interceptor for a push the tap refused.
+func (r *sgReceiver) noteUnauthorized(transport string) {
+	obs.ServiceGraphUnauthorized.Inc()
 	if !r.warnGate.Allow(sgWarnEvery) {
 		return
 	}
@@ -208,7 +210,7 @@ func (g *sgTraces) Export(ctx context.Context, req ptraceotlp.ExportRequest) (pt
 
 func (r *sgReceiver) handleHTTPTraces(w http.ResponseWriter, req *http.Request) {
 	if !bearer.Authorized(req.Header.Get("Authorization"), r.tokens()) {
-		r.warnUnauthorized("http")
+		r.noteUnauthorized("http")
 		w.Header().Set("WWW-Authenticate", sgAuthRealm)
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, sgUnauthorizedMsg, http.StatusUnauthorized)

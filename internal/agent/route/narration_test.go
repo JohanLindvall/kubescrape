@@ -5,13 +5,12 @@ package route
 import (
 	"context"
 	"log/slog"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // An otlpexport.Client reports its own sends, so the router must not report the
@@ -23,10 +22,7 @@ func TestARouteDestinationIsNarratedOnce(t *testing.T) {
 	slog.SetDefault(log)
 	defer slog.SetDefault(prev)
 
-	// A port nothing listens on.
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	endpoint := srv.URL
-	srv.Close()
+	endpoint := "http://" + testsupport.FreeAddr(t)
 
 	rc, err := otlpexport.New(otlpexport.Config{Endpoint: endpoint, Protocol: "http", Compression: "none", Timeout: time.Second, RetryAttempts: 1},
 		otlpexport.WithReport(nil, "a routing destination", "route", "tenant-a"))

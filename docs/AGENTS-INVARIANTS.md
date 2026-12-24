@@ -29,7 +29,7 @@ refusal policies stay with the caller.
 | OTLP receive and relay | `otlpingest`: `BodyReader`, `WriteBodyError`, `WriteProto`, `GRPCForwardStatus`, `HTTPForwardStatus` |
 | Cumulative trace-derived series | `internal/agent/cumagg.Store` |
 | Trace-id sampling, rate buckets | `internal/agent/tracehash` |
-| Test polling, log buffer and record handler | `internal/testsupport`; tests of public packages keep their own |
+| Test polling, free listen address, log buffer and record handler | `internal/testsupport`; tests of public packages keep their own |
 | Monitor secret references | `servicemonitors.Endpoint.secretRefs`, for parsing and allowlisting |
 
 ## Shared contracts

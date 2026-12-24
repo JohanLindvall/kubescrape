@@ -51,14 +51,14 @@ func TestSubSecondMaxAgeKeepsTheCounterCumulative(t *testing.T) {
 			s.observe(labels{}.set("k", "v"), 1, xxh3.Uint128{}, emptyResource, nil)
 
 			setTimeForTest(time.Unix(t0+1, 0))
-			first := s.snapshot()
+			first := s.snapshot(time.Unix(testNow(), 0))
 			if len(first) != 1 || first[0].value != 1 {
 				t.Fatalf("first export = %+v, want one sample of value 1", first)
 			}
 
 			s.observe(labels{}.set("k", "v"), 1, xxh3.Uint128{}, emptyResource, nil)
 			setTimeForTest(time.Unix(t0+2, 0))
-			second := s.snapshot()
+			second := s.snapshot(time.Unix(testNow(), 0))
 			if len(second) != 1 || second[0].value != 2 {
 				t.Fatalf("second export = %+v, want one sample of value 2: a sub-second maxAge must round up to one second, "+
 					"not to zero — at zero the series is idle at every export and the running value reports deltas", second)

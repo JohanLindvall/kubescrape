@@ -50,7 +50,7 @@ func TestValueRegexpFiltersWithoutRequiringANumber(t *testing.T) {
 		"n_word":  1, // one user= line, non-numeric capture ignored
 	}
 	for _, r := range set.rules {
-		snap := r.series.snapshot()
+		snap := r.series.snapshot(time.Unix(testNow(), 0))
 		var v float64
 		if len(snap) > 0 {
 			v = snap[0].value

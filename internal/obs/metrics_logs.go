@@ -206,6 +206,6 @@ func RegisterLogMetricsDrops(set *metrics.DynamicMetricSet) {
 			"windows, zeroes idled gauges and deletes expired series), so a transiently failed export retains THOSE "+
 			"for the next one, dropping the oldest first past the bound; this counts what a collector outage longer "+
 			"than that buffer could hold, plus every sample of a definitively rejected chunk, which retrying could "+
-			"never deliver. These are genuinely lost observations — the ones the retention cannot save.",
+			"never deliver. The rejected points are lost, but a live series' running value is sent again by the next export.",
 		func() float64 { return float64(set.DroppedUndelivered()) })
 }

@@ -108,7 +108,7 @@ func TestAuthMaterialParsedAndAuthorized(t *testing.T) {
 	if err := ix.Upsert(u); err != nil {
 		t.Fatal(err)
 	}
-	ep := ix.Endpoints("monitoring", "etcd")[0]
+	ep := ix.All()[0].Endpoints[0]
 	for _, tc := range []struct{ got, want string }{
 		{ep.BasicAuthUser, "monitoring/creds/user"},
 		{ep.BasicAuthPass, "monitoring/creds/pass"},

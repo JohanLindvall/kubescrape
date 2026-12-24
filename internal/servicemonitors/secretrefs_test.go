@@ -65,7 +65,7 @@ func TestEverySecretRefIsNamespacedAndAllowlisted(t *testing.T) {
 			kind:   "ServiceMonitor",
 			upsert: (*Index).Upsert,
 			cr:     serviceMonitorCR("monitoring", "sm"),
-			eps:    func(ix *Index) []Endpoint { return ix.Endpoints("monitoring", "sm") },
+			eps:    func(ix *Index) []Endpoint { return ix.All()[0].Endpoints },
 		},
 		{
 			kind:   "PodMonitor",

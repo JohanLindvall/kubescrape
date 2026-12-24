@@ -4,7 +4,6 @@ package attrs
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -15,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"text/template"
+	"text/template/parse"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -330,7 +330,7 @@ var templateFuncs = template.FuncMap{
 }
 
 // NewBuilder compiles a Builder; a nil cfg means defaults only. Pipeline sections of
-// cfg are ignored here (see NewBuilders). Templates are also dry-run
+// cfg are ignored here (see NewBuilders). Templates are also checked
 // (validateTemplate), so -check-config sees their config errors.
 func NewBuilder(cfg *Config, filter *Filter) (*Builder, error) {
 	b := &Builder{defaults: true, filter: filter}
@@ -363,46 +363,109 @@ func NewBuilder(cfg *Config, filter *Filter) (*Builder, error) {
 	return b, nil
 }
 
-// validationContext is the synthetic Context templates are dry-run against. Every
-// pointer is set, so any field a template names is resolved against the real types.
-// Values stay zero: a dummy could reach a regex composed from context data and
-// cause an error no production value produces.
-func validationContext() Context {
-	return Context{
+// validateTemplate returns the errors in tmpl that no Context could avoid: a bad
+// literal regex, in any branch, and an unknown field that a dry run reaches. Build
+// skips failing templates, so only this reports them.
+func validateTemplate(tmpl *template.Template) error {
+	for _, t := range tmpl.Templates() {
+		if t.Tree == nil {
+			continue
+		}
+		if err := validatePatterns(t.Tree, t.Root); err != nil {
+			return err
+		}
+	}
+	// Every pointer is set, so any field a template names is resolved against the
+	// real types.
+	err := tmpl.Execute(io.Discard, Context{
 		Node:      &NodeInfo{},
 		Pod:       &kubemeta.Pod{NamespaceMetadata: &kubemeta.ObjectMeta{}},
 		Container: &kubemeta.Container{},
 		Service:   &kubemeta.Service{},
+	})
+	// Any other error may depend on the values: {{ (index .Pod.Owners 0).Name }}
+	// fails here and works on every owned pod. text/template has no typed error for
+	// an unknown field, so match its message (pinned by TestTemplateValidation).
+	if err != nil && strings.Contains(err.Error(), "can't evaluate field") {
+		return err
 	}
+	return nil
 }
 
-// validateTemplate dry-runs tmpl against validationContext and returns the execution
-// error when it is a config error. Build skips failing templates, so this is what
-// reports a typo.
-func validateTemplate(tmpl *template.Template) error {
-	err := tmpl.Execute(io.Discard, validationContext())
-	if err == nil || !templateConfigError(err) {
-		return nil
+// validatePatterns compiles the pattern of every regex call under n that does not
+// depend on the Context. A pattern held in a variable counts as dependent.
+func validatePatterns(tree *parse.Tree, n parse.Node) error {
+	if cmd, ok := n.(*parse.CommandNode); ok && len(cmd.Args) > 1 {
+		fn, ok := cmd.Args[0].(*parse.IdentifierNode)
+		if ok && (fn.Ident == "regexMatch" || fn.Ident == "regexReplace") && !readsData(cmd.Args[1]) {
+			if pattern, ok := renderConstant(cmd.Args[1]); ok {
+				if _, err := cachedRegexp(pattern); err != nil {
+					location, _ := tree.ErrorContext(cmd)
+					return fmt.Errorf("template: %s: %s: %w", location, fn.Ident, err)
+				}
+			}
+		}
 	}
-	return err
+	for _, child := range templateChildren(n) {
+		if err := validatePatterns(tree, child); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// templateConfigError reports whether a dry-run error would occur with every
-// Context. Two classes do:
-//
-//   - a field miss: Context's types are static and carry no interface fields.
-//     text/template has no typed error for it, so match its message (pinned by
-//     TestTemplateValidation);
-//   - a regex that does not compile. Only a literal or env-derived pattern can fail
-//     here, since a data-derived one is "" against the zero-value context.
-//
-// Any other error may depend on the values: {{ (index .Pod.Owners 0).Name }} fails
-// here and works on every owned pod.
-func templateConfigError(err error) bool {
-	if _, ok := errors.AsType[*syntax.Error](err); ok {
+// readsData reports whether n refers to the Context, directly or through a variable.
+func readsData(n parse.Node) bool {
+	switch n.(type) {
+	case *parse.DotNode, *parse.FieldNode, *parse.VariableNode:
 		return true
 	}
-	return strings.Contains(err.Error(), "can't evaluate field")
+	return slices.ContainsFunc(templateChildren(n), readsData)
+}
+
+// renderConstant evaluates an argument that does not read data. It fails for one
+// that is an error in itself, which is not the pattern's fault.
+func renderConstant(arg parse.Node) (string, bool) {
+	tmpl, err := template.New("").Funcs(templateFuncs).Parse("{{ " + arg.String() + " }}")
+	if err != nil {
+		return "", false
+	}
+	var sb strings.Builder
+	err = tmpl.Execute(&sb, nil)
+	return sb.String(), err == nil
+}
+
+// templateChildren returns the nodes directly under n, or nil for a leaf.
+func templateChildren(n parse.Node) []parse.Node {
+	switch n := n.(type) {
+	case *parse.ListNode:
+		if n != nil { // an absent else
+			return n.Nodes
+		}
+	case *parse.ActionNode:
+		return []parse.Node{n.Pipe}
+	case *parse.IfNode:
+		return []parse.Node{n.Pipe, n.List, n.ElseList}
+	case *parse.RangeNode:
+		return []parse.Node{n.Pipe, n.List, n.ElseList}
+	case *parse.WithNode:
+		return []parse.Node{n.Pipe, n.List, n.ElseList}
+	case *parse.TemplateNode:
+		return []parse.Node{n.Pipe}
+	case *parse.PipeNode:
+		if n != nil { // {{ template "x" }} passes no data
+			children := make([]parse.Node, len(n.Cmds))
+			for i, cmd := range n.Cmds {
+				children[i] = cmd
+			}
+			return children
+		}
+	case *parse.CommandNode:
+		return n.Args
+	case *parse.ChainNode:
+		return []parse.Node{n.Node}
+	}
+	return nil
 }
 
 // Build fills res from ctx. A nil receiver means defaults only, no filter.

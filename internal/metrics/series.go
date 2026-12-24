@@ -662,10 +662,9 @@ func (s *series) snapshot(ts time.Time) []sample {
 	out := make([]sample, 0, s.count)
 	add := func(samp *expiringSample, emit sample) {
 		samp.endedAt = ts.Unix() + 1
-		// Without a start the baseline zeros cannot be sent, so they stay due.
-		if startOf(emit, ts) != 0 {
-			samp.initial = false
-		}
+		// Also when the start, and with it the baseline, is omitted: a zero after this
+		// value would read as a counter reset.
+		samp.initial = false
 		out = append(out, emit)
 	}
 	for samp := range s.all() {

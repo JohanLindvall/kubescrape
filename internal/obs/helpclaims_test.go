@@ -42,13 +42,18 @@ func TestHelpEnumeratingLabelValuesNamesThemAll(t *testing.T) {
 	emitted := map[string]map[int]map[string]string{}
 	total := 0
 
-	err = filepath.WalkDir("../..", func(path string, d fs.DirEntry, err error) error {
+	root := filepath.Join("..", "..")
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
+			// Dot-directories hold .git and nested worktrees.
+			if path != root && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			switch d.Name() {
-			case ".git", "vendor", "bin":
+			case "vendor", "bin":
 				return filepath.SkipDir
 			}
 			return nil

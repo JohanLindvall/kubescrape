@@ -44,8 +44,12 @@ func TestHandoffRosterNamesEveryProducerThatMarks(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
+			// Dot-directories hold .git and nested worktrees.
+			if path != root && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			switch d.Name() {
-			case ".git", "vendor", "bin", "hack":
+			case "vendor", "bin", "hack":
 				return filepath.SkipDir
 			}
 			return nil

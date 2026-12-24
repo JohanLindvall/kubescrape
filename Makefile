@@ -144,13 +144,14 @@ tidy:
 	go mod tidy
 
 # The version is checked on every run, not only when the binary is absent: an
-# older binary would run a different rule set from CI's.
+# older binary would run a different rule set from CI's. Runs share one lock per
+# machine: --allow-serial-runners waits for it, where the default fails.
 lint: $(GOLANGCI_LINT)
 	@v="$$($(GOLANGCI_LINT) version --short 2>/dev/null || $(GOLANGCI_LINT) version 2>/dev/null)"; \
 		case "$$v" in *$(patsubst v%,%,$(GOLANGCI_LINT_VERSION))*) ;; \
 		*) echo "golangci-lint is $$v, the Makefile pins $(GOLANGCI_LINT_VERSION); reinstalling"; \
 		   mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) ;; esac
-	$(GOLANGCI_LINT) run $(if $(strip $(TAGS)),--build-tags=$(TAGS),)
+	$(GOLANGCI_LINT) run --allow-serial-runners $(if $(strip $(TAGS)),--build-tags=$(TAGS),)
 
 $(GOLANGCI_LINT):
 	mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)

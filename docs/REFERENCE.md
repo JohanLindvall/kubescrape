@@ -403,7 +403,17 @@ one retryable 401, not a minute of them. The CLIENT — each agent's `bearer.Fil
 copy of the token it presents — re-reads about once a minute, and that lag is
 what the 5-minute grace covers: after a change the PREVIOUS token stays accepted
 for it. Nothing has to flip in lockstep and nothing restarts.
-Every replica just reads the same file. The rest of the API stays
+Every replica just reads the same file.
+
+The service reads a Secret apart from the request that asks for it, and
+concurrent requests for one reference share one read. A read has 5 seconds,
+after which the callers get a retryable `502` and the failure is remembered
+for 10 seconds, so a hung API server is reported as one. It ends well inside
+the time an agent allows (its `-scrape-timeout`, 15s by default, and half of
+that when it refreshes a credential it already holds). With a shorter
+`-scrape-timeout` the agents may leave first; the failure is still counted.
+
+The rest of the API stays
 unauthenticated: it carries no secret material and agents poll it constantly.
 
 ### `GET /healthz`, `GET /readyz`

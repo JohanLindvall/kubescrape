@@ -356,6 +356,7 @@ func run() error {
 		// the store has any waiters.
 		runErr = shutdownHTTP(context.WithoutCancel(ctx), srv, api.Drain, api.InFlight, stepBudget(), log)
 	}
+	api.StopSecretReads()
 	// Wait for the exporting goroutines' final flushes before exporter.Close.
 	// Bounded: Registry.Run's own final export could otherwise spend the whole
 	// budget and leave nothing for the export below.

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -412,4 +413,46 @@ func TestTheSplitCapExplainsItself(t *testing.T) {
 	if n := strings.Count(out, "more objects than one payload"); n != 1 {
 		t.Errorf("want the split-cap line throttled to one per push, got %d", n)
 	}
+}
+
+// hungMeta answers no container lookup, like a metadata service that has hung.
+type hungMeta struct{ *fakeMeta }
+
+func (hungMeta) Container(ctx context.Context, _ string, _ time.Duration) (*kubemeta.ContainerMetadata, error) {
+	<-ctx.Done()
+	return nil, fmt.Errorf("Get metadata: %w", ctx.Err())
+}
+
+// The service may be healthy when a sender leaves, or the sender may have given up
+// on a hung one: the report must exist, say which it saw and for how long, and not
+// silence a later report of a real outage.
+func TestASenderThatLeavesIsNotReportedAsAMetadataOutage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log, dump := capturedLogger()
+		e := NewEnricher(Config{Meta: hungMeta{}, Logger: log})
+		push := func(ctx context.Context) {
+			ld := plog.NewLogs()
+			rl := ld.ResourceLogs().AppendEmpty()
+			rl.Resource().Attributes().PutStr("container.id", "cafe01")
+			rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("x")
+			e.EnrichLogs(ctx, ld)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(3*time.Second, cancel)
+		push(ctx)
+
+		out := dump()
+		if strings.Contains(out, "is not answering lookups") {
+			t.Errorf("a sender's own cancellation was reported as an outage:\n%s", out)
+		}
+		if !strings.Contains(out, "the sender gave up") || !strings.Contains(out, "elapsed=3s") {
+			t.Errorf("want a report of the sender giving up after 3s:\n%s", out)
+		}
+
+		e.cfg.Meta = brokenMeta{}
+		push(t.Context())
+		if out := dump(); !strings.Contains(out, "is not answering lookups") {
+			t.Errorf("the sender's report used up the outage's warning slot:\n%s", out)
+		}
+	})
 }

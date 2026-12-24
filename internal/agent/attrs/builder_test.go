@@ -123,9 +123,8 @@ func TestBuilderBadTemplate(t *testing.T) {
 	}
 }
 
-// Construction dry-runs every template against a populated synthetic Context and refuses
-// the failures no value can fix (a field miss, a bad regex), which Build would otherwise
-// skip silently per resource.
+// Construction refuses the failures no value can fix (a field miss, a bad literal regex),
+// which Build would otherwise skip silently per resource.
 func TestTemplateValidation(t *testing.T) {
 	// A typo'd field is broken against every Context.
 	_, err := NewBuilder(&Config{Attributes: map[string]string{"team": `{{ .Pod.Lables }}`}}, nil)
@@ -182,6 +181,59 @@ func TestTemplateValidation(t *testing.T) {
 	}
 	if _, present := got["svc"]; present {
 		t.Errorf("svc = %v, want omitted (nil .Service in testCtx)", got["svc"])
+	}
+}
+
+// A pattern composed from pod data may only compile once the data is there.
+func TestTemplatePatternBuiltFromPodDataIsAccepted(t *testing.T) {
+	ctx := testCtx()
+	ctx.Pod.Annotations = map[string]string{"chars": "a-z0-9", "digit": "[0-9]"}
+	got := build(t, &Config{Attributes: map[string]string{
+		"class":  `{{ regexMatch (printf "^[%s]+$" (index .Pod.Annotations "chars")) .Pod.Name }}`,
+		"repeat": `{{ regexReplace (printf "%s{2}" (index .Pod.Annotations "digit")) "N" "a12b" }}`,
+	}}, nil, ctx)
+	if got["class"] != "true" || got["repeat"] != "aNb" {
+		t.Errorf("class = %v, repeat = %v; want true, aNb", got["class"], got["repeat"])
+	}
+}
+
+func TestBadLiteralPatternIsRefusedInAnyBranch(t *testing.T) {
+	for name, text := range map[string]string{
+		"if":            `{{ if .Pod.Name }}{{ regexMatch "(" .Pod.Name }}{{ end }}`,
+		"else":          `{{ if not .Pod.Name }}x{{ else }}{{ regexReplace "(" "" .Pod.Name }}{{ end }}`,
+		"else if":       `{{ if not .Pod.Name }}x{{ else if regexMatch "(" .Pod.Name }}y{{ end }}`,
+		"range":         `{{ range .Pod.Owners }}{{ regexMatch "(" .Name }}{{ end }}`,
+		"with":          `{{ with .Pod.Name }}{{ regexMatch "(" . }}{{ end }}`,
+		"short circuit": `{{ and .Pod.Name (regexMatch "(" .Pod.Name) }}`,
+		"piped subject": `{{ if .Pod.Name }}{{ .Pod.Name | regexMatch "(" }}{{ end }}`,
+		"composed":      `{{ if .Pod.Name }}{{ regexMatch (printf "%s(" "a") .Pod.Name }}{{ end }}`,
+		"no data":       `{{ define "t" }}{{ regexMatch "(" "x" }}{{ end }}{{ if .Pod.Name }}{{ template "t" }}{{ end }}`,
+		"template":      `{{ define "t" }}{{ regexMatch "(" . }}{{ end }}{{ if .Pod.Name }}{{ template "t" .Pod.Name }}{{ end }}`,
+		"after failure": `{{ (index .Pod.Owners 0).Name }}{{ regexMatch "(" .Pod.Name }}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := NewBuilder(&Config{Attributes: map[string]string{"team": text}}, nil)
+			if err == nil {
+				t.Fatal("accepted")
+			}
+			if _, ok := errors.AsType[*syntax.Error](err); !ok || !strings.Contains(err.Error(), `attribute "team"`) {
+				t.Errorf("error = %v, want a pattern error naming the attribute", err)
+			}
+		})
+	}
+}
+
+// Such a pattern is not traced to its literal, so it fails per resource instead.
+func TestBadPatternInAVariableIsSkippedAtRunTime(t *testing.T) {
+	got := build(t, &Config{Attributes: map[string]string{
+		"bad":  `{{ $p := "(" }}{{ regexMatch $p .Pod.Name }}`,
+		"good": `{{ $p := "^pod" }}{{ regexMatch $p .Pod.Name }}`,
+	}}, nil, testCtx())
+	if v, present := got["bad"]; present {
+		t.Errorf("bad = %v, want omitted", v)
+	}
+	if got["good"] != "true" {
+		t.Errorf("good = %v, want true", got["good"])
 	}
 }
 

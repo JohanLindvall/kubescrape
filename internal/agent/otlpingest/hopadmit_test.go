@@ -63,7 +63,7 @@ func grpcHopPusher(t *testing.T, addr string) hopPusher {
 	}
 }
 
-func httpHopPush(addr string) func(context.Context, io.Reader) hopAnswer {
+func httpHopPush(client *http.Client, addr string) func(context.Context, io.Reader) hopAnswer {
 	return func(ctx context.Context, body io.Reader) hopAnswer {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/traces", body)
 		if err != nil {
@@ -71,7 +71,7 @@ func httpHopPush(addr string) func(context.Context, io.Reader) hopAnswer {
 		}
 		req.Header.Set("Content-Type", "application/x-protobuf")
 		req.Header.Set("Authorization", "Bearer s3cr3t")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return hopAnswer{detail: err.Error()}
 		}
@@ -115,7 +115,7 @@ func newHopFixture(t *testing.T) *hopFixture {
 			}
 		},
 	})
-	f.pushFrom = httpHopPush(httpAddr)
+	f.pushFrom = httpHopPush(http.DefaultClient, httpAddr)
 	f.push = map[string]hopPusher{
 		"grpc": grpcHopPusher(t, grpcAddr),
 		"http": func(ctx context.Context, body []byte) hopAnswer { return f.pushFrom(ctx, bytes.NewReader(body)) },

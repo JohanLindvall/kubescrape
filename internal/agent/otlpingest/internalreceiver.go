@@ -140,7 +140,7 @@ func authorized(md metadata.MD, tokens []string) bool {
 // The returned context becomes the stream's, so success must return ctx, not nil.
 func (r *InternalReceiver) authTap(ctx context.Context, info *tap.Info) (context.Context, error) {
 	if info != nil && authorized(info.Header, r.cfg.Tokens.Cached()) {
-		return ctx, nil
+		return r.hop.tap(ctx), nil
 	}
 	r.noteUnauthorized("grpc")
 	return nil, status.Error(codes.Unauthenticated, r.unauthorizedText())

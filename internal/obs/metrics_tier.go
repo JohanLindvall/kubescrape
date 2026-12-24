@@ -49,6 +49,11 @@ var ServiceGraphUnauthorized = Registry.Counter("kubescrape_service_graph_unauth
 var ServiceGraphOverBudget = Registry.Counter("kubescrape_service_graph_over_budget_total",
 	"Pushes the trace tier's INTERNAL receiver (-service-graph-listen, -service-graph-http-listen) refused, once per push over gRPC or HTTP, because the forwarded spans this shard already holds fill the receiver's fixed 96 MiB budget. Nothing is lost here: the application is told to retry its whole push. A shard holds a push until the collector has answered, so a steady rate means a slow collector, or most traces hashing to this one shard. The refusing shard counts here; the sibling whose hop was refused counts it in its own kubescrape_service_graph_sends_failed_total.")
 
+// ServiceGraphReceiveExpired is separate from ServiceGraphOverBudget because its remedy is
+// on the sending side.
+var ServiceGraphReceiveExpired = Registry.CounterVec("kubescrape_service_graph_receive_expired_total",
+	"Pushes the trace tier's INTERNAL receiver (-service-graph-listen, -service-graph-http-listen) gave up on before it had read them, once per push over gRPC or HTTP, by reason: upload = the sender did not finish its upload in time (5s at the default receive cap) and lost its receive slot; wait = no slot came free within 10s, or the sender gave up waiting first. Nothing is lost here: the application is told to retry its whole push. A steady upload rate means a sibling shard that stalls, or a network slower than about 28 Mbit/s between shards; a wait rate means such uploads hold all the slots. The refusing shard counts here; the sibling whose hop was refused counts it in its own kubescrape_service_graph_sends_failed_total.", "reason")
+
 // RegisterServiceGraphStats publishes the pairing store's own numbers on the shard:
 // the backlog, a leading indicator for the counters above, and the completed count
 // they are read against. ServiceGraphStat mirrors servicegraph.Stats because that

@@ -422,31 +422,15 @@ func copySpanSeries(e *spanSnapshot, s *spanSeries) {
 	e.dur.CopyFrom(&s.dur)
 }
 
-// Tap returns a TracesExporter that forwards each batch to inner and then runs it
-// through Consume. It must see enriched spans.
+// Tap returns a TracesExporter that feeds the batches inner accepts to Consume (see
+// cumagg.Tap). It must see enriched spans.
 func (g *Generator) Tap(inner TracesExporter) TracesExporter {
-	return &tap{gen: g, inner: inner}
+	return &cumagg.Tap{Inner: inner, Consume: g.Consume}
 }
 
 // TracesExporter forwards traces onward.
 type TracesExporter interface {
 	ExportTraces(ctx context.Context, td ptrace.Traces) error
-}
-
-type tap struct {
-	gen   *Generator
-	inner TracesExporter
-}
-
-func (t *tap) ExportTraces(ctx context.Context, td ptrace.Traces) error {
-	// Aggregate only after a successful forward: the sender re-pushes a failed
-	// batch, which would otherwise count twice in cumulative counters. (A retry
-	// after a lost ack still double-counts.)
-	if err := t.inner.ExportTraces(ctx, td); err != nil {
-		return err
-	}
-	t.gen.Consume(td)
-	return nil
 }
 
 // --- span sizing ---

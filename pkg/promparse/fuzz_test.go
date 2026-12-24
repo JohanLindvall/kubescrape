@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // fuzzSeedsFile holds the exposition seed bodies, one strconv.Quote'd string per
@@ -107,6 +108,7 @@ func parseKnownGood(t *testing.T) {
 //   - no exemplar is emitted OR counted malformed unless OpenMetrics and Exemplars
 //     are both on;
 //   - every sample has a non-empty name and non-empty label names;
+//   - every emitted string is valid UTF-8;
 //   - each byte-bounded table is charged EXACTLY what it retains, within its budget;
 //   - the pool is not corrupted: a known-good body still parses exactly afterwards.
 func FuzzParser(f *testing.F) {
@@ -133,7 +135,13 @@ func FuzzParser(f *testing.F) {
 			if s.Family == "" {
 				t.Errorf("sample %d (%q): empty family", samples, s.Name)
 			}
+			if !utf8.ValidString(s.Name) || !utf8.ValidString(s.Family) || !utf8.ValidString(s.Help) || !utf8.ValidString(s.Unit) {
+				t.Errorf("sample %q: invalid UTF-8 in family %q, help %q or unit %q", s.Name, s.Family, s.Help, s.Unit)
+			}
 			for _, l := range s.Labels {
+				if !utf8.ValidString(l.Name) || !utf8.ValidString(l.Value) {
+					t.Errorf("sample %q: invalid UTF-8 in label %q=%q", s.Name, l.Name, l.Value)
+				}
 				if l.Name == "" {
 					t.Errorf("sample %q: empty label name", s.Name)
 				}
@@ -143,6 +151,9 @@ func FuzzParser(f *testing.F) {
 					t.Errorf("sample %q: exemplar emitted with exemplars disabled", s.Name)
 				}
 				for _, l := range s.Exemplar.Labels {
+					if !utf8.ValidString(l.Name) || !utf8.ValidString(l.Value) {
+						t.Errorf("sample %q: invalid UTF-8 in exemplar label %q=%q", s.Name, l.Name, l.Value)
+					}
 					if l.Name == "" {
 						t.Errorf("sample %q: empty exemplar label name", s.Name)
 					}

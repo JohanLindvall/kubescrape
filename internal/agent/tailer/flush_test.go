@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 	"github.com/JohanLindvall/kubescrape/internal/agent/logscrub"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
@@ -89,6 +91,62 @@ func TestFileAttributes(t *testing.T) {
 		if pos, ok := lr.Attributes().Get("log.file.position"); !ok || pos.Int() != want {
 			t.Errorf("record %d log.file.position = %v, want %d", i, pos.AsRaw(), want)
 		}
+	}
+}
+
+// Groups come out in the order their first record went in, whether or not its line
+// lifted attributes.
+func TestFlushGroupsInFirstRecordOrder(t *testing.T) {
+	ex, err := logattrs.New(&logattrs.Config{Rules: []logattrs.Rule{
+		{Key: "tenant", Attribute: "tenant.id", Target: logattrs.TargetResource},
+		{Key: "lib", Attribute: "lib", Target: logattrs.TargetScope},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl, first := benchTailer(t, Config{Chain: logchain.Config{LogAttrs: ex}})
+	exp := &fakeExporter{}
+	tl.cfg.Exporter = exp
+	files := benchFiles(tl, first, 2)
+	for _, l := range []struct {
+		file int
+		body string
+	}{
+		{1, `{"tenant":"a"}`},
+		{0, `one`},
+		{0, `{"lib":"x"}`},
+		{1, `two`},
+		{0, `three`},
+		{1, `{"tenant":"a","lib":"x"}`},
+		{0, `{"tenant":"a"}`},
+		{0, `{"lib":"x","n":2}`},
+		{1, `{"tenant":"a","n":2}`},
+		{1, `four`},
+	} {
+		feedOne(tl, files[l.file], "2026-07-05T10:00:00Z stdout F "+l.body)
+	}
+	tl.flush(context.Background())
+
+	var got [][]string
+	for _, rl := range exp.full[0].ResourceLogs().All() {
+		for _, sl := range rl.ScopeLogs().All() {
+			var bodies []string
+			for _, lr := range sl.LogRecords().All() {
+				bodies = append(bodies, lr.Body().Str())
+			}
+			got = append(got, bodies)
+		}
+	}
+	want := [][]string{
+		{`{"tenant":"a"}`, `{"tenant":"a","n":2}`},
+		{`one`, `three`},
+		{`{"lib":"x"}`, `{"lib":"x","n":2}`},
+		{`two`, `four`},
+		{`{"tenant":"a","lib":"x"}`},
+		{`{"tenant":"a"}`},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("groups = %q, want %q", got, want)
 	}
 }
 

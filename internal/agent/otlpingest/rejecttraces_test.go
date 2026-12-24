@@ -186,7 +186,7 @@ func TestRejectTracesRefusesBeforeEnrichmentGRPC(t *testing.T) {
 // reason in a nested "rpc error" text.
 func TestPermanentStatusRefusalIsRelayedVerbatim(t *testing.T) {
 	const msg = "refused on the receive path"
-	err := grpcForwardStatus(status.Error(codes.InvalidArgument, msg))
+	err := GRPCForwardStatus(status.Error(codes.InvalidArgument, msg))
 
 	st, ok := status.FromError(err)
 	if !ok || st.Code() != codes.InvalidArgument {

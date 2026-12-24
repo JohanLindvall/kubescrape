@@ -65,7 +65,8 @@ func limitFiles(base, rel, name string) []string {
 // v1 memory directory) is rooted above this process's cgroup namespace, which
 // mountinfo shows as a root starting with "/..". That is the node's /sys/fs/cgroup
 // mounted over the container's own, which is then unreachable. The last entry for
-// a mount point wins: it shadows the earlier ones.
+// a mount point wins: it shadows the earlier ones. The kernel octal-escapes spaces
+// and backslashes in mountinfo; mountRoot keeps them as written.
 func cgroupMountShadowed() (mountRoot string, shadowed bool) {
 	b, err := os.ReadFile(procMountinfo)
 	if err != nil {
@@ -83,9 +84,8 @@ func cgroupMountShadowed() (mountRoot string, shadowed bool) {
 		if len(fields) < 5 || len(fs) < 1 || (fs[0] != "cgroup2" && fs[0] != "cgroup") {
 			continue
 		}
-		point := unescapeMountinfo(fields[4])
-		if slices.Contains(targets, point) {
-			found[point] = unescapeMountinfo(fields[3])
+		if point := fields[4]; slices.Contains(targets, point) {
+			found[point] = fields[3]
 		}
 	}
 	for _, point := range targets {
@@ -94,26 +94,6 @@ func cgroupMountShadowed() (mountRoot string, shadowed bool) {
 		}
 	}
 	return "", false
-}
-
-// unescapeMountinfo undoes the kernel's octal escaping of mountinfo paths
-// (space, tab, newline and backslash are written as \040, \011, \012, \134).
-func unescapeMountinfo(s string) string {
-	if !strings.Contains(s, `\`) {
-		return s
-	}
-	var out strings.Builder
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+3 < len(s) {
-			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
-				out.WriteByte(byte(v))
-				i += 3
-				continue
-			}
-		}
-		out.WriteByte(s[i])
-	}
-	return out.String()
 }
 
 // cgroupPaths returns this process's path in the v2 hierarchy and in the v1 memory

@@ -239,10 +239,7 @@ const targetFetchWarnEvery = time.Minute
 // transition and when the stale list expires, throttled repeats between, and an
 // Info on recovery. The tick can be 1s, so an unthrottled line would flood.
 type targetFetchState struct {
-	failing  bool
-	failures int
-	since    time.Time
-	warn     logdedupe.Throttle
+	logdedupe.Outage
 	// reusing: the previous failed cycle reused the stale list.
 	reusing bool
 }
@@ -295,46 +292,42 @@ func (s *Scraper) applyTargetHook(targets []kubemeta.ScrapeTarget) []kubemeta.Sc
 // noteTargetFetchFailed narrates one failed fetch; see targetFetchState.
 func (s *Scraper) noteTargetFetchFailed(err error, reusing bool, now time.Time) {
 	f := &s.fetchFail
-	f.failures++
-	wasReusing := f.reusing
+	first, loud := f.Fail(now, targetFetchWarnEvery)
+	expired := f.reusing && !reusing
 	f.reusing = reusing
-	reuseArgs := func(args []any) []any {
-		if reusing {
-			return append(args, "targets", len(s.lastGoodTargets), "grace", maxStaleTargetList,
-				"note", "scraping the last known target list meanwhile")
-		}
-		return append(args, "note", "no discovered target is scraped until the metadata service answers; the kubelet scrapes continue")
+	args := []any{"node", s.cfg.Node, "error", err}
+	if !first {
+		args = append(args, "failures", f.Failures(), "outage", f.Lasted(now))
 	}
-	if !f.failing {
-		f.failing, f.since = true, now
-		// The transition claims the throttle's window, so the next cycle does not
-		// repeat it.
-		f.warn = logdedupe.Throttle{}
-		f.warn.Allow(targetFetchWarnEvery)
-		s.log.Error("fetching scrape targets failed", reuseArgs([]any{"node", s.cfg.Node, "error", err})...)
-		return
-	}
-	outage := now.Sub(f.since).Round(time.Second)
-	if wasReusing && !reusing {
+	if expired {
 		// Not throttled: from here the outage costs discovered targets data.
 		s.log.Error("the last known scrape target list is too old to reuse; discovered targets are no longer scraped",
-			"node", s.cfg.Node, "error", err, "failures", f.failures, "outage", outage, "grace", maxStaleTargetList)
+			append(args, "grace", maxStaleTargetList)...)
 		return
 	}
-	if f.warn.Allow(targetFetchWarnEvery) {
-		s.log.Error("fetching scrape targets is still failing",
-			reuseArgs([]any{"node", s.cfg.Node, "error", err, "failures", f.failures, "outage", outage})...)
+	if !loud {
+		return
 	}
+	if reusing {
+		args = append(args, "targets", len(s.lastGoodTargets), "grace", maxStaleTargetList,
+			"note", "scraping the last known target list meanwhile")
+	} else {
+		args = append(args, "note", "no discovered target is scraped until the metadata service answers; the kubelet scrapes continue")
+	}
+	msg := "fetching scrape targets is still failing"
+	if first {
+		msg = "fetching scrape targets failed"
+	}
+	s.log.Error(msg, args...)
 }
 
 func (s *Scraper) noteTargetFetchRecovered(targets int) {
 	f := &s.fetchFail
-	if !f.failing {
-		return
+	f.reusing = false
+	if failures, outage, ok := f.Recover(time.Now()); ok {
+		s.log.Info("fetching scrape targets recovered", "node", s.cfg.Node, "targets", targets,
+			"failures", failures, "outage", outage)
 	}
-	s.log.Info("fetching scrape targets recovered", "node", s.cfg.Node, "targets", targets,
-		"failures", f.failures, "outage", time.Since(f.since).Round(time.Second))
-	f.failing, f.failures, f.since, f.reusing = false, 0, time.Time{}, false
 }
 
 func (s *Scraper) cycle(ctx context.Context) {

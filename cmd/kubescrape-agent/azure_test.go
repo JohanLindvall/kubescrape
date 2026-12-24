@@ -69,6 +69,34 @@ func TestValidateAzureFlagsRejectsAmbiguousNamespaces(t *testing.T) {
 	}
 }
 
+// The flag check and source resolution must refuse a bad namespace setting with the same
+// message.
+func TestAzureNamespaceRefusalsAgree(t *testing.T) {
+	defer func(on bool, ns, conn string) { *azureOn, *azureNamespace, *azureConnFile = on, ns, conn }(*azureOn, *azureNamespace, *azureConnFile)
+	*azureOn = true
+	for name, tc := range map[string]struct{ namespaces, files, want string }{
+		"ambiguous": {"a.example,b.example", "/does/not/exist", "at most one namespace"},
+		"neither":   {"", "", "-azure-eventhub-connection-string-file"},
+		"blank":     {" , ", ",", "-azure-eventhub-connection-string-file"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			*azureNamespace, *azureConnFile = tc.namespaces, tc.files
+			flagErr := validateAzureFlags()
+			_, resolveErr := azurediag.ResolveSources(azurediag.SourceSpec{
+				Namespaces:            strings.Split(tc.namespaces, ","),
+				ConnectionStringFiles: strings.Split(tc.files, ","),
+				Group:                 *azureGroup,
+			}, nil)
+			if flagErr == nil || resolveErr == nil || flagErr.Error() != resolveErr.Error() {
+				t.Fatalf("the checks disagree:\n  flags:   %v\n  resolve: %v", flagErr, resolveErr)
+			}
+			if !strings.Contains(flagErr.Error(), tc.want) {
+				t.Errorf("err = %v, want it to name %q", flagErr, tc.want)
+			}
+		})
+	}
+}
+
 // -check-config must refuse an empty group: kgo only refuses it once the
 // consumer opens, as a repeated Warn and a gate that never clears.
 func TestValidateAzureFlagsRejectsAnEmptyGroup(t *testing.T) {

@@ -3,7 +3,6 @@
 package obs
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // listenerStarters are the two diagnostic listeners, each bound to addr.
@@ -55,8 +56,8 @@ func TestListenersServeUntilStopped(t *testing.T) {
 	for name, path := range map[string]string{"metrics": "/metrics", "pprof": "/debug/pprof/"} {
 		t.Run(name, func(t *testing.T) {
 			addr := freeLoopbackAddr(t)
-			var logged bytes.Buffer
-			stop, err := listenerStarters(addr, slog.New(slog.NewTextHandler(&logged, nil)))[name]()
+			failures := &testsupport.LogRecords{Level: slog.LevelError}
+			stop, err := listenerStarters(addr, slog.New(failures))[name]()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -78,8 +79,8 @@ func TestListenersServeUntilStopped(t *testing.T) {
 			if _, err := client.Get("http://" + addr + path); !errors.Is(err, syscall.ECONNREFUSED) {
 				t.Errorf("GET %s after stop: err = %v, want connection refused", path, err)
 			}
-			if strings.Contains(logged.String(), "level=ERROR") {
-				t.Errorf("a normal stop logged a failure:\n%s", logged.String())
+			if logged := failures.Take(); len(logged) != 0 {
+				t.Errorf("a normal stop logged a failure: %v", logged)
 			}
 		})
 	}
@@ -92,8 +93,8 @@ func TestListenersStoppedImmediatelyRefuseConnections(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for i := range 100 {
 				addr := freeLoopbackAddr(t)
-				var logged bytes.Buffer
-				stop, err := listenerStarters(addr, slog.New(slog.NewTextHandler(&logged, nil)))[name]()
+				failures := &testsupport.LogRecords{Level: slog.LevelError}
+				stop, err := listenerStarters(addr, slog.New(failures))[name]()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -105,12 +106,42 @@ func TestListenersStoppedImmediatelyRefuseConnections(t *testing.T) {
 				if !errors.Is(err, syscall.ECONNREFUSED) {
 					t.Fatalf("try %d: dial after stop: err = %v, want connection refused", i, err)
 				}
-				if strings.Contains(logged.String(), "level=ERROR") {
-					t.Fatalf("try %d: a normal stop logged a failure:\n%s", i, logged.String())
+				if logged := failures.Take(); len(logged) != 0 {
+					t.Fatalf("try %d: a normal stop logged a failure: %v", i, logged)
 				}
 			}
 		})
 	}
+}
+
+// The handler finishes only once the shutdown has begun, so the request is in progress
+// throughout the stop.
+func TestStopperLetsRequestsInProgressFinish(t *testing.T) {
+	entered, stopping := make(chan struct{}), make(chan struct{})
+	srv := newServer(freeLoopbackAddr(t), http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(entered)
+		select {
+		case <-stopping:
+		case <-r.Context().Done(): // the stop cut the connection
+		}
+	}))
+	srv.RegisterOnShutdown(func() { close(stopping) })
+	stop, err := serve(srv, "test", "/", slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		<-entered
+		stop()
+	}()
+
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Get("http://" + srv.Addr)
+	if err != nil {
+		t.Fatalf("the request in progress did not finish: %v", err)
+	}
+	_ = resp.Body.Close()
+	stop() // waits for the one above
 }
 
 // freeLoopbackAddr returns a loopback address that was free a moment ago: the

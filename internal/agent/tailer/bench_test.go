@@ -190,3 +190,41 @@ func BenchmarkIngestFlush(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkIngestFlushFiles is the plain shape with the lines spread over many files,
+// where finding a record's group is a lookup in a map of that many.
+func BenchmarkIngestFlushFiles(b *testing.B) {
+	tl, first := benchTailer(b, Config{Multiline: true})
+	files := benchFiles(tl, first, 64)
+	lines := benchLines(1024)
+	ctx := context.Background()
+	b.ReportAllocs()
+	i := 0
+	for b.Loop() {
+		feedOne(tl, files[i%len(files)], lines[i])
+		if i++; i == len(lines) {
+			i = 0
+			tl.flush(ctx)
+		}
+	}
+}
+
+// benchFiles returns first and n-1 more files like it.
+func benchFiles(tl *Tailer, first *file, n int) []*file {
+	files := []*file{first}
+	for i := 1; i < n; i++ {
+		f := &file{
+			path:        first.path + strconv.Itoa(i),
+			source:      first.source,
+			containerID: first.containerID,
+			resolved:    true,
+			resource:    pcommon.NewResource(),
+		}
+		first.resource.CopyTo(f.resource)
+		f.resource.Attributes().PutInt("file", int64(i))
+		tl.newPipeline(f)
+		tl.files[f.path] = f
+		files = append(files, f)
+	}
+	return files
+}

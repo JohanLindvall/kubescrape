@@ -164,25 +164,30 @@ func pointTS(tsMs int64, scrapeTS pcommon.Timestamp) pcommon.Timestamp {
 	return scrapeTS
 }
 
-// numberDataPoint appends a data point of m's kind at ts; a Sum's also carries
-// startTS, subject to metrics.StartBefore. ok is false, counted as a name collision,
-// when m has another shape: a family name reused across incompatible kinds. The
-// siblings below do the same for the other kinds.
-func numberDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.NumberDataPoint, bool) {
+// writeNumber appends s to m and returns the point's attributes, for the caller to
+// fill, with its charge to the size estimate. That charge covers the sample's own
+// labels only. A Sum's start time is subject to metrics.StartBefore. ok is false,
+// counted as a name collision, when m has another shape: a family name reused across
+// incompatible kinds. The siblings below do the same for the other kinds.
+func writeNumber(m pmetric.Metric, startTS, scrapeTS pcommon.Timestamp, s Sample) (attrs pcommon.Map, bytes int, ok bool) {
+	ts := pointTS(s.TimestampMs, scrapeTS)
+	var dp pmetric.NumberDataPoint
 	switch m.Type() {
 	case pmetric.MetricTypeSum:
-		dp := m.Sum().DataPoints().AppendEmpty()
+		dp = m.Sum().DataPoints().AppendEmpty()
 		dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
-		dp.SetTimestamp(ts)
-		return dp, true
 	case pmetric.MetricTypeGauge:
-		dp := m.Gauge().DataPoints().AppendEmpty()
-		dp.SetTimestamp(ts)
-		return dp, true
+		dp = m.Gauge().DataPoints().AppendEmpty()
 	default:
 		obs.ScrapeCollisions.Inc()
-		return pmetric.NumberDataPoint{}, false
+		return pcommon.Map{}, 0, false
 	}
+	dp.SetTimestamp(ts)
+	dp.SetDoubleValue(s.Value)
+	if s.Exemplar != nil {
+		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, scrapeTS)
+	}
+	return dp.Attributes(), numberBytes(s), true
 }
 
 func histogramDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.HistogramDataPoint, bool) {

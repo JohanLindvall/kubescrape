@@ -327,17 +327,13 @@ func (b *splitBatcher) addNumber(s Sample, monotonic bool) {
 		shapeNumber(m, monotonic)
 	})
 
-	dp, ok := numberDataPoint(m, b.startTS, pointTS(s.TimestampMs, b.scrapeTS))
+	attrs, bytes, ok := writeNumber(m, b.startTS, b.scrapeTS, s)
 	if !ok {
 		return
 	}
-	dp.SetDoubleValue(s.Value)
-	b.putSplitLabels(dp.Attributes(), rule, s.Labels, dpa)
-	if s.Exemplar != nil {
-		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, b.scrapeTS)
-	}
+	b.putSplitLabels(attrs, rule, s.Labels, dpa)
 	b.points++
-	b.bytes += numberBytes(s) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }
 
 func (b *splitBatcher) addHistogram(family string, acc *histAcc) {

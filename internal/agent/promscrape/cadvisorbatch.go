@@ -444,14 +444,13 @@ func (cb *cadvisorBatcher) addNumber(s Sample, monotonic bool) {
 		shapeNumber(m, monotonic)
 	})
 
-	dp, ok := numberDataPoint(m, cb.startTS, pointTS(s.TimestampMs, cb.scrapeTS))
+	attrs, bytes, ok := writeNumber(m, cb.startTS, cb.scrapeTS, s)
 	if !ok {
 		return
 	}
-	dp.SetDoubleValue(s.Value)
-	cb.putFilteredLabels(dp.Attributes(), s.Labels, podScoped, ident.keepsCgroupID())
+	cb.putFilteredLabels(attrs, s.Labels, podScoped, ident.keepsCgroupID())
 	cb.points++
-	cb.bytes += numberBytes(s)
+	cb.bytes += bytes
 }
 
 func (cb *cadvisorBatcher) addHistogram(family string, acc *histAcc) {

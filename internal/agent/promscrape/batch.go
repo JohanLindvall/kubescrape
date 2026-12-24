@@ -129,17 +129,13 @@ func (b *batcher) addNumber(s Sample, monotonic bool) {
 		m = b.createMetric(s.Name, sampleMeta(s), func(m pmetric.Metric) { shapeNumber(m, monotonic) })
 	}
 
-	dp, ok := numberDataPoint(m, b.startTS, pointTS(s.TimestampMs, b.scrapeTS))
+	attrs, bytes, ok := writeNumber(m, b.startTS, b.scrapeTS, s)
 	if !ok {
 		return
 	}
-	dp.SetDoubleValue(s.Value)
-	putLabels(dp.Attributes(), s.Labels)
-	if s.Exemplar != nil {
-		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, b.scrapeTS)
-	}
+	putLabels(attrs, s.Labels)
 	b.points++
-	b.bytes += numberBytes(s)
+	b.bytes += bytes
 }
 
 func (b *batcher) addHistogram(family string, acc *histAcc) {

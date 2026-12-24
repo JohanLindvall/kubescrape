@@ -4,6 +4,7 @@ package promscrape
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -144,5 +145,28 @@ func TestHistogramWithoutCountLineIsConsistent(t *testing.T) {
 	}
 	if dp.Count() != 4 {
 		t.Fatalf("count = %d, want 4 (the last cumulative bucket, since no _count was served)", dp.Count())
+	}
+}
+
+// More than 12 repeated bounds: a sort that reorders equal ones there would mix the two
+// occurrences.
+func TestRepeatedHistogramKeepsTheLastOccurrence(t *testing.T) {
+	const bounds = 20 // and +Inf
+	var body strings.Builder
+	body.WriteString("# TYPE h histogram\n")
+	for _, first := range []int{1, 1001} {
+		for i := range bounds {
+			fmt.Fprintf(&body, "h_bucket{le=\"%d\"} %d\n", i+1, first+i)
+		}
+		fmt.Fprintf(&body, "h_bucket{le=\"+Inf\"} %d\nh_sum %d\nh_count %d\n", first+bounds, first, first+bounds)
+	}
+
+	dp := scrapeHistogram(t, body.String())
+	want := append([]uint64{1001}, slices.Repeat([]uint64{1}, bounds)...)
+	if got := dp.BucketCounts().AsRaw(); !slices.Equal(got, want) {
+		t.Fatalf("bucket counts = %v, want %v", got, want)
+	}
+	if dp.Count() != 1021 || dp.Sum() != 1001 || dp.ExplicitBounds().Len() != bounds {
+		t.Fatalf("count = %d sum = %v bounds = %d, want 1021, 1001 and %d", dp.Count(), dp.Sum(), dp.ExplicitBounds().Len(), bounds)
 	}
 }

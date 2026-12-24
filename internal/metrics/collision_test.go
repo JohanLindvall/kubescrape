@@ -134,7 +134,7 @@ func TestExpiryOfAChainedSampleDoesNotStrandItsNeighbours(t *testing.T) {
 			samp.when = s.epoch() - int64((10 * time.Minute).Seconds())
 		}
 	}
-	got := s.snapshot()
+	got := s.snapshot(time.Unix(testNow(), 0))
 	if len(got) != 2 {
 		t.Fatalf("snapshot returned %d samples, want the two live ones", len(got))
 	}

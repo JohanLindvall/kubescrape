@@ -214,7 +214,7 @@ Targets come from four sources:
 | Annotation             | Meaning                                                        |
 |------------------------|----------------------------------------------------------------|
 | `prometheus.io/scrape` | must be `"true"` for targets to be generated                   |
-| `prometheus.io/port`   | comma-separated list of port numbers and/or port names (container-port names on pods, service-port names/numbers on services); if absent, every declared port becomes a target. A NAME resolves to one port: a regular container's declaration wins over an init/sidecar or ephemeral one (so a native sidecar cannot take the app container's port name), and every path — this annotation, a Service's named `targetPort`, a monitor endpoint — resolves it the same way |
+| `prometheus.io/port`   | comma-separated list of port numbers and/or port names (container-port names on pods, service-port names/numbers on services); if absent, every declared TCP port becomes a target, and a UDP or SCTP port is used only when named here. A NAME resolves to one port: a TCP declaration wins over a UDP or SCTP one, then a regular container's declaration wins over an init/sidecar or ephemeral one (so a native sidecar cannot take the app container's port name), and every path — this annotation, a Service's named `targetPort`, a monitor endpoint — resolves it the same way |
 | `prometheus.io/path`   | metrics path, default `/metrics`                               |
 | `prometheus.io/scheme` | `http` (default) or `https`                                    |
 
@@ -320,7 +320,9 @@ and reported verdict by verdict: whether the pod is scrapeable (and if not,
 why: no IP, terminating, finished), what the `prometheus.io/*` annotations
 say with an **entry-by-entry port resolution** (a numeric port no container
 declares gets a caveat; a port *name* nothing declares is called out as
-resolving to nothing), the declared container ports for comparison, every
+resolving to nothing, and a UDP or SCTP port that no annotation names as not
+scraped by default), the declared container ports and their protocols for
+comparison, every
 Service selecting the pod with the same per-port analysis (including a
 `targetPort` name that matches no container port), every
 ServiceMonitor/PodMonitor endpoint's verdict, and the final target list
@@ -403,7 +405,17 @@ one retryable 401, not a minute of them. The CLIENT — each agent's `bearer.Fil
 copy of the token it presents — re-reads about once a minute, and that lag is
 what the 5-minute grace covers: after a change the PREVIOUS token stays accepted
 for it. Nothing has to flip in lockstep and nothing restarts.
-Every replica just reads the same file. The rest of the API stays
+Every replica just reads the same file.
+
+The service reads a Secret apart from the request that asks for it, and
+concurrent requests for one reference share one read. A read has 5 seconds,
+after which the callers get a retryable `502` and the failure is remembered
+for 10 seconds, so a hung API server is reported as one. It ends well inside
+the time an agent allows (its `-scrape-timeout`, 15s by default, and half of
+that when it refreshes a credential it already holds). With a shorter
+`-scrape-timeout` the agents may leave first; the failure is still counted.
+
+The rest of the API stays
 unauthenticated: it carries no secret material and agents poll it constantly.
 
 ### `GET /healthz`, `GET /readyz`
@@ -804,6 +816,9 @@ by a working default, because a replacement is discovered mid-rollout if at all.
 Only what you *passed*: a flag you left alone is always its default, and a bound
 arriving programmatically still gets the constructor's safe substitute.
 
+Listen addresses are refused by flag name when the bind would reject them: no
+port, a port out of range or unknown, or surrounding whitespace.
+
 **Config unit tests** (`-test-config tests.yaml`). Goes one step further than
 `-check-config`: named sample lines run through the compiled pipeline in the
 tailer's order (scrub → logAttributes → enrich → logMetrics → `logs.rules` →
@@ -1047,6 +1062,16 @@ secret-backed `tlsConfig` `ca`/`cert`/`keySecret` (resolved through
 `GET /v1/scrape-auth/...`, which requires `-scrape-auth-secrets` on the
 service), and keep/drop `metricRelabelings` (applied per sample) — all honored
 by the agent.
+
+**Malformed exposition lines.** Prometheus fails the whole scrape at a line it
+cannot parse; the agent drops that line, counts it in
+`kubescrape_scrape_malformed_total` and keeps the rest. The grammar is
+Prometheus': an unquoted metric name is `[a-zA-Z_:][a-zA-Z0-9_:]*`, an unquoted
+label name the same without the colon, and any other name must use the quoted
+form (`{"my.metric","my.label"="v"} 1`). So an HTML error page served with status
+200 yields no metrics. Names and label values that are not valid UTF-8 are dropped
+too, in the protobuf exposition as well; invalid bytes in HELP or UNIT text are
+replaced by U+FFFD.
 
 **Native histograms** (`-scrape-native-histograms`, opt-in). The agent
 offers the Prometheus **protobuf exposition** to annotation- and
@@ -1773,6 +1798,13 @@ built-in `summary-`; only `pipelines.summary.instancePrefix: ""` does.
   `-node-metadata-refresh`. Template attributes that render empty or fail
   (e.g. `.Container` on a pod-level resource) are omitted. Order: defaults →
   static → templates → filter.
+
+  Startup and `-check-config` refuse an unknown field, unless an earlier error
+  or a branch not taken with empty metadata hides it, and a bad or oversized
+  literal regex in any branch. A pattern counts as literal unless it uses the
+  metadata or a variable; one from `env` is checked with the environment of that
+  process. Other patterns are compiled per resource, and one that does not
+  compile omits the attribute, with a `debug` log line.
 
 **Starlark transforms** (`-transforms-file`, opt-in). For the cases the
 declarative rules don't cover, a separate YAML file holds one optional

@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/cumagg"
+	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
@@ -325,9 +326,7 @@ func (r *Registry) renderEdges(sm pmetric.ScopeMetrics, now time.Time) {
 
 	for i := range snap {
 		s := &snap[i]
-		// A series admitted after Export's clock read starts past ts; unclamped,
-		// its first interval would be inverted.
-		start := cumagg.ClampStart(pcommon.NewTimestampFromTime(s.start), ts)
+		start := metrics.StartBefore(pcommon.NewTimestampFromTime(s.start), ts)
 
 		rp := requests.AppendEmpty()
 		putLabels(rp.Attributes(), s.labels)

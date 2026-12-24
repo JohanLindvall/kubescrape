@@ -294,6 +294,8 @@ async function start() {
   const q = new URLSearchParams();
   for (const s of ["logs", "metrics", "traces"])
     if (document.getElementById("sig-" + s).checked) q.append("signal", s);
+  // The endpoint reads no signal as all three.
+  if (!q.has("signal")) { status.textContent = "select at least one signal"; return; }
   for (const line of document.getElementById("attrs").value.split("\n"))
     if (line.trim()) q.append("attr", line.trim());
   q.set("sample", document.getElementById("sample").value || "100");

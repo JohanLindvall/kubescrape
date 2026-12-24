@@ -203,13 +203,14 @@ type DeclaredPort struct {
 	Container string `json:"container"`
 	Name      string `json:"name,omitempty"`
 	Port      int32  `json:"port"`
+	Protocol  string `json:"protocol,omitempty"`
 }
 
 func DeclaredPorts(pod kubemeta.Pod) []DeclaredPort {
 	var out []DeclaredPort
 	for _, c := range pod.Containers {
 		for _, p := range c.Ports {
-			out = append(out, DeclaredPort{Container: c.Name, Name: p.Name, Port: p.Port})
+			out = append(out, DeclaredPort{Container: c.Name, Name: p.Name, Port: p.Port, Protocol: p.Protocol})
 		}
 	}
 	return out
@@ -245,24 +246,13 @@ func pathRefusedVerdicts(annotations map[string]string) []PortVerdict {
 
 // podPortVerdict words one step of podPorts.
 func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
-	v := PortVerdict{Entry: st.entry}
-	declared := st.entry == ""
-	if declared {
-		v.Entry = st.portName
-		if v.Entry == "" {
-			v.Entry = strconv.Itoa(int(st.port))
-		}
-	}
+	v := PortVerdict{Entry: entryLabel(st.entry, st.portName, st.port)}
 	switch st.outcome {
 	case portServed:
 		v.Ports = []int32{st.port}
-		switch {
-		case declared:
-			v.Note = "declared container port (no prometheus.io/port annotation; every declared port is a target)"
-		case st.portName != "":
-			v.Note = duplicateNameNote(pod, st.portName, st.port, podAnnotationRemedy)
-		case !containerDeclaresNumber(pod, st.port):
-			v.Note = fmt.Sprintf("no container declares port %d — the target is still served (containerPort declarations are optional), but if nothing listens there the scrape will fail", st.port)
+		v.Note = servedPortNote(pod, st.portName, st.port, podAnnotationRemedy)
+		if st.entry == "" {
+			v.Note = "declared container port (no prometheus.io/port annotation; every declared TCP port is a target)"
 		}
 	case portUnresolved:
 		if allDigits(st.entry) {
@@ -270,6 +260,8 @@ func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
 		} else {
 			v.Note = fmt.Sprintf("no container declares a port named %q; the entry resolves to nothing", st.entry)
 		}
+	case portNotTCP:
+		v.Note = fmt.Sprintf("port %d is declared as %s, and a scrape needs TCP, so it is not scraped by default; name it in %s to scrape it anyway", st.port, st.protocol, AnnotationPort)
 	case portOutOfRange:
 		v.Note = fmt.Sprintf("port %d is outside 1-65535 and resolves to nothing", st.port)
 	case portDuplicate:
@@ -278,6 +270,30 @@ func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
 		v.Note = CeilingNote("port " + strconv.Itoa(int(st.port)))
 	}
 	return foldRepeats(v, st)
+}
+
+// entryLabel names a port in a verdict: the annotation entry or, without one, the
+// declaration's name or number.
+func entryLabel(entry, name string, port int32) string {
+	if entry == "" {
+		entry = name
+	}
+	if entry == "" {
+		entry = strconv.Itoa(int(port))
+	}
+	return entry
+}
+
+// servedPortNote is the caveat for a served port, resolved through a container port name
+// or (name == "") by number.
+func servedPortNote(pod kubemeta.Pod, name string, port int32, remedy nameRemedy) string {
+	switch {
+	case name != "":
+		return namedPortNote(pod, name, port, remedy)
+	case containerDeclaresNumber(pod, port):
+		return notTCPNote(pod, port)
+	}
+	return fmt.Sprintf("no container declares port %d — the target is still served (containerPort declarations are optional), but if nothing listens there the scrape will fail", port)
 }
 
 func foldRepeats(v PortVerdict, st portStep) PortVerdict {
@@ -298,7 +314,7 @@ func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []Po
 	var tr portTrace
 	// Built even for a door that is not opted in: what it would resolve to is
 	// worth listing (notOptedInNote).
-	door := ServiceDoor{ports: selectServicePorts(svc, &tr)}
+	door := closedServiceDoor(svc, &tr)
 	door.podPorts(nil, pod, &tr)
 	if annotated && len(tr.steps) == 0 {
 		return []PortVerdict{{
@@ -315,28 +331,23 @@ func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []Po
 
 func servicePortVerdict(pod kubemeta.Pod, st portStep, tr *portTrace) PortVerdict {
 	sp := st.svcPort
-	v := PortVerdict{Entry: st.entry}
-	if v.Entry == "" {
-		v.Entry = sp.Name
-		if v.Entry == "" {
-			v.Entry = strconv.Itoa(int(sp.Port))
-		}
-	}
+	v := PortVerdict{Entry: entryLabel(st.entry, sp.Name, sp.Port)}
 	switch st.outcome {
 	case portServed:
 		v.Ports = []int32{st.port}
-		switch {
-		case sp.TargetPortName != "":
-			v.Note = duplicateNameNote(pod, sp.TargetPortName, st.port, servicePortRemedy)
-		case !containerDeclaresNumber(pod, st.port):
-			v.Note = fmt.Sprintf("no container declares port %d — the target is still served, but if nothing listens there the scrape will fail", st.port)
-		}
+		v.Note = servedPortNote(pod, sp.TargetPortName, st.port, servicePortRemedy)
 	case portUnselected:
 		v.Note = "no service port has this name or number; the entry resolves to nothing"
 	case portReselected:
 		v.Note = fmt.Sprintf("names service port %d, already selected by an earlier entry; this entry adds no target", sp.Port)
 	case portUnresolved:
 		v.Note = fmt.Sprintf("service port %d targets container port name %q, which no container of this pod declares; it resolves to nothing", sp.Port, sp.TargetPortName)
+	case portNotTCP:
+		what := fmt.Sprintf("service port %d is declared as %s", sp.Port, sp.Protocol)
+		if isTCP(sp.Protocol) {
+			what = fmt.Sprintf("service port %d targets container port name %q, which no container of this pod declares as TCP", sp.Port, sp.TargetPortName)
+		}
+		v.Note = fmt.Sprintf("%s, and a scrape needs TCP, so it is not scraped by default; name the service port in this Service's %s to scrape it anyway", what, AnnotationPort)
 	case portDuplicate:
 		v.Note = fmt.Sprintf("resolves to pod port %d, already claimed by service port %d; this entry adds no target", st.port, tr.servedBy(st.port).svcPort.Port)
 	case portCapped:
@@ -357,27 +368,63 @@ const (
 	servicePortRemedy
 )
 
-// duplicateNameNote is the caveat for a port name the pod declares more than
-// once, of which containerPortByName resolves one. Empty when declared once.
-func duplicateNameNote(pod kubemeta.Pod, name string, resolved int32, remedy nameRemedy) string {
-	n := containerPortDeclarations(pod, name)
-	if n < 2 {
-		return ""
+// namedPortNote is the caveat for a port that resolved by name, empty when the
+// name is declared once and as TCP.
+func namedPortNote(pod kubemeta.Pod, name string, resolved int32, remedy nameRemedy) string {
+	total, tcp := containerPortDeclarations(pod, name)
+	if total < 2 {
+		return notTCPNote(pod, resolved)
 	}
 	fix := "Name the ports by number in prometheus.io/port to scrape the others"
 	if remedy == servicePortRemedy {
 		fix = "A named targetPort can only ever reach this one declaration; give the Service a second port whose targetPort is another declaration's NUMBER to scrape it"
 	}
-	// Kubernetes' own resolution (podutil.FindPort) looks at regular containers
-	// only, so the comparison with it holds only if one declares the name.
-	_, regularHasIt := portByName(pod, name, true)
-	var agrees string
-	if regularHasIt {
-		agrees = ", which is what a Service's named targetPort, a monitor endpoint and the EndpointSlice controller all resolve to"
-	} else {
-		agrees = "; no REGULAR container declares this name, so Kubernetes' own named-targetPort resolution has no answer for it and this target exists only because kubescrape falls back to the sidecar's declaration"
+	if tcp < 2 {
+		fix = "There is nothing else to scrape under this name: the other declarations are not TCP"
 	}
-	return fmt.Sprintf("%d containers declare a port named %q; port %d resolves — the resolver prefers a REGULAR container's declaration over an init/sidecar or ephemeral one and then takes the first%s. %s", n, name, resolved, agrees, fix)
+	// Whether Kubernetes' podutil.FindPort gives a TCP Service port the same
+	// answer; see namedPort.
+	d, _ := namedPort(pod, name)
+	var agrees string
+	switch {
+	case !d.tcp:
+		agrees = "; no container declares it as TCP, so a TCP Service port targeting this name has no endpoint in Kubernetes, and a scrape will fail unless something listens on TCP there"
+	case d.regular:
+		agrees = ", which is what a Service's named targetPort, a monitor endpoint and the EndpointSlice controller all resolve to"
+	default:
+		agrees = "; no REGULAR container declares this name as TCP, and Kubernetes then resolves a named targetPort only to a native sidecar (since v1.32), never to an ordinary init or ephemeral container"
+	}
+	return fmt.Sprintf("%d containers declare a port named %q; port %d resolves — the resolver prefers a TCP declaration, then a REGULAR container's declaration over an init/sidecar or ephemeral one, and then takes the first%s. %s", total, name, resolved, agrees, fix)
+}
+
+// containerPortDeclarations counts how many containers declare a port under this
+// name, and how many of them as TCP.
+func containerPortDeclarations(pod kubemeta.Pod, name string) (total, tcp int) {
+	for _, c := range pod.Containers {
+		for _, p := range c.Ports {
+			if p.Name != name {
+				continue
+			}
+			total++
+			if isTCP(p.Protocol) {
+				tcp++
+			}
+		}
+	}
+	return total, tcp
+}
+
+// notTCPNote is the caveat for a port that containers declare, but not as TCP. It
+// is served because it was asked for explicitly, or by a TCP Service port's number.
+func notTCPNote(pod kubemeta.Pod, n int32) string {
+	for _, c := range pod.Containers {
+		for _, p := range c.Ports {
+			if p.Port == n && isTCP(p.Protocol) {
+				return ""
+			}
+		}
+	}
+	return fmt.Sprintf("port %d is declared, but no container declares it as TCP — the target is still served, but the scrape will fail unless something listens on TCP there", n)
 }
 
 // containerDeclaresNumber reports whether any container declares this port

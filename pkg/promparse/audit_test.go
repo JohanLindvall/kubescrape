@@ -239,28 +239,60 @@ func TestAudit_MalformedInputs(t *testing.T) {
 		input string
 		om    bool
 		// wantSamples is the number of samples the parser should emit.
-		wantSamples int
+		wantSamples   int
+		wantMalformed int
 	}{
-		{"unterminated quote", `a{x="unclosed 1` + "\n" + "good 2\n", false, 1},
-		{"unterminated brace", `a{x="v" 1` + "\n" + "good 2\n", false, 1},
-		{"empty label name", `a{="v"} 1` + "\n" + "good 2\n", false, 1},
-		{"no value", "a\ngood 2\n", false, 1},
-		{"no value with labels", `a{x="1"}` + "\n" + "good 2\n", false, 1},
-		{"value not a number", "a 1x\ngood 2\n", false, 1},
-		{"duplicate labels", `a{x="1",x="2"} 3` + "\ngood 2\n", false, 1},
-		{"utf8 name", "métrique 1\ngood 2\n", false, 2},
-		{"crlf", "a 1\r\ngood 2\r\n", false, 2},
-		{"trailing garbage after ts", "a 1 2 3\ngood 2\n", false, 1},
-		{"NaN", "a NaN\ngood 2\n", false, 2},
-		{"+Inf", "a +Inf\ngood 2\n", false, 2},
-		{"-Inf", "a -Inf\ngood 2\n", false, 2},
-		{"huge exponent", "a 1e400\ngood 2\n", false, 1}, // see TestAudit_HugeExponentDropped
-		{"bare hash line", "#\ngood 2\n", false, 1},
-		{"type line no type", "# TYPE a\ngood 2\n", false, 1},
-		{"blank lines", "\n\n\ngood 2\n", false, 1},
-		{"exemplar in classic", `a 1 # {t="x"} 2` + "\ngood 2\n", false, 1},
-		{"om eof mid-stream", "a 1\n# EOF\nb 2\n", true, 1},
-		{"om no eof", "a 1\nb 2\n", true, 2},
+		{"unterminated quote", `a{x="unclosed 1` + "\n" + "good 2\n", false, 1, 1},
+		{"unterminated brace", `a{x="v" 1` + "\n" + "good 2\n", false, 1, 1},
+		{"empty label name", `a{="v"} 1` + "\n" + "good 2\n", false, 1, 1},
+		{"no value", "a\ngood 2\n", false, 1, 1},
+		{"no value with labels", `a{x="1"}` + "\n" + "good 2\n", false, 1, 1},
+		{"value not a number", "a 1x\ngood 2\n", false, 1, 1},
+		{"duplicate labels", `a{x="1",x="2"} 3` + "\ngood 2\n", false, 1, 1},
+		{"unquoted utf8 name", "métrique 1\ngood 2\n", false, 1, 1},
+		{"crlf", "a 1\r\ngood 2\r\n", false, 2, 0},
+		{"trailing garbage after ts", "a 1 2 3\ngood 2\n", false, 1, 1},
+		{"NaN", "a NaN\ngood 2\n", false, 2, 0},
+		{"+Inf", "a +Inf\ngood 2\n", false, 2, 0},
+		{"-Inf", "a -Inf\ngood 2\n", false, 2, 0},
+		{"huge exponent", "a 1e400\ngood 2\n", false, 1, 1}, // see TestAudit_HugeExponentDropped
+		{"bare hash line", "#\ngood 2\n", false, 1, 0},
+		{"type line no type", "# TYPE a\ngood 2\n", false, 1, 1},
+		{"blank lines", "\n\n\ngood 2\n", false, 1, 0},
+		{"exemplar in classic", `a 1 # {t="x"} 2` + "\ngood 2\n", false, 1, 1},
+		{"om eof mid-stream", "a 1\n# EOF\nb 2\n", true, 1, 0},
+		{"om no eof", "a 1\nb 2\n", true, 2, 0},
+		{"invalid utf8 label value", "m{path=\"/caf\xe9\"} 1\ngood 2\n", false, 1, 1},
+		{"invalid utf8 escaped label value", "m{path=\"\\\\caf\xe9\"} 1\ngood 2\n", false, 1, 1},
+		{"invalid utf8 long label value", "m{path=\"" + strings.Repeat("x", 2*maxInternedValueLen) + "\xe9\"} 1\ngood 2\n", false, 1, 1},
+		{"invalid utf8 label value repeated", "m{path=\"/caf\xe9\"} 1\nm{path=\"/caf\xe9\"} 1\ngood 2\n", false, 1, 2},
+		{"invalid utf8 label name", "m{caf\xe9=\"v\"} 1\ngood 2\n", false, 1, 1},
+		{"invalid utf8 quoted name", "{\"caf\xe9\"} 1\ngood 2\n", false, 1, 1},
+		{"invalid utf8 quoted label name", "m{\"caf\xe9\"=\"v\"} 1\ngood 2\n", false, 1, 1},
+		{"invalid utf8 TYPE name", "# TYPE caf\xe9 counter\ngood 2\n", false, 1, 1},
+		{"invalid utf8 quoted TYPE name", "# TYPE \"caf\xe9\" counter\ngood 2\n", false, 1, 1},
+		{"invalid utf8 HELP name", "# HELP caf\xe9 text\ngood 2\n", false, 1, 1},
+		{"invalid utf8 UNIT name", "# UNIT caf\xe9 seconds\ngood 2\n", true, 1, 1},
+		{"UNIT is a comment in classic text", "# UNIT caf\xe9 seconds\ngood 2\n", false, 1, 0},
+		{"HELP without a family", "# HELP\ngood 2\n", false, 1, 0},
+		{"double comma", `m{a="1",,b="2"} 3` + "\ngood 2\n", false, 1, 1},
+		{"leading comma", `m{,a="1"} 3` + "\ngood 2\n", false, 1, 1},
+		{"lone comma", `m{,} 3` + "\ngood 2\n", false, 1, 1},
+		{"trailing comma", `m{a="1",} 3` + "\ngood 2\n", false, 2, 0},
+		{"no comma", `m{a="1"b="2"} 3` + "\ngood 2\n", false, 2, 0},
+		{"html", "<p>Error 404\ngood 2\n", false, 1, 1},
+		{"name starts with a digit", "1m 3\ngood 2\n", false, 1, 1},
+		{"TYPE name starts with a digit", "# TYPE 1m counter\ngood 2\n", false, 1, 1},
+		{"dash in name", "a-b 3\ngood 2\n", false, 1, 1},
+		{"dot in name", "a.b 3\ngood 2\n", false, 1, 1},
+		{"colon in name", "a:b 3\ngood 2\n", false, 2, 0},
+		{"dash in label name", `m{a-b="1"} 3` + "\ngood 2\n", false, 1, 1},
+		{"dot in label name", `m{a.b="1"} 3` + "\ngood 2\n", false, 1, 1},
+		{"colon in label name", `m{a:b="1"} 3` + "\ngood 2\n", false, 1, 1},
+		{"metric name as label name", `a:b{a:b="1"} 3` + "\ngood 2\n", false, 1, 1},
+		{"label name starts with a digit", `m{1a="1"} 3` + "\ngood 2\n", false, 1, 1},
+		{"quoted utf8 names", `{"métrique.a","é.b"="ö"} 1` + "\ngood 2\n", false, 2, 0},
+		{"no comma after a quoted name", `{"m" a="1"} 3` + "\ngood 2\n", false, 1, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -277,6 +309,9 @@ func TestAudit_MalformedInputs(t *testing.T) {
 			if len(got) != tc.wantSamples {
 				t.Errorf("emitted %d samples %v, want %d", len(got), names, tc.wantSamples)
 			}
+			if malformed != tc.wantMalformed {
+				t.Errorf("malformed = %d, want %d", malformed, tc.wantMalformed)
+			}
 			// The parser must not desync: "good 2" must survive after the malformed
 			// construct.
 			if tc.wantSamples > 0 && strings.Contains(tc.input, "good 2") {
@@ -286,6 +321,35 @@ func TestAudit_MalformedInputs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The family keeps its metric when only its description is broken.
+func TestInvalidUTF8InHelpAndUnitIsReplaced(t *testing.T) {
+	body := "# TYPE m gauge\n" +
+		"# HELP m Caf\xe9 \\\\ size\n" +
+		"# UNIT m \xb5s\n" +
+		"m 1\n# EOF\n"
+	got, malformed, err := collect(t, New(Options{OpenMetrics: true}), body)
+	if err != nil || malformed != 0 || len(got) != 1 {
+		t.Fatalf("samples = %+v malformed = %d err = %v, want the one sample", got, malformed, err)
+	}
+	if got[0].Help != "Caf\uFFFD \\ size" || got[0].Unit != "\uFFFDs" {
+		t.Errorf("help = %q unit = %q, want each invalid byte replaced by U+FFFD", got[0].Help, got[0].Unit)
+	}
+}
+
+// A broken exemplar costs the annotation, not the sample.
+func TestExemplarLabelsFollowTheSampleRules(t *testing.T) {
+	for _, labels := range []string{"a=\"\xe9\"", `a-b="1"`, `a="1",,b="2"`} {
+		p := New(Options{OpenMetrics: true, Exemplars: true})
+		got, malformed, err := collect(t, p, "c_total 1 # {"+labels+"} 5\n# EOF\n")
+		if err != nil || malformed != 0 || len(got) != 1 || got[0].Exemplar != nil {
+			t.Errorf("{%s}: samples = %+v malformed = %d err = %v, want one sample without exemplar", labels, got, malformed, err)
+		}
+		if n := p.MalformedExemplars(); n != 1 {
+			t.Errorf("{%s}: MalformedExemplars = %d, want 1", labels, n)
+		}
 	}
 }
 

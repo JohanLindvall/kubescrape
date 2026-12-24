@@ -171,6 +171,9 @@ type expiringSample struct {
 	// be shorter than the export interval, so snapshot must emit an unexported
 	// value before going quiet on it. A failed export clears it (rearm).
 	exported bool
+	// endedAt is the first whole epoch second AFTER the newest point emitted from this
+	// sample. Deleting the sample folds it into series.endedAt.
+	endedAt int64
 
 	// next chains the samples whose keys share a low half (see sample.key).
 	next *expiringSample
@@ -224,6 +227,10 @@ type series struct {
 	// created is the epoch second this series was built. It floors a counter's
 	// declared start (counterBaselineSeconds).
 	created int64
+	// endedAt is the latest endedAt of any deleted sample, and floors the start of every
+	// stream admitted afterwards (streamStart). One value for the whole series: one per
+	// deleted label set would escape the cap that bounds db.
+	endedAt int64
 
 	// bounds are a histogram's FINITE bucket bounds, nil for other kinds.
 	bounds []float64
@@ -515,15 +522,17 @@ func (s *series) all() iter.Seq[*expiringSample] {
 //
 // streamStart floors it at the series' construction. Otherwise, after a restart, the
 // zeros would land before the old process's last samples of the same series: refused
-// as out of order, or stored as a fake reset that increase() counts twice.
+// as out of order, or stored as a fake reset that increase() counts twice. For the same
+// reason it floors every kind at endedAt, after the last points of deleted streams.
 const counterBaselineSeconds = 3 * 60
 
 // streamStart is the start stamp of a stream admitted at now.
 func (s *series) streamStart(now int64) int64 {
+	start := now
 	if s.kind == kindCounter {
-		return max(now-counterBaselineSeconds, s.created)
+		start = max(now-counterBaselineSeconds, s.created)
 	}
-	return now
+	return max(start, s.endedAt)
 }
 
 // warnCapped counts the refused observation and logs the cap at most hourly (caller
@@ -643,14 +652,21 @@ func (samp *expiringSample) emitFinal() sample {
 	return out
 }
 
-// snapshot returns the live samples. A combination idle past its expiration stops
-// being exported and is deleted after four more minutes; a GAUGE is also zeroed when
-// it goes idle.
-func (s *series) snapshot() []sample {
+// snapshot returns the live samples, for an export that stamps their points at ts. A
+// combination idle past its expiration stops being exported and is deleted after four
+// more minutes; a GAUGE is also zeroed when it goes idle.
+func (s *series) snapshot(ts time.Time) []sample {
 	now := s.epoch()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]sample, 0, s.count)
+	add := func(samp *expiringSample, emit sample) {
+		samp.endedAt = ts.Unix() + 1
+		// Also when the start, and with it the baseline, is omitted: a zero after this
+		// value would read as a counter reset.
+		samp.initial = false
+		out = append(out, emit)
+	}
 	for samp := range s.all() {
 		idle := now - samp.when - s.expiration
 		if idle >= 4*60 {
@@ -661,8 +677,9 @@ func (s *series) snapshot() []sample {
 				if s.aggregating() {
 					emit.value = s.aggregateValue(&samp.sample)
 				}
-				out = append(out, emit)
+				add(samp, emit)
 			}
+			s.endedAt = max(s.endedAt, samp.endedAt)
 			s.unlink(samp)
 			continue
 		}
@@ -674,8 +691,7 @@ func (s *series) snapshot() []sample {
 			// Only a window's FIRST emission is final: the next observation
 			// replaces it, and a failed export already retained it.
 			emit.final = !samp.sealed
-			out = append(out, emit)
-			samp.initial = false
+			add(samp, emit)
 			samp.sealed = true
 			samp.exported = true
 			continue
@@ -687,39 +703,39 @@ func (s *series) snapshot() []sample {
 				// ignore the start timestamp would read a zeroed counter as running
 				// backwards, and undercount. Only the grace delete resets one.
 				if !samp.exported {
-					out = append(out, samp.emit())
+					add(samp, samp.emit())
 				}
-				samp.initial = false
 				samp.exported = true
 				continue
 			}
 			// Zeroed, so that a running (inc/dec/add/sub) gauge that re-appears
 			// starts from nothing.
 			if !samp.exported {
-				out = append(out, samp.emitFinal())
+				add(samp, samp.emitFinal())
 			}
-			samp.initial = false
 			samp.count = 0
 			samp.value = 0
 			samp.start = now
 			samp.exported = true
 			continue
 		}
-		out = append(out, samp.emit())
-		samp.initial = false
+		add(samp, samp.emit())
 		samp.exported = true
 	}
 	return out
 }
 
 // rearm hands a FAILED export's claims back to the live samples it read: without
-// `initial` the next export skips the baseline zeros, and without clearing `exported`
-// a series that then goes quiet is never emitted.
+// clearing `exported`, a series that then goes quiet is never emitted.
+//
+// baseline also makes the baseline zeros due again. It must be false when any of the
+// payload was delivered: a value of this series may have arrived, and zeros after it
+// read as a counter reset.
 //
 // Final samples are not in the store; the caller retains them. An aggregating series
 // needs nothing: its window's first emission is final, and clearing `exported` would
 // have the grace delete emit the window twice.
-func (s *series) rearm(samples []sample) {
+func (s *series) rearm(samples []sample, baseline bool) {
 	if s.aggregating() {
 		return
 	}
@@ -731,7 +747,7 @@ func (s *series) rearm(samples []sample) {
 		}
 		if e := s.find(samples[i].key); e != nil {
 			e.exported = false
-			if samples[i].initial {
+			if baseline && samples[i].initial {
 				e.initial = true
 			}
 		}

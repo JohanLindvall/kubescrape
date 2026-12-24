@@ -138,3 +138,41 @@ func TestProtoRejectsSynthesizedLabelCollision(t *testing.T) {
 		t.Errorf("malformed = %d, want 2 (one per rejected metric)", malformed)
 	}
 }
+
+// Protobuf strings carry the same bytes as the text format, and a strict receiver
+// refuses the whole export for one invalid string.
+func TestProtoInvalidUTF8FollowsTheTextRules(t *testing.T) {
+	gauge := func(name string, labels ...*dto.LabelPair) *dto.MetricFamily {
+		return &dto.MetricFamily{
+			Name: &name, Type: dto.MetricType_GAUGE.Enum(),
+			Metric: []*dto.Metric{{Label: labels, Gauge: &dto.Gauge{Value: new(1.0)}}},
+		}
+	}
+	described := gauge("described")
+	described.Help, described.Unit = new("Caf\xe9"), new("\xb5s")
+	mixed := gauge("mixed", &dto.LabelPair{Name: new("path"), Value: new("/caf\xe9")})
+	mixed.Metric = append(mixed.Metric, gauge("", &dto.LabelPair{Name: new("path"), Value: new("/ok")}).Metric...)
+	badFamily := gauge("caf\xe9")
+	badFamily.Metric = append(badFamily.Metric, badFamily.Metric...)
+
+	got, malformed := protoConvert(t,
+		badFamily, // two metrics
+		gauge("bad_label", &dto.LabelPair{Name: new("caf\xe9"), Value: new("v")}),
+		mixed,
+		described,
+		gauge("métrique.a", &dto.LabelPair{Name: new("é.b"), Value: new("ö")}),
+	)
+	want := []string{"described", "mixed", "métrique.a"}
+	if names := slices.Sorted(maps.Keys(got)); !slices.Equal(names, want) {
+		t.Fatalf("exported %q, want %q", names, want)
+	}
+	if malformed != 4 {
+		t.Errorf("malformed = %d, want 4 (one per rejected metric)", malformed)
+	}
+	if n := got["mixed"].Gauge().DataPoints().Len(); n != 1 {
+		t.Errorf("mixed has %d points, want only the valid one", n)
+	}
+	if d := got["described"]; d.Description() != "Caf\uFFFD" || d.Unit() != "\uFFFDs" {
+		t.Errorf("description = %q unit = %q, want invalid bytes replaced by U+FFFD", d.Description(), d.Unit())
+	}
+}

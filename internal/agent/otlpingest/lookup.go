@@ -7,6 +7,7 @@ package otlpingest
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ func splitToken(token string) (kind, id string, ok bool) {
 // lookups and the budgets bounding what one request may cost. One per request: the
 // Enricher is shared by concurrent handlers.
 type reqCache struct {
+	// started is when the push's enrichment began.
+	started time.Time
 	// ids memoises attribution lookups per token.
 	ids map[string]idResult
 	// probes memoises wait-free resolvability answers, negatives included:
@@ -83,7 +86,7 @@ type reqCache struct {
 // newReqCache allocates only what every push writes; the other maps are made by
 // their writers.
 func newReqCache() *reqCache {
-	return &reqCache{ids: map[string]idResult{}}
+	return &reqCache{started: time.Now(), ids: map[string]idResult{}}
 }
 
 // maxInternedTokens bounds reqCache.tokens: past the lookup budget nothing new
@@ -159,8 +162,21 @@ func (e *Enricher) warnWaitBudget() {
 // noteLookupFailed warns about a lookup that failed for a reason other than the
 // object being unknown. A 404 is ordinary; anything else means the metadata service
 // is not answering, which the counter would show only as "unresolved".
-func (e *Enricher) noteLookupFailed(err error) {
+//
+// ctx is the push's own. A lookup that ended with it is reported apart: the sender
+// may simply have left, or have given up on a slow service. The time since started tells,
+// not that of this lookup: a push can spend its sender's patience on many lookups.
+func (e *Enricher) noteLookupFailed(ctx context.Context, err error, started time.Time) {
 	if metaclient.IsNotFound(err) {
+		return
+	}
+	if gone := ctx.Err(); gone != nil && errors.Is(err, gone) {
+		if e.leftWarnGate.Allow(lookupBudgetWarnEvery) {
+			e.log.Warn("ingest: the sender gave up on its push while a metadata lookup was running. A short elapsed "+
+				"time points at the sender; one near the sender's own timeout points at a slow or hung metadata service, "+
+				"or at an -ingest-metadata-wait longer than the sender allows",
+				"elapsed", time.Since(started).Round(time.Millisecond), "error", err)
+		}
 		return
 	}
 	if !e.metaWarnGate.Allow(lookupBudgetWarnEvery) {
@@ -257,7 +273,7 @@ func (e *Enricher) lookupByID(ctx context.Context, cache *reqCache, token string
 		md, err := e.containerLookup(ctx, cache, id, wait)
 		if err != nil {
 			e.log.Debug("ingest: container lookup failed", "id", clipForLog(id), "error", err)
-			e.noteLookupFailed(err)
+			e.noteLookupFailed(ctx, err, cache.started)
 			return nil, nil
 		}
 		return &md.Pod, &md.Container
@@ -265,7 +281,7 @@ func (e *Enricher) lookupByID(ctx context.Context, cache *reqCache, token string
 	pod, err := e.cfg.Meta.PodByUID(ctx, id)
 	if err != nil {
 		e.log.Debug("ingest: pod-uid lookup failed", "uid", clipForLog(id), "error", err)
-		e.noteLookupFailed(err)
+		e.noteLookupFailed(ctx, err, cache.started)
 		return nil, nil
 	}
 	return pod, nil

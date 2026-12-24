@@ -140,7 +140,7 @@ type Scraper struct {
 	failWarned *logdedupe.Table
 	// emptyTargets latches the "no scrape targets" state, so the transition and
 	// the recovery are each reported once.
-	emptyTargets    bool
+	emptyTargets    emptyCause
 	emptyTargetWarn logdedupe.Throttle
 	// The previous cycle's target count. Cycle goroutine only.
 	lastTargets    int
@@ -258,8 +258,9 @@ func (s *Scraper) fetchTargets(ctx context.Context) ([]kubemeta.ScrapeTarget, bo
 	if err == nil {
 		s.noteTargetFetchRecovered(len(targets))
 		s.lastGoodTargets, s.lastGoodAt = targets, time.Now()
+		discovered := len(targets)
 		targets = s.applyTargetHook(targets)
-		s.reportTargetSet(targets)
+		s.reportTargetSet(discovered, targets)
 		return targets, true
 	}
 	if ctx.Err() != nil {
@@ -337,6 +338,7 @@ func (s *Scraper) noteTargetFetchRecovered(targets int) {
 }
 
 func (s *Scraper) cycle(ctx context.Context) {
+	start := time.Now()
 	// On a cadence of their own, so secrets and superseded clients are released
 	// even when no target asks for them again.
 	s.sweepAuthCache()
@@ -397,13 +399,13 @@ func (s *Scraper) cycle(ctx context.Context) {
 	// service does not delay them.
 	if s.cfg.Kubelet.Endpoint != "" {
 		now := time.Now()
-		if s.cfg.Kubelet.Cadvisor && s.dueNow(due, now, dueKeyCadvisor, s.cfg.Interval) {
+		if s.cfg.Kubelet.Cadvisor && s.dueNow(due, start, now, dueKeyCadvisor, s.cfg.Interval) {
 			spawn(pipelineCadvisor, s.kubeletURLs.cadvisor, nil, s.scrapeCadvisor)
 		}
-		if s.cfg.Kubelet.NodeMetrics && s.dueNow(due, now, dueKeyNode, s.cfg.Interval) {
+		if s.cfg.Kubelet.NodeMetrics && s.dueNow(due, start, now, dueKeyNode, s.cfg.Interval) {
 			spawn(pipelineNode, s.kubeletURLs.node, nil, s.scrapeNodeMetrics)
 		}
-		if s.cfg.Kubelet.Summary && s.dueNow(due, now, dueKeySummary, s.cfg.Interval) {
+		if s.cfg.Kubelet.Summary && s.dueNow(due, start, now, dueKeySummary, s.cfg.Interval) {
 			spawn(pipelineSummary, s.kubeletURLs.summary, nil, s.scrapeSummary)
 		}
 	}
@@ -415,7 +417,7 @@ func (s *Scraper) cycle(ctx context.Context) {
 	}
 	intervals := make(map[string]time.Duration, len(targets))
 	// Read after the fetch: by how long that took, an earlier clock would judge
-	// targets not due and stamp the next due times early.
+	// targets not due.
 	now := time.Now()
 
 	for i := range targets {
@@ -428,7 +430,7 @@ func (s *Scraper) cycle(ctx context.Context) {
 			// Only an explicit interval may speed the loop's tick up.
 			intervals[key] = iv
 		}
-		if !s.dueNow(due, now, key, iv) {
+		if !s.dueNow(due, start, now, key, iv) {
 			continue
 		}
 		timeout := s.targetTimeout(t, iv)

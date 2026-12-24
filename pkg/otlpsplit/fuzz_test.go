@@ -6,7 +6,8 @@ package otlpsplit
 // (resources x scopes x leaves, sizes from tiny to cap-sized, caps from 1 KiB
 // to 64 KiB), builds it for all three signals, and asserts:
 //
-//   - every leaf ships exactly once, in order, under its own resource and scope;
+//   - every leaf ships exactly once, under its own resource and scope, in order
+//     within that scope;
 //   - every resource and every scope, empty ones included, ships at least once;
 //   - a non-empty input never yields zero parts;
 //   - the report counts exactly the parts over the cap;
@@ -14,6 +15,7 @@ package otlpsplit
 //   - the parts cost at most the documented constant multiple of the input.
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -121,6 +123,10 @@ func FuzzSplitInvariants(f *testing.F) {
 		{8, 0, 0, 3, 250, 1, 0, 8, 1, 3, 5, 1, 2, 7, 5, 0, 3, 0, 3, 0},
 		{16, 0, 2, 2, 200, 2, 0, 4, 1, 3, 3, 1, 0, 200, 0, 1, 0, 1, 0, 1, 0, 1, 0},
 		{2, 0, 0, 3, 240, 1, 0, 6, 0, 3, 1, 0, 1, 2, 0, 1, 0, 1, 0, 3, 80, 0},
+		// A scope too large to split, before one that must be split.
+		{16, 0, 0, 0, 1, 2,
+			0, 3, 0, 2, 1, 50, 1, 1, 1, 0, 3, 1, 50, 1, 1, 1, 0, 3,
+			1, 3, 1, 250, 1, 1, 1, 0, 3, 1, 250, 1, 1, 1, 0, 3, 1, 250, 1, 1, 1, 0, 3},
 		[]byte(strings.Repeat("\x03\xc8\x02\x07", 16)),
 	} {
 		f.Add(seed)
@@ -131,6 +137,43 @@ func FuzzSplitInvariants(f *testing.F) {
 		checkTracesShape(t, sh)
 		checkMetricsShape(t, sh)
 	})
+}
+
+// scopeOrder checks that the leaves of each scope arrive exactly once and in
+// order. want maps a leaf id to its scope; one scope's ids are consecutive.
+type scopeOrder struct {
+	want    []fuzzLeaf
+	last    map[fuzzLeaf]int
+	arrived int
+}
+
+func newScopeOrder(want []fuzzLeaf) *scopeOrder {
+	return &scopeOrder{want: want, last: map[fuzzLeaf]int{}}
+}
+
+func (o *scopeOrder) arrive(t *testing.T, signal string, id int, scope fuzzLeaf) {
+	t.Helper()
+	if id < 0 || id >= len(o.want) || o.want[id] != scope {
+		t.Fatalf("%s: leaf %d shipped under resource %d scope %d, which does not hold it", signal, id, scope.rid, scope.sid)
+	}
+	due, ok := o.last[scope]
+	if ok {
+		due++
+	} else {
+		due = slices.Index(o.want, scope)
+	}
+	if id != due {
+		t.Fatalf("%s: leaf %d arrived where leaf %d of its scope was due: lost, duplicated or reordered", signal, id, due)
+	}
+	o.last[scope] = id
+	o.arrived++
+}
+
+func (o *scopeOrder) checkAllArrived(t *testing.T, signal string) {
+	t.Helper()
+	if o.arrived != len(o.want) {
+		t.Fatalf("%s: %d of %d leaves shipped", signal, o.arrived, len(o.want))
+	}
 }
 
 // checkReport asserts that exactly the over-cap parts are reported, and that
@@ -199,7 +242,7 @@ func checkLogsShape(t *testing.T, sh fuzzShape) {
 		t.Fatal("logs: a non-empty input yielded zero parts")
 	}
 	var sizes, leaves []int
-	next := 0
+	order := newScopeOrder(want)
 	seenRes, seenScope := map[int]bool{}, map[[2]int]bool{}
 	for _, p := range parts {
 		sizes = append(sizes, logMarshaler.LogsSize(p))
@@ -213,21 +256,12 @@ func checkLogsShape(t *testing.T, sh fuzzShape) {
 				sid, _ := strconv.Atoi(sl.Scope().Name())
 				seenScope[[2]int{rid, sid}] = true
 				for k := 0; k < sl.LogRecords().Len(); k++ {
-					id := idOf(sl.LogRecords().At(k).Attributes(), "id")
-					if id != next {
-						t.Fatalf("logs: record %d arrived where record %d was due — lost, duplicated or reordered", id, next)
-					}
-					if w := want[id]; w.rid != rid || w.sid != sid {
-						t.Fatalf("logs: record %d shipped under resource %d scope %d, want %d/%d", id, rid, sid, w.rid, w.sid)
-					}
-					next++
+					order.arrive(t, "logs", idOf(sl.LogRecords().At(k).Attributes(), "id"), fuzzLeaf{rid, sid})
 				}
 			}
 		}
 	}
-	if next != len(want) {
-		t.Fatalf("logs: %d of %d records shipped", next, len(want))
-	}
+	order.checkAllArrived(t, "logs")
 	if len(seenRes) != len(sh.res) || len(seenScope) != scopes {
 		t.Errorf("logs: %d/%d resources and %d/%d scopes shipped; an empty one's identity was dropped",
 			len(seenRes), len(sh.res), len(seenScope), scopes)
@@ -260,7 +294,7 @@ func checkTracesShape(t *testing.T, sh fuzzShape) {
 		t.Fatal("traces: a non-empty input yielded zero parts")
 	}
 	var sizes, leaves []int
-	next := 0
+	order := newScopeOrder(want)
 	for _, p := range parts {
 		sizes = append(sizes, traceMarshaler.TracesSize(p))
 		leaves = append(leaves, p.SpanCount())
@@ -271,29 +305,20 @@ func checkTracesShape(t *testing.T, sh fuzzShape) {
 				ss := rs.ScopeSpans().At(j)
 				sid, _ := strconv.Atoi(ss.Scope().Name())
 				for k := 0; k < ss.Spans().Len(); k++ {
-					id := idOf(ss.Spans().At(k).Attributes(), "id")
-					if id != next {
-						t.Fatalf("traces: span %d arrived where span %d was due", id, next)
-					}
-					if w := want[id]; w.rid != rid || w.sid != sid {
-						t.Fatalf("traces: span %d shipped under resource %d scope %d, want %d/%d", id, rid, sid, w.rid, w.sid)
-					}
-					next++
+					order.arrive(t, "traces", idOf(ss.Spans().At(k).Attributes(), "id"), fuzzLeaf{rid, sid})
 				}
 			}
 		}
 	}
-	if next != len(want) {
-		t.Fatalf("traces: %d of %d spans shipped", next, len(want))
-	}
+	order.checkAllArrived(t, "traces")
 	checkReport(t, "traces", sizes, leaves, sh.capBytes, rep)
 	checkAmplification(t, "traces", sizes, traceMarshaler.TracesSize(td), logsAmplificationBound)
 }
 
 func checkMetricsShape(t *testing.T, sh fuzzShape) {
 	md := pmetric.NewMetrics()
-	type point struct{ metric int }
-	var want []point
+	var want []fuzzLeaf
+	var metricOf []int // point id -> metric id
 	metrics := 0
 	for r, res := range sh.res {
 		rm := md.ResourceMetrics().AppendEmpty()
@@ -311,7 +336,8 @@ func checkMetricsShape(t *testing.T, sh fuzzShape) {
 					a := appendFuzzPoint(m, leaf.kind)
 					a.PutInt("id", int64(len(want)))
 					a.PutStr("pad", fuzzPad(pad))
-					want = append(want, point{metrics})
+					want = append(want, fuzzLeaf{r, s})
+					metricOf = append(metricOf, metrics)
 				}
 				metrics++
 			}
@@ -322,7 +348,7 @@ func checkMetricsShape(t *testing.T, sh fuzzShape) {
 		t.Fatal("metrics: a non-empty input yielded zero parts")
 	}
 	var sizes, leaves []int
-	next := 0
+	order := newScopeOrder(want)
 	seenMetric := map[int]bool{}
 	for _, p := range parts {
 		sizes = append(sizes, metricMarshaler.MetricsSize(p))
@@ -331,8 +357,11 @@ func checkMetricsShape(t *testing.T, sh fuzzShape) {
 		leaf := max(p.MetricCount(), p.DataPointCount())
 		leaves = append(leaves, leaf)
 		for i := 0; i < p.ResourceMetrics().Len(); i++ {
-			sms := p.ResourceMetrics().At(i).ScopeMetrics()
+			rm := p.ResourceMetrics().At(i)
+			rid := idOf(rm.Resource().Attributes(), "rid")
+			sms := rm.ScopeMetrics()
 			for j := 0; j < sms.Len(); j++ {
+				sid, _ := strconv.Atoi(sms.At(j).Scope().Name())
 				ms := sms.At(j).Metrics()
 				for k := 0; k < ms.Len(); k++ {
 					m := ms.At(k)
@@ -340,21 +369,16 @@ func checkMetricsShape(t *testing.T, sh fuzzShape) {
 					seenMetric[mid] = true
 					eachFuzzPoint(m, func(a pcommon.Map) {
 						id := idOf(a, "id")
-						if id != next {
-							t.Fatalf("metrics: point %d arrived where point %d was due", id, next)
+						order.arrive(t, "metrics", id, fuzzLeaf{rid, sid})
+						if metricOf[id] != mid {
+							t.Fatalf("metrics: point %d shipped under metric %d, want %d", id, mid, metricOf[id])
 						}
-						if want[id].metric != mid {
-							t.Fatalf("metrics: point %d shipped under metric %d, want %d", id, mid, want[id].metric)
-						}
-						next++
 					})
 				}
 			}
 		}
 	}
-	if next != len(want) {
-		t.Fatalf("metrics: %d of %d data points shipped", next, len(want))
-	}
+	order.checkAllArrived(t, "metrics")
 	if len(seenMetric) != metrics {
 		t.Errorf("metrics: %d of %d metrics shipped", len(seenMetric), metrics)
 	}

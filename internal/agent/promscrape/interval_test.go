@@ -374,7 +374,7 @@ func TestDueNowAbsorbsAnEarlyTickAndAdvancesFromTheDueTime(t *testing.T) {
 				s.setSchedule(map[string]time.Time{key: tc.seeded}, nil)
 			}
 			due := map[string]time.Time{}
-			if got := s.dueNow(due, now, key, iv); got != tc.wantDue {
+			if got := s.dueNow(due, now, now, key, iv); got != tc.wantDue {
 				t.Fatalf("due = %v, want %v: %s", got, tc.wantDue, tc.violation)
 			}
 			if got := due[key]; !got.Equal(tc.wantNext) {

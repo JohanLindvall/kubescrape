@@ -27,6 +27,8 @@ Series filters and target splitters live in the `metrics` section of `-config`
 Histograms and summaries are converted to proper OTLP Histogram/Summary
 points (de-cumulated buckets, explicit bounds, quantiles); counters become
 cumulative monotonic sums.
+Their start time is the agent's own start. A sample whose
+exposition timestamp is not later than that is exported without a start time.
 
 Per-target outcomes — pipeline, URL, source, monitor, up, error, duration,
 samples, scrape time — are served on `GET /debug/targets` (failures first,
@@ -48,8 +50,9 @@ all honored automatically, no agent flags involved.
 targets this node was handed on the last successful fetch, after the transforms
 file's `targets:` hook. **Absent** means annotation and monitor scraping is off
 (`-metrics=false`); **0** means the metadata service answered and this node has
-no targets — the agent warns naming the node with a remediation hint, re-states
-it every 30 minutes while it stays true, and logs an Info when targets appear.
+no targets, or that the hook dropped them all — the agent warns naming the node
+and which of the two it is, re-states it every 30 minutes while it stays true,
+and logs an Info when targets appear.
 It does not count the kubelet pipelines, which are configured rather than
 discovered.
 

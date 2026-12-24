@@ -411,7 +411,21 @@ func BenchmarkParseLargeScrape(b *testing.B) {
 		sb.WriteByte(byte('0' + i%10))
 		sb.WriteString("\"} 12345.678\n")
 	}
-	input := sb.String()
+	benchmarkParse(b, sb.String(), 10_000)
+}
+
+// Every line has a value no other line has, so none is already interned.
+func BenchmarkParseUniqueValues(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("# TYPE bench_metric counter\n")
+	for i := range 10_000 {
+		fmt.Fprintf(&sb, "bench_metric_total{pod=\"pod-%020d\",idx=\"%d\"} 12345.678\n", i, i%10)
+	}
+	benchmarkParse(b, sb.String(), 10_000)
+}
+
+func benchmarkParse(b *testing.B, input string, samples int) {
+	b.Helper()
 	b.SetBytes(int64(len(input)))
 	b.ReportAllocs()
 	for b.Loop() {
@@ -421,8 +435,8 @@ func BenchmarkParseLargeScrape(b *testing.B) {
 			b.Fatal(err)
 		}
 		Put(p)
-		if n != 10_000 {
-			b.Fatalf("n=%d", n)
+		if n != samples {
+			b.Fatalf("n=%d, want %d", n, samples)
 		}
 	}
 }

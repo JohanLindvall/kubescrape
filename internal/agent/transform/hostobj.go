@@ -464,12 +464,12 @@ func (s *spanObj) Attr(name string) (starlark.Value, error) {
 	return nil, nil
 }
 
-// spanDurationMs is a span's duration in milliseconds. An unfinished span (end unset)
-// or a clock-skewed one reads as 0, the rule cumagg.SpanSeconds and tailsample's
+// spanDurationMs is a span's duration in milliseconds. A span without a start or an
+// end, or a clock-skewed one, reads as 0, the rule cumagg.SpanSeconds and tailsample's
 // latency policy apply, not as a huge negative number.
 func spanDurationMs(sp ptrace.Span) starlark.Float {
 	start, end := sp.StartTimestamp(), sp.EndTimestamp()
-	if end <= start {
+	if start == 0 || end <= start {
 		return 0
 	}
 	return starlark.Float(float64(end-start) / 1e6)

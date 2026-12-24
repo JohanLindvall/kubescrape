@@ -176,10 +176,11 @@ func AppendValueKeyPart(dst []byte, v pcommon.Value) []byte {
 	return AppendKeyPart(dst, Trunc(ValueStr(v)))
 }
 
-// SpanSeconds is a span's duration, 0 for an unset or clock-skewed end.
+// SpanSeconds is a span's duration, 0 for an unset start or end and for a clock-skewed
+// end.
 func SpanSeconds(span ptrace.Span) float64 {
 	end, start := span.EndTimestamp(), span.StartTimestamp()
-	if end <= start {
+	if start == 0 || end <= start {
 		return 0
 	}
 	return float64(end-start) / float64(time.Second)
@@ -250,15 +251,4 @@ func HistMetric(sm pmetric.ScopeMetrics, name, desc string) pmetric.HistogramDat
 	h := m.SetEmptyHistogram()
 	h.SetAggregationTemporality(pmetric.AggregationTemporalityCumulative)
 	return h.DataPoints()
-}
-
-// ClampStart bounds a series' start timestamp by the timestamp of its point. An
-// export reads its clock before it takes the series lock, so a series admitted
-// in between starts after ts, which OTLP forbids. Call it wherever a Meta.Start
-// is written next to an export timestamp.
-func ClampStart(start, ts pcommon.Timestamp) pcommon.Timestamp {
-	if start > ts {
-		return ts
-	}
-	return start
 }

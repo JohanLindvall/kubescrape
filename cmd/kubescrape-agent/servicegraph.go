@@ -435,7 +435,7 @@ func serviceGraphShardConfig(sec *servicegraph.ReshardConfig) (servicegraph.Resh
 	switch {
 	case *serviceGraphShards > 1 && cfg.StatefulSet == "" && len(cfg.Endpoints) == 0:
 		return cfg, fmt.Errorf("-service-graph-shards=%d has nothing to address: set -service-graph-endpoint to the tier's governing headless Service, or name the shards in the config's serviceGraphShards section", *serviceGraphShards)
-	case *serviceGraphEndpoint != "" && cfg.Replicas <= 0:
+	case *serviceGraphEndpoint != "" && cfg.Replicas <= 0 && len(cfg.Endpoints) == 0:
 		return cfg, fmt.Errorf("-service-graph-endpoint %q has no shard count: set -service-graph-shards to the StatefulSet's replica count (it is part of the ring's definition, so every shard must be given the same number)", *serviceGraphEndpoint)
 	}
 	return cfg, nil

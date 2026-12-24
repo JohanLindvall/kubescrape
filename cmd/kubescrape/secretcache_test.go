@@ -2,8 +2,8 @@
 
 package main
 
-// The failure cache is shared by the whole fleet, but Get runs on one request's
-// context. Only failures that describe the cluster may be cached.
+// The failure cache is shared by the whole fleet, so only failures that describe the
+// cluster may be cached.
 
 import (
 	"context"
@@ -55,9 +55,9 @@ func TestSecretReaderCachesClusterFailures(t *testing.T) {
 	}
 }
 
-// A disconnecting agent cancels its request. Caching that would break the
-// credential for every other agent until the entry expired.
-func TestSecretReaderDoesNotCacheCallerCancellation(t *testing.T) {
+// Caching a cancellation would break the credential for every agent until the entry
+// expired.
+func TestSecretReaderDoesNotCacheCancellation(t *testing.T) {
 	var calls int
 	r := &k8sSecretReader{client: countingClient(t, &calls, func() (runtime.Object, error) {
 		return nil, context.Canceled
@@ -74,7 +74,7 @@ func TestSecretReaderDoesNotCacheCallerCancellation(t *testing.T) {
 	})
 	val, err := r.Get(context.Background(), "ns", "tok", "token")
 	if err != nil {
-		t.Fatalf("healthy caller inherited the cancelled caller's error: %v", err)
+		t.Fatalf("a healthy read inherited the cancelled one's error: %v", err)
 	}
 	if val != "v" {
 		t.Errorf("value = %q, want v", val)

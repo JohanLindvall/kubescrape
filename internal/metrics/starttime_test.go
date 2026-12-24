@@ -43,10 +43,6 @@ func forEachNumberPoint(exp *capExporter, fn func(m pmetric.Metric, dp pmetric.N
 	}
 }
 
-// StartTimeUnixNano == TimeUnixNano encodes a point that RESET at that instant, and
-// snapshot() does not reset counters. Stamping the export time on both would make a
-// cumulative-to-delta consumer report the whole running total every interval, and
-// Google Cloud Monitoring rejects such a point.
 func TestCumulativeStartIsNotTheExportTime(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)
@@ -189,12 +185,12 @@ func TestIdleGaugeResetStartsItsNewStreamNow(t *testing.T) {
 
 	s := newTestSeries(seriesSpec{name: "g", kind: kindGauge, action: actionInc, expiration: 10 * time.Second})
 	s.observe(labels{}.set("k", "v"), 1, xxh3.Uint128{}, emptyResource, nil)
-	if out := s.snapshot(); len(out) != 1 || out[0].value != 1 {
+	if out := s.snapshot(time.Unix(testNow(), 0)); len(out) != 1 || out[0].value != 1 {
 		t.Fatalf("first snapshot = %+v, want one sample of value 1", out)
 	}
 
 	setTimeForTest(time.Unix(t0+60, 0)) // idle past maxAge: the reset
-	s.snapshot()
+	s.snapshot(time.Unix(testNow(), 0))
 	for samp := range s.all() {
 		if samp.value != 0 {
 			t.Errorf("idle gauge kept value %v, want the reset to 0", samp.value)

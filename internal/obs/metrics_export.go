@@ -33,10 +33,11 @@ var (
 			"producer of that record — a multi-megabyte log line, a histogram with an enormous label set — or "+
 			"raise the cap if the collector's receive limit allows). framing: the split was ABANDONED because "+
 			"the framing every part re-copies (the resource attributes, the scope identity, or a metric's "+
-			"description) left too little room under the cap for content, so the remainder shipped as one "+
-			"over-cap part instead of as thousands of near-empty ones — on the unauthenticated -ingest and "+
+			"description) left too little room under the cap for content, so the affected scopes of that resource, or "+
+			"that metric, shipped as one over-cap part instead of as thousands of near-empty ones; what could "+
+			"still be split was sent separately — on the unauthenticated -ingest and "+
 			"trace-tier listeners that shape is what a hostile sender constructs, so read a rate here as a "+
-			"sender pushing a resource nearly as large as the cap; the accompanying throttled warning names "+
+			"sender pushing a resource, scope or metric description nearly as large as the cap; the accompanying throttled warning names "+
 			"the signal and the sizes.", "signal", "reason")
 	ExportRejected = Registry.CounterVec("kubescrape_export_rejected_records_total",
 		"Records the collector REJECTED inside a payload it otherwise accepted (OTLP partial_success), by signal. "+

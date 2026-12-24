@@ -130,18 +130,22 @@ INDEXED monitor endpoint — the monitor failed to parse, was refused by
 `-monitor-namespaces`, or the ref is a typo) and `bad_request`. Each logs once
 per ref, or once per process for the flag-level ones, and never the token.
 Every one of them becomes `up=0` on a target whose agent sees only a status
-code.
+code. An agent that leaves before the Secret is read is none of these: it shows
+only as code `499` in `kubescrape_http_requests_total`. The read continues
+without it, so the next request finds the value cached.
 
 ## Scrape annotations
 
 On pods, or on Services whose selector matches the pod (service ports
 translate through `targetPort`; duplicates across both sources are reported
-once, pod source wins):
+once, pod source wins). An `ExternalName` Service selects no pods, for
+annotations and monitors alike: Kubernetes ignores its selector, including one
+left over from before the Service changed to that type.
 
 | Annotation | Meaning |
 |---|---|
 | `prometheus.io/scrape` | `"true"` to generate targets |
-| `prometheus.io/port` | comma-separated port numbers and/or names; absent = every declared port. A NAME resolves to exactly one port, and identically on every path (this annotation, a Service's named `targetPort`, a monitor endpoint): a **regular container's** declaration is preferred over an init/sidecar or ephemeral one — matching `podutil.FindPort` and the EndpointSlice controller, so a native sidecar sharing the app's port name cannot win — and a name only a sidecar declares still resolves, since Kubernetes has no answer for that case at all. `/v1/explain` reports which case applied |
+| `prometheus.io/port` | comma-separated port numbers and/or names; absent = every declared **TCP** port. A UDP or SCTP port is used only when this annotation names it. On a Service, the protocol that counts is the Service port's and, for a named `targetPort`, that of the container port it resolves to; a numeric `targetPort` of a TCP Service port is used even if the container declares that number as UDP, because Kubernetes publishes an endpoint for it. A NAME resolves to exactly one port, and identically on every path (this annotation, a Service's named `targetPort`, a monitor endpoint): a **TCP** declaration is preferred over a UDP or SCTP one, then a **regular container's** over an init/sidecar or ephemeral one. For a TCP Service port that matches `podutil.FindPort` and the EndpointSlice controller, which require the protocol to match and, since Kubernetes v1.32, search native sidecars after the regular containers. A name that only an ordinary init or ephemeral container declares, or that no container declares as TCP, still resolves here although Kubernetes has no answer for it. `/v1/explain` reports which case applied |
 | `prometheus.io/path` | default `/metrics` |
 | `prometheus.io/scheme` | `http` (default) or `https` |
 

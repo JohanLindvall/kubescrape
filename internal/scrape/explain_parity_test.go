@@ -11,7 +11,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// Only an absent or all-blank port annotation falls back to the declared ports.
+// Only an absent or all-blank port annotation falls back to the declared TCP ports.
 // One that is non-blank but splits to no entries (",") serves nothing, and
 // explain must say so.
 

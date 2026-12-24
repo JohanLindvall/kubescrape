@@ -3,10 +3,7 @@
 package scrape
 
 // A native sidecar (an initContainer with restartPolicy: Always) may declare
-// the same port name as the app, and kubemeta.Pod lists it first. Regular
-// containers must win, with init and ephemeral ones only a fallback:
-// Kubernetes' FindPort, and so every EndpointSlice, looks at spec.containers
-// only.
+// the same port name as the app, and kubemeta.Pod lists it first. The app must win.
 
 import (
 	"slices"
@@ -55,7 +52,7 @@ func TestNativeSidecarDoesNotWinAPortNameFromTheAppContainer(t *testing.T) {
 		{"podmonitor endpoint targetPort", targetPorts(PodMonitorTargets(pod, "ns/pm", servicemonitors.Endpoint{TargetPort: new(intstr.FromString("metrics"))}))},
 	} {
 		if !slices.Equal(tc.ports, []int32{want}) {
-			t.Errorf("%s resolved %v, want the app container's %d: podutil.FindPort walks spec.containers only, so the sidecar's declaration is not what the rest of the stack scrapes", tc.path, tc.ports, want)
+			t.Errorf("%s resolved %v, want the app container's %d", tc.path, tc.ports, want)
 		}
 	}
 }
@@ -68,8 +65,6 @@ func TestRegularContainerWinsWhicheverOrderTheDocumentHasThem(t *testing.T) {
 	}
 }
 
-// FindPort has no answer for a name only a sidecar declares, so resolving it
-// contradicts nothing; refusing it would stop scraping that port.
 func TestSidecarOnlyPortNameStillResolves(t *testing.T) {
 	pod := basePod()
 	pod.Containers = []kubemeta.Container{
@@ -123,7 +118,7 @@ func TestExplainNamesTheRegularContainersPortForASidecarCollision(t *testing.T) 
 	if !slices.Equal(verdicts[0].Ports, []int32{9090}) {
 		t.Errorf("explain resolves %v, the derivation serves %v", verdicts[0].Ports, targetPorts(PodTargets(pod)))
 	}
-	for _, want := range []string{`2 containers declare a port named "metrics"`, "port 9090 resolves", "prefers a REGULAR container's declaration"} {
+	for _, want := range []string{`2 containers declare a port named "metrics"`, "port 9090 resolves", "a REGULAR container's declaration over an init/sidecar"} {
 		if !containsNote(verdicts[0].Note, want) {
 			t.Errorf("note = %q, want it to mention %q", verdicts[0].Note, want)
 		}

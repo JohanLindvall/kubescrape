@@ -421,7 +421,7 @@ func (r *Registry) Export(ctx context.Context, exp Exporter, res pcommon.Resourc
 	ts := time.Now()
 	var snaps []seriesSnap
 	for _, s := range series {
-		samples := s.snapshot()
+		samples := s.snapshot(ts)
 		if len(samples) == 0 {
 			continue
 		}
@@ -433,10 +433,10 @@ func (r *Registry) Export(ctx context.Context, exp Exporter, res pcommon.Resourc
 	}
 	err := exp.ExportMetrics(ctx, md)
 	if err != nil {
-		// Nothing is retained, so give back each counter's undelivered zero
-		// baseline. The next export re-reads every value.
+		// Nothing is retained: the next export re-reads every value.
+		baseline := !partlyDelivered(err)
 		for _, sn := range snaps {
-			sn.s.rearm(sn.samples)
+			sn.s.rearm(sn.samples, baseline)
 		}
 	}
 	return err

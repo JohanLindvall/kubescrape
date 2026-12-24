@@ -25,6 +25,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -400,11 +401,21 @@ func (r *Router) sendSplit(ctx context.Context, signal string, def func() error,
 				r.logger().Debug("a route share failed transiently; holding this payload's default share for the producer's retry",
 					"signal", signal)
 			}
-			return otlpexport.JoinErrs(errs)
+			return joinShares(errs)
 		}
 		errs = append(errs, def())
 	}
-	return otlpexport.JoinErrs(errs)
+	return joinShares(errs)
+}
+
+// joinShares is JoinErrs for the results of shares that were all sent, so that a nil
+// result is a share its destination accepted.
+func joinShares(errs []error) error {
+	err := otlpexport.JoinErrs(errs)
+	if err != nil && slices.Contains(errs, nil) {
+		return otlpexport.MarkPartlyDelivered(err)
+	}
+	return err
 }
 
 // exportRouteTraces sends td to route i. A destination without trace support fails like

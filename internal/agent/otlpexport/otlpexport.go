@@ -585,10 +585,10 @@ func (c *Client) noteSplit(signal string, parts int, rep otlpsplit.Report) {
 		obs.ExportOversizeParts.WithLabelValues(signal, "framing").Add(float64(rep.Abandoned))
 		if allow, _ := c.splitLog.Allow(signal + "/framing"); allow {
 			slog.Default().Warn("abandoning an OTLP size split: the resource, scope or metric framing every "+
-				"part must re-copy leaves too little room under the send cap, so the remainder ships whole and "+
-				"the collector will reject it; splitting on would have delivered nothing either, at thousands "+
-				"of times the cost. Look for a sender pushing a near-cap resource attribute; further reports "+
-				"are throttled",
+				"part must re-copy leaves too little room under the send cap, so what shares that framing ships as "+
+				"one part over the cap and the collector will reject it; splitting it could cost thousands of "+
+				"times its size. The rest of the payload is sent separately. Look for a sender pushing a "+
+				"near-cap resource or scope attribute, or metric description; further reports are throttled",
 				"signal", signal, "count", rep.Abandoned, "maxSendBytes", c.cfg.MaxSendBytes)
 		}
 	}

@@ -90,7 +90,7 @@ type compiledSplitRule struct {
 var defaultDatapointAttrs = []string{"k8s.node.name"}
 
 type groupMapping struct {
-	label, attr string
+	label string
 	// slot indexes the per-ATTRIBUTE value vector (splitBatcher.vals). Several
 	// labels may map to one attribute (namespace and exported_namespace), so
 	// keying on per-label values would give one object several identical
@@ -153,8 +153,7 @@ func NewSplitters(cfgs []SplitterConfig) ([]*Splitter, error) {
 					cr.slotAttrs = append(cr.slotAttrs, attr)
 				}
 				cr.groupBy = append(cr.groupBy, groupMapping{
-					label: label, attr: attr,
-					slot: slot, normalize: attr == "container.id",
+					label: label, slot: slot, normalize: attr == "container.id",
 				})
 			}
 			cr.datapointAttr = defaultDatapointAttrs

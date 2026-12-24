@@ -3,10 +3,7 @@
 package scrape
 
 // A native sidecar (an initContainer with restartPolicy: Always) may declare
-// the same port name as the app, and kubemeta.Pod lists it first. Regular
-// containers must win, with init and ephemeral ones only a fallback:
-// Kubernetes' FindPort, and so every EndpointSlice, searches spec.containers
-// first and, since v1.32, native sidecars after them.
+// the same port name as the app, and kubemeta.Pod lists it first. The app must win.
 
 import (
 	"slices"
@@ -55,7 +52,7 @@ func TestNativeSidecarDoesNotWinAPortNameFromTheAppContainer(t *testing.T) {
 		{"podmonitor endpoint targetPort", targetPorts(PodMonitorTargets(pod, "ns/pm", servicemonitors.Endpoint{TargetPort: new(intstr.FromString("metrics"))}))},
 	} {
 		if !slices.Equal(tc.ports, []int32{want}) {
-			t.Errorf("%s resolved %v, want the app container's %d: podutil.FindPort searches spec.containers first, so the sidecar's declaration is not what the rest of the stack scrapes", tc.path, tc.ports, want)
+			t.Errorf("%s resolved %v, want the app container's %d", tc.path, tc.ports, want)
 		}
 	}
 }
@@ -68,9 +65,6 @@ func TestRegularContainerWinsWhicheverOrderTheDocumentHasThem(t *testing.T) {
 	}
 }
 
-// FindPort resolves a name only a native sidecar declares since v1.32, and has no
-// answer for an ordinary init or ephemeral container's, so resolving both
-// contradicts nothing.
 func TestSidecarOnlyPortNameStillResolves(t *testing.T) {
 	pod := basePod()
 	pod.Containers = []kubemeta.Container{

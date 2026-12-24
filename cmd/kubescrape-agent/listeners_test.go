@@ -121,8 +121,6 @@ func TestValidateConfigRefusesAnyTwoListenersOnOneAddress(t *testing.T) {
 	}
 }
 
-// An address that parses as host:port can still fail at bind, whose error does not
-// name the flag.
 func TestValidateConfigRefusesAddressesThatCannotBeBound(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	on := *ingestOn

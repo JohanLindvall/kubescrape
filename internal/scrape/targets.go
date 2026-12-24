@@ -107,9 +107,9 @@ type ServiceDoor struct {
 	scheme string
 	path   string
 	ports  []services.Port
-	// defaulted: no annotation names the ports, so only TCP ones are used.
-	defaulted bool
-	info      *kubemeta.Service
+	// tcpOnly holds when no annotation names the ports (targetsTCP).
+	tcpOnly bool
+	info    *kubemeta.Service
 }
 
 // NewServiceDoor resolves a Service's annotation door. A Service that is not
@@ -123,15 +123,16 @@ func NewServiceDoor(svc *services.Service) ServiceDoor {
 	if refused != 0 {
 		return ServiceDoor{}
 	}
+	d := closedServiceDoor(svc, nil)
+	d.open, d.scheme, d.path, d.info = true, scheme, path, serviceInfo(svc)
+	return d
+}
+
+// closedServiceDoor resolves which ports a Service's door selects, whether or not the
+// Service is opted in. tr is as for selectServicePorts.
+func closedServiceDoor(svc *services.Service, tr *portTrace) ServiceDoor {
 	_, explicit := portAnnotation(svc.Annotations)
-	return ServiceDoor{
-		open:      true,
-		scheme:    scheme,
-		path:      path,
-		ports:     selectServicePorts(svc, nil),
-		defaulted: !explicit,
-		info:      serviceInfo(svc),
-	}
+	return ServiceDoor{ports: selectServicePorts(svc, tr), tcpOnly: !explicit}
 }
 
 // Targets derives the door's targets on one pod.
@@ -164,7 +165,7 @@ func (d *ServiceDoor) podPorts(dst []int32, pod kubemeta.Pod, tr *portTrace) []i
 		}
 		port, ok := targetPodPort(pod, sp)
 		switch {
-		case d.defaulted && !targetsTCP(pod, sp):
+		case d.tcpOnly && !targetsTCP(pod, sp):
 			tr.settle(portNotTCP, 0)
 		case ok && slices.Contains(dst, port): // at most MaxPortsPerPod long
 			tr.settle(portDuplicate, port)
@@ -812,8 +813,10 @@ func (ix *servicePortIndex) appendMatches(dst []int32, entry string) []int32 {
 	return dst
 }
 
-// targetsTCP reports whether nothing on a Service port's way to the pod is
-// declared as UDP or SCTP. A targetPort name the pod lacks is not its concern.
+// targetsTCP reports whether a Service port leads to TCP: the port itself and, when its
+// targetPort is a name, the declaration that resolves to. A numeric targetPort that a
+// container declares as UDP still counts as TCP, because Kubernetes publishes an endpoint
+// for the TCP Service port. A name the pod lacks is not its concern.
 func targetsTCP(pod kubemeta.Pod, sp services.Port) bool {
 	if !isTCP(sp.Protocol) {
 		return false

@@ -23,6 +23,15 @@ import (
 // scrapeFailWarnEvery: it is a standing condition, not an incident.
 const emptyTargetsWarnEvery = 30 * time.Minute
 
+// emptyCause says why a node has no scrape targets.
+type emptyCause uint8
+
+const (
+	notEmpty        emptyCause = iota
+	emptyDiscovered            // the metadata service returned none
+	emptyByHook                // TargetHook dropped every one
+)
+
 // reportTargetSet publishes the count of targets left after TargetHook and reports
 // the set changing size (Debug) or being empty (Warn, then Info on recovery). An
 // empty set leaves no other evidence, because no scrape runs and so none fails.
@@ -42,25 +51,28 @@ func (s *Scraper) reportTargetSet(discovered int, targets []kubemeta.ScrapeTarge
 
 	switch {
 	case n == 0:
-		byHook := discovered > 0
-		if !s.emptyTargets || byHook != s.emptyByHook {
-			s.emptyTargets, s.emptyByHook = true, byHook
+		cause := emptyDiscovered
+		if discovered > 0 {
+			cause = emptyByHook
+		}
+		if s.emptyTargets != cause {
+			s.emptyTargets = cause
 			s.emptyTargetWarn = logdedupe.Throttle{} // a fresh outage or cause says so at once
 		}
 		if !s.emptyTargetWarn.Allow(emptyTargetsWarnEvery) {
 			return
 		}
-		if byHook {
+		if cause == emptyByHook {
 			s.log.Warn("the transforms file's targets: hook dropped every scrape target of this node, so nothing is being scraped from pods or Services here",
-				"node", s.cfg.Node, "discovered", discovered,
+				"node", s.cfg.Node, "targets", discovered,
 				"note", "discovery works; check the drop() conditions in the transforms file's target(t) function")
 			return
 		}
 		s.log.Warn("the metadata service returned NO scrape targets for this node, so nothing is being scraped from pods or Services here",
 			"node", s.cfg.Node,
 			"note", "annotate a pod or Service with prometheus.io/scrape=true, or check that the ServiceMonitor/PodMonitor selects a pod on THIS node and that the metadata service runs -servicemonitors; GET /v1/explain/{namespace}/{pod} on the metadata service says why one pod is not a target")
-	case s.emptyTargets:
-		s.emptyTargets = false
+	case s.emptyTargets != notEmpty:
+		s.emptyTargets = notEmpty
 		s.log.Info("scrape targets discovered for this node", "node", s.cfg.Node, "targets", n)
 	}
 }

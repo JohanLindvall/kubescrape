@@ -41,6 +41,8 @@ func splitToken(token string) (kind, id string, ok bool) {
 // lookups and the budgets bounding what one request may cost. One per request: the
 // Enricher is shared by concurrent handlers.
 type reqCache struct {
+	// started is when the push's enrichment began.
+	started time.Time
 	// ids memoises attribution lookups per token.
 	ids map[string]idResult
 	// probes memoises wait-free resolvability answers, negatives included:
@@ -84,7 +86,7 @@ type reqCache struct {
 // newReqCache allocates only what every push writes; the other maps are made by
 // their writers.
 func newReqCache() *reqCache {
-	return &reqCache{ids: map[string]idResult{}}
+	return &reqCache{started: time.Now(), ids: map[string]idResult{}}
 }
 
 // maxInternedTokens bounds reqCache.tokens: past the lookup budget nothing new
@@ -162,8 +164,9 @@ func (e *Enricher) warnWaitBudget() {
 // is not answering, which the counter would show only as "unresolved".
 //
 // ctx is the push's own. A lookup that ended with it is reported apart: the sender
-// may simply have left, or have given up on a hung service, which elapsed tells.
-func (e *Enricher) noteLookupFailed(ctx context.Context, err error, elapsed time.Duration) {
+// may simply have left, or have given up on a slow service. The time since started tells,
+// not that of this lookup: a push can spend its sender's patience on many lookups.
+func (e *Enricher) noteLookupFailed(ctx context.Context, err error, started time.Time) {
 	if metaclient.IsNotFound(err) {
 		return
 	}
@@ -172,7 +175,7 @@ func (e *Enricher) noteLookupFailed(ctx context.Context, err error, elapsed time
 			e.log.Warn("ingest: the sender gave up on its push while a metadata lookup was running. A short elapsed "+
 				"time points at the sender; one near the sender's own timeout points at a slow or hung metadata service, "+
 				"or at an -ingest-metadata-wait longer than the sender allows",
-				"elapsed", elapsed.Round(time.Millisecond), "error", err)
+				"elapsed", time.Since(started).Round(time.Millisecond), "error", err)
 		}
 		return
 	}
@@ -266,12 +269,11 @@ func (e *Enricher) lookupByID(ctx context.Context, cache *reqCache, token string
 	if probe {
 		cache.probeLookups++
 	}
-	start := time.Now()
 	if kind == tokContainer {
 		md, err := e.containerLookup(ctx, cache, id, wait)
 		if err != nil {
 			e.log.Debug("ingest: container lookup failed", "id", clipForLog(id), "error", err)
-			e.noteLookupFailed(ctx, err, time.Since(start))
+			e.noteLookupFailed(ctx, err, cache.started)
 			return nil, nil
 		}
 		return &md.Pod, &md.Container
@@ -279,7 +281,7 @@ func (e *Enricher) lookupByID(ctx context.Context, cache *reqCache, token string
 	pod, err := e.cfg.Meta.PodByUID(ctx, id)
 	if err != nil {
 		e.log.Debug("ingest: pod-uid lookup failed", "uid", clipForLog(id), "error", err)
-		e.noteLookupFailed(ctx, err, time.Since(start))
+		e.noteLookupFailed(ctx, err, cache.started)
 		return nil, nil
 	}
 	return pod, nil

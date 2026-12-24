@@ -246,26 +246,13 @@ func pathRefusedVerdicts(annotations map[string]string) []PortVerdict {
 
 // podPortVerdict words one step of podPorts.
 func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
-	v := PortVerdict{Entry: st.entry}
-	declared := st.entry == ""
-	if declared {
-		v.Entry = st.portName
-		if v.Entry == "" {
-			v.Entry = strconv.Itoa(int(st.port))
-		}
-	}
+	v := PortVerdict{Entry: entryLabel(st.entry, st.portName, st.port)}
 	switch st.outcome {
 	case portServed:
 		v.Ports = []int32{st.port}
-		switch {
-		case declared:
+		v.Note = servedPortNote(pod, st.portName, st.port, podAnnotationRemedy)
+		if st.entry == "" {
 			v.Note = "declared container port (no prometheus.io/port annotation; every declared TCP port is a target)"
-		case st.portName != "":
-			v.Note = namedPortNote(pod, st.portName, st.port, podAnnotationRemedy)
-		case containerDeclaresNumber(pod, st.port):
-			v.Note = notTCPNote(pod, st.port)
-		default:
-			v.Note = fmt.Sprintf("no container declares port %d — the target is still served (containerPort declarations are optional), but if nothing listens there the scrape will fail", st.port)
 		}
 	case portUnresolved:
 		if allDigits(st.entry) {
@@ -283,6 +270,30 @@ func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
 		v.Note = CeilingNote("port " + strconv.Itoa(int(st.port)))
 	}
 	return foldRepeats(v, st)
+}
+
+// entryLabel names a port in a verdict: the annotation entry or, without one, the
+// declaration's name or number.
+func entryLabel(entry, name string, port int32) string {
+	if entry == "" {
+		entry = name
+	}
+	if entry == "" {
+		entry = strconv.Itoa(int(port))
+	}
+	return entry
+}
+
+// servedPortNote is the caveat for a served port, resolved through a container port name
+// or (name == "") by number.
+func servedPortNote(pod kubemeta.Pod, name string, port int32, remedy nameRemedy) string {
+	switch {
+	case name != "":
+		return namedPortNote(pod, name, port, remedy)
+	case containerDeclaresNumber(pod, port):
+		return notTCPNote(pod, port)
+	}
+	return fmt.Sprintf("no container declares port %d — the target is still served (containerPort declarations are optional), but if nothing listens there the scrape will fail", port)
 }
 
 func foldRepeats(v PortVerdict, st portStep) PortVerdict {
@@ -303,7 +314,7 @@ func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []Po
 	var tr portTrace
 	// Built even for a door that is not opted in: what it would resolve to is
 	// worth listing (notOptedInNote).
-	door := ServiceDoor{ports: selectServicePorts(svc, &tr), defaulted: !annotated}
+	door := closedServiceDoor(svc, &tr)
 	door.podPorts(nil, pod, &tr)
 	if annotated && len(tr.steps) == 0 {
 		return []PortVerdict{{
@@ -320,24 +331,11 @@ func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []Po
 
 func servicePortVerdict(pod kubemeta.Pod, st portStep, tr *portTrace) PortVerdict {
 	sp := st.svcPort
-	v := PortVerdict{Entry: st.entry}
-	if v.Entry == "" {
-		v.Entry = sp.Name
-		if v.Entry == "" {
-			v.Entry = strconv.Itoa(int(sp.Port))
-		}
-	}
+	v := PortVerdict{Entry: entryLabel(st.entry, sp.Name, sp.Port)}
 	switch st.outcome {
 	case portServed:
 		v.Ports = []int32{st.port}
-		switch {
-		case sp.TargetPortName != "":
-			v.Note = namedPortNote(pod, sp.TargetPortName, st.port, servicePortRemedy)
-		case containerDeclaresNumber(pod, st.port):
-			v.Note = notTCPNote(pod, st.port)
-		default:
-			v.Note = fmt.Sprintf("no container declares port %d — the target is still served, but if nothing listens there the scrape will fail", st.port)
-		}
+		v.Note = servedPortNote(pod, sp.TargetPortName, st.port, servicePortRemedy)
 	case portUnselected:
 		v.Note = "no service port has this name or number; the entry resolves to nothing"
 	case portReselected:
@@ -417,7 +415,7 @@ func containerPortDeclarations(pod kubemeta.Pod, name string) (total, tcp int) {
 }
 
 // notTCPNote is the caveat for a port that containers declare, but not as TCP. It
-// is served because it was asked for explicitly.
+// is served because it was asked for explicitly, or by a TCP Service port's number.
 func notTCPNote(pod kubemeta.Pod, n int32) string {
 	for _, c := range pod.Containers {
 		for _, p := range c.Ports {

@@ -96,7 +96,7 @@ func TestAHookThatDropsEveryTargetIsNamedAsTheCause(t *testing.T) {
 	s.cycle(context.Background())
 	s.cycle(context.Background())
 	got := buf.String()
-	if strings.Count(got, blamesHook) != 1 || !strings.Contains(got, "discovered=2") {
+	if strings.Count(got, blamesHook) != 1 || !strings.Contains(got, "targets=2") {
 		t.Errorf("want one warning naming the hook and the 2 targets it dropped; log %q", got)
 	}
 	if strings.Contains(got, blamesDiscovery) {

@@ -456,3 +456,33 @@ func TestASenderThatLeavesIsNotReportedAsAMetadataOutage(t *testing.T) {
 		}
 	})
 }
+
+// slowMeta takes a second to answer that it does not know a container.
+type slowMeta struct{ *fakeMeta }
+
+func (slowMeta) Container(ctx context.Context, _ string, _ time.Duration) (*kubemeta.ContainerMetadata, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(time.Second):
+		return notFoundMeta{}.Container(ctx, "", 0)
+	}
+}
+
+// Many slow lookups use up a sender's timeout together, and the last one may be short.
+func TestTheSendersPatienceIsMeasuredOverThePush(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log, dump := capturedLogger()
+		e := NewEnricher(Config{Meta: slowMeta{}, Logger: log})
+		ld := plog.NewLogs()
+		for i := range 10 {
+			ld.ResourceLogs().AppendEmpty().Resource().Attributes().PutStr("container.id", fmt.Sprintf("cafe%02d", i))
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5100*time.Millisecond)
+		defer cancel()
+		e.EnrichLogs(ctx, ld)
+		if out := dump(); !strings.Contains(out, "elapsed=5.1s") {
+			t.Errorf("want the 5.1s the sender waited, not the last lookup's 0.1s:\n%s", out)
+		}
+	})
+}

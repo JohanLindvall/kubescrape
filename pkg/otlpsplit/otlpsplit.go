@@ -14,8 +14,11 @@
 //   - The parts cost a bounded constant multiple of the input, whatever its shape:
 //     at most 7x for logs and spans and 19x for metrics. Every part re-copies its
 //     framing (resource, scope, metric identity), so when the framing leaves too
-//     little room for content the split is abandoned and the remainder ships as a
-//     single over-cap part (Report.Abandoned).
+//     little room for content the split is abandoned and the content ships as a
+//     single part, over the cap if need be (Report.Abandoned).
+//
+// Leaves keep their order within a scope. Scopes may be reordered within their
+// resource: those that cannot be split ship last, so they do not cost the others.
 package otlpsplit
 
 import (
@@ -72,8 +75,7 @@ type chunkBudget struct {
 	held int  // leaves in the open chunk, across its scopes
 	open bool // a chunk is being filled
 	// giveUp latches when the framing leaves too little room (splitPaysOff): the
-	// cap checks are then skipped and everything remaining goes into one final
-	// over-cap part.
+	// cap checks are then skipped and everything still to pack goes into one part.
 	giveUp bool
 	rep    *Report
 }
@@ -83,6 +85,31 @@ func (b *chunkBudget) abandonUnless(framing int) {
 	if !splitPaysOff(framing, b.max) {
 		b.giveUp = true
 	}
+}
+
+// packScopes calls pack for each of a resource's n scopes: first those whose framing
+// leaves room to split, then the others, latched, as one part. A part for each of
+// the others would copy the resource framing once per scope, without bound.
+func (b *chunkBudget) packScopes(n, resBase int, scopeSize func(i int) int, pack func(i, scopeBytes int), emit func()) {
+	type sized struct{ i, scopeBytes int }
+	var unsplittable []sized
+	for i := range n {
+		scopeBytes := scopeSize(i) + elemOverhead
+		if !splitPaysOff(resBase+scopeBytes, b.max) {
+			unsplittable = append(unsplittable, sized{i, scopeBytes})
+			continue
+		}
+		pack(i, scopeBytes)
+	}
+	emit()
+	if len(unsplittable) == 0 {
+		return
+	}
+	b.giveUp = true
+	for _, s := range unsplittable {
+		pack(s.i, s.scopeBytes)
+	}
+	emit()
 }
 
 // reopen starts a fresh chunk whose fixed framing is base bytes.
@@ -135,10 +162,9 @@ type Report struct {
 	// leaf — one log record, span or data point, or a resource carrying no
 	// scopes at all — is itself over the cap and nothing here can shrink it.
 	Oversize int
-	// Abandoned is the number of resources (or over-large metrics) whose split
-	// was given up because their framing left too little room for content, and
-	// whose remainder shipped as one part over the cap. Such a part is not also
-	// counted in Oversize.
+	// Abandoned is the number of parts over the cap because a split was given up:
+	// the framing of a resource's scopes, or of one metric, left too little room
+	// for content. Such a part is not also counted in Oversize.
 	Abandoned int
 }
 
@@ -227,7 +253,6 @@ func splitBigResourceLogs(rl plog.ResourceLogs, maxBytes int, out *[]plog.Logs, 
 			*out = append(*out, ld)
 		}
 	}
-	b.abandonUnless(resBase)
 	openChunk := func() {
 		ld = plog.NewLogs()
 		nrl = ld.ResourceLogs().AppendEmpty()
@@ -243,12 +268,10 @@ func splitBigResourceLogs(rl plog.ResourceLogs, maxBytes int, out *[]plog.Logs, 
 		b.cur += scopeBytes
 	}
 	sls := rl.ScopeLogs()
-	for i := 0; i < sls.Len(); i++ {
+	scopeSize := func(i int) int { return logMarshaler.ScopeLogsSize(emptyRecordsSL(sls.At(i))) }
+	b.packScopes(sls.Len(), resBase, scopeSize, func(i, scopeBytes int) {
 		sl := sls.At(i)
 		// An empty scope carries identity too, so it rides along in the chunk.
-		scopeBytes := logMarshaler.ScopeLogsSize(emptyRecordsSL(sl)) + elemOverhead
-		// The scope identity is re-copied per chunk, so it counts as framing.
-		b.abandonUnless(resBase + scopeBytes)
 		if b.cutBeforeScope(scopeBytes) {
 			emit()
 		}
@@ -268,8 +291,7 @@ func splitBigResourceLogs(rl plog.ResourceLogs, maxBytes int, out *[]plog.Logs, 
 			lr.CopyTo(recs.AppendEmpty())
 			b.add(recBytes)
 		}
-	}
-	emit()
+	}, emit)
 }
 
 // emptyScopesRL returns a copy of rl without scopes, for measuring.
@@ -363,7 +385,6 @@ func splitBigResourceMetrics(rm pmetric.ResourceMetrics, maxBytes int, out *[]pm
 			*out = append(*out, md)
 		}
 	}
-	b.abandonUnless(resBase)
 	openChunk := func() {
 		md = pmetric.NewMetrics()
 		nrm = md.ResourceMetrics().AppendEmpty()
@@ -381,11 +402,10 @@ func splitBigResourceMetrics(rm pmetric.ResourceMetrics, maxBytes int, out *[]pm
 		scopes++
 	}
 	sms := rm.ScopeMetrics()
-	for i := 0; i < sms.Len(); i++ {
+	scopeSize := func(i int) int { return metricMarshaler.ScopeMetricsSize(emptyMetricsSM(sms.At(i))) }
+	b.packScopes(sms.Len(), resBase, scopeSize, func(i, scopeBytes int) {
 		sm := sms.At(i)
-		scopeBytes := metricMarshaler.ScopeMetricsSize(emptyMetricsSM(sm)) + elemOverhead
 		base := resBase + scopeBytes // a chunk holding this scope alone
-		b.abandonUnless(base)
 		if b.cutBeforeScope(scopeBytes) {
 			emit()
 		}
@@ -431,8 +451,7 @@ func splitBigResourceMetrics(rm pmetric.ResourceMetrics, maxBytes int, out *[]pm
 			m.CopyTo(ms.AppendEmpty())
 			b.add(mBytes)
 		}
-	}
-	emit()
+	}, emit)
 }
 
 // splitBigMetric packs one over-large metric's data points into chunks, each
@@ -640,7 +659,6 @@ func splitBigResourceSpans(rs ptrace.ResourceSpans, maxBytes int, out *[]ptrace.
 			*out = append(*out, td)
 		}
 	}
-	b.abandonUnless(resBase)
 	openChunk := func() {
 		td = ptrace.NewTraces()
 		nrs = td.ResourceSpans().AppendEmpty()
@@ -656,10 +674,9 @@ func splitBigResourceSpans(rs ptrace.ResourceSpans, maxBytes int, out *[]ptrace.
 		b.cur += scopeBytes
 	}
 	sss := rs.ScopeSpans()
-	for i := 0; i < sss.Len(); i++ {
+	scopeSize := func(i int) int { return traceMarshaler.ScopeSpansSize(emptySpansSS(sss.At(i))) }
+	b.packScopes(sss.Len(), resBase, scopeSize, func(i, scopeBytes int) {
 		ss := sss.At(i)
-		scopeBytes := traceMarshaler.ScopeSpansSize(emptySpansSS(ss)) + elemOverhead
-		b.abandonUnless(resBase + scopeBytes)
 		if b.cutBeforeScope(scopeBytes) {
 			emit()
 		}
@@ -679,8 +696,7 @@ func splitBigResourceSpans(rs ptrace.ResourceSpans, maxBytes int, out *[]ptrace.
 			sp.CopyTo(spans.AppendEmpty())
 			b.add(spBytes)
 		}
-	}
-	emit()
+	}, emit)
 }
 
 func emptyScopesRS(rs ptrace.ResourceSpans) ptrace.ResourceSpans {

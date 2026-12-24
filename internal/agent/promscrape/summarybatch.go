@@ -146,48 +146,6 @@ var (
 	metNodeProcessMax   = summaryMetric{"k8s.node.process.max", unitProcesses, "Maximum PIDs the node allows."}
 )
 
-// summaryMetrics is the exported set with the object each metric describes, for
-// the test that pins the names and units.
-var summaryMetrics = []struct {
-	m     summaryMetric
-	level string
-}{
-	{metContainerEphemeralUsage, levelContainer},
-	{metContainerEphemeralInodesUsed, levelContainer},
-
-	{metPodFilesystemUsage, levelPod},
-	{metPodFilesystemInodesUsed, levelPod},
-	{metPodProcessCount, levelPod},
-
-	{volumeMetrics.usage, levelVolume},
-	{volumeMetrics.available, levelVolume},
-	{volumeMetrics.capacity, levelVolume},
-	{volumeMetrics.inodes, levelVolume},
-	{volumeMetrics.inodesFree, levelVolume},
-	{volumeMetrics.inodesUsed, levelVolume},
-
-	{nodeFsMetrics.usage, levelNode},
-	{nodeFsMetrics.available, levelNode},
-	{nodeFsMetrics.capacity, levelNode},
-	{nodeFsMetrics.inodes, levelNode},
-	{nodeFsMetrics.inodesFree, levelNode},
-	{nodeFsMetrics.inodesUsed, levelNode},
-	{nodeImageFsMetrics.usage, levelNode},
-	{nodeImageFsMetrics.available, levelNode},
-	{nodeImageFsMetrics.capacity, levelNode},
-	{nodeImageFsMetrics.inodes, levelNode},
-	{nodeImageFsMetrics.inodesFree, levelNode},
-	{nodeImageFsMetrics.inodesUsed, levelNode},
-	{nodeContainerFsMetrics.usage, levelNode},
-	{nodeContainerFsMetrics.available, levelNode},
-	{nodeContainerFsMetrics.capacity, levelNode},
-	{nodeContainerFsMetrics.inodes, levelNode},
-	{nodeContainerFsMetrics.inodesFree, levelNode},
-	{nodeContainerFsMetrics.inodesUsed, levelNode},
-	{metNodeProcessCount, levelNode},
-	{metNodeProcessMax, levelNode},
-}
-
 // The object levels.
 const (
 	levelPod       = "pod"

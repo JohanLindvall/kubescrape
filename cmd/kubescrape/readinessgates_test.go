@@ -169,7 +169,7 @@ func TestMonitorGatesCoverEveryWatchedKind(t *testing.T) {
 				t.Fatalf("monitor gates = %v, want %v: readiness would not wait for every watched cache", got, tc.wantGates)
 			}
 			awaitGates(t, gates)
-			if slices.Contains(tc.wantGates, kindServiceMonitor) && len(idx.Endpoints("monitoring", "sm")) == 0 {
+			if sms := idx.All(); slices.Contains(tc.wantGates, kindServiceMonitor) && (len(sms) == 0 || len(sms[0].Endpoints) == 0) {
 				t.Error("the ServiceMonitor gate reported synced before its handler indexed the monitor")
 			}
 			if slices.Contains(tc.wantGates, kindPodMonitor) && len(idx.PodMonitors()) == 0 {

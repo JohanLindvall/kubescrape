@@ -572,7 +572,7 @@ func run() error {
 		// As above, after one last sweep: a half-edge that came due during the
 		// shutdown is an edge. Those not yet due are lost, by design.
 		if p.serviceGraphProc != nil {
-			p.serviceGraphProc.SweepAll()
+			p.serviceGraphProc.Sweep()
 		}
 		step(shutdownStep, func(sctx context.Context) {
 			if err := p.serviceGraphReg.Export(sctx, p.selfOut, p.serviceGraphRes); err != nil {

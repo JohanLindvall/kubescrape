@@ -44,7 +44,7 @@ type regexSelector struct {
 // quadratic in the selectors per line. Slots carry the generation that wrote them,
 // so Reset is one increment, and a pooled context stops allocating once warm.
 type MatchContext struct {
-	slots []memoSlot // power-of-two length; nil until the first Store
+	slots []memoSlot // power-of-two length; nil until the first slot call
 	gen   uint32     // this line's stamp; a slot stamped otherwise is empty
 	n     int        // slots stamped with gen
 }
@@ -67,37 +67,12 @@ func (c *MatchContext) Reset() {
 	}
 }
 
-// Cached returns the memoized result for hash, if known. Two calls with Store,
-// rather than one taking a func, to avoid a closure per selector per line.
-func (c *MatchContext) Cached(hash uint64) (result, known bool) {
-	if c.n == 0 {
-		return false, false
-	}
-	// At most half full, so the probe always reaches an empty slot.
-	mask := uint64(len(c.slots) - 1)
-	for i := hash & mask; ; i = (i + 1) & mask {
-		s := &c.slots[i]
-		if s.gen != c.gen {
-			return false, false
-		}
-		if s.hash == hash {
-			return s.hit, true
-		}
-	}
-}
-
-// Store records a selector's result under its hash for the rest of the line.
-func (c *MatchContext) Store(hash uint64, result bool) {
-	s, known := c.slot(hash)
-	if !known {
-		c.claim(s, hash)
-	}
-	s.hit = result
-}
-
 // slot returns the slot holding hash or, with known false, the empty slot it
 // belongs in, which the caller must claim before the next slot call. It grows the
 // table first, so the pointer stays valid for that insertion.
+//
+// A caller claims the slot itself, rather than passing a func that computes the
+// result, to avoid a closure per selector per line.
 func (c *MatchContext) slot(hash uint64) (s *memoSlot, known bool) {
 	if c.gen == 0 {
 		c.gen = 1 // used without a Reset; 0 marks an empty slot
@@ -105,7 +80,8 @@ func (c *MatchContext) slot(hash uint64) (s *memoSlot, known bool) {
 	if 2*(c.n+1) > len(c.slots) {
 		c.grow()
 	}
-	// pairHash ends in an avalanche, so the low bits need no further mix.
+	// pairHash ends in an avalanche, so the low bits need no further mix. The table is
+	// at most half full, so the probe always reaches an empty slot.
 	mask := uint64(len(c.slots) - 1)
 	for i := hash & mask; ; i = (i + 1) & mask {
 		s = &c.slots[i]

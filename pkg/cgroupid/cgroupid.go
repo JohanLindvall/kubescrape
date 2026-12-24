@@ -6,7 +6,7 @@ package cgroupid
 
 import "strings"
 
-// Identity extracts the pod UID and container ID from a cgroup path, such as cadvisor's
+// Parse extracts the pod UID and container ID from a cgroup path, such as cadvisor's
 // "id" label. Both driver layouts are understood:
 //
 //	/kubepods/burstable/pod<uid>/<containerID>
@@ -15,14 +15,10 @@ import "strings"
 // The QoS segment is absent for Guaranteed pods; container scopes may be prefixed
 // cri-containerd-, crio- or docker-. Unrecognized segments yield empty results. <uid> is
 // either form IsPodUID takes.
-func Identity(id string) (podUID, containerID string) {
-	podUID, containerID, _ = Parse(id)
-	return podUID, containerID
-}
-
-// Parse is Identity plus the SHAPE of the path: podContainer reports that the container
-// segment is the pod segment's IMMEDIATE child and the path's LAST segment, the layout
-// every runtime uses for a container of that pod.
+//
+// podContainer gives the SHAPE of the path: it reports that the container segment is the
+// pod segment's IMMEDIATE child and the path's LAST segment, the layout every runtime
+// uses for a container of that pod.
 //
 // Two non-empty IDs do not imply it, because a deeper cgroup below a pod slice can carry
 // a hex tail too. The prefix is not vetted: CRI-O's crio-conmon-<containerID>.scope, a

@@ -273,7 +273,7 @@ func TestRotationUnderAnUnfinishedReplayIsNamedAtDebug(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, ts+" stdout F tail-one")
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: inodeOfPath(t, rot), From: 0, To: rst.Size()}},
 	}}); err != nil {

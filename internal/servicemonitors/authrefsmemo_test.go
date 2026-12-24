@@ -26,7 +26,7 @@ func TestAuthSecretRefsIsFreeWhileTheMonitorsAreUnchanged(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := ix.AuthSecretRefs().Len(); n != 40 {
+	if n := len(ix.AuthSecretRefs().refs); n != 40 {
 		t.Fatalf("allowlist has %d refs, want 40", n)
 	}
 
@@ -162,7 +162,7 @@ func benchIndex(b *testing.B) *Index {
 			b.Fatal(err)
 		}
 	}
-	if n := ix.AuthSecretRefs().Len(); n != 400 {
+	if n := len(ix.AuthSecretRefs().refs); n != 400 {
 		b.Fatalf("the fixture holds %d refs, want 400", n)
 	}
 	return ix

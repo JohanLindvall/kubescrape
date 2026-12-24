@@ -69,7 +69,7 @@ func TestMultilineRecoversPrefixAfterRestart(t *testing.T) {
 	// prefix naming the rotated file.
 	posPath := filepath.Join(dir, "positions.json")
 	seed, _ := positions.Open(posPath)
-	if err := seed.SetLogs(map[string]positions.LogPos{
+	if err := seed.SetLogsOwned(map[string]positions.LogPos{
 		filepath.Join(dir, logName): {
 			Offset: 0, Inode: 0,
 			Pending: []positions.Prefix{{
@@ -160,7 +160,7 @@ func TestMultilineRecoversAcrossDoubleRotation(t *testing.T) {
 
 	posPath := filepath.Join(dir, "positions.json")
 	seed, _ := positions.Open(posPath)
-	if err := seed.SetLogs(map[string]positions.LogPos{
+	if err := seed.SetLogsOwned(map[string]positions.LogPos{
 		filepath.Join(dir, logName): {
 			// Oldest first, the order they must be replayed in.
 			Pending: []positions.Prefix{pend(old1), pend(old2)},
@@ -987,7 +987,7 @@ func TestMissingRotatedPrefixCountedAndSkipped(t *testing.T) {
 
 	posPath := filepath.Join(dir, "positions.json")
 	seed, _ := positions.Open(posPath)
-	if err := seed.SetLogs(map[string]positions.LogPos{
+	if err := seed.SetLogsOwned(map[string]positions.LogPos{
 		filepath.Join(dir, logName): {
 			Offset: 0, Inode: 0,
 			Pending: []positions.Prefix{{
@@ -1170,7 +1170,7 @@ func TestUnresolvedGoneFileWithSegmentsSettlesOnce(t *testing.T) {
 	path := filepath.Join(dir, logName)
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F seed")
 	ino := inodeOfPath(t, path)
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: ino,
 		Pending: []positions.Prefix{{Inode: ino + 999, From: 0, To: 100}},
 	}}); err != nil {
@@ -1223,7 +1223,7 @@ func TestSegmentShorterThanRangeRetires(t *testing.T) {
 	}
 	// The live file is caught up; the segment claims a range far past the rotated file's
 	// end.
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: st.Size(), Inode: inodeOf(st),
 		Pending: []positions.Prefix{{Inode: rotated, From: 0, To: 1000}},
 	}}); err != nil {
@@ -1360,7 +1360,7 @@ func TestRotationKeepsAnUnflushedReplayFeedFrontier(t *testing.T) {
 	writeLog(t, dir, timeNowCRI()+" stdout F tail-one")
 
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {
@@ -1469,7 +1469,7 @@ func TestUnreadableSegmentEventuallyReleasesTheTailGate(t *testing.T) {
 	writeLog(t, dir, timeNowCRI()+" stdout F tail-one")
 
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {

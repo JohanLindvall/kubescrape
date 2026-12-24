@@ -600,7 +600,7 @@ func TestSweepDrainsEverythingDue(t *testing.T) {
 	}
 }
 
-// sweepDue's drain must release the mutex every budget: every concurrent Consume
+// Sweep's drain must release the mutex every budget: every concurrent Consume
 // needs it, so one long hold would stall ingest in proportion to MaxItems.
 //
 // The release is observed through kubescrape_service_graph_expired_total, which
@@ -958,22 +958,6 @@ func TestConsumeSweepsItsWholeBatchBudget(t *testing.T) {
 	if got := p.Stats().Items; got != n {
 		t.Errorf("store holds %d after a batch whose budget covers the backlog, want %d — "+
 			"the batch-scaled budget is being truncated to one lock-hold ceiling", got, n)
-	}
-}
-
-// The shutdown sweep is the last chance to promote due half-edges, so it must not
-// stop at one bounded pass.
-func TestSweepAllDrainsEverythingDue(t *testing.T) {
-	const n = expirePerHold * 3
-	p := NewProcessor(Config{Wait: "1s", MaxItems: n * 2}, nil, discardLog())
-	base := t0
-	p.now = func() time.Time { return base }
-	p.Consume(unpairableClientSpans(0, n))
-
-	p.now = func() time.Time { return base.Add(time.Hour) }
-	p.SweepAll()
-	if got := p.Stats().Items; got != 0 {
-		t.Errorf("SweepAll left %d due half-edges behind; the shutdown path claims to emit them", got)
 	}
 }
 

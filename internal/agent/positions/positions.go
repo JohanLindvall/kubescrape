@@ -167,22 +167,9 @@ func (s *Store) Logs() map[string]LogPos {
 	return out
 }
 
-// SetLogs replaces the log section and persists. m is deep-copied, so the caller
-// may keep mutating it.
-func (s *Store) SetLogs(m map[string]LogPos) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	logs := make(map[string]LogPos, len(m))
-	for k, v := range m {
-		v.Pending = clonePrefixes(v.Pending)
-		logs[k] = v
-	}
-	s.doc.Logs = logs
-	return s.save()
-}
-
-// SetLogsOwned is SetLogs without the copy: the store keeps m, so the caller must
-// never read or write it, or a Pending slice in it, after the call.
+// SetLogsOwned replaces the log section and persists. The store keeps m without
+// copying it, so the caller must never read or write it, or a Pending slice in it,
+// after the call.
 func (s *Store) SetLogsOwned(m map[string]LogPos) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

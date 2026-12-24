@@ -413,8 +413,3 @@ func ReservedPlumbing(key string) bool {
 	_, bad := reservedPlumbing[key]
 	return bad
 }
-
-// ReservedPlumbingKeys returns the reserved plumbing set, sorted.
-func ReservedPlumbingKeys() []string {
-	return slices.Sorted(maps.Keys(reservedPlumbing))
-}

@@ -19,7 +19,7 @@ func TestLogsAndCursorPersistTogether(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "positions.json")
 
 	s, _ := Open(path)
-	if err := s.SetLogs(map[string]LogPos{"/var/log/a.log": {Offset: 100, Inode: 7}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/var/log/a.log": {Offset: 100, Inode: 7}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetJournalCursor("s=abc;i=1"); err != nil {
@@ -35,7 +35,7 @@ func TestLogsAndCursorPersistTogether(t *testing.T) {
 		t.Errorf("cursor = %q", s2.JournalCursor())
 	}
 
-	if err := s2.SetLogs(map[string]LogPos{"/var/log/b.log": {Offset: 5}}); err != nil {
+	if err := s2.SetLogsOwned(map[string]LogPos{"/var/log/b.log": {Offset: 5}}); err != nil {
 		t.Fatal(err)
 	}
 	s3, _ := Open(path)
@@ -108,35 +108,11 @@ func TestConcurrentSectionsDoNotClobber(t *testing.T) {
 
 func TestLogsReturnsCopy(t *testing.T) {
 	s, _ := Open(filepath.Join(t.TempDir(), "p.json"))
-	_ = s.SetLogs(map[string]LogPos{"a": {Offset: 1}})
+	_ = s.SetLogsOwned(map[string]LogPos{"a": {Offset: 1}})
 	m := s.Logs()
 	m["a"] = LogPos{Offset: 999}
 	if s.Logs()["a"].Offset != 1 {
 		t.Error("Logs() returned a live map, not a copy")
-	}
-}
-
-// Copies are deep through Pending in both directions: callers mutate their map and slices,
-// and what Logs returns, outside the store's mutex.
-func TestPendingIsDeepCopied(t *testing.T) {
-	s, _ := Open(filepath.Join(t.TempDir(), "p.json"))
-
-	pending := []Prefix{{Inode: 3, From: 0, To: 10}}
-	in := map[string]LogPos{"f": {Offset: 1, Pending: pending}}
-	if err := s.SetLogs(in); err != nil {
-		t.Fatal(err)
-	}
-	pending[0].To = 999
-	in["f"] = LogPos{Offset: 777}
-	got := s.Logs()["f"]
-	if got.Offset != 1 || len(got.Pending) != 1 || got.Pending[0].To != 10 {
-		t.Fatalf("SetLogs retained the caller's memory: %+v", got)
-	}
-
-	out := s.Logs()["f"].Pending
-	out[0].To = 555
-	if s.Logs()["f"].Pending[0].To != 10 {
-		t.Error("Logs() shared the stored Pending backing array")
 	}
 }
 
@@ -299,8 +275,8 @@ func TestOpenReportsWhereItResumes(t *testing.T) {
 		t.Fatalf("a first run did not say so; got:\n%s", buf.String())
 	}
 
-	if err := s.SetLogs(map[string]LogPos{"/var/log/containers/a.log": {Offset: 42}}); err != nil {
-		t.Fatalf("SetLogs: %v", err)
+	if err := s.SetLogsOwned(map[string]LogPos{"/var/log/containers/a.log": {Offset: 42}}); err != nil {
+		t.Fatalf("SetLogsOwned: %v", err)
 	}
 	buf.Reset()
 	if _, err := Open(path); err != nil {

@@ -96,6 +96,7 @@ jobs:
       # of truth for the linter version. A second pin in the workflow would
       # drift from the Makefile's.
       - run: make lint
+      - run: make lint-variants
 
   # Both images, built exactly as `make image` and `make image-static` build
   # them, and then each binary STARTED inside its own runtime base and asked

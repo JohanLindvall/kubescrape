@@ -66,6 +66,21 @@ func TestImageTargetsBuildTheDockerfileTheirTagsNeed(t *testing.T) {
 	}
 }
 
+// An anchored regexp must reach the script whole: make expands `$/` to nothing.
+func TestMakeKeepsTheDollarInARegexp(t *testing.T) {
+	makeBin := lookPathOrSkip(t, "make")
+	const re = "^X$/^y$"
+	for target, variable := range map[string]string{"bench-compare": "BENCH", "flake": "RUN"} {
+		cmd := exec.Command(makeBin, "-n", target, "PKG=./p", variable+"="+re)
+		cmd.Dir = ".."
+		cmd.Env = withoutEnv(os.Environ(), "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES", variable)
+		out, err := cmd.CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "'"+re+"'") {
+			t.Errorf("make %s %s=%s: err = %v, want the regexp unchanged in:\n%s", target, variable, re, err, out)
+		}
+	}
+}
+
 // A tool that cannot run its version command, such as a wrong-architecture copy,
 // must count as a version mismatch and be replaced. Under errexit and pipefail the
 // failing probe would otherwise end the script without a message.
@@ -302,7 +317,7 @@ func TestCheckAllStopsBeforeTheSlowStage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, target := range []string{"race", "vulncheck", "verify-tags"} {
+			for _, target := range []string{"race", "lint-variants", "vulncheck", "verify-tags"} {
 				if got := slices.Contains(strings.Fields(string(ran)), target); got != tc.slow {
 					t.Errorf("%s ran = %v, want %v", target, got, tc.slow)
 				}

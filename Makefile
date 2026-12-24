@@ -50,7 +50,7 @@ GOLANGCI_LINT_VERSION := v2.15.0
 # gets replaced.
 GOLANGCI_LINT         := hack/bin/golangci-lint
 
-.PHONY: all build test quick race flake bench-compare vet vulncheck fmt fmt-check tidy lint run image image-static dist verify-tags helm-lint check check-all cluster-up cluster-down e2e chaos clean
+.PHONY: all build test quick race flake bench-compare vet vulncheck fmt fmt-check tidy lint lint-variants run image image-static dist verify-tags helm-lint check check-all cluster-up cluster-down e2e chaos clean
 
 all: build
 
@@ -62,7 +62,7 @@ all: build
 # and is separate from both.
 check: fmt-check vet lint helm-lint test verify-tags
 
-# `check` plus the race, tag-less and vulnerability runs, in parallel; the slow
+# `check` plus the race, tag-less, lint-variant and vulnerability runs, in parallel; the slow
 # half starts only once the fast half passes. It needs the network (vulncheck).
 check-all:
 	@./hack/check-all.sh
@@ -106,10 +106,11 @@ race:
 FLAKE_SECONDS ?= 60
 flake:
 	@test -n "$(PKG)" || { echo "usage: make flake PKG=./internal/store [RUN=TestName] [RACE=1] [FLAKE_SECONDS=60]"; exit 2; }
-	@FLAKE_SECONDS=$(FLAKE_SECONDS) ./hack/flake.sh '$(RUN)' $(if $(filter 1,$(RACE)),-race) $(TAGFLAGS) -- $(PKG)
+	@FLAKE_SECONDS=$(FLAKE_SECONDS) ./hack/flake.sh '$(value RUN)' $(if $(filter 1,$(RACE)),-race) $(TAGFLAGS) -- $(PKG)
 
 # Compares the benchmarks in PKG matching BENCH between the BASE ref and the
 # working tree, alternating between the two so machine drift hits both alike.
+# $(value) keeps a `$` in the regexp, which make would otherwise expand.
 BENCHSTAT_VERSION := v0.0.0-20261209194708-331cfee220ce
 BENCHSTAT         := hack/bin/benchstat
 BASE   ?= main
@@ -119,7 +120,7 @@ bench-compare:
 	@test -n "$(PKG)" || { echo "usage: make bench-compare PKG=./internal/store [BASE=main] [BENCH=regexp] [ROUNDS=10]"; exit 2; }
 	@go version -m $(BENCHSTAT) 2>/dev/null | grep -qF $(BENCHSTAT_VERSION) || \
 		{ mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install golang.org/x/perf/cmd/benchstat@$(BENCHSTAT_VERSION); }
-	@ROUNDS=$(ROUNDS) ./hack/bench-compare.sh '$(BASE)' '$(BENCH)' $(TAGFLAGS) -- $(PKG)
+	@ROUNDS=$(ROUNDS) ./hack/bench-compare.sh '$(BASE)' '$(value BENCH)' $(TAGFLAGS) -- $(PKG)
 
 vet:
 	go vet $(TAGFLAGS) ./...
@@ -152,6 +153,14 @@ lint: $(GOLANGCI_LINT)
 		*) echo "golangci-lint is $$v, the Makefile pins $(GOLANGCI_LINT_VERSION); reinstalling"; \
 		   mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) ;; esac
 	$(GOLANGCI_LINT) run --allow-serial-runners $(if $(strip $(TAGS)),--build-tags=$(TAGS),)
+
+# Code that one build tag's files use is unused without that tag, and `lint` sees
+# only the default set. These are the other combinations of the three tags.
+lint-variants:
+	@for tags in "" journald azure events journald,azure journald,events azure,events; do \
+		echo "lint with TAGS=$$tags"; \
+		$(MAKE) --no-print-directory lint TAGS="$$tags" || exit 1; \
+	done
 
 $(GOLANGCI_LINT):
 	mkdir -p hack/bin && GOBIN="$(abspath hack/bin)" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
@@ -248,12 +257,13 @@ e2e:
 # Chaos scenarios against the deployment `make e2e` leaves running. Each one
 # breaks something an operator's cluster will break on its own — the collector
 # goes away, the agent is SIGKILLed, logs rotate under load, the API server is
-# blackholed — and asserts the invariant that must survive it. They take
+# blackholed, the events singleton restarts — and asserts the invariant that must survive it. They take
 # minutes each (real outages, real recovery), so they are NOT part of `make
 # check`; run one at a time with hack/chaos/<name>.sh, or all of them here.
 chaos:
 	@for s in hack/chaos/collector-outage.sh hack/chaos/agent-kill.sh \
-	          hack/chaos/log-rotation.sh hack/chaos/apiserver-blackhole.sh; do \
+	          hack/chaos/log-rotation.sh hack/chaos/apiserver-blackhole.sh \
+	          hack/chaos/events-restart.sh; do \
 	  echo; echo "=== $$s ==="; "$$s" || exit 1; \
 	done
 	@echo; echo "all chaos scenarios PASSED"

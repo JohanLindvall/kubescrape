@@ -370,6 +370,25 @@ func TestDurationSkewClamped(t *testing.T) {
 	}
 }
 
+// Without the guard the epoch offset would be the duration, and would stay in the sum.
+func TestSpanWithoutAStartHasZeroDuration(t *testing.T) {
+	td := span("op")
+	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SetStartTimestamp(0)
+	g := New(Config{})
+	g.Consume(td)
+	exp := &capExporter{}
+	if err := g.Export(context.Background(), exp, pcommon.NewResource()); err != nil {
+		t.Fatal(err)
+	}
+	m, ok := exp.find("traces.span.metrics.duration")
+	if !ok {
+		t.Fatal("no duration histogram")
+	}
+	if p := m.Histogram().DataPoints().At(0); p.Count() != 1 || p.Sum() != 0 {
+		t.Fatalf("count = %d sum = %v, want 1 and 0", p.Count(), p.Sum())
+	}
+}
+
 var (
 	tid1 = pcommon.TraceID([16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16})
 	sid1 = pcommon.SpanID([8]byte{1, 1, 1, 1, 1, 1, 1, 1})
@@ -683,6 +702,7 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	g.now = func() time.Time { return now }
 
 	g.Consume(span("op"))
+	now = now.Add(time.Second) // a start equal to the export's time is omitted
 	exp1 := &capExporter{}
 	_ = g.Export(ctx, exp1, res)
 	calls1, _ := exp1.find("traces.span.metrics.calls")
@@ -691,6 +711,7 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	now = now.Add(6 * time.Minute)
 	_ = g.Export(ctx, &capExporter{}, res) // evicts
 	g.Consume(span("op"))                  // same dimensions, new series
+	now = now.Add(time.Second)
 	exp2 := &capExporter{}
 	_ = g.Export(ctx, exp2, res)
 	calls2, ok := exp2.find("traces.span.metrics.calls")
@@ -707,9 +728,9 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 }
 
 // A series admitted between Export's clock read and the render has a start later
-// than the payload's timestamp. Its first export must clamp the start, or the
+// than the payload's timestamp. Its first export must omit the start, or the
 // cumulative interval is inverted; later exports render the true start.
-func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
+func TestStartOmittedWhenSeriesAdmittedDuringExport(t *testing.T) {
 	g := New(Config{})
 	exportTime := time.Unix(1_700_000_000, 0) // Export's one clock read
 	admitted := exportTime.Add(time.Second)   // the receive goroutine's later one
@@ -717,7 +738,7 @@ func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
 	g.Consume(span("op"))
 
 	wantTS := pcommon.NewTimestampFromTime(exportTime)
-	checkStamps(t, g.store.Render(pcommon.NewResource(), exportTime), wantTS, wantTS)
+	checkStamps(t, g.store.Render(pcommon.NewResource(), exportTime), 0, wantTS)
 
 	next := exportTime.Add(2 * time.Second)
 	checkStamps(t, g.store.Render(pcommon.NewResource(), next),

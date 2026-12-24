@@ -584,6 +584,32 @@ rpc_count 4
 	}
 }
 
+// More than 12 repeated quantiles: a sort that reorders equal ones there would mix the two
+// occurrences.
+func TestRepeatedSummaryKeepsTheLastOccurrence(t *testing.T) {
+	const quantiles = 21
+	var body strings.Builder
+	body.WriteString("# TYPE rpc summary\n")
+	for _, first := range []int{1, 1001} {
+		for i := range quantiles {
+			fmt.Fprintf(&body, "rpc{quantile=\"%g\"} %d\n", float64(i)/32, first+i)
+		}
+		fmt.Fprintf(&body, "rpc_sum %d\nrpc_count %d\n", first, first)
+	}
+	b := newBatcher(func(pcommon.Resource) {}, time.Unix(1, 0), time.Unix(2, 0))
+	convertBody(t, b, body.String(), false)
+
+	dp := b.take().ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics().At(0).Summary().DataPoints().At(0)
+	if dp.QuantileValues().Len() != quantiles || dp.Count() != 1001 || dp.Sum() != 1001 {
+		t.Fatalf("quantiles = %d count = %d sum = %v, want %d, 1001 and 1001", dp.QuantileValues().Len(), dp.Count(), dp.Sum(), quantiles)
+	}
+	for i, q := range dp.QuantileValues().All() {
+		if q.Quantile() != float64(i)/32 || q.Value() != float64(1001+i) {
+			t.Errorf("quantile %v = %v, want %v = %d from the last occurrence", q.Quantile(), q.Value(), float64(i)/32, 1001+i)
+		}
+	}
+}
+
 // The parser bounds timestamps to int64 MILLISECONDS, so the ms→ns multiplication can
 // overflow. An exemplar must then fall back to the scrape time, as pointTS does for
 // samples.

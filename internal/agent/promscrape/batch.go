@@ -129,12 +129,11 @@ func (b *batcher) addNumber(s Sample, monotonic bool) {
 		m = b.createMetric(s.Name, sampleMeta(s), func(m pmetric.Metric) { shapeNumber(m, monotonic) })
 	}
 
-	dp, ok := numberDataPoint(m, b.startTS)
+	dp, ok := numberDataPoint(m, b.startTS, pointTS(s.TimestampMs, b.scrapeTS))
 	if !ok {
 		return
 	}
 	dp.SetDoubleValue(s.Value)
-	dp.SetTimestamp(pointTS(s.TimestampMs, b.scrapeTS))
 	putLabels(dp.Attributes(), s.Labels)
 	if s.Exemplar != nil {
 		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, b.scrapeTS)
@@ -148,11 +147,10 @@ func (b *batcher) addHistogram(family string, acc *histAcc) {
 	if !ok {
 		m = b.createMetric(family, acc.meta, shapeHistogram)
 	}
-	dp, ok := histogramDataPoint(m, b.startTS)
+	dp, ok := histogramDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
 	if !ok {
 		return
 	}
-	dp.SetTimestamp(pointTS(acc.ts, b.scrapeTS))
 	fillHistogramPoint(dp, acc)
 	putLabels(dp.Attributes(), acc.labels)
 	for _, e := range acc.exemplars {
@@ -167,11 +165,10 @@ func (b *batcher) addExponential(family string, p expPoint) {
 	if !ok {
 		m = b.createMetric(family, p.meta, shapeExponentialHistogram)
 	}
-	dp, ok := exponentialDataPoint(m, b.startTS)
+	dp, ok := exponentialDataPoint(m, b.startTS, pointTS(p.ts, b.scrapeTS))
 	if !ok {
 		return
 	}
-	dp.SetTimestamp(pointTS(p.ts, b.scrapeTS))
 	fillExponentialPoint(dp, p)
 	putLabels(dp.Attributes(), p.labels)
 	for _, e := range p.exemplars {
@@ -186,11 +183,10 @@ func (b *batcher) addSummary(family string, acc *summAcc) {
 	if !ok {
 		m = b.createMetric(family, acc.meta, shapeSummary)
 	}
-	dp, ok := summaryDataPoint(m, b.startTS)
+	dp, ok := summaryDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
 	if !ok {
 		return
 	}
-	dp.SetTimestamp(pointTS(acc.ts, b.scrapeTS))
 	fillSummaryPoint(dp, acc)
 	putLabels(dp.Attributes(), acc.labels)
 	b.points++

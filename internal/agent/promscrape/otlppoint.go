@@ -15,6 +15,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/cumagg"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
@@ -163,51 +164,57 @@ func pointTS(tsMs int64, scrapeTS pcommon.Timestamp) pcommon.Timestamp {
 	return scrapeTS
 }
 
-// numberDataPoint appends a data point of m's kind; Sum stamps the cumulative
-// start time. ok is false, counted as a name collision, when m has another shape:
-// a family name reused across incompatible kinds. The siblings below do the same
-// for the other kinds. The caller sets the point's own timestamp.
-func numberDataPoint(m pmetric.Metric, startTS pcommon.Timestamp) (pmetric.NumberDataPoint, bool) {
+// numberDataPoint appends a data point of m's kind at ts; a Sum's also carries
+// startTS, subject to cumagg.StartBefore. ok is false, counted as a name collision,
+// when m has another shape: a family name reused across incompatible kinds. The
+// siblings below do the same for the other kinds.
+func numberDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.NumberDataPoint, bool) {
 	switch m.Type() {
 	case pmetric.MetricTypeSum:
 		dp := m.Sum().DataPoints().AppendEmpty()
-		dp.SetStartTimestamp(startTS)
+		dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+		dp.SetTimestamp(ts)
 		return dp, true
 	case pmetric.MetricTypeGauge:
-		return m.Gauge().DataPoints().AppendEmpty(), true
+		dp := m.Gauge().DataPoints().AppendEmpty()
+		dp.SetTimestamp(ts)
+		return dp, true
 	default:
 		obs.ScrapeCollisions.Inc()
 		return pmetric.NumberDataPoint{}, false
 	}
 }
 
-func histogramDataPoint(m pmetric.Metric, startTS pcommon.Timestamp) (pmetric.HistogramDataPoint, bool) {
+func histogramDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.HistogramDataPoint, bool) {
 	if m.Type() != pmetric.MetricTypeHistogram {
 		obs.ScrapeCollisions.Inc()
 		return pmetric.HistogramDataPoint{}, false
 	}
 	dp := m.Histogram().DataPoints().AppendEmpty()
-	dp.SetStartTimestamp(startTS)
+	dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+	dp.SetTimestamp(ts)
 	return dp, true
 }
 
-func exponentialDataPoint(m pmetric.Metric, startTS pcommon.Timestamp) (pmetric.ExponentialHistogramDataPoint, bool) {
+func exponentialDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.ExponentialHistogramDataPoint, bool) {
 	if m.Type() != pmetric.MetricTypeExponentialHistogram {
 		obs.ScrapeCollisions.Inc()
 		return pmetric.ExponentialHistogramDataPoint{}, false
 	}
 	dp := m.ExponentialHistogram().DataPoints().AppendEmpty()
-	dp.SetStartTimestamp(startTS)
+	dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+	dp.SetTimestamp(ts)
 	return dp, true
 }
 
-func summaryDataPoint(m pmetric.Metric, startTS pcommon.Timestamp) (pmetric.SummaryDataPoint, bool) {
+func summaryDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.SummaryDataPoint, bool) {
 	if m.Type() != pmetric.MetricTypeSummary {
 		obs.ScrapeCollisions.Inc()
 		return pmetric.SummaryDataPoint{}, false
 	}
 	dp := m.Summary().DataPoints().AppendEmpty()
-	dp.SetStartTimestamp(startTS)
+	dp.SetStartTimestamp(cumagg.StartBefore(startTS, ts))
+	dp.SetTimestamp(ts)
 	return dp, true
 }
 
@@ -246,7 +253,8 @@ func chargeDescriptor(m pmetric.Metric, name string, meta metricMeta) int {
 // shape: bounds exclude +Inf, counts are de-cumulated, and the overflow bucket is
 // derived from the total.
 func fillHistogramPoint(dp pmetric.HistogramDataPoint, acc *histAcc) {
-	slices.SortFunc(acc.buckets, func(a, b cumBucket) int { return cmp.Compare(a.le, b.le) })
+	// Stable, so that the last of several equal bounds is the last one exposed.
+	slices.SortStableFunc(acc.buckets, func(a, b cumBucket) int { return cmp.Compare(a.le, b.le) })
 	// Deduplicate repeated le values (keep the last occurrence).
 	buckets := acc.buckets[:0]
 	for i, bk := range acc.buckets {
@@ -296,7 +304,8 @@ func fillSummaryPoint(dp pmetric.SummaryDataPoint, acc *summAcc) {
 	if acc.hasSum {
 		dp.SetSum(acc.sum)
 	}
-	slices.SortFunc(acc.quantiles, func(a, b quantileValue) int { return cmp.Compare(a.q, b.q) })
+	// Stable for the same reason as in fillHistogramPoint.
+	slices.SortStableFunc(acc.quantiles, func(a, b quantileValue) int { return cmp.Compare(a.q, b.q) })
 	// Deduplicate repeated quantiles ("0.5" and "0.50"; keep the last): two
 	// entries for one quantile become duplicate samples of one Prometheus series.
 	for i, qv := range acc.quantiles {

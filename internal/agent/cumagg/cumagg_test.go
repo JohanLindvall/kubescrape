@@ -342,18 +342,18 @@ func TestRunFinalExportIsDetached(t *testing.T) {
 	}
 }
 
-// ClampStart bounds the rendered stamp, never Meta.Start: a series admitted
-// between an export's clock read and the render's lock hold renders start == ts
-// once, and its true start from the next export on.
-func TestClampStart(t *testing.T) {
+// StartBefore affects the rendered stamp, never Meta.Start: a series admitted between
+// an export's clock read and the render's lock hold renders no start once, and its true
+// start from the next export on.
+func TestStartBefore(t *testing.T) {
 	ts := pcommon.Timestamp(1_000)
 	for _, tc := range []struct{ start, want pcommon.Timestamp }{
-		{500, 500},     // the ordinary series: the true start renders
-		{1_000, 1_000}, // exactly the export instant: a legal interval, kept
-		{1_500, 1_000}, // admitted after the export's clock read: clamped to ts
+		{500, 500},
+		{1_000, 0}, // equal reads as a reset
+		{1_500, 0},
 	} {
-		if got := ClampStart(tc.start, ts); got != tc.want {
-			t.Errorf("ClampStart(%v, %v) = %v, want %v", tc.start, ts, got, tc.want)
+		if got := StartBefore(tc.start, ts); got != tc.want {
+			t.Errorf("StartBefore(%v, %v) = %v, want %v", tc.start, ts, got, tc.want)
 		}
 	}
 }

@@ -28,7 +28,8 @@ export time. `StartTimeUnixNano == TimeUnixNano` is the OTLP encoding for a
 point that just RESET, and stamping it on every push made cumulative-to-delta
 consumers (Datadog, Dynatrace, AWS EMF) report the whole running total as
 each interval's delta, while Google Cloud rejected the points outright.
-Prometheus/Mimir ignore the field by default and are unaffected.
+Prometheus/Mimir ignore the field by default and are unaffected. A point whose
+start would not be earlier than its own time carries no start.
 
 This file is generated from the registrations in `internal/obs`. Regenerate with
 `go test ./internal/obs/ -run TestMetricsDocIsCurrent -update-metrics-doc`;

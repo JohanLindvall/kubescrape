@@ -327,12 +327,11 @@ func (b *splitBatcher) addNumber(s Sample, monotonic bool) {
 		shapeNumber(m, monotonic)
 	})
 
-	dp, ok := numberDataPoint(m, b.startTS)
+	dp, ok := numberDataPoint(m, b.startTS, pointTS(s.TimestampMs, b.scrapeTS))
 	if !ok {
 		return
 	}
 	dp.SetDoubleValue(s.Value)
-	dp.SetTimestamp(pointTS(s.TimestampMs, b.scrapeTS))
 	b.putSplitLabels(dp.Attributes(), rule, s.Labels, dpa)
 	if s.Exemplar != nil {
 		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, b.scrapeTS)
@@ -343,11 +342,10 @@ func (b *splitBatcher) addNumber(s Sample, monotonic bool) {
 
 func (b *splitBatcher) addHistogram(family string, acc *histAcc) {
 	m, rule, dpa := b.metric(family, acc.meta, acc.labels, shapeHistogram)
-	dp, ok := histogramDataPoint(m, b.startTS)
+	dp, ok := histogramDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
 	if !ok {
 		return
 	}
-	dp.SetTimestamp(pointTS(acc.ts, b.scrapeTS))
 	fillHistogramPoint(dp, acc)
 	b.putSplitLabels(dp.Attributes(), rule, acc.labels, dpa)
 	for _, e := range acc.exemplars {
@@ -359,11 +357,10 @@ func (b *splitBatcher) addHistogram(family string, acc *histAcc) {
 
 func (b *splitBatcher) addExponential(family string, p expPoint) {
 	m, rule, dpa := b.metric(family, p.meta, p.labels, shapeExponentialHistogram)
-	dp, ok := exponentialDataPoint(m, b.startTS)
+	dp, ok := exponentialDataPoint(m, b.startTS, pointTS(p.ts, b.scrapeTS))
 	if !ok {
 		return
 	}
-	dp.SetTimestamp(pointTS(p.ts, b.scrapeTS))
 	fillExponentialPoint(dp, p)
 	b.putSplitLabels(dp.Attributes(), rule, p.labels, dpa)
 	for _, e := range p.exemplars {
@@ -375,11 +372,10 @@ func (b *splitBatcher) addExponential(family string, p expPoint) {
 
 func (b *splitBatcher) addSummary(family string, acc *summAcc) {
 	m, rule, dpa := b.metric(family, acc.meta, acc.labels, shapeSummary)
-	dp, ok := summaryDataPoint(m, b.startTS)
+	dp, ok := summaryDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
 	if !ok {
 		return
 	}
-	dp.SetTimestamp(pointTS(acc.ts, b.scrapeTS))
 	fillSummaryPoint(dp, acc)
 	b.putSplitLabels(dp.Attributes(), rule, acc.labels, dpa)
 	b.points++

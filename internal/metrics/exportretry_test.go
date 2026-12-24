@@ -364,7 +364,7 @@ func TestQuietSeriesSurvivesAnOutageThroughTheStore(t *testing.T) {
 }
 
 // The hashed resource identity must be the RENDERED one, truncated at
-// maxLabelValueBytes. Hashing the full value would give two resources differing only
+// clip.LabelBytes. Hashing the full value would give two resources differing only
 // past the bound two samples with one serialized identity: duplicate points.
 func TestLongResourceAttrHashMatchesRenderedIdentity(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_300_000, 0))

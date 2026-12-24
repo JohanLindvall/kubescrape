@@ -78,7 +78,7 @@ lat 42
 	}
 }
 
-// numberDataPoint's default arm guards a name reused across incompatible shapes: here a
+// writeNumber's default arm guards a name reused across incompatible shapes: here a
 // family REDECLARED as a gauge after its histogram flushed.
 func TestNumberSampleOnRedeclaredHistogramNameCollides(t *testing.T) {
 	// ok_total flushes the histogram first, so the Histogram-shaped metric owns the name

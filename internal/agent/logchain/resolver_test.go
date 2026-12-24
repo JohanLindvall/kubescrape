@@ -187,6 +187,34 @@ func TestIdentityKeysResolveResourceFirst(t *testing.T) {
 	}
 }
 
+// Ranking is by presence: an empty value hides the ranks below it, for labels and values.
+func TestAnEmptyValueHidesLowerRanks(t *testing.T) {
+	const plain, identity = "tenant", "k8s.pod.name"
+	empty := []logattrs.Attr{{Key: plain, Val: ""}, {Key: identity, Val: ""}}
+	for _, tc := range []struct {
+		name     string
+		key      string
+		rec, res map[string]string
+		lifted   []logattrs.Attr
+	}{
+		{"record", plain, map[string]string{plain: ""}, map[string]string{plain: "1"}, []logattrs.Attr{{Key: plain, Val: "2"}}},
+		{"lifted over resource", plain, nil, map[string]string{plain: "1"}, empty},
+		{"identity resource", identity, map[string]string{identity: "1"}, map[string]string{identity: ""}, []logattrs.Attr{{Key: identity, Val: "2"}}},
+		{"identity lifted over record", identity, map[string]string{identity: "1"}, nil, empty},
+	} {
+		rec, res := maps(tc.rec, tc.res)
+		r := New()
+		r.Set(rec, res, "")
+		r.SetLifted(tc.lifted)
+		if got := r.LabelFn()(tc.key); got != "" {
+			t.Errorf("%s: label = %q, want the empty value", tc.name, got)
+		}
+		if v, ok, present := r.ValueFn()(tc.key); ok || present {
+			t.Errorf("%s: value = %v, %v, present=%v; want none", tc.name, v, ok, present)
+		}
+	}
+}
+
 // One Resolver serves every record of a flush, so anything left over from the previous
 // record leaks into the next one's labels and rule decisions.
 func TestSetRepointsWithoutStaleState(t *testing.T) {

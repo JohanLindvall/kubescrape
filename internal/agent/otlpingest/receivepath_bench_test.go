@@ -19,6 +19,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+
+	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
 // sdkResourceAttrs is a typical set for an OpenTelemetry-Operator-instrumented
@@ -275,6 +277,37 @@ func BenchmarkEnrichLogs(b *testing.B) {
 	}
 }
 
+// An exporter describing one pod per data point, so every point needs a metric
+// shell of its own.
+func BenchmarkEnrichMetricsByPoint(b *testing.B) {
+	const pods = 20
+	meta := newMeta()
+	for p := range pods {
+		uid := fmt.Sprintf("pod-uid-%d", p)
+		meta.pods[uid] = &kubemeta.Pod{Name: "web", Namespace: "default", UID: uid, NodeName: "node1"}
+	}
+	src := sdkMetrics(1, 50, pods)
+	ms := src.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
+	for m := range ms.Len() {
+		dps := ms.At(m).Sum().DataPoints()
+		for p := range dps.Len() {
+			dps.At(p).Attributes().PutStr("k8s.pod.uid", fmt.Sprintf("pod-uid-%d", p))
+		}
+	}
+	e := newEnricher(meta, MetricsDatapoint)
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		md := pmetric.NewMetrics()
+		src.CopyTo(md)
+		b.StartTimer()
+		if out := e.EnrichMetrics(ctx, md); out.MetricCount() != 50*pods {
+			b.Fatalf("got %d metrics, want one per metric and pod", out.MetricCount())
+		}
+	}
+}
+
 func BenchmarkApplyLogChainOff(b *testing.B) {
 	s := benchServer(b)
 	ld := sdkLogs(1, 4, 256)
@@ -324,6 +357,64 @@ func BenchmarkStripIdentityResource(b *testing.B) {
 		src.CopyTo(m)
 		b.StartTimer()
 		s.stripIdentity(m, keys)
+	}
+}
+
+// repeatedKeyAttrs is an attribute map width entries wide over keys distinct
+// keys, which repeat in order when there are fewer keys than entries. It is
+// decoded from OTLP/JSON because every pcommon.Map setter overwrites an existing
+// key.
+func repeatedKeyAttrs(tb testing.TB, width, keys int) pcommon.Map {
+	tb.Helper()
+	pairs := make([][2]string, width)
+	for i := range pairs {
+		pairs[i] = [2]string{fmt.Sprintf("app.attribute.%d", i%keys), fmt.Sprintf("value-%d", i)}
+	}
+	var um plog.JSONUnmarshaler
+	ld, err := um.UnmarshalLogs([]byte(`{"resourceLogs":[{"resource":{"attributes":[` + jsonAttrList(pairs) + `]}}]}`))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	m := ld.ResourceLogs().At(0).Resource().Attributes()
+	if m.Len() != width {
+		tb.Fatalf("fixture has %d attributes, want %d", m.Len(), width)
+	}
+	return m
+}
+
+// One operation dedupes 64 resources, so that restoring the repeated keys with
+// the timer stopped does not dominate the run.
+func BenchmarkDedupeResourceKeys(b *testing.B) {
+	for _, width := range []int{16, 128, 1024} {
+		for _, bc := range []struct {
+			name string
+			keys int
+		}{{"unique", width}, {"repeated", width / 2}} {
+			b.Run(fmt.Sprintf("%s/width=%d", bc.name, width), func(b *testing.B) {
+				src := repeatedKeyAttrs(b, width, bc.keys)
+				batch := make([]pcommon.Map, 64)
+				for i := range batch {
+					batch[i] = pcommon.NewMap()
+					src.CopyTo(batch[i])
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					if bc.keys < width {
+						b.StopTimer()
+						for _, m := range batch {
+							src.CopyTo(m)
+						}
+						b.StartTimer()
+					}
+					for _, m := range batch {
+						dedupeResourceKeys(m)
+					}
+				}
+				if got := batch[0].Len(); got != bc.keys {
+					b.Fatalf("%d attributes left, want %d", got, bc.keys)
+				}
+			})
+		}
 	}
 }
 

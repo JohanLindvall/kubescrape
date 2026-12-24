@@ -129,17 +129,13 @@ func (b *batcher) addNumber(s Sample, monotonic bool) {
 		m = b.createMetric(s.Name, sampleMeta(s), func(m pmetric.Metric) { shapeNumber(m, monotonic) })
 	}
 
-	dp, ok := numberDataPoint(m, b.startTS, pointTS(s.TimestampMs, b.scrapeTS))
+	attrs, bytes, ok := writeNumber(m, b.startTS, b.scrapeTS, s)
 	if !ok {
 		return
 	}
-	dp.SetDoubleValue(s.Value)
-	putLabels(dp.Attributes(), s.Labels)
-	if s.Exemplar != nil {
-		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, b.scrapeTS)
-	}
+	putLabels(attrs, s.Labels)
 	b.points++
-	b.bytes += numberBytes(s)
+	b.bytes += bytes
 }
 
 func (b *batcher) addHistogram(family string, acc *histAcc) {
@@ -147,17 +143,13 @@ func (b *batcher) addHistogram(family string, acc *histAcc) {
 	if !ok {
 		m = b.createMetric(family, acc.meta, shapeHistogram)
 	}
-	dp, ok := histogramDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeHistogram(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillHistogramPoint(dp, acc)
-	putLabels(dp.Attributes(), acc.labels)
-	for _, e := range acc.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	putLabels(attrs, acc.labels)
 	b.points++
-	b.bytes += histBytes(acc)
+	b.bytes += bytes
 }
 
 func (b *batcher) addExponential(family string, p expPoint) {
@@ -165,17 +157,13 @@ func (b *batcher) addExponential(family string, p expPoint) {
 	if !ok {
 		m = b.createMetric(family, p.meta, shapeExponentialHistogram)
 	}
-	dp, ok := exponentialDataPoint(m, b.startTS, pointTS(p.ts, b.scrapeTS))
+	attrs, bytes, ok := writeExponential(m, b.startTS, b.scrapeTS, p)
 	if !ok {
 		return
 	}
-	fillExponentialPoint(dp, p)
-	putLabels(dp.Attributes(), p.labels)
-	for _, e := range p.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	putLabels(attrs, p.labels)
 	b.points++
-	b.bytes += expHistBytes(&p)
+	b.bytes += bytes
 }
 
 func (b *batcher) addSummary(family string, acc *summAcc) {
@@ -183,12 +171,11 @@ func (b *batcher) addSummary(family string, acc *summAcc) {
 	if !ok {
 		m = b.createMetric(family, acc.meta, shapeSummary)
 	}
-	dp, ok := summaryDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeSummary(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillSummaryPoint(dp, acc)
-	putLabels(dp.Attributes(), acc.labels)
+	putLabels(attrs, acc.labels)
 	b.points++
-	b.bytes += summBytes(acc)
+	b.bytes += bytes
 }

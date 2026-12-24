@@ -5,6 +5,8 @@ package metrics
 import (
 	"github.com/JohanLindvall/haste/xxh3"
 	"go.opentelemetry.io/collector/pdata/pcommon"
+
+	"github.com/JohanLindvall/kubescrape/internal/clip"
 )
 
 // A resource's IDENTITY is the label set resourceIdentity builds. resourceString
@@ -18,7 +20,7 @@ func resourceIdentity(res pcommon.Map, into labels) labels {
 	ls := into
 	res.Range(func(k string, v pcommon.Value) bool {
 		s := v.AsString()
-		ls = ls.set(k, s[:truncLabelCut(s)])
+		ls = ls.set(k, clip.Label(s))
 		return true
 	})
 	return ls
@@ -73,7 +75,7 @@ func resourceAccum(res pcommon.Map) xxh3.Uint128 {
 		seen[n] = hk
 		n++
 		// Hash the TRUNCATED value, as set() keeps it.
-		rk = xor128(rk, combineResHash(hk, strHash(s[:truncLabelCut(s)])))
+		rk = xor128(rk, combineResHash(hk, strHash(clip.Label(s))))
 		return true
 	})
 	if !unique {

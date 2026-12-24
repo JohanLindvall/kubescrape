@@ -3,6 +3,7 @@
 package kubemeta
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -36,6 +37,31 @@ func BenchmarkFilterAnnotationsOversizedValue(b *testing.B) {
 	in["team.example.com/inventory"] = strings.Repeat("x", 200<<10)
 	for b.Loop() {
 		sinkAnnotations = FilterAnnotations(in)
+	}
+}
+
+// The key counts stay within the API server's 256 KiB of annotations per object.
+func BenchmarkFilterAnnotationsManyKeys(b *testing.B) {
+	for _, bc := range []struct {
+		name             string
+		keys, valueBytes int
+	}{
+		{"64", 64, 512},
+		{"2000", 2000, 100},
+		{"oversized", 24, MaxAnnotationValueBytes + 1},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			in := ordinaryAnnotations()
+			for i := range bc.keys {
+				in[fmt.Sprintf("team.example.com/%04d", i)] = strings.Repeat("x", bc.valueBytes)
+			}
+			if !AnnotationsOmitted(FilterAnnotations(in)) {
+				b.Fatal("the annotations are within the budget")
+			}
+			for b.Loop() {
+				sinkAnnotations = FilterAnnotations(in)
+			}
+		})
 	}
 }
 

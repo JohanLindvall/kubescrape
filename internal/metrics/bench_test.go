@@ -11,6 +11,7 @@ import (
 
 	"github.com/JohanLindvall/haste/xxh3"
 
+	"github.com/JohanLindvall/kubescrape/internal/clip"
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
@@ -80,6 +81,31 @@ func BenchmarkDynamicAddAttrs(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		set.Add(values, lookup, res, line)
+	}
+}
+
+// longValues are label values over clip.LabelBytes.
+var longValues = []struct{ name, value string }{
+	{"ascii", strings.Repeat("a", 4*clip.LabelBytes)},
+	{"mid-rune", strings.Repeat("a", clip.LabelBytes-1) + strings.Repeat("€", clip.LabelBytes)},
+	{"invalid", strings.Repeat("\x80", 4*clip.LabelBytes)},
+}
+
+// BenchmarkDynamicAddLongLabel is BenchmarkDynamicAddAttrs with a label value that is cut.
+func BenchmarkDynamicAddLongLabel(b *testing.B) {
+	for _, tc := range longValues {
+		b.Run(tc.name, func(b *testing.B) {
+			setTimeForTest(time.Unix(1_700_400_000, 0))
+			defer testEpoch.Store(0)
+			set := benchRules(b)
+			res := benchResource()
+			attrs := map[string]string{"level": "info", "http_status": "200", "method": tc.value}
+			lookup := func(k string) string { return attrs[k] }
+			b.ReportAllocs()
+			for b.Loop() {
+				set.Add(nil, lookup, res, "GET /api/v1/orders 200")
+			}
+		})
 	}
 }
 
@@ -552,6 +578,22 @@ func BenchmarkResourceAccum(b *testing.B) {
 		rk = resourceAccum(res)
 	}
 	sinkAccum(rk)
+}
+
+// BenchmarkResourceAccumLongValue is BenchmarkResourceAccum with one value that is cut.
+func BenchmarkResourceAccumLongValue(b *testing.B) {
+	for _, tc := range longValues {
+		b.Run(tc.name, func(b *testing.B) {
+			res := benchResource()
+			res.PutStr("process.command_line", tc.value)
+			b.ReportAllocs()
+			var rk xxh3.Uint128
+			for b.Loop() {
+				rk = resourceAccum(res)
+			}
+			sinkAccum(rk)
+		})
+	}
 }
 
 // BenchmarkResLabelsAccum measures the override cancel alone, which runs per

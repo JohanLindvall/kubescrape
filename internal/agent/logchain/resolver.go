@@ -244,7 +244,8 @@ func LowerSeverity(s string) string {
 	case "FATAL", "fatal":
 		return "fatal"
 	}
-	// Return already-lower input unchanged, to avoid the allocation.
+	// Return already-lower input unchanged, to avoid the allocation. strings.ToLower
+	// was measured slower (BenchmarkLowerSeverity).
 	upper := -1
 	for i := 0; i < len(s); i++ {
 		if 'A' <= s[i] && s[i] <= 'Z' {

@@ -115,7 +115,7 @@ func TestAlternatingLeafSizesStayWithinBound(t *testing.T) {
 		// The data-point split's room is what the resource, the scope and the
 		// metric shell leave; the big point fills it alone.
 		shell := pmetric.NewMetric()
-		copyMetricShell(g, shell)
+		CopyMetricShell(g, shell)
 		dpRoom := room - metricMarshaler.MetricSize(shell) - elemOverhead
 		big := pmetric.NewNumberDataPoint()
 		for n := dpRoom; n > 0; n-- {
@@ -193,7 +193,7 @@ func TestSplitOutputIsBoundedForHalfRoomLeaves(t *testing.T) {
 		// The data-point split's room is what the resource, the scope and the
 		// metric shell leave.
 		shell := pmetric.NewMetric()
-		copyMetricShell(g, shell)
+		CopyMetricShell(g, shell)
 		dpRoom := room - metricMarshaler.MetricSize(shell) - elemOverhead
 		for range leaves {
 			pts.AppendEmpty().Attributes().PutStr("k", strings.Repeat("v", dpRoom/2+64))

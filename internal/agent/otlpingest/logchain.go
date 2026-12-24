@@ -400,11 +400,11 @@ func dedupeResourceKeys(m pcommon.Map) {
 	if m.Len() < 2 {
 		return
 	}
-	dup := false
 	if m.Len() <= maxObservedResourceAttrs {
 		// Allocation-free path for the common case.
 		var seen [maxObservedResourceAttrs]string
 		n := 0
+		dup := false
 		m.Range(func(k string, _ pcommon.Value) bool {
 			for i := 0; i < n; i++ {
 				if seen[i] == k {
@@ -416,19 +416,9 @@ func dedupeResourceKeys(m pcommon.Map) {
 			n++
 			return true
 		})
-	} else {
-		seen := make(map[string]struct{}, m.Len())
-		m.Range(func(k string, _ pcommon.Value) bool {
-			if _, ok := seen[k]; ok {
-				dup = true
-				return false
-			}
-			seen[k] = struct{}{}
-			return true
-		})
-	}
-	if !dup {
-		return
+		if !dup {
+			return
+		}
 	}
 	// Range and RemoveIf both visit the entries in order, so the counter names
 	// the same entry in both walks.
@@ -439,6 +429,9 @@ func dedupeResourceKeys(m pcommon.Map) {
 		i++
 		return true
 	})
+	if len(last) == m.Len() {
+		return
+	}
 	i = 0
 	m.RemoveIf(func(k string, _ pcommon.Value) bool {
 		drop := last[k] != i

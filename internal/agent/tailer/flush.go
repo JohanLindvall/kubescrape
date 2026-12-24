@@ -113,12 +113,11 @@ type recordBuilder struct {
 }
 
 func (t *Tailer) newRecordBuilder(ld plog.Logs) *recordBuilder {
-	// anyPodRules is O(files), so it is evaluated once per flush.
 	return &recordBuilder{
 		t:     t,
 		g:     &logGrouper{ld: ld, plain: map[*file]group{}, scopes: map[scopeKey]group{}},
 		now:   pcommon.NewTimestampFromTime(time.Now()),
-		chain: logchain.NewChain[bindKey](t.cfg.Chain, t.cfg.Chain.Rules == nil && t.anyPodRules()),
+		chain: logchain.NewChain[bindKey](t.cfg.Chain),
 	}
 }
 
@@ -156,16 +155,6 @@ func (b *recordBuilder) Stamp(lr plog.LogRecord) {
 		lr.Attributes().PutStr("log.file.name", filepath.Base(e.file.path))
 		lr.Attributes().PutInt("log.file.position", e.start.off)
 	}
-}
-
-// anyPodRules reports whether any tracked file carries annotation rules.
-func (t *Tailer) anyPodRules() bool {
-	for _, f := range t.files {
-		if f.podRules != nil {
-			return true
-		}
-	}
-	return false
 }
 
 // buildRecord renders one batch entry through the shared chain.

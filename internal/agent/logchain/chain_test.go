@@ -3,10 +3,8 @@
 package logchain
 
 import (
-	"bytes"
 	"context"
-	"log/slog"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,7 +13,6 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
-	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -88,7 +85,7 @@ func dropFilter(t *testing.T, rules []logline.LineRule) *logline.LineFilter {
 func TestDroppedRecordNeverTouchesDest(t *testing.T) {
 	c := NewChain[string](Config{
 		Rules: dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"__severity__=debug"}}}),
-	}, false)
+	})
 	p := newTestProducer()
 	p.severity, p.body = "DEBUG", "a debug line"
 
@@ -130,7 +127,7 @@ func TestMetricsObserveDroppedRecords(t *testing.T) {
 	c := NewChain[string](Config{
 		LogMetrics: set,
 		Rules:      dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"__severity__=debug"}}}),
-	}, false)
+	})
 	p := newTestProducer()
 	p.severity, p.body = "DEBUG", "a debug line"
 	if c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k"}) {
@@ -150,7 +147,7 @@ func TestRulesSeeTheEnrichedSeverity(t *testing.T) {
 	c := NewChain[string](Config{
 		Enrich: true,
 		Rules:  dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"__severity__=error"}}}),
-	}, false)
+	})
 	p := newTestProducer()
 	p.body = `{"level":"error","msg":"boom"}`
 	if c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k"}) {
@@ -165,7 +162,7 @@ func TestPodRulesRunBeforeTheGlobalChain(t *testing.T) {
 	podDrop := dropFilter(t, []logline.LineRule{{Action: "drop", MatchRegexp: []string{"__line__=secret"}}})
 	podKeep := dropFilter(t, []logline.LineRule{{Action: "keep", MatchRegexp: []string{"__line__=secret"}}})
 
-	c := NewChain[string](Config{Rules: global}, false)
+	c := NewChain[string](Config{Rules: global})
 	p := newTestProducer()
 
 	p.body = "a secret line"
@@ -184,7 +181,7 @@ func TestPodRulesRunBeforeTheGlobalChain(t *testing.T) {
 
 // Without rules a record is built straight into the destination: no scratch, no move.
 func TestWithoutRulesRecordsAreBuiltInPlace(t *testing.T) {
-	c := NewChain[string](Config{}, false)
+	c := NewChain[string](Config{})
 	p := newTestProducer()
 	p.body = "a line"
 	if !c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k"}) {
@@ -200,7 +197,7 @@ func TestWithoutRulesRecordsAreBuiltInPlace(t *testing.T) {
 func TestLiftedResourceAttributesAreVisibleToRules(t *testing.T) {
 	c := NewChain[string](Config{
 		Rules: dropFilter(t, []logline.LineRule{{Action: "drop", Match: []string{"tenant=internal"}}}),
-	}, false)
+	})
 	p := newTestProducer()
 	p.body = "a line"
 	lifted := logattrs.Result{Resource: []logattrs.Attr{{Key: "tenant", Val: "internal"}}}
@@ -235,7 +232,7 @@ func TestPruneRemovesEmptyGroups(t *testing.T) {
 // re-read must not count again. Only the counting is suppressed: the re-read is enriched
 // exactly as the first pass was.
 func TestEnrichmentCountersSkipAnObservedRecord(t *testing.T) {
-	c := NewChain[string](Config{Enrich: true}, false)
+	c := NewChain[string](Config{Enrich: true})
 	p := newTestProducer()
 	// A zone-less timestamp that loses to the producer's: LogEnrichTimeRejected counts it.
 	ingest := time.Date(2026, 1, 2, 8, 4, 5, 0, time.UTC)
@@ -288,36 +285,31 @@ func (c *captureMetrics) ExportMetrics(_ context.Context, md pmetric.Metrics) er
 	return nil
 }
 
-// perRecordRules=false promises that no record carries its own rules. Emit copes when a
-// producer breaks that, at an allocation per flush, so it must log the drift.
-func TestBrokenPerRecordRulesPromiseIsReported(t *testing.T) {
-	var logged bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
-	t.Cleanup(func() { slog.SetDefault(old) })
-	promiseWarn = logdedupe.Throttle{}
-
-	c := NewChain[string](Config{}, false)
+// Annotation rules arrive per record, so one flush can mix records with and without them.
+func TestPodRulesApplyWithoutAGlobalChain(t *testing.T) {
+	drop := dropFilter(t, []logline.LineRule{{Action: "drop", MatchRegexp: []string{"__line__=noise"}}})
+	c := NewChain[string](Config{})
 	p := newTestProducer()
-	p.body = "a line"
-	podKeep := dropFilter(t, []logline.LineRule{{Action: "keep", Match: []string{"__line__=~.*"}}})
-	if !c.Emit(p, Input[string]{Body: p.body, Resource: emptyRes(), BoundKey: "k", PodRules: podKeep}) {
-		t.Fatal("the upgraded chain dropped a record its pod rules kept")
+	for _, tc := range []struct {
+		body  string
+		rules *logline.LineFilter
+		keep  bool
+	}{
+		{"noise without rules", nil, true},
+		{"noise", drop, false},
+		{"signal", drop, true},
+		{"more noise without rules", nil, true},
+	} {
+		p.body = tc.body
+		if got := c.Emit(p, Input[string]{Body: tc.body, Resource: emptyRes(), BoundKey: "k", PodRules: tc.rules}); got != tc.keep {
+			t.Errorf("%q: kept = %v, want %v", tc.body, got, tc.keep)
+		}
 	}
-	if p.records() != 1 {
-		t.Fatalf("payload carries %d records, want 1 — the upgrade must not lose the record", p.records())
+	var got []string
+	for _, lr := range p.sl.LogRecords().All() {
+		got = append(got, lr.Body().Str())
 	}
-	if out := logged.String(); !strings.Contains(out, "no record would carry its own rules") {
-		t.Fatalf("the broken promise was not reported:\n%s", out)
-	}
-
-	// Throttled: an agent flushes every few seconds.
-	before := strings.Count(logged.String(), "no record would carry its own rules")
-	for range 5 {
-		c2 := NewChain[string](Config{}, false)
-		c2.Emit(newTestProducer(), Input[string]{Body: "x", Resource: emptyRes(), BoundKey: "k", PodRules: podKeep})
-	}
-	if got := strings.Count(logged.String(), "no record would carry its own rules"); got != before {
-		t.Fatalf("the drift was reported %d times inside one window, want %d", got, before)
+	if want := []string{"noise without rules", "signal", "more noise without rules"}; !slices.Equal(got, want) {
+		t.Errorf("payload = %q, want %q", got, want)
 	}
 }

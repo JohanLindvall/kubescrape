@@ -339,7 +339,7 @@ func (r *Reader) convert() plog.Logs {
 	sink := &recordSink{observed: pcommon.NewTimestampFromTime(time.Now())}
 	cc := r.cfg.Chain
 	cc.Scrub = nil // scrubbed at ingest
-	chain := logchain.NewChain[string](cc, false)
+	chain := logchain.NewChain[string](cc)
 
 	for _, e := range r.batch {
 		observed := r.wasObserved(e.okey)

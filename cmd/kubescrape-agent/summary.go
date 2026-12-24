@@ -127,7 +127,11 @@ func printConfigSummary(cfg agentConfig, log *slog.Logger) {
 	// does not match the StatefulSet silently leaves traces unpaired.
 	if *serviceGraphOn {
 		if shards, err := serviceGraphShardConfig(cfg.ServiceGraphShards); err == nil && shards.Enabled() {
-			log.Info("service-graph forwarding", "shards", shards.Replicas, "statefulSet", shards.StatefulSet,
+			count := shards.Replicas
+			if len(shards.Endpoints) > 0 {
+				count = len(shards.Endpoints)
+			}
+			log.Info("service-graph forwarding", "shards", count, "statefulSet", shards.StatefulSet,
 				"namespace", shards.Namespace, "port", shards.Port, "endpoints", strings.Join(shards.Endpoints, ","))
 		}
 		log.Info("service-graph shard role", "listen", *serviceGraphListen, "httpListen", *serviceGraphHTTPListen,

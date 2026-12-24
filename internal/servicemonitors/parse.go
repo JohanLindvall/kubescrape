@@ -103,29 +103,32 @@ func (s specLimits) ignored() []string {
 	return out
 }
 
-// smSpec mirrors the ServiceMonitor spec fields we interpret.
-type smSpec struct {
+// specCommon is the spec fields both kinds spell alike. The endpoint lists stay
+// apart: a struct with both would decode the other kind's list uncapped.
+type specCommon struct {
 	Selector          metav1.LabelSelector `json:"selector"`
 	NamespaceSelector namespaceSelector    `json:"namespaceSelector"`
-	Endpoints         []endpointSpec       `json:"endpoints"`
 	specLimits        `json:",inline"`
 }
 
-func (s *smSpec) labelSelector() *metav1.LabelSelector { return &s.Selector }
-func (s *smSpec) nsSelector() namespaceSelector        { return s.NamespaceSelector }
-func (s *smSpec) endpointSpecs() []endpointSpec        { return s.Endpoints }
-func (s *smSpec) endpointsField() string               { return "endpoints" }
-func (s *smSpec) monitorIgnored() []string             { return s.ignored() }
+func (s *specCommon) common() *specCommon { return s }
+
+// smSpec mirrors the ServiceMonitor spec fields we interpret.
+type smSpec struct {
+	specCommon `json:",inline"`
+	Endpoints  []endpointSpec `json:"endpoints"`
+}
+
+func (s *smSpec) endpointSpecs() []endpointSpec { return s.Endpoints }
+func (s *smSpec) endpointsField() string        { return "endpoints" }
 
 // monitorSpec is what parseMonitorSpec needs from a kind's decoded spec.
 type monitorSpec interface {
-	labelSelector() *metav1.LabelSelector
-	nsSelector() namespaceSelector
+	common() *specCommon
 	endpointSpecs() []endpointSpec
 	// endpointsField is the CRD's own name for that list, which the two kinds
 	// spell differently.
 	endpointsField() string
-	monitorIgnored() []string
 }
 
 // monitorBase is the parsed record both kinds embed.
@@ -223,11 +226,11 @@ func parseMonitorSpec(u *unstructured.Unstructured, kind string, spec monitorSpe
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(specRaw, spec); err != nil {
 		return b, fmt.Errorf("%s %s/%s: %w", kind, u.GetNamespace(), u.GetName(), err)
 	}
-	nss := spec.nsSelector()
-	if err := checkSelectorBounds(spec.labelSelector(), nss); err != nil {
+	common := spec.common()
+	if err := checkSelectorBounds(&common.Selector, common.NamespaceSelector); err != nil {
 		return b, fmt.Errorf("%s %s/%s: %w", kind, u.GetNamespace(), u.GetName(), err)
 	}
-	sel, err := metav1.LabelSelectorAsSelector(spec.labelSelector())
+	sel, err := metav1.LabelSelectorAsSelector(&common.Selector)
 	if err != nil {
 		return b, fmt.Errorf("%s %s/%s selector: %w", kind, u.GetNamespace(), u.GetName(), err)
 	}
@@ -235,10 +238,10 @@ func parseMonitorSpec(u *unstructured.Unstructured, kind string, spec monitorSpe
 		Namespace:       u.GetNamespace(),
 		Name:            u.GetName(),
 		Selector:        sel,
-		nsSel:           nss,
+		nsSel:           common.NamespaceSelector,
 		resourceVersion: u.GetResourceVersion(),
 	}
-	specIgnored := spec.monitorIgnored()
+	specIgnored := common.ignored()
 	eps := spec.endpointSpecs()
 	if len(eps) > maxEndpointsPerMonitor {
 		// For a hand-built object whose list is not a []any.

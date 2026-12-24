@@ -212,8 +212,8 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 			return false
 		}
 	}
-	if budget <= 0 && remaining > 0 {
-		return false
+	if lastErr == nil && remaining > 0 {
+		return false // the budget is spent, short of the end
 	}
 	if lastErr != nil && !errors.Is(lastErr, io.EOF) {
 		// Or the completion below would take the error for EOF and lose the

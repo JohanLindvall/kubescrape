@@ -303,7 +303,7 @@ func foldRepeats(v PortVerdict, st portStep) PortVerdict {
 	return v
 }
 
-// ExplainServicePorts explains what ServiceTargets does with this pod behind this
+// ExplainServicePorts explains what ServiceDoor does with this pod behind this
 // service. annotated reports whether a port annotation narrowed the selection.
 func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []PortVerdict, annotated bool) {
 	_, _, refused := annotationDoor(svc.Annotations)

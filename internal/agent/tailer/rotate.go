@@ -114,7 +114,7 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 	// An unfinished drain leaves the old inode's remainder unfed, so the replay must
 	// run.
 	aborted := renamed && !drained
-	wasFed := (f.segmentsFed || len(f.segments) == 0) && !aborted
+	wasFed := f.replayDone() && !aborted
 	hopAdded := false
 	if aborted {
 		// The end is unknown; the replay pins it at EOF. fedTo keeps the replay from

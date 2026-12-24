@@ -23,7 +23,7 @@ import (
 // first, before anything newer. Lines are fed under their segment's id, so that
 // their commits reach that segment.
 func (t *Tailer) feedSegments(ctx context.Context, f *file) {
-	if len(f.segments) == 0 || f.segmentsFed {
+	if f.replayDone() {
 		return
 	}
 	// A clone, because retire compacts f.segments in place.

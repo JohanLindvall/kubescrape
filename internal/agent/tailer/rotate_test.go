@@ -1825,3 +1825,32 @@ func TestTruncatedThenRenamedFileIsReadFromItsStart(t *testing.T) {
 		})
 	}
 }
+
+// A failed export while the log is read puts its owed segments back in line for replay.
+// If the log turns out to be renamed in the same pass, draining it would deliver its
+// lines ahead of theirs.
+func TestRotationDoesNotDrainAheadOfReArmedSegments(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(nil, true)
+
+	writeLog(t, dir, timeNowCRI()+" stdout F a-1")
+	tl.scanDir(nil, false)
+	tl.sweep(ctx, true)
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F b-1")
+	tl.sweep(ctx, true) // a-1 is owed by a segment, not yet exported
+
+	tl.cfg.BatchSize = 3 // reached while reading b
+	exp.fail = 3
+	writeLog(t, dir, timeNowCRI()+" stdout F b-2", timeNowCRI()+" stdout F b-3")
+	rotateAway(t, dir, 2)
+	writeLog(t, dir, timeNowCRI()+" stdout F c-1")
+	pass(ctx, tl, 4)
+
+	if got, want := exp.get(), []string{"a-1", "b-1", "b-2", "b-3", "c-1"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+}

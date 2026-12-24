@@ -91,7 +91,7 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 	}
 	// Segments are older than the inode's remainder, so they go first.
 	t.feedSegments(ctx, f)
-	if len(f.segments) > 0 && !f.segmentsFed {
+	if !f.replayDone() {
 		// Draining now would feed newer lines ahead of the segments' remainder.
 		return
 	}

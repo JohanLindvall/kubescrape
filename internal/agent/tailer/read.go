@@ -44,7 +44,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		return err
 	}
 	t.feedSegments(ctx, f)
-	if len(f.segments) > 0 && !f.segmentsFed {
+	if !f.replayDone() {
 		// Reading the tail before the replay finishes would feed newer lines first,
 		// and the joiner would fuse fragments across the gap. Rotation is still
 		// detected, without draining the tail.
@@ -52,7 +52,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		if err != nil {
 			return err
 		}
-		t.handleRotation(ctx, f, st, 0, f.readPos, false)
+		t.handleRotation(ctx, f, st, 0, f.readPos)
 		f.lastMod = st.ModTime()
 		return nil
 	}
@@ -110,7 +110,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 			if !errors.Is(err, io.EOF) {
 				// A file that cannot be read must not hide its replacement.
 				if st, moved := f.replacedAtPath(); moved {
-					t.handleRotation(ctx, f, st, read, readFrom+int64(read), true)
+					t.handleRotation(ctx, f, st, read, readFrom+int64(read))
 					f.lastMod = st.ModTime()
 				}
 				return err
@@ -137,7 +137,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 	}
 	// Compare with how far this pass read, not f.readPos: after a mid-read
 	// rewind, a truncation to a size above committed would go unnoticed.
-	t.handleRotation(ctx, f, st, read, readFrom+int64(read), true)
+	t.handleRotation(ctx, f, st, read, readFrom+int64(read))
 	if !rewound {
 		// After a rewind lastMod stays unstamped, so the next sweep verifies the
 		// head: a rewrite meanwhile may show in nothing but the mtime.
@@ -202,10 +202,8 @@ func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
 // shows) and recovers from it.
 //
 // readTo is the offset the read pass reached, above f.readPos if a flush
-// failure rewound the file. drain is false while a segment replay is
-// unfinished: the renamed-away tail is then recorded as an open-ended segment
-// instead of being drained out of order.
-func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, read int, readTo int64, drain bool) {
+// failure rewound the file.
+func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, read int, readTo int64) {
 	// Each case logs its reason, because the counter cannot tell a rename from a
 	// truncation, which loses data. Do not repeat the switch for logging: the last
 	// case reads and hashes the file's head.
@@ -217,7 +215,9 @@ func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, re
 		// inode would lose the new file if a second rotation came first. reopen
 		// records the remainder as an open-ended segment.
 		t.restartRewritten(ctx, f)
-		drained := drain && t.drainFile(ctx, f)
+		// While a replay is unfinished, draining would deliver the tail ahead of the
+		// segments. A flush that failed in this same pass re-arms one.
+		drained := f.replayDone() && t.drainFile(ctx, f)
 		t.reopen(ctx, f, true, drained)
 		// Now, because without an fd or identity another rotation would lose the
 		// new file uncounted.

@@ -454,6 +454,20 @@ func TestEstimateSaturatesPastTheNestingBound(t *testing.T) {
 	}
 }
 
+// A charged field 14 would compile into the slot field 1000 uses, and never be charged.
+func TestDeprecatedSlotIsReserved(t *testing.T) {
+	for msg, edges := range wireSchema {
+		var want wireEdge
+		switch wireMsg(msg) {
+		case msgResourceLogs, msgResourceMetrics, msgResourceSpans:
+			want = edges[2]
+		}
+		if got := edges[slotDeprecated]; got != want {
+			t.Errorf("message type %d: slot %d holds %+v, want %+v; raise slotDeprecated to charge a field %[2]d", msg, slotDeprecated, got, want)
+		}
+	}
+}
+
 // pdata truncates a field number to 32 bits, so a tag numbered 2^32+1 is field 1
 // to the decoder. The estimate must read it the same way at every level.
 func TestEstimateTruncatesFieldNumbersAsTheDecoderDoes(t *testing.T) {

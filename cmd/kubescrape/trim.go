@@ -59,61 +59,43 @@ func trimPod(obj any) (any, error) {
 	pod.ManagedFields = nil
 	kubemeta.StripDroppedAnnotations(pod.Annotations)
 
-	trimContainers(pod.Spec.Containers)
-	trimContainers(pod.Spec.InitContainers)
-	for i := range pod.Spec.EphemeralContainers {
-		// EphemeralContainerCommon is field-identical to Container upstream.
-		trimContainer((*corev1.Container)(&pod.Spec.EphemeralContainers[i].EphemeralContainerCommon))
-	}
-
-	pod.Spec.Volumes = nil
-	pod.Spec.Tolerations = nil
-	pod.Spec.Affinity = nil
-	pod.Spec.NodeSelector = nil
-	pod.Spec.SecurityContext = nil
-	pod.Spec.ImagePullSecrets = nil
-	pod.Spec.TopologySpreadConstraints = nil
-	pod.Spec.ReadinessGates = nil
-	pod.Spec.SchedulingGates = nil
-	pod.Spec.ResourceClaims = nil
-	pod.Spec.Overhead = nil
-	pod.Spec.DNSConfig = nil
-	pod.Spec.HostAliases = nil
-
+	trimPodSpec(&pod.Spec)
 	trimPodStatus(&pod.Status)
 	return pod, nil
 }
 
-func trimContainers(cs []corev1.Container) {
-	for i := range cs {
-		trimContainer(&cs[i])
+// trimPodSpec drops the spec fields kubeconvert.FromPod does not read.
+//
+// A keep-list, like trimPodStatus: Kubernetes keeps adding fields, and a drop-list
+// would silently cache each new one. TestTrimPodPreservesEverythingFromPodReads
+// guards both lists.
+func trimPodSpec(sp *corev1.PodSpec) {
+	trimContainers(sp.Containers)
+	trimContainers(sp.InitContainers)
+	for i := range sp.EphemeralContainers {
+		c := &sp.EphemeralContainers[i]
+		*c = corev1.EphemeralContainer{EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+			Name: c.Name, Image: c.Image, Ports: c.Ports,
+		}}
+	}
+	*sp = corev1.PodSpec{
+		NodeName:            sp.NodeName,
+		HostNetwork:         sp.HostNetwork,
+		Containers:          sp.Containers,
+		InitContainers:      sp.InitContainers,
+		EphemeralContainers: sp.EphemeralContainers,
 	}
 }
 
-// trimContainer drops the fields that never reach kubemeta.Container.
-func trimContainer(c *corev1.Container) {
-	c.Command = nil
-	c.Args = nil
-	c.WorkingDir = ""
-	c.Env = nil
-	c.EnvFrom = nil
-	c.Resources = corev1.ResourceRequirements{}
-	c.ResizePolicy = nil
-	c.VolumeMounts = nil
-	c.VolumeDevices = nil
-	c.LivenessProbe = nil
-	c.ReadinessProbe = nil
-	c.StartupProbe = nil
-	c.Lifecycle = nil
-	c.SecurityContext = nil
+func trimContainers(cs []corev1.Container) {
+	for i := range cs {
+		c := &cs[i]
+		*c = corev1.Container{Name: c.Name, Image: c.Image, Ports: c.Ports}
+	}
 }
 
 // trimPodStatus drops the status fields kubeconvert.FromPod does not read, which
 // on a current kubelet are nearly half of the spec-trimmed pod.
-//
-// A keep-list, unlike trimContainer: Kubernetes keeps adding large per-container
-// status fields, and a drop-list would silently cache each new one.
-// TestTrimPodPreservesEverythingFromPodReads guards the list.
 func trimPodStatus(st *corev1.PodStatus) {
 	trimContainerStatuses(st.InitContainerStatuses)
 	trimContainerStatuses(st.ContainerStatuses)

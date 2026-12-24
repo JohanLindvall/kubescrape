@@ -21,7 +21,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta/kubeconvert"
 )
 
-// fatPod sets every spec field trimPod removes and those it must preserve.
+// fatPod sets every field that kubeconvert.FromPod and store.UpsertPod read, each to a
+// non-zero value, and a spread of the spec fields trimPod drops.
 func fatPod() *corev1.Pod {
 	probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
 		HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromInt32(8080)},
@@ -58,14 +59,22 @@ func fatPod() *corev1.Pod {
 			Lifecycle: &corev1.Lifecycle{
 				PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"sleep", "5"}}}},
 			SecurityContext: &corev1.SecurityContext{RunAsUser: new(int64(1000))},
+
+			ImagePullPolicy:          corev1.PullAlways,
+			RestartPolicy:            new(corev1.ContainerRestartPolicyAlways),
+			TerminationMessagePath:   "/dev/termination-log",
+			TerminationMessagePolicy: corev1.TerminationMessageReadFile,
+			TTY:                      true,
 		}
 	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "prod", Name: "web-abc123", UID: types.UID("uid-1"),
-			ResourceVersion: "100042",
-			Labels:          map[string]string{"app": "web"},
-			Annotations:     map[string]string{"prometheus.io/scrape": "true"},
+			ResourceVersion:   "100042",
+			CreationTimestamp: metav1.NewTime(time.Date(2026, 7, 5, 11, 0, 0, 0, time.UTC)),
+			DeletionTimestamp: new(metav1.NewTime(time.Date(2026, 7, 5, 13, 0, 0, 0, time.UTC))),
+			Labels:            map[string]string{"app": "web"},
+			Annotations:       map[string]string{"prometheus.io/scrape": "true"},
 			ManagedFields: []metav1.ManagedFieldsEntry{
 				{Manager: "kubectl", Operation: metav1.ManagedFieldsOperationApply},
 			},
@@ -74,7 +83,7 @@ func fatPod() *corev1.Pod {
 		},
 		Spec: corev1.PodSpec{
 			NodeName:       "node-1",
-			HostNetwork:    false,
+			HostNetwork:    true,
 			Containers:     []corev1.Container{heavy("app"), heavy("sidecar")},
 			InitContainers: []corev1.Container{heavy("init")},
 			EphemeralContainers: []corev1.EphemeralContainer{{
@@ -83,7 +92,9 @@ func fatPod() *corev1.Pod {
 					Ports:     []corev1.ContainerPort{{Name: "dbg", ContainerPort: 7777}},
 					Env:       []corev1.EnvVar{{Name: "X", Value: "y"}},
 					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
-				}}},
+				},
+				TargetContainerName: "app",
+			}},
 			Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
 				EmptyDir: &corev1.EmptyDirVolumeSource{}}}},
 			Tolerations:               []corev1.Toleration{{Key: "node.kubernetes.io/unreachable"}},
@@ -93,13 +104,19 @@ func fatPod() *corev1.Pod {
 			TopologySpreadConstraints: []corev1.TopologySpreadConstraint{{TopologyKey: "zone"}},
 			Affinity:                  &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{}},
 			HostAliases:               []corev1.HostAlias{{IP: "10.0.0.1"}},
-			// Every other field trimPod clears. One left unset here would be compared as nil
-			// to nil.
-			ReadinessGates:  []corev1.PodReadinessGate{{ConditionType: "example.com/ready"}},
-			SchedulingGates: []corev1.PodSchedulingGate{{Name: "example.com/gate"}},
-			ResourceClaims:  []corev1.PodResourceClaim{{Name: "claim"}},
-			Overhead:        corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")},
-			DNSConfig:       &corev1.PodDNSConfig{Nameservers: []string{"10.0.0.10"}},
+			ReadinessGates:            []corev1.PodReadinessGate{{ConditionType: "example.com/ready"}},
+			SchedulingGates:           []corev1.PodSchedulingGate{{Name: "example.com/gate"}},
+			ResourceClaims:            []corev1.PodResourceClaim{{Name: "claim"}},
+			Overhead:                  corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")},
+			DNSConfig:                 &corev1.PodDNSConfig{Nameservers: []string{"10.0.0.10"}},
+
+			ServiceAccountName:            "web",
+			SchedulerName:                 "default-scheduler",
+			PriorityClassName:             "high",
+			Priority:                      new(int32(1000)),
+			RestartPolicy:                 corev1.RestartPolicyAlways,
+			DNSPolicy:                     corev1.DNSClusterFirst,
+			TerminationGracePeriodSeconds: new(int64(30)),
 		},
 		Status: fatStatus(),
 	}
@@ -255,6 +272,34 @@ func TestTrimPodActuallyDropsTheHeavyFields(t *testing.T) {
 	if p.Spec.NodeName != "node-1" || p.Spec.Containers[0].Image == "" ||
 		len(p.Spec.Containers[0].Ports) != 2 || p.Spec.Containers[0].Name != "app" {
 		t.Errorf("trim removed something FromPod needs: %+v", p.Spec.Containers[0])
+	}
+}
+
+// The spec is a keep-list, so that a field added upstream is not cached.
+func TestTrimPodKeepsOnlyTheListedSpecFields(t *testing.T) {
+	original := fatPod()
+	trimmed, err := trimPod(fatPod())
+	if err != nil {
+		t.Fatalf("trimPod: %v", err)
+	}
+	kept := func(name string) corev1.Container {
+		return corev1.Container{
+			Name: name, Image: "registry.example.com/" + name + ":v1.2.3",
+			Ports: original.Spec.Containers[0].Ports,
+		}
+	}
+	want := corev1.PodSpec{
+		NodeName:       "node-1",
+		HostNetwork:    true,
+		Containers:     []corev1.Container{kept("app"), kept("sidecar")},
+		InitContainers: []corev1.Container{kept("init")},
+		EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{
+			Name: "debug", Image: "busybox",
+			Ports: []corev1.ContainerPort{{Name: "dbg", ContainerPort: 7777}},
+		}}},
+	}
+	if got := trimmed.(*corev1.Pod).Spec; !reflect.DeepEqual(got, want) {
+		t.Errorf("cached spec:\n got:  %+v\n want: %+v", got, want)
 	}
 }
 

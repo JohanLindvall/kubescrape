@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -309,6 +310,20 @@ func (s *compiledSource) excluded(path string) bool {
 		}
 	}
 	return false
+}
+
+// matches reports whether glob and excluded together would claim path, if it existed.
+func (s *compiledSource) matches(path string) bool {
+	included := slices.ContainsFunc(s.include, func(g string) bool {
+		ok, _ := doublestar.PathMatch(g, path)
+		return ok
+	})
+	return included && !s.excluded(path)
+}
+
+// isArchive reports whether the source reads path as a gzip archive.
+func (s *compiledSource) isArchive(path string) bool {
+	return s.compressed || strings.HasSuffix(path, ".gz")
 }
 
 // glob returns the paths matching the include patterns, before exclude filtering

@@ -11,7 +11,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/bmatcuk/doublestar/v4"
 	"sigs.k8s.io/yaml"
 
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
@@ -29,19 +28,6 @@ func LoadSourcesConfig(path string) ([]Source, error) {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return ValidateSources(cfg.Sources)
-}
-
-// matches reports whether the source would claim path. Production uses glob() and
-// excluded(); this combines them to test the include and exclude semantics.
-func (s *compiledSource) matches(path string) bool {
-	included := false
-	for _, g := range s.include {
-		if ok, _ := doublestar.PathMatch(g, path); ok {
-			included = true
-			break
-		}
-	}
-	return included && !s.excluded(path)
 }
 
 func TestSourceMatches(t *testing.T) {
@@ -324,7 +310,6 @@ func ptrStr(b *bool) string {
 }
 
 // Gone-detection and checkpoint pruning trust a listing only when it reports ok.
-// doublestar ignores filesystem errors unless told otherwise, and an unreadable base would
 // then look like every file was removed.
 func TestGlobReportsUnreadableBaseDirectories(t *testing.T) {
 	if os.Geteuid() == 0 {

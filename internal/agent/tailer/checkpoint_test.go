@@ -494,3 +494,35 @@ func TestEntryDroppedAtRestartCountsWhatItOwed(t *testing.T) {
 		})
 	}
 }
+
+// The offset of an archive counts decompressed bytes, its fingerprint compressed ones.
+func TestEntryOfADeliveredArchiveDroppedAtRestartIsNoLoss(t *testing.T) {
+	for _, name := range []string{"app.log.gz", "app.archive"} {
+		t.Run(name, func(t *testing.T) {
+			dir, ctx, exp := t.TempDir(), context.Background(), &fakeExporter{}
+			path, posPath := filepath.Join(dir, name), filepath.Join(t.TempDir(), "pos.json")
+			start := func() *Tailer {
+				tl := newSourceTailer(exp, []Source{{Name: "archives", Include: []string{filepath.Join(dir, "*")}, Compressed: true}}, false)
+				tl.cfg.Positions = mustOpenPositions(t, posPath)
+				tl.scanDir(tl.loadCheckpoints(), true)
+				return tl
+			}
+			writeGzip(t, path, "one")
+			tl := start()
+			tl.sweep(ctx, true)
+			tl.flush(ctx)
+			tl.saveCheckpoints()
+			if got := len(exp.get()); got != 1 {
+				t.Fatalf("setup: %d lines delivered, want 1", got)
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			before := obs.LogPrefixLost.Value()
+			start()
+			if d := obs.LogPrefixLost.Value() - before; d != 0 {
+				t.Errorf("counted %v losses, want 0", d)
+			}
+		})
+	}
+}

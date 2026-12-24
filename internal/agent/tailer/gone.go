@@ -9,6 +9,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -65,6 +66,9 @@ func (t *Tailer) countNeverOpened(f *file) {
 func (t *Tailer) countDropped(path string, cp checkpoint) {
 	if _, err := os.Lstat(path); err == nil {
 		return // no source selects it any more, which is not a loss
+	}
+	if slices.ContainsFunc(t.sources, func(s *compiledSource) bool { return s.isArchive(path) && s.matches(path) }) {
+		return // its offset counts decompressed bytes, so it compares with nothing here
 	}
 	f := &file{path: path, targetDir: filepath.Dir(path)}
 	f.restore(cp.Offset, cp.Pending)

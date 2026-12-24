@@ -306,7 +306,7 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 		source:      src,
 		containerID: id,
 		discovered:  time.Now(),
-		compressed:  src.compressed || strings.HasSuffix(path, ".gz"),
+		compressed:  src.isArchive(path),
 		dirty:       true, // read on the first (event-driven) sweep
 	}
 	t.newPipeline(f)

@@ -244,120 +244,100 @@ func (e *stampExporter) stamps() []time.Time {
 // batch-size flush lands half an interval into the ticker's cycle, and the next flush is
 // timed from it:
 //
-//	reset after every flush (correct)       -> 1.00x
-//	free-running ticker                     -> 0.50x
-//	free-running ticker, early tick skipped -> 1.50x
-//
-// The window of 1.00x +/- 0.25x rejects both defects.
+//	reset after every flush (correct)       -> 1.0x
+//	free-running ticker                     -> 0.5x
+//	free-running ticker, early tick skipped -> 1.5x
 func TestFlushTickerRestartsFromTheLastFlush(t *testing.T) {
-	const interval = 400 * time.Millisecond
-	fd := &feeder{all: []rawEntry{
-		mkEntry("c01", "kubelet.service", "one", "6"),
-		mkEntry("c02", "kubelet.service", "two", "6"),
-		mkEntry("c03", "kubelet.service", "three", "6"),
-	}}
-	exp := &stampExporter{}
-	r := New(Config{
-		Exporter: exp, FlushInterval: interval, RestartBackoff: 5 * time.Millisecond,
-		// Two entries flush; the third then waits for the ticker alone.
-		BatchSize: 2, MaxBatchBytes: 1 << 30,
+	synctest.Test(t, func(t *testing.T) {
+		const interval = 400 * time.Millisecond
+		fd := &feeder{all: []rawEntry{
+			mkEntry("c01", "kubelet.service", "one", "6"),
+			mkEntry("c02", "kubelet.service", "two", "6"),
+			mkEntry("c03", "kubelet.service", "three", "6"),
+		}}
+		exp := &stampExporter{}
+		r := New(Config{
+			Exporter: exp, FlushInterval: interval, RestartBackoff: 5 * time.Millisecond,
+			// Two entries flush; the third then waits for the ticker alone.
+			BatchSize: 2, MaxBatchBytes: 1 << 30,
+		})
+		r.open = fd.open
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
+
+		// Releasing at half a period puts the two wrong answers on opposite sides of the
+		// right one.
+		testsupport.WaitFor(t, "the journal source opened", func() bool { return fd.openCount() == 1 })
+		time.Sleep(time.Until(fd.openedAt().Add(interval / 2)))
+		// The second entry triggers the batch flush and the third lands in the batch
+		// behind it.
+		fd.release(3)
+
+		testsupport.WaitFor(t, "the batch-size flush and the ticker flush behind it",
+			func() bool { return len(exp.stamps()) >= 2 })
+		stamps := exp.stamps()
+		if gap := stamps[1].Sub(stamps[0]); gap != interval {
+			t.Fatalf("the ticker flush landed %v after the batch flush, want %v", gap, interval)
+		}
 	})
-	r.open = fd.open
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-
-	// Releasing at half a period puts the two wrong answers on opposite sides of the
-	// right one.
-	testsupport.WaitFor(t, "the journal source opened", func() bool { return fd.openCount() == 1 })
-	time.Sleep(time.Until(fd.openedAt().Add(interval / 2)))
-	// The second entry triggers the batch flush and the third lands in the batch
-	// behind it.
-	fd.release(3)
-
-	testsupport.WaitFor(t, "the batch-size flush and the ticker flush behind it",
-		func() bool { return len(exp.stamps()) >= 2 })
-	stamps := exp.stamps()
-	gap := stamps[1].Sub(stamps[0])
-	if gap < interval*3/4 || gap > interval*5/4 {
-		t.Fatalf("the ticker flush landed %v after the batch flush, want %v +/- 25%%: "+
-			"below that the ticker is free-running from the stream's start (the reset "+
-			"is gone), above it the tick meant for these entries was skipped by a "+
-			"lastFlush guard and they waited for the one after",
-			gap.Round(time.Millisecond), interval)
-	}
-	t.Logf("batch flush -> ticker flush: %v (%.2fx the %v interval)",
-		gap.Round(time.Millisecond), float64(gap)/float64(interval), interval)
 }
 
 // -journald-flush-interval is an upper bound on how long an entry waits. A guard on the
 // time since the last flush completed would skip the tick the entries wait for, and
 // deliver at up to twice the interval.
 //
-// The export delay is essential: such a guard skips a tick only when the previous flush
-// took longer than the tick's wakeup latency, so an instant exporter would make the
-// failure a coin flip. With it the two cadences separate:
+// The export takes time because such a guard skips a tick only when the previous flush did:
 //
 //	correct:      interval + export = 260ms per flush
 //	skipped tick: two intervals     = 400ms per flush
-//
-// The threshold is the midpoint, applied to the mean so that one scheduling hiccup
-// cannot fail it.
 func TestJournaldFlushCadenceHonoursTheInterval(t *testing.T) {
-	const (
-		interval  = 200 * time.Millisecond
-		exportFor = 60 * time.Millisecond
-		flushes   = 8
-		// The midpoint of interval+exportFor and 2*interval.
-		budget = interval + exportFor + (interval-exportFor)/2
-	)
-	all := make([]rawEntry, 0, 256)
-	for i := range 256 {
-		all = append(all, mkEntry(cursorAt(i), "kubelet.service", "line", "6"))
-	}
-	fd := &feeder{all: all}
-	exp := &stampExporter{delay: exportFor}
-	r := New(Config{
-		Exporter: exp, FlushInterval: interval, RestartBackoff: 5 * time.Millisecond,
-		BatchSize: 1 << 20, MaxBatchBytes: 1 << 30, // only the ticker may flush
-	})
-	r.open = fd.open
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			interval  = 200 * time.Millisecond
+			exportFor = 60 * time.Millisecond
+			flushes   = 8
+			cadence   = interval + exportFor
+		)
+		all := make([]rawEntry, 0, 256)
+		for i := range 256 {
+			all = append(all, mkEntry(cursorAt(i), "kubelet.service", "line", "6"))
+		}
+		fd := &feeder{all: all}
+		exp := &stampExporter{delay: exportFor}
+		r := New(Config{
+			Exporter: exp, FlushInterval: interval, RestartBackoff: 5 * time.Millisecond,
+			BatchSize: 1 << 20, MaxBatchBytes: 1 << 30, // only the ticker may flush
+		})
+		r.open = fd.open
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
 
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() {
-		tk := time.NewTicker(interval / 5)
-		defer tk.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-tk.C:
-				fd.release(1)
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			tk := time.NewTicker(interval / 5)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-tk.C:
+					fd.release(1)
+				}
+			}
+		}()
+
+		testsupport.WaitFor(t, "eight flushes", func() bool { return len(exp.stamps()) >= flushes })
+		for i, gap := range gapsBetween(exp.stamps()[:flushes]) {
+			if gap != cadence {
+				t.Errorf("flush %d came %v after the one before it, want %v", i+1, gap, cadence)
 			}
 		}
-	}()
-
-	testsupport.WaitFor(t, "eight flushes", func() bool { return len(exp.stamps()) >= flushes })
-	stamps := exp.stamps()[:flushes]
-
-	// From the first stamp: the delay before the first flush is not a gap.
-	span := stamps[flushes-1].Sub(stamps[0])
-	mean := span / (flushes - 1)
-	if mean > budget {
-		t.Fatalf("%d flushes averaged %v apart (%v total), want <= %v: FlushInterval "+
-			"promises an upper bound, and skipping the tick these entries were waiting "+
-			"for costs a whole extra interval each time (gaps: %v)",
-			flushes, mean.Round(time.Millisecond), span.Round(time.Millisecond),
-			time.Duration(budget), gapsFrom(stamps[0], stamps[1:]))
-	}
-	t.Logf("%d flushes averaged %v apart (%.2fx the %v interval, each export held %v)",
-		flushes, mean.Round(time.Millisecond), float64(mean)/float64(interval), interval, exportFor)
+	})
 }
 
 // backoff.Sleep returns early when ctx is done. The reader must not then spend another
@@ -397,12 +377,10 @@ func TestShutdownDoesNotSpendAnotherExportAttempt(t *testing.T) {
 
 func cursorAt(i int) string { return string(rune('a'+i/26)) + string(rune('a'+i%26)) }
 
-func gapsFrom(start time.Time, stamps []time.Time) []time.Duration {
-	out := make([]time.Duration, 0, len(stamps))
-	prev := start
-	for _, ts := range stamps {
-		out = append(out, ts.Sub(prev).Round(time.Millisecond))
-		prev = ts
+func gapsBetween(stamps []time.Time) []time.Duration {
+	var out []time.Duration
+	for i := 1; i < len(stamps); i++ {
+		out = append(out, stamps[i].Sub(stamps[i-1]))
 	}
 	return out
 }

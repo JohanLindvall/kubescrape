@@ -236,20 +236,22 @@ func TestPollTreatsNilValueAsFailure(t *testing.T) {
 
 // -node-metadata-refresh=0 relies on this to keep the bare node name.
 func TestPollZeroRefreshNeverResolves(t *testing.T) {
-	var calls atomic.Int32
-	initial := &kubemeta.Pod{Name: "seed"}
-	get := startPoll(t, func(context.Context) (*kubemeta.Pod, error) {
-		calls.Add(1)
-		return testPod(), nil
-	}, PollConfig[kubemeta.Pod]{Initial: initial, Log: discardLog()})
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		initial := &kubemeta.Pod{Name: "seed"}
+		get := startPoll(t, func(context.Context) (*kubemeta.Pod, error) {
+			calls.Add(1)
+			return testPod(), nil
+		}, PollConfig[kubemeta.Pod]{Initial: initial, Log: discardLog()})
 
-	time.Sleep(20 * time.Millisecond)
-	if p := get(); p != initial {
-		t.Fatalf("provider returned %+v; want the initial value", p)
-	}
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("resolve called %d times with the lookup disabled", n)
-	}
+		time.Sleep(24 * time.Hour)
+		if p := get(); p != initial {
+			t.Fatalf("provider returned %+v; want the initial value", p)
+		}
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("resolve called %d times with the lookup disabled", n)
+		}
+	})
 }
 
 // A blip must not strip the attributes off a process's metrics.

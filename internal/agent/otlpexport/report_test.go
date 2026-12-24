@@ -14,38 +14,23 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// recordingHandler keeps every record as "LEVEL message|key=value|...", attributes
-// in the order they were logged.
-type recordingHandler struct {
-	mu      sync.Mutex
-	records []string
-}
-
-func (h *recordingHandler) Enabled(context.Context, slog.Level) bool { return true }
-func (h *recordingHandler) WithAttrs([]slog.Attr) slog.Handler       { panic("not used by the reporter") }
-func (h *recordingHandler) WithGroup(string) slog.Handler            { panic("not used by the reporter") }
-
-func (h *recordingHandler) Handle(_ context.Context, r slog.Record) error {
-	line := r.Level.String() + " " + r.Message
-	r.Attrs(func(a slog.Attr) bool {
-		line += fmt.Sprintf("|%s=%v", a.Key, a.Value)
-		return true
-	})
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.records = append(h.records, line)
-	return nil
-}
-
-// take returns the records since the previous call.
-func (h *recordingHandler) take() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	out := h.records
-	h.records = nil
-	return out
+// takeLines renders the records since the previous call as
+// "LEVEL message|key=value|...", attributes in the order they were logged.
+func takeLines(h *testsupport.LogRecords) []string {
+	var lines []string
+	for _, r := range h.Take() {
+		line := r.Level.String() + " " + r.Message
+		r.Attrs(func(a slog.Attr) bool {
+			line += fmt.Sprintf("|%s=%v", a.Key, a.Value)
+			return true
+		})
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 // The narration tests spell each record out: operators alert on these lines.
@@ -72,8 +57,8 @@ var (
 	errPoison  = narratedError{400, "poison"}
 )
 
-func narratedReporter(now func() time.Time) (*FailureReporter, *recordingHandler) {
-	h := &recordingHandler{}
+func narratedReporter(now func() time.Time) (*FailureReporter, *testsupport.LogRecords) {
+	h := &testsupport.LogRecords{Level: slog.LevelDebug}
 	r := NewFailureReporter(slog.New(h), "the OTLP collector", "endpoint", "collector:4317", "protocol", "grpc")
 	r.now = now
 	return r, h
@@ -98,7 +83,7 @@ func runNarration(t *testing.T, steps []narrationStep) {
 		if s.want != "" {
 			want = []string{s.want}
 		}
-		if got := h.take(); !slices.Equal(got, want) {
+		if got := takeLines(h); !slices.Equal(got, want) {
 			t.Fatalf("step %d (%s at +%v, err=%v):\n got %q\nwant %q", i, s.signal, s.at, s.err, got, want)
 		}
 	}
@@ -181,7 +166,7 @@ func TestConcurrentNarrationLogsOnceAndCountsEveryFailure(t *testing.T) {
 	}
 	check := func(want ...string) {
 		t.Helper()
-		if got := h.take(); !slices.Equal(got, want) {
+		if got := takeLines(h); !slices.Equal(got, want) {
 			t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
 	}

@@ -153,7 +153,7 @@ func TestEvictThenReadmitAtCap(t *testing.T) {
 	// Past expiration + 4 min grace the sweep deletes u=a. It never reached an
 	// export, so the delete must emit it once first.
 	setTimeForTest(time.Unix(t0+60+240, 0))
-	if out := s.snapshot(); len(out) != 1 || out[0].value != 1 {
+	if out := s.snapshot(time.Unix(testNow(), 0)); len(out) != 1 || out[0].value != 1 {
 		t.Fatalf("expired-but-never-exported sample must ship once on delete: %+v", out)
 	}
 	if len(s.db) != 0 {
@@ -165,7 +165,7 @@ func TestEvictThenReadmitAtCap(t *testing.T) {
 	if len(s.db) != 1 {
 		t.Fatalf("re-admission after evict failed: db = %d", len(s.db))
 	}
-	out := s.snapshot()
+	out := s.snapshot(time.Unix(testNow(), 0))
 	if len(out) != 1 || out[0].value != 1 || !out[0].initial {
 		t.Fatalf("re-admitted sample = %+v, want value 1, initial", out)
 	}
@@ -239,14 +239,14 @@ func TestExpiryEmitsBeforeDiscarding(t *testing.T) {
 	s.observe(labels{}.set("k", "v"), 1, xxh3.Uint128{}, emptyResource, nil)
 
 	setTimeForTest(time.Unix(t0+30, 0)) // first export 30s later
-	first := s.snapshot()
+	first := s.snapshot(time.Unix(testNow(), 0))
 	if len(first) != 1 || first[0].value != 1 {
 		t.Fatalf("first export = %+v, want the idle sample of value 1: it was never exported, so the idle branch must emit it", first)
 	}
 	setTimeForTest(time.Unix(t0+31, 0))
 	s.observe(labels{}.set("k", "v"), 1, xxh3.Uint128{}, emptyResource, nil)
 	setTimeForTest(time.Unix(t0+32, 0))
-	last := s.snapshot()
+	last := s.snapshot(time.Unix(testNow(), 0))
 	// Two increments happened; the cumulative counter's last export must carry
 	// both.
 	if len(last) != 1 || last[0].value != 2 {
@@ -276,13 +276,13 @@ func TestAggregationsAcrossThreeExports(t *testing.T) {
 			s.observe(lbls, v, xxh3.Uint128{}, emptyResource, nil)
 		}
 		// Export 1: the window's aggregate; this seals it.
-		out := s.snapshot()
+		out := s.snapshot(time.Unix(testNow(), 0))
 		if len(out) != 1 || math.Abs(out[0].value-c.w1) > eps {
 			t.Errorf("action %d export1 = %+v, want %v", c.action, out, c.w1)
 		}
 		// Export 2 (idle gap, no new values): aggregate KEEPS being emitted.
 		setTimeForTest(time.Unix(t0+60, 0))
-		out = s.snapshot()
+		out = s.snapshot(time.Unix(testNow(), 0))
 		if len(out) != 1 || math.Abs(out[0].value-c.w1) > eps {
 			t.Errorf("action %d idle export2 = %+v, want %v (kept)", c.action, out, c.w1)
 		}
@@ -291,7 +291,7 @@ func TestAggregationsAcrossThreeExports(t *testing.T) {
 		for _, v := range []float64{2, 4} {
 			s.observe(lbls, v, xxh3.Uint128{}, emptyResource, nil)
 		}
-		out = s.snapshot()
+		out = s.snapshot(time.Unix(testNow(), 0))
 		if len(out) != 1 || math.Abs(out[0].value-c.w2) > eps {
 			t.Errorf("action %d export3 = %+v, want %v (fresh window)", c.action, out, c.w2)
 		}
@@ -410,7 +410,7 @@ func TestDeleteEmitsNeverExportedSample(t *testing.T) {
 
 	setTimeForTest(time.Unix(t0+300, 0)) // the first export after the observation
 	var total float64
-	for _, samp := range s.snapshot() {
+	for _, samp := range s.snapshot(time.Unix(testNow(), 0)) {
 		total += samp.value
 	}
 	if total != 7 {
@@ -429,7 +429,7 @@ func TestAggregatingGaugeEmittedBeforeDelete(t *testing.T) {
 	s.observe(labels{}.set("k", "v"), 5, xxh3.Uint128{}, emptyResource, nil)
 
 	setTimeForTest(time.Unix(t0+300, 0)) // first export after the observation
-	got := s.snapshot()
+	got := s.snapshot(time.Unix(testNow(), 0))
 	if len(got) != 1 {
 		t.Fatalf("aggregating gauge produced %d samples at first export, want 1: the windowed "+
 			"avg (5) was DELETED by the 4-minute grace sweep before it was ever emitted — the "+
@@ -453,14 +453,14 @@ func TestAggregatingGaugeNotReEmittedAtDelete(t *testing.T) {
 	// First snapshot within the grace window: the aggregating branch emits the
 	// window (avg 5) and marks it exported.
 	setTimeForTest(time.Unix(t0+60, 0)) // idle = 60-30 = 30 < 240
-	if got := s.snapshot(); len(got) != 1 || got[0].value != 5 {
+	if got := s.snapshot(time.Unix(testNow(), 0)); len(got) != 1 || got[0].value != 5 {
 		t.Fatalf("first snapshot = %+v, want one sample value 5", got)
 	}
 
 	// Past maxAge+grace with no new observation: the DELETE branch fires and must
 	// emit nothing.
 	setTimeForTest(time.Unix(t0+400, 0)) // idle = 400-30 = 370 >= 240
-	if got := s.snapshot(); len(got) != 0 {
+	if got := s.snapshot(time.Unix(testNow(), 0)); len(got) != 0 {
 		t.Fatalf("delete-time snapshot = %+v, want 0 samples: an already-exported "+
 			"aggregating window was re-emitted at DELETE (double count)", got)
 	}
@@ -538,7 +538,7 @@ func TestHistogramIdleEmitKeepsAllBuckets(t *testing.T) {
 	lbls := labels{}.set("route", "/x")
 
 	s.observe(lbls, 5, xxh3.Uint128{}, emptyResource, nil) // lands in le>=5
-	if len(s.snapshot()) == 0 {                            // full export: marks the sample exported
+	if len(s.snapshot(time.Unix(testNow(), 0))) == 0 {     // full export: marks the sample exported
 		t.Fatal("first snapshot emitted nothing")
 	}
 
@@ -546,7 +546,7 @@ func TestHistogramIdleEmitKeepsAllBuckets(t *testing.T) {
 	s.observe(lbls, 8, xxh3.Uint128{}, emptyResource, nil) // lands only in le>=10
 
 	setTimeForTest(time.Unix(t0+75, 0)) // past maxAge -> idle branch (no reset: cumulative)
-	out := s.snapshot()
+	out := s.snapshot(time.Unix(testNow(), 0))
 	if len(out) != 1 {
 		t.Fatalf("idle snapshot emitted %d samples, want 1", len(out))
 	}

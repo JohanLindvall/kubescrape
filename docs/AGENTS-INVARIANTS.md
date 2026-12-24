@@ -28,6 +28,7 @@ refusal policies stay with the caller.
 | OTLP receive and relay | `otlpingest`: `BodyReader`, `WriteBodyError`, `WriteProto`, `GRPCForwardStatus`, `HTTPForwardStatus` |
 | Cumulative trace-derived series | `internal/agent/cumagg.Store` |
 | Trace-id sampling, rate buckets | `internal/agent/tracehash` |
+| Test polling, log buffer and record handler | `internal/testsupport`; tests of public packages keep their own |
 | Monitor secret references | `servicemonitors.Endpoint.secretRefs`, for parsing and allowlisting |
 
 ## Shared contracts
@@ -89,7 +90,7 @@ refusal policies stay with the caller.
 
 ## Transport
 
-- `run()` in `cmd/kubescrape-agent` fixes the order of the export chain. A new producer must
+- `newExportChain` in `cmd/kubescrape-agent` fixes the order of the export chain. A new producer must
   decide which markers its payloads carry, and add itself to the roster at each one it uses:
   `route.Reoffer`, `transform.Handoff`, `transform.Consumed` and `otlpexport.Own`.
 - Enrichment, the stripping of sender-supplied identity and markers, and the peer-IP

@@ -177,7 +177,7 @@ func TestLedgerRewindForgetsWhatIsReadAgain(t *testing.T) {
 	l.feed("err", 10, 20)
 	l.deliver("err", 1)
 	l.skip(25)
-	l.rewind()
+	l.discardLive()
 	if l.withholds() || l.skipped() != 0 || l.replayDone() || sg.fed {
 		t.Fatalf("withholds %v, skipped %d, replay done %v, segment fed %v",
 			l.withholds(), l.skipped(), l.replayDone(), sg.fed)

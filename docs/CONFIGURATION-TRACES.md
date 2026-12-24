@@ -203,7 +203,12 @@ for a flag.
   push, so raising `-ingest-grpc-max-recv-bytes` past about 26 MiB can leave the
   largest pushes waiting for a quiet moment.
 * Uploads in progress are bounded separately: at the default cap, three are read at a
-  time and the others wait, without being refused.
+  time and the others wait. An upload must finish within 5 seconds, about 28 Mbit/s for
+  the largest push, and a push waits at most 10 seconds for its turn. After that the
+  push is refused, the application is told to retry, and
+  `kubescrape_service_graph_receive_expired_total{reason}` counts it as `upload` or
+  `wait` on the refusing shard, which also warns at most once a minute per reason. A cap
+  raised above 17 MiB gets proportionally longer uploads, up to 10 seconds.
 * With `tailSampling` the push is answered as soon as its spans are buffered, so
   buffered spans are bounded by `maxSpans` and not by this budget.
 * The budgets do not add up to a guarantee. See

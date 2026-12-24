@@ -107,12 +107,16 @@ const internalMaxStreams = 64
 func (r *InternalReceiver) grpcServer() *grpc.Server {
 	// No refusal hook, for the reason newBodyReader gives.
 	srv := newPushGRPCServer(r.cfg.MaxRecvBytes, internalMaxStreams, newDepthGuardCodec(nil, r.hop),
-		append(r.hop.grpcOptions(),
-			// Authenticate before grpc-go reads the message: an interceptor runs only
-			// after it is in memory.
-			grpc.InTapHandle(r.authTap),
-			grpc.ChainUnaryInterceptor(r.authUnary, r.hop.settle),
-		)...)
+		grpc.StaticStreamWindowSize(internalStreamWindow),
+		grpc.StaticConnWindowSize(internalConnWindow),
+		// Authenticate before grpc-go reads the message: an interceptor runs only
+		// after it is in memory.
+		grpc.InTapHandle(r.authTap),
+		// The codec, the tap, hopReceives and settle share per-RPC state, and settle must
+		// be the last interceptor.
+		grpc.StatsHandler(hopReceives{r.hop}),
+		grpc.ChainUnaryInterceptor(r.authUnary, r.hop.settle),
+	)
 	ptraceotlp.RegisterGRPCServer(srv, &internalTracesGRPC{r: r})
 	return srv
 }
@@ -140,7 +144,7 @@ func authorized(md metadata.MD, tokens []string) bool {
 // The returned context becomes the stream's, so success must return ctx, not nil.
 func (r *InternalReceiver) authTap(ctx context.Context, info *tap.Info) (context.Context, error) {
 	if info != nil && authorized(info.Header, r.cfg.Tokens.Cached()) {
-		return ctx, nil
+		return r.hop.tap(ctx), nil
 	}
 	r.noteUnauthorized("grpc")
 	return nil, status.Error(codes.Unauthenticated, r.unauthorizedText())

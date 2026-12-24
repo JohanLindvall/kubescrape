@@ -190,7 +190,6 @@ func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
 	t.stopPipeline(ctx, f)
 	t.rebuildPipeline(f)
 	f.newIncarnation()
-	f.beginIncarnation()
 	f.fp = fingerprint{}
 	t.extendFingerprint(f)
 }
@@ -265,7 +264,7 @@ func openRegular(path string) (*os.File, os.FileInfo, error) {
 	return fh, st, nil
 }
 
-// ensureOpen opens the file at the committed offset if its identity (inode and
+// ensureOpen opens the file at the commit frontier if its identity (inode and
 // fingerprint) still matches, and otherwise from the top.
 func (t *Tailer) ensureOpen(f *file) error {
 	if f.f != nil {
@@ -352,7 +351,6 @@ func (t *Tailer) ensureOpen(f *file) error {
 		if !hop {
 			f.newIncarnation()
 		}
-		f.beginIncarnation()
 		t.newPipeline(f) // fresh stages; its rewind re-arms the segment replay
 	case !resumeDiscard:
 		f.restart()
@@ -360,12 +358,11 @@ func (t *Tailer) ensureOpen(f *file) error {
 	switch {
 	case hop:
 		// After the reset, because noteHop may save at once: the new inode with the
-		// old committed offset would make a restart skip the new file's prefix.
+		// old commit frontier would make a restart skip the new file's prefix.
 		t.noteHop(f)
 	case oldInode == 0:
-		// After a rotation. Not noteHop, which would save at once if reopen has just
-		// recorded a segment, and again at the end of the sweep.
-		t.markHopUnsaved(f)
+		// After a rotation, whose segment reopen has noted if there is one.
+		t.noteIdentity(f)
 	}
 	t.watchTarget(f)
 	return nil

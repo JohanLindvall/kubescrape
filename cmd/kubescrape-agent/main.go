@@ -296,12 +296,9 @@ func start(ctx context.Context, lc *lifecycle.Lifecycle, fileCfg agentConfig, cc
 		}
 		buffered := otlpexport.NewBuffered(exporter, logBuf, metricBuf, traceBuf, *otlpBackoff, log)
 		lc.Add(lifecycle.Spool, lifecycle.Part{
-			Name: "disk buffer",
-			Run:  buffered.Run,
-			Final: func(ctx context.Context) error {
-				buffered.FinalDrain(ctx)
-				return nil
-			},
+			Name:  "disk buffer",
+			Run:   buffered.Run,
+			Final: buffered.FinalDrain,
 		})
 		out = buffered
 		// Shows a filling buffer before it starts refusing writes.
@@ -430,6 +427,10 @@ func start(ctx context.Context, lc *lifecycle.Lifecycle, fileCfg agentConfig, cc
 		return err
 	}
 	p.startDebugServer(guard, tl, sc)
+
+	// Accepted: some of the steps from startServiceGraph on can fail with a receiver
+	// already serving, for reasons only the node or the cluster can give. What it
+	// acknowledged until then is delivered like at a normal shutdown (lc.End).
 
 	// Every gate is registered by now.
 	p.spawn("readiness report", func(ctx context.Context) { ready.watch(ctx, log) })

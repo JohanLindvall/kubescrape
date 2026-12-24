@@ -3,6 +3,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/lifecycle"
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
@@ -107,6 +110,9 @@ func (c *stubCollector) lastValues() map[string]float64 {
 	return out
 }
 
+// spoolLeft is in the warning about a disk buffer that a shutdown could not empty.
+const spoolLeft = "left in the disk buffer"
+
 func TestShutdownDeliversWhatWasAcceptedBeforeIt(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -126,6 +132,9 @@ func TestShutdownDeliversWhatWasAcceptedBeforeIt(t *testing.T) {
 				t.Fatalf("the agent did not exit cleanly: %v", err)
 			}
 			collector.expectPushed(t)
+			if strings.Contains(agent.log.String(), spoolLeft) {
+				t.Error("the shutdown reports a backlog in an empty spool")
+			}
 		})
 	}
 }
@@ -143,6 +152,9 @@ func TestShutdownWithAnUnreachableCollectorKeepsTheSpool(t *testing.T) {
 	}
 	if !strings.Contains(agent.log.String(), "shutdown complete") {
 		t.Error("the shutdown did not run to its end")
+	}
+	if !strings.Contains(agent.log.String(), spoolLeft) {
+		t.Error("the shutdown does not report what it left in the spool")
 	}
 
 	collector := newStubCollector(t)
@@ -205,16 +217,52 @@ func TestFailedStartDeliversWhatWasAcceptedBeforeIt(t *testing.T) {
 
 func TestFailedStartWithAnUnreachableCollector(t *testing.T) {
 	t.Parallel()
-	args, fail := failingStart(t)
-	a := newShutdownAgent(t, args...)
-	agent := launchAgent(t, a.args...)
-	pushClientServerCall(t, a.traces)
-	fail()
-	if err := agent.wait(); err == nil {
-		t.Fatal("the agent started without a usable cgroup root")
+	for _, tc := range []struct {
+		name string
+		args []string
+		logs []string
+	}{
+		{"direct", nil, nil},
+		{"spooled", []string{"-buffer-dir=" + t.TempDir()}, []string{spoolLeft}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args, fail := failingStart(t)
+			a := newShutdownAgent(t, append(args, tc.args...)...)
+			agent := launchAgent(t, a.args...)
+			pushClientServerCall(t, a.traces)
+			fail()
+			if err := agent.wait(); err == nil {
+				t.Fatal("the agent started without a usable cgroup root")
+			}
+			for _, want := range append(tc.logs, "without the memory controller", "shutdown complete") {
+				if !strings.Contains(agent.log.String(), want) {
+					t.Errorf("the agent did not log %q", want)
+				}
+			}
+		})
 	}
-	if !strings.Contains(agent.log.String(), "without the memory controller") {
-		t.Error("the agent did not fail for the reason the test arranged")
+}
+
+// Every export blocks until its context ends, so only the limits of the stages get the
+// shutdown to its end.
+func TestShutdownWithACollectorThatNeverAnswers(t *testing.T) {
+	t.Parallel()
+	hang := make(chan struct{})
+	collector := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-hang }))
+	t.Cleanup(func() { close(hang); collector.Close() })
+	a := newShutdownAgent(t, "-otlp-protocol=http", "-otlp-endpoint="+collector.URL)
+	agent := startAgent(t, a.args...)
+	pushClientServerCall(t, a.traces)
+	begin := time.Now()
+	if err := agent.terminate(t); err != nil {
+		t.Fatalf("the agent did not exit cleanly: %v", err)
+	}
+	if !strings.Contains(agent.log.String(), "shutdown complete") {
+		t.Error("the shutdown did not run to its end")
+	}
+	if took := time.Since(begin); took > lifecycle.Budget {
+		t.Errorf("the shutdown took %v, more than its budget of %v", took, lifecycle.Budget)
 	}
 }
 

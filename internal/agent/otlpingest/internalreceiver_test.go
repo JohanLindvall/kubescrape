@@ -79,10 +79,26 @@ func runUntilCleanup(t *testing.T, run func(context.Context) error, ready <-chan
 	}
 	t.Cleanup(func() {
 		cancel()
-		if err := <-errc; err != nil {
-			t.Errorf("Run returned %v on a cancelled shutdown, want nil", err)
+		select {
+		case err := <-errc:
+			if err != nil {
+				t.Errorf("Run returned %v on a cancelled shutdown, want nil", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("Run did not return after the context was cancelled")
 		}
 	})
+}
+
+// tracesPush is an authenticated OTLP/HTTP push of body.
+func tracesPush(ctx context.Context, addr string, body io.Reader) *http.Request {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+addr+"/v1/traces", body)
+	if err != nil {
+		panic(err) // addr is not an address
+	}
+	req.Header.Set("Content-Type", "application/x-protobuf")
+	req.Header.Set("Authorization", "Bearer s3cr3t")
+	return req
 }
 
 func oneTrace() ptrace.Traces {
@@ -237,17 +253,7 @@ func TestInternalReceiverAuthenticatesAndPairs(t *testing.T) {
 		Ready:  sync.OnceFunc(func() { close(ready) }),
 		Logger: log,
 	})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	errc := make(chan error, 1)
-	go func() { errc <- rcv.Run(ctx) }()
-	select {
-	case <-ready:
-	case err := <-errc:
-		t.Fatalf("receiver stopped before it was ready: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the receiver never became ready")
-	}
+	runUntilCleanup(t, rcv.Run, ready)
 
 	send := func(t *testing.T, endpoint, protocol, token string) error {
 		t.Helper()
@@ -259,7 +265,7 @@ func TestInternalReceiverAuthenticatesAndPairs(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = c.Close() }()
-		return c.ExportTraces(ctx, oneTrace())
+		return c.ExportTraces(t.Context(), oneTrace())
 	}
 
 	unauthorized := obs.ServiceGraphUnauthorized.Value()
@@ -294,16 +300,6 @@ func TestInternalReceiverAuthenticatesAndPairs(t *testing.T) {
 	if got := spans.Load(); got != 2 {
 		t.Fatalf("a rejected push reached the pairing store (%d spans)", got)
 	}
-
-	cancel()
-	select {
-	case err := <-errc:
-		if err != nil {
-			t.Fatalf("Run returned %v on a cancelled shutdown, want nil", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after the context was cancelled")
-	}
 }
 
 // An over-cap gzip body must answer 413 and not fail decompression as a malformed
@@ -316,13 +312,8 @@ func TestInternalReceiverHTTPOversizedGzipIs413(t *testing.T) {
 
 	post := func(body []byte) int {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/traces", bytes.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Content-Type", "application/x-protobuf")
+		req := tracesPush(t.Context(), addr, bytes.NewReader(body))
 		req.Header.Set("Content-Encoding", "gzip")
-		req.Header.Set("Authorization", "Bearer s3cr3t")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("post: %v", err)
@@ -356,9 +347,8 @@ func TestInternalReceiverHTTPOversizedGzipIs413(t *testing.T) {
 	}
 
 	// Not every read failure is a 413.
-	req, _ := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/traces", bytes.NewReader([]byte("x")))
+	req := tracesPush(t.Context(), addr, strings.NewReader("x"))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer s3cr3t")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -382,13 +372,7 @@ func TestInternalReceiverWithoutAnAddressIsAnError(t *testing.T) {
 
 func internalHTTPPush(t *testing.T, addr string, body []byte) (int, http.Header, string) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/traces", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/x-protobuf")
-	req.Header.Set("Authorization", "Bearer s3cr3t")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(tracesPush(t.Context(), addr, bytes.NewReader(body)))
 	if err != nil {
 		t.Fatal(err)
 	}

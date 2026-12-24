@@ -240,10 +240,7 @@ func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only the nesting half of what Run wires: the decoded charge's claims need an
-	// interceptor to collect them (decodedsize_test.go).
-	srv := grpc.NewServer(grpc.ForceServerCodecV2(newDepthGuardCodec(s.noteTooDeep, nil)))
-	plogotlp.RegisterGRPCServer(srv, &logsGRPC{s: s})
+	srv := s.grpcServer()
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 

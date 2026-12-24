@@ -1548,7 +1548,8 @@ copy of those spans, so a transiently failed hop **fails the application's
 push** and the sender's retry is the recovery. A shard that permanently refuses
 its share costs only that share: the rest is delivered and the sender is told
 not to retry. A shard that already holds its fixed maximum of forwarded spans refuses
-the hop retryably (`kubescrape_service_graph_over_budget_total`). A partial fan-out that fails part-way delivers
+the hop retryably (`kubescrape_service_graph_over_budget_total`), and so does one that
+cannot receive it in time (`kubescrape_service_graph_receive_expired_total`). A partial fan-out that fails part-way delivers
 at-least-once: the split is a pure function of the trace ID, so the retry
 re-splits identically and the owners that already accepted see a duplicate — safe
 because both taps count only after a *successful* export.

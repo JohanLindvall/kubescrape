@@ -99,7 +99,7 @@ func TestEveryReceiverGuardsItsListeners(t *testing.T) {
 	const (
 		honestHeader = 16 << 10
 		// Above the bound, below net/http's 1 MiB and grpc-go's 16 MiB defaults.
-		hugeHeader = 256 << 10
+		hugeHeader = 128 << 10
 	)
 	guards := []struct {
 		name     string
@@ -142,12 +142,7 @@ func TestEveryReceiverGuardsItsListeners(t *testing.T) {
 			return int(status.Code(conn.Invoke(ctx, traceExportMethod, &rawProto{b: body}, &rawProto{})))
 		}
 		pushHTTP := func(t *testing.T, body []byte, header int) int {
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+httpAddr+"/v1/traces", bytes.NewReader(body))
-			if err != nil {
-				t.Fatal(err)
-			}
-			req.Header.Set("Content-Type", "application/x-protobuf")
-			req.Header.Set("Authorization", "Bearer s3cr3t")
+			req := tracesPush(t.Context(), httpAddr, bytes.NewReader(body))
 			req.Header.Set("X-Junk", strings.Repeat("a", header))
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {

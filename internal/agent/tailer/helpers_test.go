@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -470,4 +471,26 @@ func replaceArchive(t *testing.T, path string, lines ...string) {
 	if err := os.Rename(path+".new", path); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// openInodesIn lists the inodes of the files below dir that the process has open, one per
+// descriptor.
+func openInodesIn(t *testing.T, dir string) (inodes []uint64) {
+	t.Helper()
+	const fds = "/proc/self/fd"
+	entries, err := os.ReadDir(fds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		fd := filepath.Join(fds, e.Name())
+		if target, err := os.Readlink(fd); err != nil || !strings.HasPrefix(target, dir+"/") {
+			continue
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat(fd, &st); err == nil {
+			inodes = append(inodes, st.Ino)
+		}
+	}
+	return inodes
 }

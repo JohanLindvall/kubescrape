@@ -1331,9 +1331,9 @@ func (d *discardExporter) ExportMetrics(_ context.Context, _ pmetric.Metrics) er
 	return nil
 }
 
-// Run's export loop and FinalExport are CONCURRENT in production: the agent's
-// shutdown joins its producers under a budget and proceeds to the final exports on
-// timeout, while a collector that stopped answering holds the loop inside a send.
+// Run's export loop and FinalExport are CONCURRENT in production: the agent's shutdown
+// makes the final export beside a Run that does not stop in time (lifecycle.Part.Final),
+// as when a collector that stopped answering holds the loop inside a send.
 //
 // Both snapshot, render and reset the same windows through one scratch slice, so
 // they must be serialised: otherwise it is a data race (caught under -race), and

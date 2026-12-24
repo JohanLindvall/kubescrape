@@ -179,7 +179,6 @@ type depthGuardCodec struct {
 	// tooDeep reports a refusal; nil reports nothing.
 	tooDeep func()
 	// admit charges the decoded budget before the decode (see decodedClaims).
-	// nil charges nothing.
 	admit decodeAdmission
 }
 
@@ -192,8 +191,8 @@ type decodeAdmission interface {
 }
 
 // newDepthGuardCodec wraps the codec registered for "proto": pdata's, whose init
-// registers over grpc-go's default. Both arguments may be nil: a receiver without
-// the refusal metric, or without a decoded budget.
+// registers over grpc-go's default. tooDeep may be nil, for a receiver without the
+// refusal metric.
 func newDepthGuardCodec(tooDeep func(), admit decodeAdmission) *depthGuardCodec {
 	return &depthGuardCodec{delegate: encoding.GetCodecV2("proto"), tooDeep: tooDeep, admit: admit}
 }
@@ -216,15 +215,13 @@ func (c *depthGuardCodec) Unmarshal(data mem.BufferSlice, v any) error {
 		}
 		return err
 	}
-	if c.admit != nil && !c.admit.claimDecode(v, b) {
+	if !c.admit.claimDecode(v, b) {
 		// Not an error: grpc-go would answer it as codes.Internal, which is
 		// permanent. The interceptor answers the retryable refusal.
 		return nil
 	}
 	if err := m.UnmarshalProto(b); err != nil {
-		if c.admit != nil {
-			c.admit.abandonDecode(v)
-		}
+		c.admit.abandonDecode(v)
 		return err
 	}
 	return nil

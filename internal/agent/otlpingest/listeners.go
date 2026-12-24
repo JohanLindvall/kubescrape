@@ -20,13 +20,13 @@ import (
 
 // keepaliveOption is the gRPC server keepalive policy of every kubescrape OTLP
 // receiver. MaxConnectionIdle does not reap a connection with an open stream, which
-// is why the ingest Server's reservations carry their own decode window; the age
-// bounds limit what a peer can accumulate on one socket.
+// is why both receivers limit how long an upload may take; the age bounds limit what
+// a peer can accumulate on one socket.
 //
 // An upload longer than the 30s grace can be cut when its connection ages out. It
 // was never acked, so the sender retries it. The grace is not derived from
 // reserveWindowFor, which exceeds it above ~12 MiB messages, because
-// InternalReceiver shares this option and has no decode window.
+// InternalReceiver shares this option and allows an upload far less.
 func keepaliveOption() grpc.ServerOption {
 	return grpc.KeepaliveParams(keepalive.ServerParameters{
 		MaxConnectionIdle:     120 * time.Second,

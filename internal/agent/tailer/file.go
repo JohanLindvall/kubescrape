@@ -153,9 +153,11 @@ type file struct {
 	// dropped before, and a range would suppress its first observation
 	// (TestRateDroppedLineAdmittedLaterIsStillObserved).
 	observed map[obsKey]struct{}
-	// hopUnsaved: a recorded segment or a rotated-in file's identity is not persisted
-	// yet (see noteHop and markHopUnsaved).
+	// hopUnsaved: a recorded segment is not persisted yet (see noteHop).
 	hopUnsaved bool
+	// identityUnsaved: a rotated-in file's identity is not persisted yet (see
+	// noteIdentity).
+	identityUnsaved bool
 	// discarding: the prefix of an oversized line was dropped, and the bytes up
 	// to its newline belong to it.
 	discarding bool
@@ -213,7 +215,7 @@ type entry struct {
 // restart returns the byte-consumption state to the commit frontier, with everything
 // whose lifetime is bound to pending. Every restart and rewind path must use it.
 func (f *file) restart() {
-	off := f.rereadTail()
+	off := f.rewindTail()
 	f.readPos = off
 	f.lineStart = off
 	// From pendingBase, not pending, which may have been re-sliced forward.
@@ -222,12 +224,30 @@ func (f *file) restart() {
 	f.discarding = false
 }
 
-// beginIncarnation starts reading a new incarnation of the path at offset 0. Every path
-// that finds different content must go through it, after the ledger's newIncarnation,
-// rotate or rotateUnread.
+// The three ways to start reading other content at the path, from offset 0. Each is the
+// ledger's operation of the same name plus beginIncarnation; calling the ledger's alone
+// would leave the old read position in place.
 //
 // Left to the caller: the pipeline and identity, which reopen may carry and ensureOpen
 // adopts.
+
+func (f *file) newIncarnation() {
+	f.ledger.newIncarnation()
+	f.beginIncarnation()
+}
+
+func (f *file) rotate(inode uint64, fp fingerprint, drained bool) *segment {
+	sg := f.ledger.rotate(inode, fp, drained)
+	f.beginIncarnation()
+	return sg
+}
+
+func (f *file) rotateUnread(inode uint64, fp fingerprint) {
+	f.ledger.rotateUnread(inode, fp)
+	f.beginIncarnation()
+}
+
+// beginIncarnation resets what the ledger does not own.
 func (f *file) beginIncarnation() {
 	f.goneEnd, f.goneDrained = 0, false
 	f.goneSince = time.Time{}

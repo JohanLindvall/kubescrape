@@ -189,7 +189,7 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 		sink := &captureLogs{}
 		w := transform.Wrap(sink, nil, transforms)
 		if set != nil {
-			// As run() wires it. Guarded because a nil set boxed into the interface
+			// As start() wires it. Guarded because a nil set boxed into the interface
 			// would defeat the builtin's nil check.
 			w.SetMetricEmitter(set)
 		}

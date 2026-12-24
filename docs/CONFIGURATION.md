@@ -455,11 +455,16 @@ but three things are left:
   receive slots: about 150 MiB, for a token holder or for siblings that all forward
   the largest push at once.
 
+An upload loses its slot after 5 seconds, so siblings that stall only delay the others.
+A holder of the hop's token can still keep the slots taken by opening uploads faster
+than they expire; pushes that find no slot within 10 seconds are then refused.
+
 **What you can do**: raise `serviceGraph.resources.limits.memory`, add shards, lower
 `-ingest-max-in-flight` on the tier, scope the application ports with
 `serviceGraph.ingest.allowFrom`, and keep the hop's token secret.
 `kubescrape_service_graph_over_budget_total` and `kubescrape_ingest_rejected_total`
-show which budget is full.
+show which budget is full, and `kubescrape_service_graph_receive_expired_total` that
+uploads stall.
 
 **A smaller one is documented at its flag rather than here**: what
 [`-debug-token-file`](#agent-general) means for the `/debug/otlp/ui` page.

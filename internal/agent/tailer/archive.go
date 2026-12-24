@@ -82,7 +82,6 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	t.stopPipeline(ctx, f)
 	t.closeArchive(f)
 	f.newIncarnation()
-	f.beginIncarnation()
 	// openArchive returns before adopting an identity for a non-gzip replacement,
 	// and the next one must not count again.
 	f.inode, f.fp = 0, fingerprint{}
@@ -253,7 +252,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 		}
 		f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 		f.archiveEOF = false
-		// readPos is the committed offset after a rewind, and the early end of an
+		// readPos is the commit frontier after a rewind, and the early end of an
 		// archive that has grown since.
 		gz, err := gzipAt(f.f, f.path, f.readPos)
 		if err != nil {

@@ -155,13 +155,14 @@ func (t *Tailer) scanDir(checkpoints map[string]checkpoint, initial bool) {
 		}
 		// A stored offset must not outlive its file: applied to a recreated path it
 		// would skip bytes that never shipped.
-		for path := range t.checkpoints {
+		for path, cp := range t.checkpoints {
 			if _, ok := sets.seen[path]; ok {
 				continue
 			}
 			if _, ok := sets.unproven[path]; ok {
 				continue
 			}
+			t.countDropped(path, cp)
 			delete(t.checkpoints, path)
 		}
 	}
@@ -305,7 +306,7 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 		source:      src,
 		containerID: id,
 		discovered:  time.Now(),
-		compressed:  src.compressed || strings.HasSuffix(path, ".gz"),
+		compressed:  src.isArchive(path),
 		dirty:       true, // read on the first (event-driven) sweep
 	}
 	t.newPipeline(f)
@@ -348,7 +349,6 @@ func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 	if !recorded {
 		f.newIncarnation()
 	}
-	f.beginIncarnation()
 	f.inode, f.fp = inode, fingerprint{}
 	if recorded {
 		t.noteHop(f)

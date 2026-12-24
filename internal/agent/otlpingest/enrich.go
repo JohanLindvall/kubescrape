@@ -125,6 +125,7 @@ type Enricher struct {
 	lookupWarnGate logdedupe.Throttle
 	waitWarnGate   logdedupe.Throttle
 	metaWarnGate   logdedupe.Throttle
+	leftWarnGate   logdedupe.Throttle
 	// splitCapWarnGate is keyed by which bound bound, so neither hides the other.
 	splitCapWarnGate *logdedupe.Table
 }
@@ -371,12 +372,13 @@ func (e *Enricher) peerAttrs(ctx context.Context, cache *reqCache) (built pcommo
 		return emptyAttrs, false, false
 	}
 	built = emptyAttrs
+	start := time.Now()
 	pod, err := e.cfg.Meta.PodByIP(ctx, ip)
 	if err != nil {
 		// Reported like lookupByID's failures, or a metadata service that is not
 		// answering would read only as unresolved.
 		e.log.Debug("ingest: pod-ip lookup failed", "peer", ip, "error", err)
-		e.noteLookupFailed(err)
+		e.noteLookupFailed(ctx, err, time.Since(start))
 	} else if pod != nil {
 		if e.cfg.PeerReject != nil && e.cfg.PeerReject(pod) {
 			rejected = true

@@ -63,7 +63,8 @@ var (
 		"/v1/scrape-auth requests that did NOT yield a credential, by cause — every one of them means a monitor "+
 			"endpoint is about to be scraped without the auth or TLS material its CR declares, i.e. up=0 for that "+
 			"target, and the agent sees only a status code. not_found = no such Secret or key; upstream = "+
-			"forbidden, timeout or unreachable API server (the one to alert on); not_utf8 = value cannot be "+
+			"forbidden, unreachable or hung API server (the one to alert on), where hung means a read that did not "+
+			"end within 5s, counted even if every caller had left by then; not_utf8 = value cannot be "+
 			"served as a JSON string; disabled = this service does not run -scrape-auth-secrets, so it serves no "+
 			"credentials at all; no_monitors = -servicemonitors is off, so nothing can be allowlisted; "+
 			"unauthorized = missing or wrong bearer token, which is what a -scrape-auth-token-file mismatch "+
@@ -156,7 +157,8 @@ var (
 // HTTP server (metadata service).
 var (
 	HTTPRequests = Registry.CounterVec("kubescrape_http_requests_total",
-		"Metadata API requests by pattern and status code.", "pattern", "code")
+		"Metadata API requests by pattern and status code. 499 is a /v1/scrape-auth caller that left before its "+
+			"Secret was read, which says nothing about the API server.", "pattern", "code")
 )
 
 // RegisterMonitorsRejected publishes how many monitors' current objects do not

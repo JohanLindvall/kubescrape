@@ -16,6 +16,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"unicode/utf8"
 
 	dto "github.com/prometheus/client_model/go"
@@ -206,12 +207,15 @@ func (ss *scrapeSession) protoFamily(mf *dto.MetricFamily, meta *protoMetaBudget
 	malformed := 0
 	name := mf.GetName()
 	// The text grammar rejects a nameless sample, but an unset proto name
-	// decodes cleanly and would export an empty-named metric.
-	if name == "" {
+	// decodes cleanly and would export an empty-named metric. The decoder does not
+	// check UTF-8 either, because the schema is proto2.
+	if name == "" || !utf8.ValidString(name) {
 		return len(mf.GetMetric()), nil
 	}
 	// A field past the budget is dropped, and the family still ships.
-	help, unit := meta.admit(name, mf.GetHelp(), mf.GetUnit())
+	help, unit := meta.admit(name,
+		strings.ToValidUTF8(mf.GetHelp(), invalidUTF8Replacement),
+		strings.ToValidUTF8(mf.GetUnit(), invalidUTF8Replacement))
 	e := protoEmit{ss: ss, base: Sample{Family: name, Help: help, Unit: unit}}
 	// One reusable exemplar per family: a Sample only borrows it for the call.
 	var ex Exemplar
@@ -697,8 +701,9 @@ func protoLabels(m *dto.Metric) ([]Label, bool) {
 }
 
 // appendProtoLabels appends wire label pairs to dst. It refuses the set whole (ok
-// false, dst at its original length) in three cases, as the text front does:
+// false, dst at its original length) in four cases, as the text front does:
 //   - an empty name, which would become an empty OTLP attribute key;
+//   - invalid UTF-8 in a name or value, for which a strict receiver refuses the export;
 //   - a repeated name: labelValue reads the first match but PutStr ships the last,
 //     so filters would judge a value the export does not carry, and a repeated
 //     `le` would collapse every bucket;
@@ -712,11 +717,11 @@ func appendProtoLabels(dst []Label, lps []*dto.LabelPair) ([]Label, bool) {
 	base := len(dst)
 	dst = slices.Grow(dst, len(lps))
 	for _, lp := range lps {
-		name := lp.GetName()
-		if name == "" || hasLabel(dst[base:], name) {
+		name, value := lp.GetName(), lp.GetValue()
+		if name == "" || !utf8.ValidString(name) || !utf8.ValidString(value) || hasLabel(dst[base:], name) {
 			return dst[:base], false
 		}
-		dst = append(dst, Label{Name: name, Value: lp.GetValue()})
+		dst = append(dst, Label{Name: name, Value: value})
 	}
 	return dst, true
 }

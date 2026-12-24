@@ -403,13 +403,17 @@ func (p *Parser) internName(b []byte) string {
 	return s
 }
 
-// internValue returns a canonical string for a label value.
-func (p *Parser) internValue(b []byte) string {
+// internValue returns a canonical string for a label value, or false for invalid UTF-8.
+// Every string in the table is valid, so only a value not in it is checked.
+func (p *Parser) internValue(b []byte) (string, bool) {
 	if len(b) > maxInternedValueLen {
-		return string(b)
+		return string(b), utf8.Valid(b)
 	}
 	if s, ok := p.values[string(b)]; ok {
-		return s
+		return s, true
+	}
+	if !utf8.Valid(b) {
+		return "", false
 	}
 	s := string(b)
 	if p.values == nil {
@@ -418,8 +422,42 @@ func (p *Parser) internValue(b []byte) string {
 	if len(p.values) < MaxInternedValues {
 		p.values[s] = s
 	}
-	return s
+	return s, true
 }
+
+// Byte classes of an UNQUOTED name. A label name takes no colon, and neither kind starts
+// with a digit. Quoted names take any valid UTF-8.
+const (
+	metricNameByte = 1 << iota
+	labelNameByte
+)
+
+var nameBytes = func() (t [256]uint8) {
+	for _, r := range [][2]byte{{'a', 'z'}, {'A', 'Z'}, {'0', '9'}, {'_', '_'}} {
+		for c := r[0]; c <= r[1]; c++ {
+			t[c] = metricNameByte | labelNameByte
+		}
+	}
+	t[':'] = metricNameByte
+	return t
+}()
+
+// nameLen returns the length of the unquoted name of the given class that b starts with, 0
+// when there is none. The caller must check the byte after it.
+func nameLen(b []byte, class uint8) int {
+	if len(b) == 0 || (b[0] >= '0' && b[0] <= '9') {
+		return 0
+	}
+	i := 0
+	for i < len(b) && nameBytes[b[i]]&class != 0 {
+		i++
+	}
+	return i
+}
+
+// InvalidUTF8Replacement stands in for invalid bytes in HELP and UNIT text. Names and label
+// values are refused instead: substituting there could merge distinct series.
+const InvalidUTF8Replacement = "\uFFFD"
 
 // skipSpaceTab trims leading spaces and tabs. bytes.TrimLeft builds a set per call, which
 // dominated parse CPU.
@@ -593,8 +631,9 @@ func nextField(b []byte) (tok, rest []byte) {
 }
 
 // parseComment records # TYPE, # HELP and # UNIT declarations and the OpenMetrics # EOF.
-// It reports false for a malformed TYPE line only: a HELP or UNIT line without a family
-// declares nothing, and other comments are free text.
+// It reports false for a malformed TYPE line and for a HELP or UNIT line whose family name
+// is unusable. One without a family declares nothing, and other comments are free text,
+// which in the classic format includes UNIT.
 func (p *Parser) parseComment(line []byte) bool {
 	_, rest := nextField(line) // the leading "#" token
 	directive, rest := nextField(rest)
@@ -604,11 +643,11 @@ func (p *Parser) parseComment(line []byte) bool {
 			p.eof = true
 		}
 	case string(directive) == "HELP":
-		bare, family, rest, ok := familyTokenRaw(rest)
+		bare, family, text, ok := familyTokenRaw(rest)
 		if !ok {
-			break
+			return len(skipSpaceTab(rest)) == 0
 		}
-		text := trimSeparator(rest)
+		text = trimSeparator(text)
 		if len(text) == 0 {
 			break // declares nothing
 		}
@@ -623,13 +662,16 @@ func (p *Parser) parseComment(line []byte) bool {
 		if bare != nil {
 			family = string(bare)
 		}
-		p.setMeta(family, unescapeHelp(text), "")
+		p.setMeta(family, strings.ToValidUTF8(unescapeHelp(text), InvalidUTF8Replacement), "")
 	case string(directive) == "UNIT":
 		// Carried VERBATIM into the OTLP unit: translating to UCUM would be a guess.
-		family, rest, ok := familyToken(rest)
-		unit, rest := nextField(rest)
-		if ok && len(unit) > 0 && len(skipSpaceTab(rest)) == 0 {
-			p.setMeta(family, "", string(unit))
+		family, rem, ok := familyToken(rest)
+		if !ok {
+			return !p.openMetrics || len(skipSpaceTab(rest)) == 0
+		}
+		unit, rem := nextField(rem)
+		if len(unit) > 0 && len(skipSpaceTab(rem)) == 0 {
+			p.setMeta(family, "", strings.ToValidUTF8(string(unit), InvalidUTF8Replacement))
 		}
 	case string(directive) == "TYPE":
 		bare, family, rest, ok := familyTokenRaw(rest)
@@ -706,7 +748,7 @@ func familyTokenRaw(rest []byte) (bare []byte, name string, rem []byte, ok bool)
 		return nil, fam, rem, ok && fam != "" && len(fam) <= maxFamilyNameBytes
 	}
 	tok, rem := nextField(rest)
-	if len(tok) == 0 || len(tok) > maxFamilyNameBytes {
+	if len(tok) == 0 || len(tok) > maxFamilyNameBytes || nameLen(tok, metricNameByte) != len(tok) {
 		return nil, "", rem, false
 	}
 	return tok, "", rem, true
@@ -868,12 +910,13 @@ func (p *Parser) parseSample(line []byte) (Sample, bool) {
 		}
 	}
 	if s.Name == "" {
-		for i < len(line) && line[i] != '{' && line[i] != ' ' && line[i] != '\t' {
-			i++
-		}
+		i = nameLen(line, metricNameByte)
 		if i == 0 {
 			// The Prometheus 3 quoted form: {"my.metric",label="v"} 1
 			return p.parseQuotedNameSample(line)
+		}
+		if i < len(line) && line[i] != '{' && line[i] != ' ' && line[i] != '\t' {
+			return s, false
 		}
 		if string(line[:i]) == p.lastMetric {
 			s.Name = p.lastMetric
@@ -926,11 +969,11 @@ func (p *Parser) parseQuotedNameSample(line []byte) (Sample, bool) {
 		return s, false
 	}
 	rem = skipSpaceTab(rem)
-	if len(rem) > 0 && rem[0] == '=' {
-		return s, false // a label; the block has no name
+	if len(rem) == 0 || (rem[0] != ',' && rem[0] != '}') {
+		return s, false // before a '=' it is a label, and the block has no name
 	}
 	s.Name = name
-	if len(rem) > 0 && rem[0] == ',' {
+	if rem[0] == ',' {
 		rem = rem[1:]
 	}
 	clear(p.labels)
@@ -1109,9 +1152,8 @@ func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail 
 				name = last.name
 				i = n
 			} else {
-				for i < len(rest) && rest[i] != '=' && rest[i] != ' ' && rest[i] != '\t' {
-					i++
-				}
+				// Any other byte than '=' or a blank after the name fails below.
+				i = nameLen(rest, labelNameByte)
 				if i == 0 {
 					return nil, false
 				}
@@ -1161,8 +1203,8 @@ func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail 
 }
 
 // parseQuoted parses an escaped value after the opening quote, returning it and the
-// remainder after the closing one. last is the positional cache slot, nil for a quoted NAME.
-// intern is false for exemplar values (see parseLabels).
+// remainder after the closing one; invalid UTF-8 is refused. last is the positional cache
+// slot, nil for a quoted NAME. intern is false for exemplar values (see parseLabels).
 func (p *Parser) parseQuoted(rest []byte, last *lastKV, intern bool) (string, []byte, bool) {
 	// IndexByte, not bytes.Cut: this is the per-label hot path, and the index
 	// serves three slices below. Any backslash takes the slow path.
@@ -1177,10 +1219,14 @@ func (p *Parser) parseQuoted(rest []byte, last *lastKV, intern bool) (string, []
 		return last.value, rest[i+1:], true
 	}
 	var v string
+	var ok bool
 	if intern {
-		v = p.internValue(rest[:i])
+		v, ok = p.internValue(rest[:i])
 	} else {
-		v = string(rest[:i])
+		v, ok = string(rest[:i]), utf8.Valid(rest[:i])
+	}
+	if !ok {
+		return "", nil, false
 	}
 	if last != nil {
 		p.cacheString(&last.value, v, maxInternedValueLen)
@@ -1210,7 +1256,8 @@ func parseQuotedSlow(rest []byte) (string, []byte, bool) {
 	for i := 0; i < len(rest); i++ {
 		switch rest[i] {
 		case '"':
-			return sb.String(), rest[i+1:], true
+			s := sb.String()
+			return s, rest[i+1:], utf8.ValidString(s)
 		case '\\':
 			i++
 			if i >= len(rest) {

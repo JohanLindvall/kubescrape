@@ -102,7 +102,7 @@ var (
 			"signal for the objects that were never asked about — kubescrape_metadata_requests_total cannot "+
 			"move for a request that is never issued.", "pipeline")
 	ScrapeMalformed = Registry.CounterVec("kubescrape_scrape_malformed_total",
-		"Exposition samples dropped as malformed by pipeline (unparseable lines, histogram buckets without le, summary rows without quantile).", "pipeline")
+		"Exposition samples dropped as malformed by pipeline (unparseable lines, unquoted names outside the exposition grammar, invalid UTF-8 in a name or label value, histogram buckets without le, summary rows without quantile).", "pipeline")
 	ScrapeExemplarsMalformed = Registry.CounterVec("kubescrape_scrape_exemplars_malformed_total",
 		"Unparseable or refused exemplars by pipeline - refused meaning a label set over OpenMetrics' 128 code points of names plus values, which no Prometheus-compatible backend keeps, or one with an empty or repeated label name. The protobuf exposition's exemplars count here too, and a protobuf-only target moves this only through those refusals: it serves no text exemplar suffix to be unparseable. NO data was lost: the samples carrying them were exported without the exemplar, which is why this is separate from kubescrape_scrape_malformed_total. Only ever nonzero where exemplar scraping is enabled.", "pipeline")
 	ScrapeCollisions = Registry.Counter("kubescrape_scrape_name_collisions_total",

@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/azurediag"
@@ -26,19 +25,16 @@ func validateAzureFlags() error {
 	if err := azurediag.ValidateStartMode(*azureStart); err != nil {
 		return err
 	}
-	if *azureOn && *azureNamespace == "" && *azureConnFile == "" {
-		return errors.New("-azure-diagnostics is set but neither -azure-eventhub-namespace nor -azure-eventhub-connection-string-file is")
-	}
 	// kgo refuses an empty group only when the consumer opens, after a rollout.
 	if *azureOn {
 		if err := azurediag.ValidateGroup(*azureGroup); err != nil {
 			return err
 		}
 	}
-	// Only the shape: the rest of ResolveSources reads the connection-string
-	// files, which a dry run must not do.
-	if n, f := len(cli.SplitList(*azureNamespace)), len(cli.SplitList(*azureConnFile)); f > 0 && n > 1 {
-		return fmt.Errorf("-azure-eventhub-namespace lists %d namespaces alongside %d connection strings: a connection string names its own namespace in its Endpoint, so give at most one namespace (as an override) or none", n, f)
+	// An ambiguous mix is refused with the pipeline off too; naming no source is not.
+	namespaces, files := cli.SplitList(*azureNamespace), cli.SplitList(*azureConnFile)
+	if *azureOn || len(files) > 0 {
+		return azurediag.ValidateNamespaces(namespaces, files)
 	}
 	return nil
 }

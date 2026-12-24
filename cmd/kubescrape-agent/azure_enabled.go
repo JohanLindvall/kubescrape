@@ -5,7 +5,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/azurediag"
@@ -41,7 +40,7 @@ func validateAzureFlags() error {
 
 // startAzure starts the Azure diagnostics consumer. It needs no leader election:
 // the Kafka consumer group shares the partitions between replicas.
-func (p *pipelines) startAzure(ctx context.Context) error {
+func (p *pipelines) startAzure() error {
 	if !*azureOn {
 		return nil
 	}
@@ -74,7 +73,7 @@ func (p *pipelines) startAzure(ctx context.Context) error {
 			// by a readable sibling.
 			Ready: p.ready.gate(azureGateName(sources, kafka)),
 		})
-		p.spawn(func() { reader.Run(ctx) })
+		p.spawn("azure diagnostics", reader.Run)
 		p.log.Info("azure diagnostics enabled", "brokers", kafka.Brokers,
 			"topics", kafka.Topics, "group", kafka.Group, "start", kafka.Start)
 	}

@@ -131,7 +131,7 @@ spec:
       # default account's token is not projected into a pod whose
       # application-facing ports take pushes from every pod in the cluster.
       automountServiceAccountToken: false
-      # Room for the final service-graph and self-metrics exports.
+      # Room for the shutdown sequence (see the agent).
       terminationGracePeriodSeconds: 60
       # Kubernetes' own seccomp default is Unconfined, which is LOOSER than what
       # a plain container run gets, and PodSecurity's `restricted` profile

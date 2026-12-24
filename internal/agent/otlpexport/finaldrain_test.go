@@ -157,3 +157,86 @@ func TestFinalDrainOverlapsRunSafely(t *testing.T) {
 		}
 	})
 }
+
+// slowSender takes half of drainSendGrace to accept a log export, and counts one whose
+// context ended first as aborted.
+type slowSender struct {
+	fakeSender
+	entered chan struct{}
+	aborted atomic.Int32
+}
+
+func (s *slowSender) ExportLogs(ctx context.Context, ld plog.Logs) error {
+	s.entered <- struct{}{}
+	select {
+	case <-ctx.Done():
+		s.aborted.Add(1)
+		return ctx.Err()
+	case <-time.After(drainSendGrace / 2):
+		return s.fakeSender.ExportLogs(ctx, ld)
+	}
+}
+
+// The collector may have accepted a send that is aborted, and the final drain sends it
+// again. So a cancelled Run lets the send in flight end, but not for long.
+func TestCancelledRunFinishesTheSendInFlight(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		send := &slowSender{entered: make(chan struct{}, 1)}
+		b, closeSpool := logSpool(t, send)
+		defer closeSpool()
+		if err := b.ExportLogs(t.Context(), logsWith("in flight")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { b.Run(ctx); close(done) }()
+		<-send.entered
+		cancel()
+		<-done
+		b.FinalDrain(t.Context())
+		if got := send.gotLogs(); len(got) != 1 || send.aborted.Load() != 0 {
+			t.Errorf("delivered %v with %d aborted sends, want the batch once and no aborted send", got, send.aborted.Load())
+		}
+	})
+}
+
+func TestCancelledRunAbortsASendThatDoesNotEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		send := &hangingSender{entered: make(chan struct{}, 1)}
+		b, closeSpool := logSpool(t, send)
+		defer closeSpool()
+		if err := b.ExportLogs(t.Context(), logsWith("stuck")); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() { b.Run(ctx); close(done) }()
+		<-send.entered
+		start := time.Now()
+		cancel()
+		<-done
+		if took := time.Since(start); took != drainSendGrace {
+			t.Errorf("Run returned %v after it was cancelled, want the grace of %v", took, drainSendGrace)
+		}
+	})
+}
+
+// hangingSender never answers a log export.
+type hangingSender struct {
+	fakeSender
+	entered chan struct{}
+}
+
+func (s *hangingSender) ExportLogs(ctx context.Context, _ plog.Logs) error {
+	s.entered <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func logSpool(t *testing.T, send Exporter) (b *Buffered, closeSpool func()) {
+	ls, err := OpenBuffer(t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewBuffered(send, ls, nil, nil, time.Millisecond, nil), func() { _ = ls.Close() }
+}

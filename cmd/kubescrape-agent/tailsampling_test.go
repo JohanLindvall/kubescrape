@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"log/slog"
-	"sync"
 	"testing"
 
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -37,29 +36,25 @@ func tailCfg() *tailbuffer.Config {
 	}
 }
 
-func tailChain(t *testing.T, proc *servicegraph.Processor) (*pipelines, servicegraph.TracesExporter, *chainOut, func()) {
+// tailChain is an owner chain that ends in out. end shuts it down.
+func tailChain(t *testing.T, cfg *tailbuffer.Config, proc *servicegraph.Processor) (chain servicegraph.TracesExporter, out *chainOut, end func() error) {
 	t.Helper()
-	out := &chainOut{}
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	p := &pipelines{
-		wg: &wg, log: slog.New(slog.DiscardHandler), out: out,
-		fileCfg: agentConfig{TailSampling: tailCfg()},
-	}
-	chain, err := p.buildOwnerChain(ctx, proc)
+	log := slog.New(slog.DiscardHandler)
+	lc, end := testLifecycle(t, log)
+	out = &chainOut{}
+	p := &pipelines{lc: lc, log: log, out: out, fileCfg: agentConfig{TailSampling: cfg}}
+	chain, err := p.buildOwnerChain(proc, nil)
 	if err != nil {
-		cancel()
 		t.Fatalf("buildOwnerChain: %v", err)
 	}
-	return p, chain, out, func() { cancel(); wg.Wait() }
+	return chain, out, end
 }
 
 // Edge pairing and span metrics count requests, so they must see the spans that
 // tail sampling drops: the tail sampler is the last step above the exporter.
 func TestTailSamplingSitsBelowThePairTap(t *testing.T) {
 	proc := servicegraph.NewProcessor(servicegraph.Config{}, nil, slog.New(slog.DiscardHandler))
-	p, chain, out, stop := tailChain(t, proc)
-	defer stop()
+	chain, out, end := tailChain(t, tailCfg(), proc)
 
 	// No error, so the policy drops this trace.
 	if err := chain.ExportTraces(context.Background(), oneClientSpan()); err != nil {
@@ -71,12 +66,11 @@ func TestTailSamplingSitsBelowThePairTap(t *testing.T) {
 	if got := out.spans(); got != 0 {
 		t.Fatalf("%d spans reached the collector before the decision window closed", got)
 	}
-	if got := p.tailBuffer.Stats().Spans; got != 1 {
-		t.Fatalf("the tail buffer holds %d spans, want 1", got)
-	}
 
 	// The shutdown flush decides the trace.
-	p.tailBuffer.Flush(context.Background())
+	if err := end(); err != nil {
+		t.Fatal(err)
+	}
 	if got := out.spans(); got != 0 {
 		t.Fatalf("%d spans reached the collector for a trace no policy matched", got)
 	}
@@ -85,8 +79,7 @@ func TestTailSamplingSitsBelowThePairTap(t *testing.T) {
 // Buffered spans are already acked, so a graceful stop must export the keeps.
 func TestShutdownFlushExportsTheKeeps(t *testing.T) {
 	proc := servicegraph.NewProcessor(servicegraph.Config{}, nil, slog.New(slog.DiscardHandler))
-	p, chain, out, stop := tailChain(t, proc)
-	defer stop()
+	chain, out, end := tailChain(t, tailCfg(), proc)
 
 	td := oneClientSpan()
 	td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Status().SetCode(ptrace.StatusCodeError)
@@ -96,7 +89,9 @@ func TestShutdownFlushExportsTheKeeps(t *testing.T) {
 	if got := out.spans(); got != 0 {
 		t.Fatalf("%d spans reached the collector before the decision window closed", got)
 	}
-	p.tailBuffer.Flush(context.Background())
+	if err := end(); err != nil {
+		t.Fatal(err)
+	}
 	if got := out.spans(); got != 1 {
 		t.Fatalf("the shutdown flush exported %d spans, want 1 (buffered spans are acked to their senders — a graceful stop must not drop them)", got)
 	}
@@ -104,24 +99,11 @@ func TestShutdownFlushExportsTheKeeps(t *testing.T) {
 
 func TestTailSamplingIsOffWithoutPolicies(t *testing.T) {
 	proc := servicegraph.NewProcessor(servicegraph.Config{}, nil, slog.New(slog.DiscardHandler))
-	out := &chainOut{}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var wg sync.WaitGroup
-	p := &pipelines{wg: &wg, log: slog.New(slog.DiscardHandler), out: out}
-	chain, err := p.buildOwnerChain(ctx, proc)
-	if err != nil {
-		t.Fatalf("buildOwnerChain: %v", err)
-	}
-	if p.tailBuffer != nil {
-		t.Fatal("a tail-sampling buffer was built for a config with no tailSampling section")
-	}
-	if err := chain.ExportTraces(ctx, oneClientSpan()); err != nil {
+	chain, out, _ := tailChain(t, nil, proc)
+	if err := chain.ExportTraces(context.Background(), oneClientSpan()); err != nil {
 		t.Fatalf("ExportTraces: %v", err)
 	}
 	if got := out.spans(); got != 1 {
 		t.Fatalf("%d spans reached the collector, want 1 (nothing should be buffered)", got)
 	}
-	cancel()
-	wg.Wait()
 }

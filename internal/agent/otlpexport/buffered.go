@@ -188,7 +188,8 @@ func (b *Buffered) acquireDrain(ctx context.Context) bool {
 
 func (b *Buffered) releaseDrain() { b.drainGate <- struct{}{} }
 
-// Run drains every open spool until ctx is done.
+// Run drains every open spool until ctx is done, and for up to drainSendGrace longer to
+// finish a send in flight.
 func (b *Buffered) Run(ctx context.Context) {
 	if !b.acquireDrain(ctx) {
 		return // already cancelled, or another drain pass owns the queues

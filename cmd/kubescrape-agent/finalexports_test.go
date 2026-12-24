@@ -26,6 +26,7 @@ import (
 // included, so the log-metrics export must come after those. The self-metrics come after
 // it in turn, since they carry its counters.
 func TestFinalLogMetricsExportCarriesWhatScriptsEmitOnTheFinalExports(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	config := writeFile(t, dir, "config.yaml", `
 logMetrics:
@@ -151,12 +152,24 @@ func fakeCgroupRoot(t *testing.T, containerID string) string {
 // service-graph edge. The agent has counted both once this returns.
 func pushClientServerCall(t *testing.T, addr string) {
 	t.Helper()
+	pushSpans(t, addr, func(span spanFunc) {
+		span("client", 1, 0, ptrace.SpanKindClient)
+		span("server", 2, 1, ptrace.SpanKindServer)
+	})
+}
+
+// spanFunc adds the span id of service, a second long, to the pushed trace.
+type spanFunc func(service string, id, parent byte, kind ptrace.SpanKind) ptrace.Span
+
+// pushSpans pushes the spans that add makes, in one request over OTLP/HTTP.
+func pushSpans(t *testing.T, addr string, add func(spanFunc)) {
+	t.Helper()
 	td := ptrace.NewTraces()
-	span := func(service string, id, parent byte, kind ptrace.SpanKind) {
+	add(func(service string, id, parent byte, kind ptrace.SpanKind) ptrace.Span {
 		rs := td.ResourceSpans().AppendEmpty()
 		rs.Resource().Attributes().PutStr("service.name", service)
 		s := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
-		s.SetName("call")
+		s.SetName(service + " call")
 		s.SetKind(kind)
 		s.SetTraceID(pcommon.TraceID{1})
 		s.SetSpanID(pcommon.SpanID{id})
@@ -164,20 +177,26 @@ func pushClientServerCall(t *testing.T, addr string) {
 		now := time.Now()
 		s.SetStartTimestamp(pcommon.NewTimestampFromTime(now.Add(-time.Second)))
 		s.SetEndTimestamp(pcommon.NewTimestampFromTime(now))
-	}
-	span("client", 1, 0, ptrace.SpanKindClient)
-	span("server", 2, 1, ptrace.SpanKindServer)
+		return s
+	})
+	pushOTLP(t, addr, "/v1/traces", ptraceotlp.NewExportRequestFromTraces(td))
+}
 
-	body, err := ptraceotlp.NewExportRequestFromTraces(td).MarshalProto()
+// pushOTLP pushes req over OTLP/HTTP and expects it to be accepted. It waits for the
+// listener, which binds in the background.
+func pushOTLP(t *testing.T, addr, path string, req interface{ MarshalProto() ([]byte, error) }) {
+	t.Helper()
+	body, err := req.MarshalProto()
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.Post("http://"+addr+"/v1/traces", "application/x-protobuf", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
+	var resp *http.Response
+	testsupport.WaitFor(t, "the listener on "+addr, func() bool {
+		resp, err = http.Post("http://"+addr+path, "application/x-protobuf", bytes.NewReader(body))
+		return err == nil
+	})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("pushing traces: %s", resp.Status)
+		t.Fatalf("pushing to %s: %s", path, resp.Status)
 	}
 }

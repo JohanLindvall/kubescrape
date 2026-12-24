@@ -444,6 +444,17 @@ func (r *Registry) Export(ctx context.Context, exp Exporter, res pcommon.Resourc
 
 // Run exports the registry every interval until ctx is done, then once more.
 func (r *Registry) Run(ctx context.Context, exp Exporter, interval time.Duration, res pcommon.Resource, log *slog.Logger) {
+	r.ExportEvery(ctx, exp, interval, res, log)
+	// WithoutCancel, not Background: otlpexport's ownership marker rides on
+	// the context.
+	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FinalExportTimeout)
+	defer cancel()
+	r.FinalExport(fctx, exp, res, log)
+}
+
+// ExportEvery is Run without the export at the end, for a caller that makes its own
+// once its producers have stopped.
+func (r *Registry) ExportEvery(ctx context.Context, exp Exporter, interval time.Duration, res pcommon.Resource, log *slog.Logger) {
 	if log == nil {
 		log = slog.Default()
 	}
@@ -453,11 +464,6 @@ func (r *Registry) Run(ctx context.Context, exp Exporter, interval time.Duration
 	for {
 		select {
 		case <-ctx.Done():
-			// WithoutCancel, not Background: otlpexport's ownership marker rides on
-			// the context.
-			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), FinalExportTimeout)
-			r.FinalExport(fctx, exp, res, log)
-			cancel()
 			return
 		case <-ticker.C:
 			err := r.Export(ctx, exp, res)
@@ -483,9 +489,9 @@ func (r *Registry) Run(ctx context.Context, exp Exporter, interval time.Duration
 // FinalExportTimeout is the budget Run's own shutdown branch gives the last export.
 const FinalExportTimeout = 10 * time.Second
 
-// FinalExport pushes one last snapshot. Both mains call it after their producers have
-// stopped, so that counters bumped by the final flushes are not lost. ctx is the caller's
-// shutdown budget.
+// FinalExport pushes one last snapshot. The metadata service calls it once more after its
+// producers have stopped, so that counters bumped by the final flushes are not lost. ctx
+// is the caller's shutdown budget.
 func (r *Registry) FinalExport(ctx context.Context, exp Exporter, res pcommon.Resource, log *slog.Logger) {
 	if log == nil {
 		log = slog.Default()

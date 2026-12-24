@@ -761,27 +761,11 @@ func assertPointStamps(t *testing.T, md pmetric.Metrics, wantStart, wantTS pcomm
 	}
 }
 
-// Run always makes a final export, so the last window's edges survive shutdown.
-func TestExportEmptyAndRunFinalExport(t *testing.T) {
-	r := NewRegistry(Config{}, nil)
+func TestExportOfAnEmptyRegistrySendsNothing(t *testing.T) {
 	exp := &capExporter{}
-	export(t, r, exp)
+	export(t, NewRegistry(Config{}, nil), exp)
 	if exp.count() != 0 {
 		t.Fatalf("payloads = %d, want 0 for an empty registry", exp.count())
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx, exp, time.Hour, pcommon.NewResource(), nil) }()
-	r.Record(edge("frontend", "checkout"))
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after cancellation")
-	}
-	if exp.count() != 1 {
-		t.Fatalf("payloads = %d, want 1 from the final export", exp.count())
 	}
 }
 

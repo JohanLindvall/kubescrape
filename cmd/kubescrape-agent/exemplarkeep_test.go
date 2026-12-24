@@ -3,10 +3,8 @@
 package main
 
 import (
-	"context"
 	"encoding/binary"
 	"log/slog"
-	"sync"
 	"testing"
 	"time"
 
@@ -27,27 +25,7 @@ func TestOwnerChainGivesBothAggregatorsTheSamplersExemplarDecision(t *testing.T)
 	*spanMetrics = true
 	t.Cleanup(func() { *spanMetrics = oldSM })
 
-	reg := servicegraph.NewRegistry(servicegraph.Config{}, slog.New(slog.DiscardHandler))
-	proc := servicegraph.NewProcessor(servicegraph.Config{}, reg, slog.New(slog.DiscardHandler))
-
 	keepErrors := false
-	out := &chainOut{}
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	defer func() { cancel(); wg.Wait() }()
-	p := &pipelines{
-		wg: &wg, log: slog.New(slog.DiscardHandler), out: out, selfOut: out,
-		fileCfg:         agentConfig{TraceSampling: &tracesample.Config{Probability: 0.1, KeepErrors: &keepErrors}},
-		serviceGraphReg: reg,
-	}
-	chain, err := p.buildOwnerChain(ctx, proc)
-	if err != nil {
-		t.Fatalf("buildOwnerChain: %v", err)
-	}
-	if p.spanMetricsGen == nil {
-		t.Fatal("the span-metrics generator was not built")
-	}
-
 	threshold := tracehash.Threshold(0.1)
 	var sgExemplars, smExemplars, sampledAway int
 	for i := range 500 {
@@ -57,17 +35,31 @@ func TestOwnerChainGivesBothAggregatorsTheSamplersExemplarDecision(t *testing.T)
 		if !tracehash.Keep(tid, threshold) {
 			sampledAway++
 		}
-		if err := chain.ExportTraces(ctx, clientServerPair(tid)); err != nil {
+
+		log := slog.New(slog.DiscardHandler)
+		reg := servicegraph.NewRegistry(servicegraph.Config{}, log)
+		sm := &metricsCapture{}
+		lc, end := testLifecycle(t, log)
+		p := &pipelines{
+			lc: lc, log: log, out: &chainOut{}, selfOut: sm,
+			fileCfg: agentConfig{TraceSampling: &tracesample.Config{Probability: 0.1, KeepErrors: &keepErrors}},
+		}
+		chain, err := p.buildOwnerChain(servicegraph.NewProcessor(servicegraph.Config{}, reg, log), reg)
+		if err != nil {
+			t.Fatalf("buildOwnerChain: %v", err)
+		}
+		if err := chain.ExportTraces(t.Context(), clientServerPair(tid)); err != nil {
 			t.Fatalf("push %d: %v", i, err)
 		}
-
 		sg := &metricsCapture{}
-		if err := reg.Export(ctx, sg, pcommon.NewResource()); err != nil {
+		if err := reg.Export(t.Context(), sg, pcommon.NewResource()); err != nil {
 			t.Fatal(err)
 		}
-		sm := &metricsCapture{}
-		if err := p.spanMetricsGen.Export(ctx, sm, pcommon.NewResource()); err != nil {
+		if err := end(); err != nil { // exports the span metrics
 			t.Fatal(err)
+		}
+		if sm.md == (pmetric.Metrics{}) {
+			t.Fatal("no span metrics were exported")
 		}
 		for _, c := range []struct {
 			what string

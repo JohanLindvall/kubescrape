@@ -320,28 +320,6 @@ func exemplarCount(md pmetric.Metrics) int {
 		Metrics().At(0).Sum().DataPoints().At(0).Exemplars().Len()
 }
 
-// Run makes a final export after its context is cancelled, on a detached
-// context, so the last window's observations are not lost.
-func TestRunFinalExportIsDetached(t *testing.T) {
-	h := newHarness(10, 0)
-	h.observe("a")
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.store.Run(ctx, h, time.Hour, pcommon.NewResource(), nil) // the ticker never fires
-	}()
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after cancellation")
-	}
-	if len(h.exported) != 1 {
-		t.Fatalf("payloads = %d, want 1 from the final export", len(h.exported))
-	}
-}
-
 func TestParseStaleAfter(t *testing.T) {
 	const def = 15 * time.Minute
 	for _, tc := range []struct {

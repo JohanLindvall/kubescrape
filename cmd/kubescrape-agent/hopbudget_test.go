@@ -25,10 +25,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-type traceSink func(context.Context, ptrace.Traces) error
-
-func (f traceSink) ExportTraces(ctx context.Context, td ptrace.Traces) error { return f(ctx, td) }
-
 // An owner whose hop budget is full refuses, the application reads that as retryable,
 // and its retry delivers the span once. Meanwhile a push that needs no hop is taken.
 func TestFullHopBudgetReachesTheApplicationAsRetryable(t *testing.T) {

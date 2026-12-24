@@ -57,6 +57,38 @@ func TestStubErrorsMatchTheRegistry(t *testing.T) {
 	}
 }
 
+// optionalPipelineFlags is every flag of a build-tag-gated pipeline. It keeps them
+// referenced in builds without the tag, where the `unused` linter would otherwise
+// ask to delete flags the shipped manifests pass.
+func optionalPipelineFlags() map[string]any {
+	return map[string]any{
+		"journald":                              journaldOn,
+		"journald-dir":                          journaldDir,
+		"journald-units":                        journaldUnits,
+		"journald-batch-size":                   journaldBatch,
+		"journald-max-batch-bytes":              journaldBytes,
+		"journald-flush-interval":               journaldFlush,
+		"azure-diagnostics":                     azureOn,
+		"azure-eventhub-namespace":              azureNamespace,
+		"azure-eventhub-topics":                 azureTopics,
+		"azure-eventhub-group":                  azureGroup,
+		"azure-eventhub-connection-string-file": azureConnFile,
+		"azure-client-id":                       azureClientID,
+		"azure-tenant-id":                       azureTenantID,
+		"azure-start":                           azureStart,
+		"azure-metric-prefix":                   azurePrefix,
+		"events":                                eventsOn,
+		"events-namespace":                      eventsNamespace,
+		"events-start":                          eventsStart,
+		"events-batch-size":                     eventsBatch,
+		"events-flush-interval":                 eventsFlush,
+		"events-position-interval":              eventsPersist,
+		"events-position-configmap":             eventsConfigMap,
+		"events-lease":                          eventsLease,
+		"events-lease-namespace":                eventsLeaseNS,
+	}
+}
+
 // A build variant may drop a pipeline's code but never its flags: the shipped
 // manifests pass them, and an unknown flag exits 2 without naming a build tag.
 func TestOptionalPipelineFlagsExist(t *testing.T) {

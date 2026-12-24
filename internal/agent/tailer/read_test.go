@@ -615,7 +615,7 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	}
 	_ = f.f.Close()
 	f.f = nil
-	f.committed = 401
+	f.restore(401, nil)
 	f.exportedHighs = map[int]int64{f.tail: 401}
 	tailBefore := f.tail
 

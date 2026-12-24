@@ -348,7 +348,7 @@ func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 		}
 		recorded = true
 	}
-	f.beginIncarnation(0)
+	f.beginIncarnation()
 	f.inode, f.fp = inode, fingerprint{}
 	if recorded {
 		t.noteHop(f)
@@ -362,28 +362,18 @@ func (t *Tailer) initFile(f *file, st os.FileInfo) {
 	if cp, ok := t.checkpoints[f.path]; ok {
 		// Consumed: re-applied to a recreated path it would skip its first bytes.
 		delete(t.checkpoints, f.path)
-		f.committed = cp.Offset
 		f.inode = cp.Inode
 		f.fp = fingerprint{Len: cp.FingerprintLen, Hash: cp.FingerprintHash}
 		// readArchive never calls feedSegments, so an archive's segments would be
 		// owed forever.
-		if !f.compressed {
-			for _, pp := range cp.Pending {
-				// Oldest first, with ids below the tail's.
-				f.segSeq++
-				f.segments = append(f.segments, &segment{
-					id:        f.segSeq,
-					inode:     pp.Inode,
-					fp:        fingerprint{Len: pp.FingerprintLen, Hash: pp.FingerprintHash},
-					committed: pp.From,
-					to:        pp.To,
-				})
-			}
+		pending := cp.Pending
+		if f.compressed {
+			pending = nil
 		}
+		f.restore(cp.Offset, pending)
 		if f.inode == 0 {
 			f.inode = inodeOf(st)
 		}
-		f.newTail()
 		// The file may have rotated while the agent was down.
 		t.noteUnopenedRotation(f, st)
 		return
@@ -403,7 +393,7 @@ func (t *Tailer) initFile(f *file, st os.FileInfo) {
 			}
 		}
 		if mode == "end" {
-			f.committed = st.Size()
+			f.restore(st.Size(), nil)
 			// A common "nothing is collected" report on a first run. Not counted:
 			// skipping history is not a failure.
 			t.log.Debug("existing log file skipped to its end as history",

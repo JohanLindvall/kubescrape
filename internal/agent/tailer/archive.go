@@ -82,7 +82,7 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	t.stopPipeline(ctx, f)
 	t.closeArchive(f)
 	f.exportedHighs = nil
-	f.beginIncarnation(0)
+	f.beginIncarnation()
 	// openArchive returns before adopting an identity for a non-gzip replacement,
 	// and the next one must not count again.
 	f.inode, f.fp = 0, fingerprint{}

@@ -9,6 +9,8 @@ import (
 	"os"
 	"slices"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 )
 
 // pos is a byte position qualified by the segment (file incarnation) it lives
@@ -44,6 +46,9 @@ type logItem struct {
 type ledger struct {
 	streams []*streamState
 
+	// committed is the tail's commit frontier.
+	committed int64
+
 	// segSeq issues segment ids; tail is the live file's. A truncation starts a
 	// new tail without recording the old segment, and batch entries naming the
 	// dead id commit nothing.
@@ -65,16 +70,16 @@ func (l *ledger) curSeg() int {
 }
 
 // frontier returns the tail's commit frontier.
-func (f *file) frontier() int64 { return f.committed }
+func (l *ledger) frontier() int64 { return l.committed }
 
 // fedEnd returns the last fed line boundary of the tail, floored at committed.
 // Skipped bytes past it (a torn fragment, blank, rate-dropped or oversized
 // lines) never commit through an entry, so completion conditions (segment `to`,
 // goneEnd) must compare against this, never readPos.
-func (f *file) fedEnd() int64 {
-	end := f.committed
-	for _, st := range f.streams {
-		if st.lastEnd.seg == f.tail && st.lastEnd.off > end {
+func (l *ledger) fedEnd() int64 {
+	end := l.committed
+	for _, st := range l.streams {
+		if st.lastEnd.seg == l.tail && st.lastEnd.off > end {
 			end = st.lastEnd.off
 		}
 	}
@@ -158,9 +163,28 @@ func (l *ledger) purgeSegmentFeeds() {
 // replayDone reports whether no segment is left to replay, so that the tail may be fed.
 func (l *ledger) replayDone() bool { return len(l.segments) == 0 || l.segmentsFed }
 
+// restore resumes at a stored position: the offset in the live file, and the ranges
+// still owed of rotated-away ones, oldest first.
+func (l *ledger) restore(off int64, pending []positions.Prefix) {
+	for _, p := range pending {
+		l.segSeq++
+		l.segments = append(l.segments, &segment{
+			id:        l.segSeq,
+			inode:     p.Inode,
+			fp:        fingerprint{Len: p.FingerprintLen, Hash: p.FingerprintHash},
+			committed: p.From,
+			to:        p.To,
+		})
+	}
+	l.newTail()
+	l.committed = off
+}
+
+// newTail starts a new incarnation at offset 0.
 func (l *ledger) newTail() {
 	l.segSeq++
 	l.tail = l.segSeq
+	l.committed = 0
 }
 
 // segmentByID resolves a recorded segment; nil for the tail and for dead ids
@@ -176,11 +200,11 @@ func (l *ledger) segmentByID(id int) *segment {
 
 // committedIn resolves the commit frontier of segment id seg; ok=false for a dead
 // id.
-func (f *file) committedIn(seg int) (int64, bool) {
-	if seg == f.tail {
-		return f.committed, true
+func (l *ledger) committedIn(seg int) (int64, bool) {
+	if seg == l.tail {
+		return l.committed, true
 	}
-	if s := f.segmentByID(seg); s != nil {
+	if s := l.segmentByID(seg); s != nil {
 		return s.committed, true
 	}
 	return 0, false

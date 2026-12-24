@@ -189,7 +189,7 @@ func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
 	}
 	t.stopPipeline(ctx, f)
 	t.rebuildPipeline(f)
-	f.beginIncarnation(0)
+	f.beginIncarnation()
 	f.fp = fingerprint{}
 	t.extendFingerprint(f)
 }
@@ -352,11 +352,10 @@ func (t *Tailer) ensureOpen(f *file) error {
 	case replaced || truncated:
 		// A stale high would advance committed past bytes never read.
 		f.exportedHighs = nil
-		f.beginIncarnation(start)
+		f.beginIncarnation()
 		t.newPipeline(f) // fresh stages; its purge re-arms the segment replay
 	case !resumeDiscard:
 		f.restartAt(start)
-		f.committed = start
 	}
 	switch {
 	case hop:

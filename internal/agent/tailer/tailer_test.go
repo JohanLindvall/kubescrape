@@ -140,12 +140,9 @@ func idleFile(t *testing.T, tl *Tailer, dir, content string, committed int64) *f
 		resource:    pcommon.NewResource(),
 	}
 	tl.newPipeline(f)
+	f.restore(committed, nil)
 	tl.files[path] = f
 	if err := tl.ensureOpen(f); err != nil {
-		t.Fatal(err)
-	}
-	f.committed, f.readPos, f.lineStart = committed, committed, committed
-	if _, err := f.f.Seek(committed, 0); err != nil {
 		t.Fatal(err)
 	}
 	return f

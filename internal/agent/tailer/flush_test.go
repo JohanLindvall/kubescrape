@@ -482,12 +482,12 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 
-	f := &file{path: filepath.Join(dir, logName), committed: 7,
+	f := &file{path: filepath.Join(dir, logName),
 		source: &compiledSource{name: "containers", containerd: true}}
 	f.readPos = 42
 	tl.newPipeline(f) // issues tail id 1
 	deadSeg := f.tail
-	f.newTail() // the old id is now dead
+	f.restore(7, nil) // the old id is now dead
 
 	inf := &batchInfo{
 		cands: map[*file]map[int]int64{f: {deadSeg: 100}},
@@ -655,7 +655,7 @@ func TestWithheldCommitsAreRememberedPerSegment(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 
-	f := &file{path: filepath.Join(dir, logName), committed: 0,
+	f := &file{path: filepath.Join(dir, logName),
 		source: &compiledSource{name: "containers", containerd: true}}
 	tl.newPipeline(f)
 	oldSeg := f.tail

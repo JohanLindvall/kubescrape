@@ -147,7 +147,7 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 	// was live still is.
 	f.segmentsFed = wasFed
 	// exportedHighs is kept: it belongs to the segment recorded above.
-	f.beginIncarnation(0)
+	f.beginIncarnation()
 	f.inode, f.fp = 0, fingerprint{}
 	// The old watch stays until ensureOpen has the new one, or a second rotation in
 	// between goes unseen.

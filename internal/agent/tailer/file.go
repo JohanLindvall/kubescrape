@@ -83,7 +83,6 @@ type file struct {
 	f         *os.File
 	readPos   int64 // fd position
 	lineStart int64 // offset of the first byte not yet consumed as a line
-	committed int64 // offset covered by successful exports / checkpoint
 	// skipEnd is the end of the newest line consumed without being fed:
 	// rate-dropped, blank or oversized. No entry ever commits such a line, so
 	// absorbSkipped uses this to move committed past a trailing run of them;
@@ -238,18 +237,17 @@ func (f *file) restartAt(off int64) {
 	f.skipEnd = 0
 }
 
-// beginIncarnation starts a new incarnation of the path at offset off. Every path
+// beginIncarnation starts a new incarnation of the path at offset 0. Every path
 // that finds different content must go through it.
 //
 // Left to the caller: exportedHighs, because reopen's belong to the segment it
 // just recorded; and the pipeline and identity, which reopen may carry and
 // ensureOpen adopts.
-func (f *file) beginIncarnation(off int64) {
+func (f *file) beginIncarnation() {
 	f.newTail()
-	f.committed = off
 	f.goneEnd, f.goneDrained = 0, false
 	f.goneSince = time.Time{}
-	f.restartAt(off)
+	f.restartAt(0)
 }
 
 func inodeOf(st os.FileInfo) uint64 {

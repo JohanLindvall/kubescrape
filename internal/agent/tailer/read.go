@@ -358,10 +358,15 @@ func (t *Tailer) ensureOpen(f *file) error {
 		f.restartAt(start)
 		f.committed = start
 	}
-	if hop {
+	switch {
+	case hop:
 		// After the reset, because noteHop may save at once: the new inode with the
 		// old committed offset would make a restart skip the new file's prefix.
 		t.noteHop(f)
+	case oldInode == 0:
+		// After a rotation. Not noteHop, which would save at once if reopen has just
+		// recorded a segment, and again at the end of the sweep.
+		t.markHopUnsaved(f)
 	}
 	t.watchTarget(f)
 	return nil

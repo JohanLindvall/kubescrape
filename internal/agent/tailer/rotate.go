@@ -171,7 +171,17 @@ func (t *Tailer) noteHop(f *file) {
 	if f.hopUnsaved {
 		t.saveCheckpoints()
 	}
-	f.hopUnsaved, t.hopsUnsaved = true, true
+	t.markHopUnsaved(f)
+}
+
+// markHopUnsaved has the sweep's closing save persist f's new identity, also when the
+// rotation left nothing owed: until then a crash and one more rotation lose the new file
+// uncounted. The cost is at most one save per sweep, and most rotations of a busy file owe
+// something and are saved anyway.
+func (t *Tailer) markHopUnsaved(f *file) {
+	if t.checkpointing() {
+		f.hopUnsaved, t.hopsUnsaved = true, true
+	}
 }
 
 // rewind returns a file to its committed offset, discarding the pipeline: its lines

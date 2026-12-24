@@ -498,7 +498,7 @@ func TestRotationClassificationReadsTheFingerprintOnce(t *testing.T) {
 	reads := 0
 	fingerprintReadHook = func() { reads++ }
 	t.Cleanup(func() { fingerprintReadHook = nil })
-	tl.handleRotation(ctx, f, st, 0, f.readPos, true)
+	tl.handleRotation(ctx, f, st, 0, f.readPos)
 	if reads != 1 {
 		t.Fatalf("handleRotation read the file head %d times, want exactly 1: "+
 			"the classification is being computed twice (or not at all)", reads)

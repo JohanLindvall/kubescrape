@@ -114,9 +114,7 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 	// An unfinished drain leaves the old inode's remainder unfed, so the replay must
 	// run.
 	aborted := renamed && !drained
-	// prevFed is the state before this rotation, for the first nPrev segments.
-	prevFed, nPrev := f.segmentsFed || len(f.segments) == 0, len(f.segments)
-	wasFed := prevFed && !aborted
+	wasFed := f.replayDone() && !aborted
 	hopAdded := false
 	if aborted {
 		// The end is unknown; the replay pins it at EOF. fedTo keeps the replay from
@@ -145,22 +143,9 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 		t.rebuildPipeline(f)
 	}
 	// Not simply true: after a failed export the older segments' lines are no longer
-	// live, and claiming otherwise would strand them.
+	// live, and claiming otherwise would strand them. segment.fed stays as it is: what
+	// was live still is.
 	f.segmentsFed = wasFed
-	for _, sg := range f.segments {
-		sg.fed = wasFed
-	}
-	if prevFed && aborted {
-		// After a drain stopped by the cap, the older segments' lines are still live.
-		// segmentsFed is false, so they are visited again; fedTo = to makes that a
-		// no-op instead of a second delivery.
-		for _, sg := range f.segments[:nPrev] {
-			sg.fed = true
-			if sg.to >= 0 {
-				sg.fedTo = max(sg.fedTo, sg.to)
-			}
-		}
-	}
 	// exportedHighs is kept: it belongs to the segment recorded above.
 	f.beginIncarnation(0)
 	f.inode, f.fp = 0, fingerprint{}
@@ -186,7 +171,17 @@ func (t *Tailer) noteHop(f *file) {
 	if f.hopUnsaved {
 		t.saveCheckpoints()
 	}
-	f.hopUnsaved, t.hopsUnsaved = true, true
+	t.markHopUnsaved(f)
+}
+
+// markHopUnsaved has the sweep's closing save persist f's new identity, also when the
+// rotation left nothing owed: until then a crash and one more rotation lose the new file
+// uncounted. The cost is at most one save per sweep, and most rotations of a busy file owe
+// something and are saved anyway.
+func (t *Tailer) markHopUnsaved(f *file) {
+	if t.checkpointing() {
+		f.hopUnsaved, t.hopsUnsaved = true, true
+	}
 }
 
 // rewind returns a file to its committed offset, discarding the pipeline: its lines

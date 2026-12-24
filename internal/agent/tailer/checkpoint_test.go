@@ -5,8 +5,10 @@ package tailer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -278,5 +280,49 @@ func TestReplacedWhileClosedHopSavePersistsTheResetOffset(t *testing.T) {
 	}
 	if len(stored.Pending) != 1 || stored.Pending[0].Inode != oldInode {
 		t.Fatalf("persisted Pending = %+v, want one entry for the rotated inode %d", stored.Pending, oldInode)
+	}
+}
+
+// The new file's identity is stored by the sweep that opens it, also when the old one owes
+// nothing. Until then the positions name only the old file, and if a crash and a second
+// rotation come first, nothing leads to the file in between.
+func TestRotationWithNothingOwedIsPersistedBySweep(t *testing.T) {
+	for _, gap := range []bool{false, true} {
+		t.Run(fmt.Sprintf("path absent for a sweep=%v", gap), func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			posPath := filepath.Join(t.TempDir(), "pos.json")
+			exp := &fakeExporter{}
+			start := func() *Tailer {
+				tl := driveTailer(dir, exp)
+				tl.goneGrace = time.Hour
+				tl.cfg.Positions = mustOpenPositions(t, posPath)
+				tl.scanDir(tl.loadCheckpoints(), true)
+				return tl
+			}
+
+			tl := start()
+			writeLog(t, dir, timeNowCRI()+" stdout F one")
+			tl.scanDir(nil, false)
+			tl.sweep(ctx, true)
+			tl.flush(ctx)
+			tl.saveCheckpoints()
+
+			rotateAway(t, dir, 1)
+			if gap {
+				tl.sweep(ctx, true)
+			}
+			writeLog(t, dir, timeNowCRI()+" stdout F two")
+			tl.sweep(ctx, true)
+
+			// A crash, and a second rotation before the restarted agent looks.
+			rotateAway(t, dir, 2)
+			writeLog(t, dir, timeNowCRI()+" stdout F three")
+			pass(ctx, start(), 3)
+
+			if got, want := exp.get(), []string{"one", "two", "three"}; !slices.Equal(got, want) {
+				t.Fatalf("exported %q, want %q", got, want)
+			}
+		})
 	}
 }

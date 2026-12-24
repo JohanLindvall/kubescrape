@@ -6,6 +6,7 @@ package tailer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -568,5 +569,93 @@ func TestUncheckableNeighbourDoesNotHideTheRotatedFile(t *testing.T) {
 	tl.flush(ctx)
 	if got := exp.get(); !slices.Equal(got, []string{"rotated-line", "tail-one"}) {
 		t.Fatalf("exported %v, want both files in one sweep", got)
+	}
+}
+
+// The budget may cut a replay after a record that spans two segments, and the file may
+// rotate in the same sweep. Only that record can claim the first segment, so the rotation
+// must leave it fed, or it stays pending for good.
+func TestRotationDuringABudgetCutReplayKeepsFedSegmentsClaimable(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	path := filepath.Join(dir, logName)
+	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
+
+	const ts = "2026-07-05T10:00:00Z"
+	first := []string{ts + " stdout P split-"}
+	second := []string{ts + " stdout F record", ts + " stdout F rest-1", ts + " stdout F rest-2"}
+	var owed []positions.Prefix
+	for i, lines := range [][]string{first, second} {
+		rotated := fmt.Sprintf("%s.%d", path, i+1)
+		writeLines(t, rotated, lines...)
+		owed = append(owed, positions.Prefix{Inode: inodeOfPath(t, rotated), To: fileSize(t, rotated)})
+	}
+	writeLog(t, dir, ts+" stdout F live")
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {Inode: inodeOfPath(t, path), Pending: owed}}); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.cfg.Positions = pos
+	tl.cfg.MaxBytesPerSweep = len(first[0]) + 1 // one line per pass: all lines have the same length
+	tl.scanDir(tl.loadCheckpoints(), true)
+	tl.sweep(ctx, true) // opens the file; the replay ends after the spanning record
+	rotateAway(t, dir, 3)
+	writeLog(t, dir, ts+" stdout F next")
+	tl.sweep(ctx, true) // rest-1, then the rotation
+	tl.flush(ctx)       // settles the spanning record before the replay goes on
+	pass(ctx, tl, 6)
+	tl.saveCheckpoints()
+
+	if got, want := exp.get(), []string{"split-record", "rest-1", "rest-2", "live", "next"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+	if pending := pos.Logs()[path].Pending; len(pending) != 0 {
+		t.Fatalf("still owed after everything was delivered: %+v", pending)
+	}
+}
+
+// A rotated file may end in a line that was never finished. When the byte budget is spent
+// within that line, its end is still the end of the replay: waiting for more would hold the
+// live log back until the stall limit and report the line as a lost file.
+func TestReplayEndsAtATornLineLongerThanTheBudget(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	path := filepath.Join(dir, logName)
+	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
+
+	rotated := path + ".1"
+	writeLines(t, rotated, timeNowCRI()+" stdout F whole")
+	fh, err := os.OpenFile(rotated, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.WriteString(timeNowCRI() + " stdout F torn " + strings.Repeat("x", 1000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	writeLog(t, dir, timeNowCRI()+" stdout F live")
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
+		Inode: inodeOfPath(t, path), Pending: []positions.Prefix{{Inode: inodeOfPath(t, rotated), To: -1}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.cfg.Positions = pos
+	tl.cfg.MaxBytesPerSweep = 500
+	torn, lost := obs.LogTornFinalLines.Value(), obs.LogPrefixLost.Value()
+	tl.scanDir(tl.loadCheckpoints(), true)
+	pass(ctx, tl, 3)
+
+	if got, want := exp.get(), []string{"whole", "live"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+	if torn, lost := obs.LogTornFinalLines.Value()-torn, obs.LogPrefixLost.Value()-lost; torn != 1 || lost != 0 {
+		t.Fatalf("counted %v torn lines and %v lost files, want 1 and 0", torn, lost)
 	}
 }

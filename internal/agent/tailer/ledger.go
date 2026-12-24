@@ -152,6 +152,9 @@ func (l *ledger) purgeSegmentFeeds() {
 	}
 }
 
+// replayDone reports whether no segment is left to replay, so that the tail may be fed.
+func (l *ledger) replayDone() bool { return len(l.segments) == 0 || l.segmentsFed }
+
 func (l *ledger) newTail() {
 	l.segSeq++
 	l.tail = l.segSeq

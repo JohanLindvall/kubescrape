@@ -1203,8 +1203,8 @@ func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail 
 }
 
 // parseQuoted parses an escaped value after the opening quote, returning it and the
-// remainder after the closing one; invalid UTF-8 is refused. last is the positional cache slot, nil for a quoted NAME.
-// intern is false for exemplar values (see parseLabels).
+// remainder after the closing one; invalid UTF-8 is refused. last is the positional cache
+// slot, nil for a quoted NAME. intern is false for exemplar values (see parseLabels).
 func (p *Parser) parseQuoted(rest []byte, last *lastKV, intern bool) (string, []byte, bool) {
 	// IndexByte, not bytes.Cut: this is the per-label hot path, and the index
 	// serves three slices below. Any backslash takes the slow path.

@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
@@ -61,36 +63,86 @@ func TestUnresolvedCadvisorRowsAreCountedAndNamed(t *testing.T) {
 	}
 }
 
-// A 403 on /metrics/cadvisor hits every node at once, and "status 403" alone does not say
+// A refusal on /metrics/cadvisor hits every node at once, and the status alone does not say
 // whether the ClusterRole or the token is at fault.
-func TestKubeletRefusalNamesTheRBACRule(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusForbidden)
-	}))
-	defer srv.Close()
+func TestKubeletRefusalNamesTheRemedyAndRepeats(t *testing.T) {
+	const url = "https://node1:10250/metrics/cadvisor"
+	checkKubeletRefusal(t, pipelineCadvisor, http.StatusForbidden,
+		"url="+url, "status=403", "ClusterRole", "nodes/metrics", "ServiceAccount")
+	checkKubeletRefusal(t, pipelineCadvisor, http.StatusUnauthorized,
+		"url="+url, "status=401", "-kubelet-token-file", "projected", "--authentication-token-webhook")
+}
 
-	var buf strings.Builder
-	s := newKubeletScraper(t, srv.URL, &fakeMetaSource{}, &captureExporter{}, false)
-	s.log = slog.New(slog.NewTextHandler(&buf, nil))
-	if _, err := s.scrapeCadvisor(context.Background()); err == nil {
-		t.Fatal("a 403 scrape reported success")
-	}
-	got := buf.String()
-	for _, want := range []string{"kubelet refused the scrape", "pipeline=cadvisor", "status=403", "nodes/metrics"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("log is missing %q; got %q", want, got)
+// checkKubeletRefusal runs cycles against a kubelet that answers pipeline with code, and
+// checks that one line carries every want, repeats after scrapeFailWarnEvery and not
+// before, and that every refusal is counted.
+func checkKubeletRefusal(t *testing.T, pipeline string, code int, wants ...string) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		var buf strings.Builder
+		s := refusingKubelet(t, pipeline, &buf, func() int { return code })
+		failures := obs.ScrapeFailures.WithLabelValues(pipeline, reasonUnauthorized)
+		before := failures.Value()
+		cycle := func() {
+			expireSchedule(s)
+			s.cycle(t.Context())
 		}
-	}
-	// The line is said once per process, since only a ClusterRole edit changes anything,
-	// but the counter keeps moving.
-	before := obs.ScrapeFailures.WithLabelValues(pipelineCadvisor, reasonUnauthorized).Value()
-	_, _ = s.scrapeCadvisor(context.Background())
-	s.reportScrapeFailure(pipelineCadvisor, srv.URL, srv.URL, &statusError{code: 403}, false)
-	if n := strings.Count(got, "kubelet refused the scrape"); n != 1 {
-		t.Errorf("logged %d times, want 1", n)
-	}
-	if now := obs.ScrapeFailures.WithLabelValues(pipelineCadvisor, reasonUnauthorized).Value(); now <= before {
-		t.Errorf("the counter stopped moving with the log line (%v -> %v)", before, now)
+
+		cycle()
+		first := strings.TrimSpace(buf.String())
+		if n := strings.Count(first, "\n") + 1; n != 1 {
+			t.Fatalf("%s %d: one refusal logged %d lines, want 1:\n%s", pipeline, code, n, first)
+		}
+		for _, want := range append(wants, "scrape failed", "pipeline="+pipeline) {
+			if !strings.Contains(first, want) {
+				t.Errorf("%s %d: the line is missing %q: %s", pipeline, code, want, first)
+			}
+		}
+
+		time.Sleep(scrapeFailWarnEvery - time.Second)
+		cycle()
+		if n := strings.Count(buf.String(), "scrape failed"); n != 1 {
+			t.Errorf("%s %d: logged %d times inside the window, want 1", pipeline, code, n)
+		}
+		time.Sleep(time.Second)
+		cycle()
+		if n := strings.Count(buf.String(), "scrape failed"); n != 2 {
+			t.Errorf("%s %d: logged %d times, want 2: a lasting refusal must be in recent logs", pipeline, code, n)
+		}
+		if got := failures.Value() - before; got != 3 {
+			t.Errorf("%s %d: counted %v refusals, want 3", pipeline, code, got)
+		}
+	})
+}
+
+// refusingKubelet returns a scraper of one kubelet pipeline whose every scrape is answered
+// with code(), without a network, for a synctest bubble.
+func refusingKubelet(t *testing.T, pipeline string, buf *strings.Builder, code func() int) *Scraper {
+	t.Helper()
+	s := newKubeletScraper(t, "https://node1:10250", &fakeMetaSource{}, &captureExporter{}, false)
+	s.log = slog.New(slog.NewTextHandler(buf, nil))
+	s.cfg.DisableTargets = true
+	s.cfg.Kubelet.Cadvisor = pipeline == pipelineCadvisor
+	s.cfg.Kubelet.NodeMetrics = pipeline == pipelineNode
+	s.cfg.Kubelet.Summary = pipeline == pipelineSummary
+	s.kubeletHTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: code(), Header: http.Header{}, Request: r, Body: http.NoBody}, nil
+	})
+	return s
+}
+
+// A 401 and a 403 share a reason but not a remedy, so one inside the other's window is
+// reported at once.
+func TestKubeletRefusalChangingStatusReportsAtOnce(t *testing.T) {
+	var buf strings.Builder
+	code := http.StatusForbidden
+	s := refusingKubelet(t, pipelineCadvisor, &buf, func() int { return code })
+	s.cycle(context.Background())
+	code = http.StatusUnauthorized
+	expireSchedule(s)
+	s.cycle(context.Background())
+	if !strings.Contains(buf.String(), "status=403") || !strings.Contains(buf.String(), "status=401") {
+		t.Errorf("want a line for each status:\n%s", buf.String())
 	}
 }
 

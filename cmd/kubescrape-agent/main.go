@@ -428,6 +428,10 @@ func start(ctx context.Context, lc *lifecycle.Lifecycle, fileCfg agentConfig, cc
 	}
 	p.startDebugServer(guard, tl, sc)
 
+	// Accepted: some of the steps from startServiceGraph on can fail with a receiver
+	// already serving, for reasons only the node or the cluster can give. What it
+	// acknowledged until then is delivered like at a normal shutdown (lc.End).
+
 	// Every gate is registered by now.
 	p.spawn("readiness report", func(ctx context.Context) { ready.watch(ctx, log) })
 	return nil

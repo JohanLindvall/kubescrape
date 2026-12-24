@@ -34,6 +34,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
@@ -76,8 +77,12 @@ func TestServiceGraphIsOffByDefault(t *testing.T) {
 	}
 
 	p := testPipelines(t)
+	tier := tierMetrics(t)
 	if err := p.startServiceGraph(t.Context()); err != nil {
 		t.Fatalf("startServiceGraph with the feature off: %v", err)
+	}
+	if now := tierMetrics(t); now != tier {
+		t.Error("the tier registered its metrics with -service-graph off: 0 would no longer mean that it runs")
 	}
 	if pending := p.ready.pending(); len(pending) != 0 {
 		t.Errorf("registered readiness gates with the feature off: %v", pending)
@@ -323,8 +328,12 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 	// token.
 	*serviceGraphToken = filepath.Join(t.TempDir(), "not-there")
 	p := testPipelines(t)
+	tier := tierMetrics(t)
 	if err := p.startServiceGraph(t.Context()); err == nil {
 		t.Fatal("the shard started with an unreadable token file")
+	}
+	if now := tierMetrics(t); now != tier {
+		t.Error("the shard registered its metrics before the token check")
 	}
 }
 
@@ -1188,4 +1197,24 @@ func TestInternalPortRefusalNamesTheTokenFlag(t *testing.T) {
 	if err := <-errc; err != nil {
 		t.Fatal(err)
 	}
+}
+
+// tierMetrics reports whether the metrics that only a running tier has are registered
+// (obs.RegisterServiceGraphStats).
+func tierMetrics(t *testing.T) bool {
+	t.Helper()
+	var c metricsCapture
+	if err := obs.Registry.Export(t.Context(), &c, pcommon.NewResource()); err != nil {
+		t.Fatal(err)
+	}
+	for _, rm := range c.md.ResourceMetrics().All() {
+		for _, sm := range rm.ScopeMetrics().All() {
+			for _, m := range sm.Metrics().All() {
+				if m.Name() == "kubescrape_service_graph_pending_edges" {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

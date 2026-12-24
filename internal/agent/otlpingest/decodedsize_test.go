@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,6 +60,15 @@ func wrep(num int, payload []byte, n int) []byte {
 		out = append(out, one...)
 	}
 	return out
+}
+
+// nest wraps payload in one message per field number, outermost first, so payload
+// sits at wire depth len(path).
+func nest(path []int, payload []byte) []byte {
+	for _, num := range slices.Backward(path) {
+		payload = wf(num, payload)
+	}
+	return payload
 }
 
 // amplifierShape is one wire payload of a single repeated sub-message.
@@ -165,13 +175,23 @@ func amplifierShapes(n int) (counted, uncounted []amplifierShape) {
 	metric := func(m []byte) []byte { return wf(1, wf(2, wf(2, m))) }
 	// request -> resource_spans(1) -> scope_spans(2) -> spans(2)
 	span := func(s []byte) []byte { return wf(1, wf(2, wf(2, s))) }
+	// body -> array_value(5) -> values(1), each holding v
+	array := func(v []byte) []byte { return record(wf(5, wf(5, wrep(1, v, n)))) }
+	fixed64 := func(num uint64) []byte { return append(wireTag(num, 1), make([]byte, 8)...) }
 
 	counted = []amplifierShape{
 		logs("resources", wrep(1, wf(2, wf(2, nil)), n)),
 		logs("records", wf(1, wf(2, wrep(2, nil, n)))),
 		logs("empty scopes", wf(1, wrep(2, nil, n))),
+		logs("deprecated log scopes", wf(1, wrep(1000, nil, n))),
+		metrics("deprecated metric scopes", wf(1, wrep(1000, nil, n))),
+		traces("deprecated span scopes", wf(1, wrep(1000, nil, n))),
 		metrics("empty metrics", wf(1, wf(2, wrep(2, nil, n)))),
 		metrics("gauge points", metric(wf(5, wrep(1, nil, n)))),
+		metrics("sum points", metric(wf(7, wrep(1, nil, n)))),
+		metrics("histogram points", metric(wf(9, wrep(1, nil, n)))),
+		metrics("exponential histogram points", metric(wf(10, wrep(1, nil, n)))),
+		metrics("summary points", metric(wf(11, wrep(1, nil, n)))),
 		traces("spans", wf(1, wf(2, wrep(2, nil, n)))),
 	}
 	uncounted = []amplifierShape{
@@ -179,16 +199,37 @@ func amplifierShapes(n int) (counted, uncounted []amplifierShape) {
 		logs("resource attributes", wf(1, wf(1, wrep(1, nil, n)))),
 		logs("scope attributes", wf(1, wf(2, wf(1, wrep(3, nil, n))))),
 		logs("resource entity refs", wf(1, wf(1, wrep(3, nil, n)))),
-		logs("array body elements", record(wf(5, wf(5, wrep(1, nil, n))))),
+		logs("entity id keys", wf(1, wf(1, wf(3, wrep(3, nil, n))))),
+		logs("entity description keys", wf(1, wf(1, wf(3, wrep(4, nil, n))))),
+		logs("array body elements", array(nil)),
+		logs("string elements", array(wf(1, nil))),
+		logs("bytes elements", array(wf(7, nil))),
+		logs("bool elements", array([]byte{2 << 3, 0})),
+		logs("int elements", array([]byte{3 << 3, 0})),
+		logs("string-index elements", array([]byte{8 << 3, 0})),
+		logs("double elements", array(fixed64(4))),
+		logs("array elements", array(wf(5, nil))),
+		logs("kvlist elements", array(wf(6, nil))),
 		logs("kvlist body entries", record(wf(5, wf(6, wrep(1, nil, n))))),
 		logs("string-valued attributes", record(wrep(6, wf(2, wf(1, nil)), n))),
 		metrics("point attributes", metric(wf(5, wf(1, wrep(7, nil, n))))),
 		metrics("exemplars", metric(wf(5, wf(1, wrep(5, nil, n))))),
+		metrics("exemplar attributes", metric(wf(5, wf(1, wf(5, wrep(7, nil, n)))))),
+		metrics("metric metadata", metric(wrep(12, nil, n))),
+		metrics("histogram point attributes", metric(wf(9, wf(1, wrep(9, nil, n))))),
+		metrics("histogram exemplars", metric(wf(9, wf(1, wrep(8, nil, n))))),
+		metrics("exponential point attributes", metric(wf(10, wf(1, wrep(1, nil, n))))),
+		metrics("exponential exemplars", metric(wf(10, wf(1, wrep(11, nil, n))))),
 		metrics("exponential buckets", metric(wf(10, wf(1, wf(8, wf(2, make([]byte, n))))))),
+		metrics("negative exponential buckets", metric(wf(10, wf(1, wf(9, wf(2, make([]byte, n))))))),
+		metrics("unpacked exponential buckets", metric(wf(10, wf(1, wf(8, bytes.Repeat([]byte{2 << 3, 0}, n)))))),
 		metrics("summary quantiles", metric(wf(11, wf(1, wrep(6, nil, n))))),
+		metrics("summary point attributes", metric(wf(11, wf(1, wrep(7, nil, n))))),
 		traces("span attributes", span(wrep(9, nil, n))),
 		traces("span events", span(wrep(11, nil, n))),
 		traces("span links", span(wrep(13, nil, n))),
+		traces("span event attributes", span(wf(11, wrep(3, nil, n)))),
+		traces("span link attributes", span(wf(13, wrep(4, nil, n)))),
 	}
 	return counted, uncounted
 }
@@ -235,6 +276,177 @@ func TestWireEstimateCoversTheDecodedHeap(t *testing.T) {
 					"the decoded budget under-charges this shape", len(sh.body), live, est, float64(est)/float64(live))
 			}
 		})
+	}
+}
+
+// Every field of every message, against literal byte counts: a field that is not
+// walked, a charge that is lost and a field that is charged by mistake all fail.
+func TestEstimateChargesEachFieldExactly(t *testing.T) {
+	// The payload of every length-delimited field. Its fields 1 to 4 make the
+	// estimate depend on which message the walk takes it for: a KeyValue costs 80,
+	// an AnyValue 16, a Resource 176, a scope 64, an entity ref 176. As packed bucket
+	// counts it is 11 varints in 12 bytes.
+	probe := concatBytes(wf(1, nil), wf(2, wf(1, nil)), wf(3, nil), wf(4, []byte{0x80, 1}))
+	nums := []int{999, 1000, 1001, 1<<29 - 1, 1 << 31}
+	for num := range 40 {
+		nums = append(nums, num+1)
+	}
+	const groupStart, groupEnd, fixed32 = 3, 4, 5 // the wire types decodedsize.go does not name
+	scalarValues := map[uint64][]byte{wireVarint: {0}, wireI64: make([]byte, 8), fixed32: make([]byte, 4)}
+	// What pdata skips and reads on past, so the estimate must too.
+	skipped := map[string][]byte{
+		"a group start":  wireTag(50, groupStart),
+		"a group end":    wireTag(50, groupEnd),
+		"unknown fields": wf(50, probe),
+	}
+	for wire, value := range scalarValues {
+		skipped["unknown fields"] = concatBytes(skipped["unknown fields"], wireTag(50, wire), value)
+	}
+
+	type tag struct{ num, wire uint64 }
+	type costs map[int]int64
+	for _, m := range []struct {
+		name    string
+		signals string // "" for all three
+		path    []int  // field numbers from the request down to the message
+		empty   int64  // the estimate with nothing in the message
+		fields  costs  // what the probe adds in a length-delimited field; 0 if absent
+		scalars map[tag]int64
+	}{
+		{name: "request", fields: costs{1: 768}},
+		{name: "resource container", path: []int{1}, empty: 512, fields: costs{1: 176, 2: 512, 1000: 512}},
+		{name: "resource", path: []int{1, 1}, empty: 512, fields: costs{1: 80, 3: 176}},
+		{name: "entity ref", path: []int{1, 1, 3}, empty: 624, fields: costs{3: 32, 4: 32}},
+		{name: "scope container", path: []int{1, 2}, empty: 768, fields: costs{1: 64, 2: 256}},
+		{name: "scope", path: []int{1, 2, 1}, empty: 768, fields: costs{3: 80}},
+
+		{name: "log record", signals: "logs", path: []int{1, 2, 2}, empty: 1024, fields: costs{5: 16, 6: 80}},
+		{name: "key value", signals: "logs", path: []int{1, 2, 2, 6}, empty: 1088, fields: costs{2: 16}},
+		{name: "any value", signals: "logs", path: []int{1, 2, 2, 5}, empty: 1024,
+			fields:  costs{1: 16, 5: 80, 6: 112, 7: 16},
+			scalars: map[tag]int64{{2, wireVarint}: 16, {3, wireVarint}: 16, {8, wireVarint}: 16, {4, wireI64}: 16}},
+		{name: "array value", signals: "logs", path: []int{1, 2, 2, 5, 5}, empty: 1072, fields: costs{1: 48}},
+		{name: "kvlist value", signals: "logs", path: []int{1, 2, 2, 5, 6}, empty: 1072, fields: costs{1: 80}},
+
+		{name: "metric", signals: "metrics", path: []int{1, 2, 2}, empty: 1024,
+			fields: costs{5: 304, 7: 304, 9: 304, 10: 304, 11: 304, 12: 80}},
+		{name: "gauge", signals: "metrics", path: []int{1, 2, 2, 5}, empty: 1072, fields: costs{1: 256}},
+		{name: "sum", signals: "metrics", path: []int{1, 2, 2, 7}, empty: 1072, fields: costs{1: 256}},
+		{name: "histogram", signals: "metrics", path: []int{1, 2, 2, 9}, empty: 1072, fields: costs{1: 256}},
+		{name: "exponential histogram", signals: "metrics", path: []int{1, 2, 2, 10}, empty: 1072, fields: costs{1: 320}},
+		{name: "summary", signals: "metrics", path: []int{1, 2, 2, 11}, empty: 1072, fields: costs{1: 256}},
+		{name: "gauge point", signals: "metrics", path: []int{1, 2, 2, 5, 1}, empty: 1328, fields: costs{5: 128, 7: 80}},
+		{name: "sum point", signals: "metrics", path: []int{1, 2, 2, 7, 1}, empty: 1328, fields: costs{5: 128, 7: 80}},
+		{name: "histogram point", signals: "metrics", path: []int{1, 2, 2, 9, 1}, empty: 1328, fields: costs{8: 128, 9: 80}},
+		{name: "exponential point", signals: "metrics", path: []int{1, 2, 2, 10, 1}, empty: 1328,
+			fields: costs{1: 80, 8: 32, 9: 32, 11: 128}},
+		{name: "summary point", signals: "metrics", path: []int{1, 2, 2, 11, 1}, empty: 1328, fields: costs{6: 32, 7: 80}},
+		{name: "point exemplar", signals: "metrics", path: []int{1, 2, 2, 5, 1, 5}, empty: 1456, fields: costs{7: 80}},
+		{name: "histogram exemplar", signals: "metrics", path: []int{1, 2, 2, 9, 1, 8}, empty: 1456, fields: costs{7: 80}},
+		{name: "exponential exemplar", signals: "metrics", path: []int{1, 2, 2, 10, 1, 11}, empty: 1456, fields: costs{7: 80}},
+		{name: "positive buckets", signals: "metrics", path: []int{1, 2, 2, 10, 1, 8}, empty: 1328,
+			fields: costs{2: 176}, scalars: map[tag]int64{{2, wireVarint}: 16}},
+		{name: "negative buckets", signals: "metrics", path: []int{1, 2, 2, 10, 1, 9}, empty: 1328,
+			fields: costs{2: 176}, scalars: map[tag]int64{{2, wireVarint}: 16}},
+
+		{name: "span", signals: "traces", path: []int{1, 2, 2}, empty: 1024, fields: costs{9: 80, 11: 160, 13: 176}},
+		{name: "span event", signals: "traces", path: []int{1, 2, 2, 11}, empty: 1120, fields: costs{3: 80}},
+		{name: "span link", signals: "traces", path: []int{1, 2, 2, 13}, empty: 1136, fields: costs{4: 80}},
+	} {
+		signals := []string{m.signals}
+		if m.signals == "" {
+			signals = []string{"logs", "metrics", "traces"}
+		}
+		for _, signal := range signals {
+			t.Run(signal+" "+m.name, func(t *testing.T) {
+				check := func(what string, payload []byte, want int64) {
+					t.Helper()
+					if got := (amplifierShape{m.name, signal, nest(m.path, payload)}).size(); got != want {
+						t.Errorf("%s: estimated %d bytes, want %d", what, got, want)
+					}
+				}
+				check("empty", nil, m.empty)
+				for _, num := range nums {
+					field := wf(num, probe)
+					want := m.empty + m.fields[num]
+					check(fmt.Sprintf("field %d", num), field, want)
+					for what, before := range skipped {
+						check(fmt.Sprintf("field %d after %s", num, what), concatBytes(before, field), want)
+					}
+					for wire, value := range scalarValues {
+						check(fmt.Sprintf("field %d with wire type %d", num, wire),
+							concatBytes(wireTag(uint64(num), wire), value), m.empty+m.scalars[tag{uint64(num), wire}])
+					}
+				}
+			})
+		}
+	}
+}
+
+// A KeyValue or AnyValue at wire depth 100, the deepest the nesting guard admits, is
+// charged like any other, and one at 101 costs more than any budget. Every route into
+// attributes counts its own depth, so each is tested at both.
+func TestEstimateSaturatesPastTheNestingBound(t *testing.T) {
+	const limit, saturated = 100, 1 << 40
+	for _, route := range []struct {
+		name    string
+		signals []string
+		path    []int // field numbers from the request down to the first AnyValue
+		empty   int64 // the estimate with nothing in that AnyValue
+	}{
+		{"resource attribute", []string{"logs", "metrics", "traces"}, []int{1, 1, 1, 2}, 576},
+		{"scope attribute", []string{"logs", "metrics", "traces"}, []int{1, 2, 1, 3, 2}, 832},
+		{"record body", []string{"logs"}, []int{1, 2, 2, 5}, 1024},
+		{"record attribute", []string{"logs"}, []int{1, 2, 2, 6, 2}, 1088},
+		{"metric metadata", []string{"metrics"}, []int{1, 2, 2, 12, 2}, 1088},
+		{"gauge point attribute", []string{"metrics"}, []int{1, 2, 2, 5, 1, 7, 2}, 1392},
+		{"sum point attribute", []string{"metrics"}, []int{1, 2, 2, 7, 1, 7, 2}, 1392},
+		{"histogram point attribute", []string{"metrics"}, []int{1, 2, 2, 9, 1, 9, 2}, 1392},
+		{"exponential point attribute", []string{"metrics"}, []int{1, 2, 2, 10, 1, 1, 2}, 1392},
+		{"summary point attribute", []string{"metrics"}, []int{1, 2, 2, 11, 1, 7, 2}, 1392},
+		{"gauge exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 5, 1, 5, 7, 2}, 1520},
+		{"sum exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 7, 1, 5, 7, 2}, 1520},
+		{"histogram exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 9, 1, 8, 7, 2}, 1520},
+		{"exponential exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 10, 1, 11, 7, 2}, 1520},
+		{"span attribute", []string{"traces"}, []int{1, 2, 2, 9, 2}, 1088},
+		{"span event attribute", []string{"traces"}, []int{1, 2, 2, 11, 3, 2}, 1184},
+		{"span link attribute", []string{"traces"}, []int{1, 2, 2, 13, 4, 2}, 1200},
+	} {
+		// An array level is two messages and a map level three, so up to two arrays
+		// reach any depth exactly.
+		chain := func(depth int) (path []int, cost int64) {
+			path, cost = slices.Clone(route.path), route.empty
+			for (depth-len(path))%3 != 0 {
+				path, cost = append(path, 5, 1), cost+80 // array_value, values
+			}
+			for len(path) < depth {
+				path, cost = append(path, 6, 1, 2), cost+112 // kvlist_value, values, value
+			}
+			return path, cost
+		}
+		for _, signal := range route.signals {
+			for _, depth := range []int{limit, limit + 1} {
+				anyPath, anyCost := chain(depth)
+				kvPath, kvCost := chain(depth + 1)
+				kvPath = kvPath[:depth] // without the last KeyValue's value, which costs nothing
+				for _, tc := range []struct {
+					last string
+					path []int
+					cost int64
+				}{{"any value", anyPath, anyCost}, {"key value", kvPath, kvCost}} {
+					t.Run(fmt.Sprintf("%s %s/%s at depth %d", signal, route.name, tc.last, depth), func(t *testing.T) {
+						got := amplifierShape{route.name, signal, nest(tc.path, nil)}.size()
+						if depth > limit {
+							if got < saturated {
+								t.Errorf("estimated %d bytes, want at least %d", got, int64(saturated))
+							}
+						} else if got != tc.cost {
+							t.Errorf("estimated %d bytes, want %d", got, tc.cost)
+						}
+					})
+				}
+			}
+		}
 	}
 }
 

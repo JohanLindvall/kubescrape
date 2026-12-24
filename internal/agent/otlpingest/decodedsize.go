@@ -109,8 +109,8 @@ const (
 )
 
 type wireField struct {
-	num  int32 // truncated exactly as pdata's ConsumeTag truncates it
-	typ  uint64
+	num  int32  // truncated exactly as pdata's ConsumeTag truncates it
+	typ  uint32 // not uint64: that grows the struct to 40 bytes and slows the whole walk
 	data []byte
 }
 
@@ -126,7 +126,7 @@ func (w *wireFields) next() (wireField, bool) {
 		return wireField{}, false
 	}
 	b = b[n:]
-	f := wireField{num: int32(key >> 3), typ: key & 7}
+	f := wireField{num: int32(key >> 3), typ: uint32(key & 7)}
 	switch f.typ {
 	case wireVarint:
 		_, n := consumeVarint(b)

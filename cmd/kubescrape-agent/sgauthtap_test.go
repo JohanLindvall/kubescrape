@@ -12,12 +12,18 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/ptrace"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/tap"
 
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
+	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // The auth tap runs on grpc-go's frame-read goroutine with the transport's mutex
@@ -96,8 +102,51 @@ func TestServiceGraphAuthTapRefusesBadCredentials(t *testing.T) {
 		"no token":    {},
 		"wrong token": {Header: metadata.Pairs("authorization", "Bearer wrong")},
 	} {
+		before := obs.ServiceGraphUnauthorized.Value()
 		if _, err := rcv.authTap(context.Background(), info); status.Code(err) != codes.Unauthenticated {
 			t.Errorf("%s: authTap = %v, want Unauthenticated", name, err)
 		}
+		if d := obs.ServiceGraphUnauthorized.Value() - before; d != 1 {
+			t.Errorf("%s: counted %v refusals, want 1", name, d)
+		}
+	}
+}
+
+// A token can leave the accept set between the tap and the interceptor. The tap
+// passed such a push, so only the interceptor counts it.
+func TestServiceGraphPushRefusedAfterTheTapIsCountedOnce(t *testing.T) {
+	ready := make(chan struct{})
+	rcv := &sgReceiver{
+		grpcAddr: testsupport.FreeAddr(t),
+		cached:   func() []string { return []string{"s3cr3t"} },
+		tokens:   func() []string { return []string{"rotated"} },
+		consume:  func(context.Context, ptrace.Traces) error { return nil },
+		ready:    sync.OnceFunc(func() { close(ready) }),
+		log:      slog.New(slog.DiscardHandler),
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- rcv.Run(t.Context()) }()
+	select {
+	case <-ready:
+	case err := <-errc:
+		t.Fatalf("receiver stopped before it was ready: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the receiver never became ready")
+	}
+	conn, err := grpc.NewClient(rcv.grpcAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	before := obs.ServiceGraphUnauthorized.Value()
+	ctx, cancel := context.WithTimeout(metadata.AppendToOutgoingContext(t.Context(), "authorization", "Bearer s3cr3t"), 10*time.Second)
+	defer cancel()
+	_, err = ptraceotlp.NewGRPCClient(conn).Export(ctx, ptraceotlp.NewExportRequestFromTraces(oneClientSpan()))
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("Export = %v, want Unauthenticated", err)
+	}
+	if d := obs.ServiceGraphUnauthorized.Value() - before; d != 1 {
+		t.Errorf("counted %v refusals, want 1", d)
 	}
 }

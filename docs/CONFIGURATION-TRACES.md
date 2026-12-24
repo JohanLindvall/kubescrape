@@ -108,6 +108,8 @@ The **internal** port is authenticated, because what arrives there is treated as
 final: already enriched, already routed to its owner. An unauthenticated one
 would let anything that can reach the pod put unattributed spans straight into
 the collector.
+A push refused for a missing or wrong token counts into
+`kubescrape_service_graph_unauthorized_total` on the refusing shard.
 
 Which port a payload arrived on is what decides its treatment — never anything
 the payload claims — so the two rules that keep the topology sound are

@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/JohanLindvall/haste/xxh3"
+
+	"github.com/JohanLindvall/kubescrape/internal/clip"
 )
 
 // kv is one label. A label set is a plain slice, whose order does not matter: series are
@@ -26,47 +28,14 @@ func (l labels) get(key string) (string, bool) {
 	return "", false
 }
 
-// maxLabelValueBytes bounds ONE retained label value. The cardinality cap counts label
-// combinations, not bytes, and a value can be a whole log line held for maxAge. set()
-// applies it, so that the value HASHED is the value RENDERED; otherwise two long values
-// would hash apart and render alike.
-const maxLabelValueBytes = 256
-
-// truncLabelCut returns the length a value is cut to. The resource hash paths use it to
-// fold a reslice, without a copy, of exactly what set() retains.
-func truncLabelCut(v string) int {
-	if len(v) <= maxLabelValueBytes {
-		return len(v)
-	}
-	end := maxLabelValueBytes
-	// Back off to a rune boundary, so that the value stays valid UTF-8.
-	for end > 0 && v[end]&0xC0 == 0x80 {
-		end--
-	}
-	if end == 0 {
-		// All continuation bytes: already invalid UTF-8. An empty value would drop the
-		// label and merge two series, so cut at the byte bound.
-		end = maxLabelValueBytes
-	}
-	return end
-}
-
-// truncLabelValue bounds a value, COPYING when it cuts: a slice would pin the whole log
-// line for as long as the series lives.
-func truncLabelValue(v string) string {
-	if len(v) <= maxLabelValueBytes {
-		return v
-	}
-	return string([]byte(v[:truncLabelCut(v)]))
-}
-
 // set appends or replaces key with value, returning the (possibly grown) slice. Empty
-// keys and values are ignored.
+// keys and values are ignored. The value is cut here, so that the value HASHED is the
+// value RENDERED; otherwise two long values would hash apart and render alike.
 func (l labels) set(key, value string) labels {
 	if key == "" || value == "" {
 		return l
 	}
-	value = truncLabelValue(value)
+	value = clip.RetainLabel(value)
 	for i := range l {
 		if l[i].key == key {
 			l[i].value = value

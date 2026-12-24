@@ -11,6 +11,7 @@ import (
 
 	"github.com/JohanLindvall/haste/xxh3"
 
+	"github.com/JohanLindvall/kubescrape/internal/clip"
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
@@ -83,11 +84,11 @@ func BenchmarkDynamicAddAttrs(b *testing.B) {
 	}
 }
 
-// longValues are label values over maxLabelValueBytes.
+// longValues are label values over clip.LabelBytes.
 var longValues = []struct{ name, value string }{
-	{"ascii", strings.Repeat("a", 4*maxLabelValueBytes)},
-	{"mid-rune", strings.Repeat("a", maxLabelValueBytes-1) + strings.Repeat("€", maxLabelValueBytes)},
-	{"invalid", strings.Repeat("\x80", 4*maxLabelValueBytes)},
+	{"ascii", strings.Repeat("a", 4*clip.LabelBytes)},
+	{"mid-rune", strings.Repeat("a", clip.LabelBytes-1) + strings.Repeat("€", clip.LabelBytes)},
+	{"invalid", strings.Repeat("\x80", 4*clip.LabelBytes)},
 }
 
 // BenchmarkDynamicAddLongLabel is BenchmarkDynamicAddAttrs with a label value that is cut.

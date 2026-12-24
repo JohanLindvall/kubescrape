@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
@@ -74,5 +75,36 @@ func TestRunesDoesNotAllocateWithinTheBound(t *testing.T) {
 	s := "a value that fits"
 	if n := testing.AllocsPerRun(100, func() { _ = Runes(s, len(s)) }); n != 0 {
 		t.Fatalf("Runes on an in-bound value allocates %v times", n)
+	}
+}
+
+func TestLabelKeepsANonEmptyValue(t *testing.T) {
+	for _, tt := range []struct {
+		name, s string
+		want    int
+	}{
+		{"empty", "", 0},
+		{"at the bound", strings.Repeat("a", 256), 256},
+		{"ASCII", strings.Repeat("a", 257), 256},
+		{"a rune across the bound", strings.Repeat("a", 255) + "€", 255},
+		{"no rune boundary", strings.Repeat("\x80", 300), 256},
+	} {
+		want := tt.s[:tt.want]
+		if got := Label(tt.s); got != want {
+			t.Errorf("%s: Label kept %d bytes, want %d", tt.name, len(got), tt.want)
+		}
+		if got := RetainLabel(tt.s); got != want {
+			t.Errorf("%s: RetainLabel kept %d bytes, want %d", tt.name, len(got), tt.want)
+		}
+	}
+}
+
+func TestRetainLabelCopiesOnlyWhenCut(t *testing.T) {
+	long := strings.Repeat("a", 257)
+	if unsafe.StringData(RetainLabel(long)) == unsafe.StringData(long) {
+		t.Error("a cut value pins the string it was cut from")
+	}
+	if short := long[:256]; unsafe.StringData(RetainLabel(short)) != unsafe.StringData(short) {
+		t.Error("a value within the bound was copied")
 	}
 }

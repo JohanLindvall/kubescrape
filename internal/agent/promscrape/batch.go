@@ -157,17 +157,13 @@ func (b *batcher) addExponential(family string, p expPoint) {
 	if !ok {
 		m = b.createMetric(family, p.meta, shapeExponentialHistogram)
 	}
-	dp, ok := exponentialDataPoint(m, b.startTS, pointTS(p.ts, b.scrapeTS))
+	attrs, bytes, ok := writeExponential(m, b.startTS, b.scrapeTS, p)
 	if !ok {
 		return
 	}
-	fillExponentialPoint(dp, p)
-	putLabels(dp.Attributes(), p.labels)
-	for _, e := range p.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	putLabels(attrs, p.labels)
 	b.points++
-	b.bytes += expHistBytes(&p)
+	b.bytes += bytes
 }
 
 func (b *batcher) addSummary(family string, acc *summAcc) {

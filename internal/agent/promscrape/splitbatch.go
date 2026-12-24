@@ -349,17 +349,13 @@ func (b *splitBatcher) addHistogram(family string, acc *histAcc) {
 
 func (b *splitBatcher) addExponential(family string, p expPoint) {
 	m, rule, dpa := b.metric(family, p.meta, p.labels, shapeExponentialHistogram)
-	dp, ok := exponentialDataPoint(m, b.startTS, pointTS(p.ts, b.scrapeTS))
+	attrs, bytes, ok := writeExponential(m, b.startTS, b.scrapeTS, p)
 	if !ok {
 		return
 	}
-	fillExponentialPoint(dp, p)
-	b.putSplitLabels(dp.Attributes(), rule, p.labels, dpa)
-	for _, e := range p.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	b.putSplitLabels(attrs, rule, p.labels, dpa)
 	b.points++
-	b.bytes += expHistBytes(&p) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }
 
 func (b *splitBatcher) addSummary(family string, acc *summAcc) {

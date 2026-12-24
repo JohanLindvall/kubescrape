@@ -14,6 +14,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -80,13 +81,14 @@ func failureReason(err error) string {
 	if errors.Is(err, ErrTooManySamples) {
 		return reasonSampleLimit
 	}
-	// A RecordHeaderError is a plaintext port answering a TLS ClientHello.
+	// A plaintext port answering a TLS ClientHello is a RecordHeaderError, which
+	// http.Client replaces with ErrSchemeMismatch when the answer is HTTP.
 	var cve *tls.CertificateVerificationError
 	var rhe tls.RecordHeaderError
 	var uae x509.UnknownAuthorityError
 	var hne x509.HostnameError
 	var cie x509.CertificateInvalidError
-	if errors.As(err, &cve) || errors.As(err, &rhe) ||
+	if errors.As(err, &cve) || errors.As(err, &rhe) || errors.Is(err, http.ErrSchemeMismatch) ||
 		errors.As(err, &uae) || errors.As(err, &hne) || errors.As(err, &cie) {
 		return reasonTLS
 	}
@@ -172,9 +174,9 @@ func (s *Scraper) allowRepeatingWarn(key string) bool {
 }
 
 // failureNote is the remediation hint for reasons whose usual cause is specific
-// enough to name, empty for the rest. `auth` and `unauthorized` depend on the
-// pipeline: on a kubelet scrape the credential is the agent's own ServiceAccount
-// token, elsewhere a secret ref the metadata service resolves.
+// enough to name, empty for the rest. `auth`, `unauthorized` and `tls` depend on
+// the pipeline: the agent's own flags and ServiceAccount token configure a
+// kubelet scrape, a monitor and its secret refs any other.
 func failureNote(pipeline, reason string) string {
 	switch reason {
 	case reasonUnauthorized:
@@ -193,6 +195,9 @@ func failureNote(pipeline, reason string) string {
 	case reasonExport:
 		return "the scrape itself succeeded; read kubescrape_export_requests_total and the collector's own logs"
 	case reasonTLS:
+		if isKubeletPipeline(pipeline) {
+			return "check the scheme, host and port of -kubelet-endpoint; with -kubelet-insecure-tls=false the kubelet's serving certificate must also name that host and be signed by a CA in this agent's system trust store"
+		}
 		return "check the endpoint's scheme, the monitor's tlsConfig.ca and serverName, or set insecureSkipVerify deliberately; a \"remote error\" means the target refused this agent's client certificate (tlsConfig.cert/keySecret)"
 	}
 	return ""

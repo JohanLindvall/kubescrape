@@ -327,57 +327,44 @@ func (b *splitBatcher) addNumber(s Sample, monotonic bool) {
 		shapeNumber(m, monotonic)
 	})
 
-	dp, ok := numberDataPoint(m, b.startTS, pointTS(s.TimestampMs, b.scrapeTS))
+	attrs, bytes, ok := writeNumber(m, b.startTS, b.scrapeTS, s)
 	if !ok {
 		return
 	}
-	dp.SetDoubleValue(s.Value)
-	b.putSplitLabels(dp.Attributes(), rule, s.Labels, dpa)
-	if s.Exemplar != nil {
-		setExemplar(dp.Exemplars().AppendEmpty(), *s.Exemplar, b.scrapeTS)
-	}
+	b.putSplitLabels(attrs, rule, s.Labels, dpa)
 	b.points++
-	b.bytes += numberBytes(s) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }
 
 func (b *splitBatcher) addHistogram(family string, acc *histAcc) {
 	m, rule, dpa := b.metric(family, acc.meta, acc.labels, shapeHistogram)
-	dp, ok := histogramDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeHistogram(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillHistogramPoint(dp, acc)
-	b.putSplitLabels(dp.Attributes(), rule, acc.labels, dpa)
-	for _, e := range acc.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	b.putSplitLabels(attrs, rule, acc.labels, dpa)
 	b.points++
-	b.bytes += histBytes(acc) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }
 
 func (b *splitBatcher) addExponential(family string, p expPoint) {
 	m, rule, dpa := b.metric(family, p.meta, p.labels, shapeExponentialHistogram)
-	dp, ok := exponentialDataPoint(m, b.startTS, pointTS(p.ts, b.scrapeTS))
+	attrs, bytes, ok := writeExponential(m, b.startTS, b.scrapeTS, p)
 	if !ok {
 		return
 	}
-	fillExponentialPoint(dp, p)
-	b.putSplitLabels(dp.Attributes(), rule, p.labels, dpa)
-	for _, e := range p.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	b.putSplitLabels(attrs, rule, p.labels, dpa)
 	b.points++
-	b.bytes += expHistBytes(&p) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }
 
 func (b *splitBatcher) addSummary(family string, acc *summAcc) {
 	m, rule, dpa := b.metric(family, acc.meta, acc.labels, shapeSummary)
-	dp, ok := summaryDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeSummary(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillSummaryPoint(dp, acc)
-	b.putSplitLabels(dp.Attributes(), rule, acc.labels, dpa)
+	b.putSplitLabels(attrs, rule, acc.labels, dpa)
 	b.points++
-	b.bytes += summBytes(acc) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }

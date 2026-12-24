@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -165,6 +166,91 @@ func BenchmarkCadvisorConvert(b *testing.B) {
 				b.Fatal("no points")
 			}
 		})
+	}
+}
+
+// BenchmarkBatcherAdd measures the batchers without the parser and the converter:
+// one chunk of 400 points of one kind, over four described objects.
+func BenchmarkBatcherAdd(b *testing.B) {
+	sp, err := NewSplitters([]SplitterConfig{{
+		Match: SplitterMatch{PodName: "ksm-.+"},
+		Rules: []SplitRule{{
+			Metrics: `kube_pod_.+`,
+			GroupBy: map[string]string{"namespace": "k8s.namespace.name", "pod": "k8s.pod.name"},
+		}},
+	}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	s := New(Config{
+		Node: "node1", Interval: time.Hour, Timeout: time.Second,
+		Targets: staticTargets{}, Exporter: &captureExporter{},
+		Splitters: sp, Kubelet: KubeletConfig{Meta: &fakeMetaSource{}},
+		StartTime: time.Unix(1, 0),
+	})
+	target := testTarget("http://ksm:8080/metrics")
+	target.Pod.Name = "ksm-abc"
+
+	const points = 400
+	labels := make([][]Label, points)
+	for i := range labels {
+		labels[i] = []Label{
+			{Name: "namespace", Value: "prod-payments"},
+			{Name: "pod", Value: fmt.Sprintf("payments-6f7b9c%d", i/100)},
+			{Name: "handler", Value: "/api/v1/orders"},
+			{Name: "code", Value: strconv.Itoa(i % 100)},
+		}
+	}
+	exemplar := Exemplar{Value: 0.5, Labels: []Label{{Name: "trace_id", Value: strings.Repeat("ab", 16)}}}
+	buckets := []cumBucket{{0.1, 1}, {0.5, 4}, {1, 8}, {5, 9}, {math.Inf(1), 10}}
+	quantiles := []quantileValue{{0.5, 1}, {0.9, 2}, {0.99, 3}}
+	kinds := []struct {
+		name string
+		add  func(c chunker, labels []Label)
+	}{
+		{"number", func(c chunker, labels []Label) {
+			c.addNumber(Sample{Name: "kube_pod_n", Labels: labels, Value: 1}, true)
+		}},
+		{"numberExemplar", func(c chunker, labels []Label) {
+			c.addNumber(Sample{Name: "kube_pod_n", Labels: labels, Value: 1, Exemplar: &exemplar}, true)
+		}},
+		{"histogram", func(c chunker, labels []Label) {
+			c.addHistogram("kube_pod_h", &histAcc{labels: labels, buckets: buckets, sum: 9, hasSum: true, count: 10, hasCount: true})
+		}},
+		{"summary", func(c chunker, labels []Label) {
+			c.addSummary("kube_pod_s", &summAcc{labels: labels, quantiles: quantiles, sum: 9, hasSum: true, count: 10, hasCount: true})
+		}},
+		{"exponential", func(c chunker, labels []Label) {
+			c.(expSink).addExponential("kube_pod_e", expPoint{labels: labels, schema: 2, count: 7, sum: 9, hasSum: true, pos: []uint64{1, 2, 4}})
+		}},
+	}
+	for _, batcher := range []struct {
+		name string
+		c    chunker
+	}{
+		{"plain", newBatcher(func(pcommon.Resource) {}, time.Unix(1, 0), time.Unix(2, 0))},
+		{"split", newSplitBatcher(context.Background(), s, target, sp[0], time.Unix(2, 0))},
+		{"cadvisor", newCadvisorBatcher(context.Background(), s, time.Unix(2, 0))},
+	} {
+		for _, kind := range kinds {
+			_, exp := batcher.c.(expSink)
+			// The kubelet scrape has neither native histograms nor exemplars.
+			if !exp && (kind.name == "exponential" || kind.name == "numberExemplar") {
+				continue
+			}
+			b.Run(batcher.name+"/"+kind.name, func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					for _, l := range labels {
+						kind.add(batcher.c, l)
+					}
+					if got := batcher.c.count(); got != points {
+						b.Fatalf("points = %d, want %d", got, points)
+					}
+					batcher.c.take()
+				}
+			})
+		}
 	}
 }
 

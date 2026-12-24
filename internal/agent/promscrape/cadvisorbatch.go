@@ -444,14 +444,13 @@ func (cb *cadvisorBatcher) addNumber(s Sample, monotonic bool) {
 		shapeNumber(m, monotonic)
 	})
 
-	dp, ok := numberDataPoint(m, cb.startTS, pointTS(s.TimestampMs, cb.scrapeTS))
+	attrs, bytes, ok := writeNumber(m, cb.startTS, cb.scrapeTS, s)
 	if !ok {
 		return
 	}
-	dp.SetDoubleValue(s.Value)
-	cb.putFilteredLabels(dp.Attributes(), s.Labels, podScoped, ident.keepsCgroupID())
+	cb.putFilteredLabels(attrs, s.Labels, podScoped, ident.keepsCgroupID())
 	cb.points++
-	cb.bytes += numberBytes(s)
+	cb.bytes += bytes
 }
 
 func (cb *cadvisorBatcher) addHistogram(family string, acc *histAcc) {
@@ -460,14 +459,13 @@ func (cb *cadvisorBatcher) addHistogram(family string, acc *histAcc) {
 		return
 	}
 	m, podScoped := cb.metric(ident, family, acc.meta, shapeHistogram)
-	dp, ok := histogramDataPoint(m, cb.startTS, pointTS(acc.ts, cb.scrapeTS))
+	attrs, bytes, ok := writeHistogram(m, cb.startTS, cb.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillHistogramPoint(dp, acc)
-	cb.putFilteredLabels(dp.Attributes(), acc.labels, podScoped, ident.keepsCgroupID())
+	cb.putFilteredLabels(attrs, acc.labels, podScoped, ident.keepsCgroupID())
 	cb.points++
-	cb.bytes += histBytes(acc)
+	cb.bytes += bytes
 }
 
 func (cb *cadvisorBatcher) addSummary(family string, acc *summAcc) {
@@ -476,14 +474,13 @@ func (cb *cadvisorBatcher) addSummary(family string, acc *summAcc) {
 		return
 	}
 	m, podScoped := cb.metric(ident, family, acc.meta, shapeSummary)
-	dp, ok := summaryDataPoint(m, cb.startTS, pointTS(acc.ts, cb.scrapeTS))
+	attrs, bytes, ok := writeSummary(m, cb.startTS, cb.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillSummaryPoint(dp, acc)
-	cb.putFilteredLabels(dp.Attributes(), acc.labels, podScoped, ident.keepsCgroupID())
+	cb.putFilteredLabels(attrs, acc.labels, podScoped, ident.keepsCgroupID())
 	cb.points++
-	cb.bytes += summBytes(acc)
+	cb.bytes += bytes
 }
 
 func (cb *cadvisorBatcher) putFilteredLabels(attrs pcommon.Map, labels []Label, podScoped, keepID bool) {

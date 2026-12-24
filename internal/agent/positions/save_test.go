@@ -201,14 +201,17 @@ func TestAFailedRenameIsReported(t *testing.T) {
 func TestTheOnDiskFormatIsStable(t *testing.T) {
 	const want = `{"logs":{"/var/log/a.log":{"offset":7,"inode":3,"fpLen":5,"fpHash":9},` +
 		`"/var/log/b.log":{"offset":1,"inode":0,"pending":[{"inode":2,"from":0,"to":-1}]}},` +
-		`"journalCursor":"s=\u003ca\u003e\u0026;i=1"}`
+		`"journalCursor":"s=\u003ca\u003e\u0026;i=1","journalStart":1700000000000000}`
 	path := filepath.Join(t.TempDir(), "positions.json")
 	if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(path)
-	if err != nil || s.Corrupt() {
-		t.Fatalf("Open = %v, corrupt %v", err, s.Corrupt())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Corrupt() {
+		t.Fatal("the file was read as corrupt")
 	}
 	logs := s.Logs()
 	if got := logs["/var/log/a.log"]; got.Offset != 7 || got.Inode != 3 || got.FingerprintLen != 5 || got.FingerprintHash != 9 {
@@ -219,6 +222,9 @@ func TestTheOnDiskFormatIsStable(t *testing.T) {
 	}
 	if got := s.JournalCursor(); got != "s=<a>&;i=1" {
 		t.Errorf("cursor = %q", got)
+	}
+	if got := s.JournalStart(); got != 1700000000000000 {
+		t.Errorf("journal start = %d", got)
 	}
 	if err := s.SetLogsOwned(logs); err != nil {
 		t.Fatal(err)

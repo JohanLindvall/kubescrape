@@ -105,8 +105,7 @@ var freshness informerFreshness
 // that one flips once the initial LIST is drained, before our handlers have run,
 // so /readyz would report 200 over a half-filled store.
 //
-// podsSynced closes with the pod gate, for a consumer that needs only that cache:
-// waiting for every gate would let an unrelated informer stuck on RBAC block it.
+// podsSynced closes with the pod gate.
 func registerCoreInformers(factory informers.SharedInformerFactory, st *store.Store, svcIndex *services.Index) (gates []syncGate, podsSynced <-chan struct{}, err error) {
 	podInformer := factory.Core().V1().Pods().Informer()
 	if err := watchErrors(podInformer, "pods"); err != nil {

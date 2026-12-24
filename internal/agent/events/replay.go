@@ -218,17 +218,12 @@ func (r *Reader) wanted(e *corev1.Event) bool {
 }
 
 // maybeSecureReplay secures the replay once the last page is read and every entry it
-// contributed is settled or shed.
+// contributed is settled or shed: it releases the position, commits the list snapshot's
+// revision and folds in the held watermark.
 func (r *Reader) maybeSecureReplay() {
 	if r.replaySecured || r.replaying || r.replayOwed > 0 {
 		return
 	}
-	r.secureReplay()
-}
-
-// secureReplay marks the replay's backlog fully exported: it releases the position, commits
-// the list snapshot's revision and folds in the held watermark.
-func (r *Reader) secureReplay() {
 	r.replaySecured = true
 	// The snapshot's revision, not the entries' maximum: everything up to it is handled,
 	// and on an idle cluster the lower one would expire again.

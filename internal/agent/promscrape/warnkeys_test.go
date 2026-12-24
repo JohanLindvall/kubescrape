@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 
+	"github.com/JohanLindvall/kubescrape/internal/bearer"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -69,6 +71,8 @@ func TestScrapedBodyCannotMintWarnKeys(t *testing.T) {
 		NativeHistograms: true, Targets: staticTargets{},
 		Exporter: &captureExporter{}, StartTime: time.Now(), Logger: log,
 	})
+	s.cfg.Kubelet.TokenFile = filepath.Join(t.TempDir(), "never-existed")
+	s.kubeletToken = bearer.NewFile(s.cfg.Kubelet.TokenFile, log)
 
 	fams := make([]*dto.MetricFamily, 0, maxWarnKeys*2)
 	for i := range maxWarnKeys * 2 {
@@ -90,9 +94,12 @@ func TestScrapedBodyCannotMintWarnKeys(t *testing.T) {
 	}
 
 	// An unrelated complaint, later, must still reach the operator.
-	before := strings.Count(dump(), "kubelet refused")
-	s.warnOnce("kubeletauth:https://node:10250:cadvisor:403", "the kubelet refused the scrape")
-	if strings.Count(dump(), "kubelet refused")-before != 1 {
+	const unreadable = "the kubelet bearer token could not be read"
+	before := strings.Count(dump(), unreadable)
+	if _, err := s.kubeletGet(context.Background(), "https://node:10250/metrics", acceptExposition); err == nil {
+		t.Fatal("a kubelet scrape without a readable token succeeded")
+	}
+	if strings.Count(dump(), unreadable)-before != 1 {
 		t.Errorf("an unrelated warning was suppressed after the scrape: the table has been wedged shut:\n%s", firstLines(dump(), 3))
 	}
 }

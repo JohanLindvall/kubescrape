@@ -153,6 +153,8 @@ func (s *Scraper) reportScrapeFailure(pipeline, url, warnKey string, err error, 
 	}
 
 	note := failureNote(pipeline, reason, err)
+	// The key holds the note, not the status: a target chooses its status codes and
+	// could fill the shared table with them.
 	if !s.allowRepeatingWarn(pipeline + "\x00" + warnKey + "\x00" + reason + "\x00" + note) {
 		return
 	}

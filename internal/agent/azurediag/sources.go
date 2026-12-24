@@ -119,11 +119,13 @@ func ValidateGroup(group string) error {
 	return nil
 }
 
-// ValidateNamespaces refuses namespaces and connection-string files that name no source, or
+// ValidateNamespaces refuses namespaces and connection-string files that name no source, a
+// namespace without a host (such as "sb://") that no connection string can replace, or
 // several namespaces beside connection strings: those cannot be matched to files without
 // inventing a positional rule. -check-config calls it too, so it must not read the files.
 func ValidateNamespaces(namespaces, files []string) error {
-	if len(namespaces) == 0 && len(files) == 0 {
+	noHost := func(ns string) bool { return normalizeNamespace(ns) == "" }
+	if len(files) == 0 && (len(namespaces) == 0 || slices.ContainsFunc(namespaces, noHost)) {
 		return errors.New("azure event hubs: set -azure-eventhub-namespace or -azure-eventhub-connection-string-file")
 	}
 	if len(files) > 0 && len(namespaces) > 1 {

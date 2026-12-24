@@ -121,15 +121,14 @@ func (r *Reader) settle(high Position, covered int) {
 	r.replayOwed -= min(covered, r.replayOwed)
 	r.maybeSecureReplay()
 	// An unsecured replay holds the position (replaySecured).
-	unsecured := !r.replaySecured
-	if !unsecured && high.ResourceVersion != "" && newerRV(high.ResourceVersion, r.committed.ResourceVersion) {
+	if r.replaySecured && high.ResourceVersion != "" && newerRV(high.ResourceVersion, r.committed.ResourceVersion) {
 		r.committed.ResourceVersion = high.ResourceVersion
 	}
 	// Clamp to the wall clock: a reporter with a fast clock would otherwise set a watermark
 	// in the future, and a replay would drop everything until real time caught up.
-	// secureReplay commits the held one as it is, so clamp that too.
+	// maybeSecureReplay commits the held one as it is, so clamp that too.
 	mark := &r.committed.Watermark
-	if unsecured {
+	if !r.replaySecured {
 		mark = &r.heldWatermark
 	}
 	if high.Watermark.After(*mark) {

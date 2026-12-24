@@ -45,19 +45,13 @@ type (
 
 // warmPool is a sync.Pool with ONE slot in front of it that the garbage collector
 // cannot take back. The agent GCs about as often as the tailer flushes, so a bare
-// sync.Pool misses on most exports.
+// sync.Pool misses on most exports, and a miss allocates about 1 MB for a writer
+// (BenchmarkGzipCompressGCBetween) and 43 kB for a reader.
 //
-// A miss costs, in allocations (BenchmarkGzipCompressGCBetween,
-// BenchmarkGzipDecompressResponseGCBetween; do not quote a warm-path B/op, which only
-// amortises the one cold construction):
-//
-//	compress a 460 kB body           1 alloc  ->  1,078,328 B / 17 allocs
-//	decompress the 2-byte response   1 alloc  ->     43,288 B / 10 allocs
-//
-// ONE slot, because the price is retained memory: a warm writer holds 996 KiB
-// (TestWarmGzipWriterRetainedSize pins it) and a reader ~37 kB, and the agent's exports
-// are mostly serial. The total is bounded by one object per cache used: one pair for
-// the gRPC codec and one writer per HTTP gzip level in use.
+// Only one slot, because the slot is retained memory: 996 KiB for a writer
+// (TestWarmGzipWriterRetainedSize), and the agent's exports are mostly serial. The
+// total is bounded by the number of pools, which must stay fixed: the gRPC codec's
+// pair and one writer pool per HTTP gzip level.
 type warmPool[T any] struct {
 	warm atomic.Pointer[T]
 	pool sync.Pool // *T, the overflow for concurrent use
@@ -151,17 +145,11 @@ func (c *gzipCodec) Decompress(r io.Reader) (io.Reader, error) {
 	return &pooledGzipReader{z: z, pool: &c.readers}, nil
 }
 
-// putGzipReader scrubs a reader of everything belonging to its last message and pools
-// it.
-//
-// The HEADER is sender-controlled (FEXTRA up to 64 KiB) and must go: pooled, its size
-// would be picked by an unauthenticated pusher. Any Reset clears it.
-//
-// The SOURCE survives a Reset whose header read fails, as on an empty source: gzip
-// re-points the decompressor only at the end of readHeader. The reader would then hold
-// a pointer into grpc-go's recycled buffers for the process' lifetime
-// (TestPooledGzipReaderReleasesTheMessagesSource). So it parks on a complete, valid,
-// EMPTY gzip stream instead.
+// putGzipReader scrubs a reader of its last message and pools it. Resetting it onto a
+// valid, EMPTY stream clears both things that must not be pooled: the sender-controlled
+// header (FEXTRA up to 64 KiB), and the source, which survives a Reset whose header read
+// fails and would pin grpc-go's recycled buffers
+// (TestPooledGzipReaderReleasesTheMessagesSource).
 func putGzipReader(pool *gzipReaderCache, z *gzip.Reader) {
 	if err := z.Reset(idleGzipSource{}); err != nil {
 		// Unreachable (TestIdleGzipStreamParses pins the constant), but a reader in an

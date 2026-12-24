@@ -1,6 +1,6 @@
 # Configuration: scraped metrics
 
-[Configuration index](CONFIGURATION.md) · [Metrics guide](AGENTS-METRICS.md)
+[Configuration index](CONFIGURATION.md) · [Metrics invariants](AGENTS-INVARIANTS.md#metrics)
 
 - [Agent: metrics scraping](#agent-metrics-scraping)
 - [Agent: kubelet scrapes (cadvisor, node, stats summary)](#agent-kubelet-scrapes)

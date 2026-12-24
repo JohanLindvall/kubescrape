@@ -263,15 +263,12 @@ func (b *Buffer) Stats() Stats {
 // those whose trace was decided KEEP. It returns after copying, WITHOUT waiting for the
 // decision; see the package doc.
 //
-// Its error is the forward of spans the SENDER still holds (late spans, and spans
-// decided on arrival). Failing the push lets the sender's retry recover them at the
-// cost of duplicates. They are never marked otlpexport.Own nor counted lost, and their
-// tallies wait for this push's ack.
+// Its error is the forward of spans the SENDER still holds, whose retry recovers them at
+// the cost of duplicates, so they are never marked otlpexport.Own nor counted lost.
 //
-// Spans that came out of the BUFFER in the same send (`mine`, an early decision forced
-// by a bound) are ours and leave through sendOwned, so the push can hold its in-flight
-// slot for sendAttempts attempts. Counting them lost can slightly over-report: an
-// early-decided trace may include spans from THIS push, which the retry re-delivers.
+// Spans an early decision took out of the BUFFER leave through sendOwned, so the push can
+// hold its in-flight slot for sendAttempts attempts. Counting them lost can over-report:
+// the trace may include spans from THIS push, which the retry re-delivers.
 func (b *Buffer) ExportTraces(ctx context.Context, td ptrace.Traces) error {
 	if td.SpanCount() == 0 {
 		return nil
@@ -675,13 +672,11 @@ func (b *Buffer) drain(ctx context.Context, all bool) {
 		// either before this drain, which decides it, or sees the latch.
 		b.flushed = true
 	}
-	// The SWEEP path drops the mutex every decideChunk decisions, because a decision
-	// can be a Starlark call and every push needs this mutex. That is safe because head
-	// and order are re-read every iteration, `now` is sampled once so the due set stays
-	// fixed, and out is this goroutine's alone.
-	//
-	// Gosched makes the gap real: an Unlock followed by a Lock usually re-acquires
-	// ahead of the waiter it woke.
+	// The SWEEP path drops the mutex between chunks, because a decision can be a
+	// Starlark call and every push needs this mutex. `now` must be sampled once, so the
+	// due set stays fixed, and buffer state must be re-read after each gap
+	// (decideChunkLocked does). Gosched makes the gap real: an Unlock followed by a Lock
+	// usually re-acquires ahead of the waiter it woke.
 	//
 	// The FLUSH path must be ONE hold. A latched take decides every trace it finds,
 	// assuming that push put them there; in a gap it would send other senders'

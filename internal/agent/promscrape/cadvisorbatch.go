@@ -183,25 +183,18 @@ func (cb *cadvisorBatcher) identityOf(labels []Label) cadvisorIdentity {
 }
 
 // isSandbox reports whether a cadvisor row describes the pod's sandbox (pause)
-// container. labelledPOD is the container="POD" label, already stripped from
-// ident; podContainer is cgroupid.Parse's verdict that the scope sits directly
-// beneath a pod slice.
+// container. labelledPOD is the container="POD" label (dockershim, CRI-O), already
+// stripped from ident; podContainer is cgroupid.Parse's verdict that the scope sits
+// directly beneath a pod slice, which is how containerd's unlabelled sandbox is told
+// from the pod cgroup row.
 //
-// It needs positive evidence because the errors are not symmetric: a wrongly
-// folded row can be the one that names the pod's whole resource (scope() fills
-// it from the first identity), while not folding costs one extra resource.
+// It needs positive evidence: a wrongly folded row can name the pod's whole
+// resource (scope() fills it from the first identity), while not folding costs one
+// extra resource. Hence the row's own pod attribution is required, which raw
+// cgroups, crio-conmon scopes and kata/gVisor helpers lack.
 //
-// Two shapes must be caught:
-//   - dockershim and CRI-O label the infra container container="POD";
-//   - containerd's sandbox carries the pod's labels but no container name, like
-//     the pod cgroup row; only the container id in its path separates the two.
-//
-// Both require the row's own pod attribution: cadvisor learns pod and container
-// from the same CRI labels, so impostors (raw cgroups, crio-conmon scopes,
-// kata/gVisor helpers) carry neither. It also bounds a mis-fold to the right pod.
-//
-// The pause image is only decisive under a custom --cgroup-root, where the path
-// yields no pod uid: sandbox_image is configurable and may have any name.
+// The pause image decides only under a custom --cgroup-root, because sandbox_image
+// may have any name.
 //
 // Known gaps, where the row keeps its own resource: a custom --cgroup-root
 // together with a custom sandbox_image, and a runtime whose sandbox row carries

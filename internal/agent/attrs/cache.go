@@ -7,17 +7,12 @@ import (
 	"sync/atomic"
 )
 
-// genCache is a two-generation cache keyed by a string, for values that cost far
-// more to compute than to look up.
+// genCache is a two-generation cache keyed by a string. A hit in the previous
+// generation is promoted, so entries in use survive a rotation, and memory stays
+// bounded at 2x the cap.
 //
-// At the cap it evicts and never refuses to admit: refusing would recompute on
-// every call once the working set exceeds the cap. The current generation becomes
-// the previous one, and a hit there is promoted, so entries in use survive a
-// rotation and memory stays bounded at 2x the cap.
-//
-// Where entries differ widely in size a count does not bound memory, so
-// newWeightedGenCache adds a weight budget: a generation rotates at whichever it
-// reaches first.
+// At the cap it must evict, never refuse to admit: refusing would recompute on
+// every call once the working set exceeds the cap.
 //
 // Hits in the current generation are lock-free. A nil *genCache is a no-op cache.
 type genCache[V any] struct {
@@ -40,7 +35,7 @@ func newGenCache[V any](limit int) *genCache[V] {
 }
 
 // newWeightedGenCache is newGenCache that also rotates once the weight admitted into
-// the current generation reaches maxWeight.
+// the current generation reaches maxWeight, for entries that differ widely in size.
 func newWeightedGenCache[V any](limit, maxWeight int, weigh func(V) int) *genCache[V] {
 	c := newGenCache[V](limit)
 	c.weigh, c.maxWeight = weigh, maxWeight

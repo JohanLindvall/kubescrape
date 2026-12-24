@@ -41,20 +41,18 @@ func TokenFor(tenant string, traceID []byte) uint32 {
 	return h
 }
 
-// Ring maps a trace id to the shard that owns it: the first token at or after the
-// key's hash, clockwise and wrapping. There is one owner per trace; the pairing
-// state is in memory, so a replica would double the wire cost for little.
+// Ring maps a trace id to the one shard that owns it: the first token at or after
+// the key's hash, clockwise and wrapping.
 //
-// Unlike Tempo, which gossips random tokens, each shard's tokens are derived from
-// its name, so every shard computes the same ring from the same config. Two shards
-// that disagree split traces silently. Changing the derivation (shardTokens,
-// mix32, fnv1a32, DefaultTokensPerShard) causes that for the length of a rolling
-// update; TestRingDerivationKnownAnswers pins it.
+// Each shard's tokens are derived from its name, so that every shard computes the
+// same ring. Changing the derivation (shardTokens, mix32, fnv1a32,
+// DefaultTokensPerShard) splits traces silently for the length of a rolling update;
+// TestRingDerivationKnownAnswers pins it.
 //
 // Membership follows the config, not liveness. A dead shard keeps its arc, and
-// pushes touching it fail until it returns (see Reshard). Handing the arc to a
-// neighbour would, on every restart, break all in-flight pairs and tail-sampled
-// traces on both shards. Adding or removing a shard moves about 1/N of the keys.
+// pushes touching it fail until it returns (see Reshard): handing the arc over
+// would, on every restart, break the in-flight pairs and tail-sampled traces of
+// both shards. Adding or removing a shard moves only about 1/N of the keys.
 type Ring struct {
 	shards []string // sorted, deduplicated
 	tokens []uint32 // ascending, deduplicated

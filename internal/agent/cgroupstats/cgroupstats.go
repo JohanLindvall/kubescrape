@@ -194,14 +194,10 @@ type Config struct {
 // Sampler reads container cgroups on its own ticker and exports the distribution
 // of each window.
 //
-// Run uses three goroutines: the sampler, the discoverer and the exporter.
 // Nothing that can block on the metadata service or the collector may share the
-// sampler's: after a stall the ticker fires twice in quick succession, and a CPU
-// rate over milliseconds is accounting noise indistinguishable from a real burst.
+// sampling goroutine or hold mu: after a stall the ticker fires twice in quick
+// succession, and a CPU rate over milliseconds looks like a real burst.
 // minElapsed is the backstop for other stalls.
-//
-// One mutex guards the tracked set. No export and no metadata lookup is made while
-// holding it.
 type Sampler struct {
 	root     string
 	interval time.Duration

@@ -80,15 +80,9 @@ type Store struct {
 	// ipContested counts pod-IP claims decided between two live records; see
 	// noteContested.
 	ipContested atomic.Int64
-	// gen is the store-wide change token. nodeGen is minted from it, and
-	// callers use the tokens to prove a derived answer is still current. Two
-	// ordering rules bind both:
-	//
-	//   - The WRITER bumps AFTER the mutation is visible. Bumping first lets a
-	//     reader memoise old data under the new token, and serve it until the
-	//     next change.
-	//   - The READER loads the token BEFORE the data, so that a change during
-	//     the derivation forces a rebuild.
+	// gen is the store-wide change token; nodeGen is minted from it. Bump it AFTER
+	// the mutation is visible and load it BEFORE the data, or a reader memoises old
+	// data under the new token and serves it until the next change.
 	//
 	// It must advance only on a real change: bumping for a resync re-delivery
 	// would invalidate every memo on a timer.
@@ -150,13 +144,17 @@ type Option func(*Store)
 
 // ContainerResult is the outcome of a successful container lookup. Pod.Owners
 // is left nil; the caller resolves the chain from OwnerRefs.
+//
+// It is a shallow copy: its maps and slices are shared with the store and with
+// concurrent requests, so a caller must replace them, never modify them.
+// The store itself replaces a record's pod whole and sets only DeletedAt in place.
 type ContainerResult struct {
 	Container kubemeta.Container
 	Pod       kubemeta.Pod
 	OwnerRefs []metav1.OwnerReference
 }
 
-// NodePod is one pod scheduled on a node.
+// NodePod is one pod scheduled on a node, shared like ContainerResult.
 type NodePod struct {
 	Pod       kubemeta.Pod
 	OwnerRefs []metav1.OwnerReference

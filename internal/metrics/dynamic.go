@@ -443,18 +443,17 @@ func (s *DynamicMetricSet) add(values ValueFunc, lookup func(string) string, res
 
 // EmitDirect records one observation into a DECLARED metric without line matching,
 // for a transform script's emit_metric. An undeclared name is an error, because the
-// declaration is where the type and the cardinality cap live. Safe on a nil set.
-//
-// name is the name as declared, without -logs-metrics-name-prefix; the prefixed name
-// is accepted as a fallback.
+// declaration is where the type and the cardinality cap live. name is without
+// -logs-metrics-name-prefix; the prefixed name is accepted as a fallback.
 //
 // A refused value (NaN, Inf, or a negative on a monotonic metric) is counted but is
 // NOT an error: an error fails the export, so the tailer would rewind and re-run the
 // same batch forever.
 //
-// The resource is read at call time, so a script that edits it first gets the edited
-// identity. Nothing of it is retained. A retried batch re-runs its script, so an
-// observation may be recorded more than once.
+// The resource is read at call time and not retained: a script that edits it first
+// gets the edited identity, and the caller may change it afterwards.
+//
+// A retried batch re-runs its script, so an observation may be recorded more than once.
 func (s *DynamicMetricSet) EmitDirect(name string, value float64, lbls map[string]string, resource pcommon.Map) error {
 	if s == nil {
 		return fmt.Errorf("emit_metric %q: no logMetrics section is configured", name)

@@ -1,6 +1,6 @@
 # Configuration: journald, Kubernetes events and Azure diagnostics
 
-[Configuration index](CONFIGURATION.md) · [Optional pipelines guide](AGENTS-OPTIONAL.md)
+[Configuration index](CONFIGURATION.md) · [Optional pipelines invariants](AGENTS-INVARIANTS.md#optional-pipelines)
 
 - [Agent: journald](#agent-journald)
 - [Agent: Kubernetes events](#agent-kubernetes-events)

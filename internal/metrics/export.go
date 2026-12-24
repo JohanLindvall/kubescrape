@@ -216,17 +216,14 @@ const maxRetainedResources = 4096
 // at worst. Past it the oldest generations are dropped (evictOldestGenerations).
 const maxRetainedSamples = 50_000
 
-// retain handles a transiently failed chunk: it keeps the FINAL samples (sample.final)
-// for the next Export and hands every other sample's flags back to the store
-// (series.rearm).
-//
-// Live series are not kept, because the store re-reads them: a copy per failed cycle
-// would fill the bound and evict final values that have no other copy. The cost is a
-// live series' intermediate points across an outage.
+// retain handles a transiently failed chunk. Only FINAL samples are kept: the store
+// re-reads live series, and copying them every failed cycle would evict final values
+// that have no other copy. The cost is a live series' intermediate points across an
+// outage.
 //
 // Retain SAMPLES, never rendered pdata. The agent marks this set's exports as a
-// transform handoff, which lets a script mutate the payload in place; re-offering
-// that payload would run the script over its own output.
+// transform handoff, so a script may have mutated the payload in place, and
+// re-offering it would run the script over its own output.
 func (s *DynamicMetricSet) retain(byResource map[string][]seriesSamples, chunk []string) {
 	for _, resStr := range chunk {
 		for _, ss := range byResource[resStr] {

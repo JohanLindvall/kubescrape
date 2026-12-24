@@ -341,19 +341,13 @@ func targetPortOnPod(pod kubemeta.Pod, tp intstr.IntOrString) (int32, bool) {
 	return containerPortByName(pod, tp.StrVal)
 }
 
-// containerPortByName resolves a container-port name to one pod port: the first
-// declaration on a regular container, else the first on an init/sidecar or
-// ephemeral container. Every path that resolves a name must use it, so that a
-// name declared twice gets one answer.
+// containerPortByName resolves a container-port name to one pod port. Every path
+// that resolves a name must use it, so that a name declared twice gets one answer.
 //
-// One declaration, and regular containers first, because that is what
-// Kubernetes' podutil.FindPort resolves for EndpointSlices, and so what
-// Prometheus and prometheus-operator scrape. Pod.Containers lists init containers
-// first, so a plain walk would pick a mesh sidecar's "metrics" port over the
-// app's.
-//
-// The fallback is deliberate: FindPort has no answer there, and dropping it would
-// stop scraping a port only a native sidecar declares.
+// Regular containers come first, as in Kubernetes' podutil.FindPort and so in
+// Prometheus. Pod.Containers lists init containers first, so a plain walk would pick
+// a mesh sidecar's "metrics" port over the app's. FindPort has no fallback, but
+// without one a port only a native sidecar declares would not be scraped.
 //
 // The empty-name check must stay: a `targetPort: ""` would otherwise match the
 // first unnamed container port and create a target nobody declared.

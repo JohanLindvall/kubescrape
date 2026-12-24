@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -59,6 +60,9 @@ func TestTargetURLMatchesNetJoinHostPort(t *testing.T) {
 // The URL is rendered for every monitor endpoint resolving to a pod, before any
 // target is built, so it may allocate only the returned string.
 func TestTargetURLIsOneAllocation(t *testing.T) {
+	if testrace.Enabled {
+		t.Skip("allocation budgets are meaningless under -race")
+	}
 	pod := kubemeta.Pod{PodIP: "10.244.3.17"}
 	if got := testing.AllocsPerRun(200, func() {
 		urlSink = targetURL(pod, "http", "/metrics", 9090)

@@ -1,6 +1,6 @@
 # Configuration: the trace tier
 
-[Configuration index](CONFIGURATION.md) · [Traces guide](AGENTS-TRACES.md)
+[Configuration index](CONFIGURATION.md) · [Traces invariants](AGENTS-INVARIANTS.md#traces)
 
 - [Agent: span metrics](#agent-span-metrics)
 - [Agent: service graph](#agent-service-graph)

@@ -150,14 +150,12 @@ func (s *Sampler) snapshot() []windowPair {
 // It never holds (see finish): a dead container's last datapoint must have been
 // read, not re-stated.
 //
-// A container that leaves without any window of its life described is counted as
-// too_short. That is usually a short-lived container, but also one discovered
-// only as it went, or one whose reads all failed (then
-// kubescrape_cgroup_read_errors_total moves too). Not counted: a container
-// described before (ordinary terminations would flood the signal), and this
-// process's own shutdown. Cgroups never seen or never resolved do not reach here,
-// so the count is a lower bound; see DefaultDiscoverInterval. Do not count the
-// unresolved ones: every terminated pod's sandbox is among them.
+// A container none of whose windows was ever described counts as too_short, also
+// when that is because its reads all failed (kubescrape_cgroup_read_errors_total
+// then moves too). One described before does not, or ordinary terminations would
+// flood the signal; nor does this process's own shutdown (container.atShutdown). Do
+// not count unresolved cgroups here: every terminated pod's sandbox is one. The
+// count is thus a lower bound; see DefaultDiscoverInterval.
 func (s *Sampler) finalWindowLocked(c *container) (cpu, mem signalOut) {
 	cpu, mem = measured(&c.cpu), measured(&c.mem)
 	if !cpu.emit && !mem.emit && !c.described && !c.atShutdown {

@@ -171,16 +171,13 @@ func ownerTokenFor(gvr schema.GroupVersionResource, changes *owners.Changes) *ow
 }
 
 // ownerChangeHandler bumps the owner change token only when something the
-// resolver serves changed: UID, labels, annotations or owner references.
+// resolver serves changed. Not on resourceVersion: status-only writes (node
+// heartbeats, rollouts) change it constantly, and every node's memo shares the
+// token, so none would ever validate.
 //
-// Do not compare resourceVersion instead: status-only writes (node heartbeats,
-// rollouts) change it constantly, and the token is shared by every node's memo, so
-// the memo would never validate.
-//
-// The UID must be compared: an owner recreated under the same name within a
-// relist gap arrives as an update. So must the owner references: Resolve follows
-// them, and re-adopting a ReplicaSet changes its pods' owner chain while nothing
-// else bumps.
+// The UID counts because an owner recreated under its old name within a relist
+// gap arrives as an update, and the owner references because re-adopting a
+// ReplicaSet changes its pods' chain while nothing else bumps.
 func ownerChangeHandler(changes *owners.Changes, note func()) cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(any) { note(); changes.Bump() },

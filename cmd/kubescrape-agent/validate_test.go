@@ -187,10 +187,14 @@ func restoreFlagValues(t *testing.T) {
 	timeout, limit, burst := *scrapeTimeout, *logsRateLimit, *logsRateBurst
 	inFlight, recv := *ingestMaxInFlight, *ingestGRPCMaxRecv
 	scrapeIv, logsMetricsIv := *scrapeInterval, *logsMetricsEvery
+	cgroupIv, discoverIv, root := *cgroupStatsIv, *cgroupDiscoverIv, *cgroupRoot
+	spanIv, graphIv := *spanMetricsIv, *serviceGraphIv
 	t.Cleanup(func() {
 		*scrapeTimeout, *logsRateLimit, *logsRateBurst = timeout, limit, burst
 		*ingestMaxInFlight, *ingestGRPCMaxRecv = inFlight, recv
 		*scrapeInterval, *logsMetricsEvery = scrapeIv, logsMetricsIv
+		*cgroupStatsIv, *cgroupDiscoverIv, *cgroupRoot = cgroupIv, discoverIv, root
+		*spanMetricsIv, *serviceGraphIv = spanIv, graphIv
 	})
 }
 
@@ -303,6 +307,54 @@ func TestValidateConfigRefusesTypedFlagNonsense(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Pins the full text of every typed-value refusal and which one wins: each step
+// violates its own rule and every later one.
+func TestTypedFlagRefusalsKeepTheirTextAndOrder(t *testing.T) {
+	cases := []struct {
+		flag  string
+		apply func()
+		want  string
+	}{
+		{"scrape-timeout", func() { *scrapeTimeout = 0 }, `-scrape-timeout=0s does not mean 'no timeout': the value IS each request's context budget, so a non-positive one expires before the request goes out and every target plus both kubelet scrapes fail with 'context deadline exceeded'. Pass a positive duration (the default is 15s); this flag has no spelling for 'unbounded'`},
+		{"logs-rate-burst", func() { *logsRateBurst = -2e6 }, `-logs-rate-burst=-2e+06 is a bucket that can never admit a line: a line spends one WHOLE token and the bucket never holds more than the burst, so pause mode stops reading every log file on this node forever (with -logs-rate-drop, every line is discarded instead). Pass a burst of 1 or more, or -logs-rate-burst=0 to derive it as 2x -logs-rate-limit`},
+		{"cgroup-stats-interval", func() { *cgroupStatsIv = 0 }, `-cgroup-stats-interval=0s is not a sampling period: this flag has no spelling for 'as fast as possible' or for 'off' (-cgroup-stats=false is off). Pass a positive duration well below -scrape-interval, which is the window the distribution describes (the default is 1s)`},
+		{"cgroup-stats-interval", func() { *cgroupStatsIv = time.Millisecond }, `-cgroup-stats-interval=1ms is below the 100ms floor: one sweep is three cgroup file reads per container, so this asks the node agent for 300000 reads a second per 100 containers and buys no burst resolution that survives a -1.5s export window. Pass 100ms or more (the default is 1s)`},
+		{"cgroup-stats-discover-interval", func() { *cgroupDiscoverIv = -time.Second }, `-cgroup-stats-discover-interval=-1s is not a discovery cadence: this flag has no spelling for 'never re-scan' or for 'off' (-cgroup-stats=false is off), and discovery is the ONLY way a container enters the sampled set. Pass a positive duration (the default is 15s)`},
+		{"cgroup-stats-discover-interval", func() { *cgroupDiscoverIv = time.Millisecond }, `-cgroup-stats-discover-interval=1ms is below the 1s floor: every pass walks the cgroup hierarchy AND asks the metadata service about each cgroup that has not resolved yet, which on a fresh node is one per pod (the sandbox cgroup, which never resolves) for the first few minutes. Pass 1s or more (the default is 15s)`},
+		{"ingest-span-metrics-interval", func() { *spanMetricsIv = 0 }, `-ingest-span-metrics-interval=0s is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-ingest-span-metrics=false is off). Pass a positive duration (the default is 1m)`},
+		{"service-graph-interval", func() { *serviceGraphIv = 0 }, `-service-graph-interval=0s is not an export period: this flag has no spelling for 'as fast as possible' or for 'off' (-service-graph=false is off). Pass a positive duration (the default is 1m)`},
+		{"scrape-interval", func() { *scrapeInterval = -1500 * time.Millisecond }, `-scrape-interval=-1.5s is not a scrape period: a non-positive one stops the whole scrape loop — every annotation-discovered target and all three kubelet scrapes — while -cgroup-stats keeps exporting on a 30s window of its own; this flag has no spelling for 'off' (-metrics=false -cadvisor=false -node-metrics=false -kubelet-summary=false is off). Pass a positive duration (the default is 30s)`},
+		{"logs-metrics-interval", func() { *logsMetricsEvery = 0 }, `-logs-metrics-interval=0s is not an export period: a non-positive one still matches and observes every log line and never exports the result (only the final flush at shutdown sends); this flag has no spelling for 'off' (removing the logMetrics section is off). Pass a positive duration (the default is 30s)`},
+		{"cgroup-stats-root", func() { *cgroupRoot = "sys/\"fs\"" }, `-cgroup-stats-root="sys/\"fs\"" must be an absolute path (empty autodetects /sys/fs/cgroup): a relative one resolves against the container's working directory and would find no cgroups while reporting no error`},
+		{"ingest-max-in-flight", func() { *ingestMaxInFlight = -1 }, `-ingest-max-in-flight=-1 is not 'unbounded': a negative value is normalised to the built-in default (32), so the concurrency bound runs at the default while the flag reads as unbounded. Pass a positive bound, or 0 for the default; this flag has no spelling for 'no bound' — it is what keeps an unauthenticated listener from being an OOM the process cannot defend against (the neighbouring -otlp-max-send-bytes is the flag where a negative disables)`},
+		{"ingest-grpc-max-recv-bytes", func() { *ingestGRPCMaxRecv = -1 }, `-ingest-grpc-max-recv-bytes=-1 is not 'no cap': a negative value is normalised to gRPC's own default (4 MiB), and every larger push is then refused with ResourceExhausted while the cap looks disabled. Pass a positive byte count, or 0 for the default; unlike -otlp-max-send-bytes, this flag has no spelling for 'unbounded'`},
+	}
+	mode := *ingestMetrics
+	t.Cleanup(func() { *ingestMetrics = mode })
+	*ingestMetrics = "per-point"
+	for i, tc := range cases {
+		t.Run(fmt.Sprintf("%d %s", i, tc.flag), func(t *testing.T) {
+			restoreFlagValues(t)
+			var typed []string
+			// Backwards, so that this step's value wins where two rules share a flag.
+			for _, later := range slices.Backward(cases[i:]) {
+				later.apply()
+				typed = append(typed, later.flag)
+			}
+			typedFlags(t, typed...)
+			if err := validateConfig(agentConfig{}, ""); err == nil || err.Error() != tc.want {
+				t.Errorf("got  %v\nwant %s", err, tc.want)
+			}
+		})
+	}
+	// The closed-set checks come after every typed-value refusal.
+	typedFlags(t)
+	want := `invalid -ingest-metrics-mode "per-point" (want resource, datapoint or auto)`
+	if err := validateConfig(agentConfig{}, ""); err == nil || err.Error() != want {
+		t.Errorf("got  %v\nwant %s", err, want)
 	}
 }
 

@@ -218,17 +218,11 @@ func (s *Server) targetsValidity(node string) targetsValidity {
 const maxNodeTargetETags = 8192
 
 // nodeTargetsNotModified answers a conditional GET for a node's targets from the
-// ETag memo, without deriving and marshalling the response, and reports whether
-// it did.
+// ETag memo, without deriving the response, and reports whether it did.
 //
-// If every source publishes a change token and none has moved since the build,
-// the client's copy is current and the 304 grants a full max-age.
-//
-// If some source is unwired, the wall clock bounds staleness instead: only the
-// window remaining until builtAt+TTL is granted. A full max-age here would let a
-// client keep its copy until builtAt+2×TTL, although the list may have changed
-// just after builtAt. A client that honours max-age therefore usually finds
-// the memo expired on this path.
+// With an unwired source only the clock bounds staleness, so the 304 grants just
+// the window left until builtAt+TTL: a full max-age would let a client keep its
+// copy until builtAt+2×TTL.
 //
 // Only the tag is memoised: a body holds the node's whole pod set, and one per
 // node would exhaust the process's memory.

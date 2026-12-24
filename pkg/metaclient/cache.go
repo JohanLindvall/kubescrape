@@ -8,7 +8,6 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -52,26 +51,27 @@ type cacheEntry struct {
 }
 
 // lookupEntry reads the cache, classifying the entry as fresh (serve locally),
-// stale but present (revalidate with If-None-Match), or absent. An entry of
-// another type than v cannot be copied out, so it is dropped and reported
-// absent.
-func (c *Client) lookupEntry(key string, v any) (entry cacheEntry, cached, fresh bool) {
+// stale but present (revalidate with If-None-Match), or absent (a nil value).
+// value is entry.decoded, still owned by the cache. An entry of another type
+// than *T cannot be copied out, so it is dropped and reported absent.
+func lookupEntry[T any](c *Client, key string) (value *T, entry cacheEntry, fresh bool) {
 	now := c.now()
 	c.mu.RLock()
-	entry, cached = c.cache[key]
+	entry, cached := c.cache[key]
 	c.mu.RUnlock()
 	if !cached {
-		return cacheEntry{}, false, false
+		return nil, cacheEntry{}, false
 	}
-	if !sameType(v, entry.decoded) {
+	value, ok := entry.decoded.(*T)
+	if !ok {
 		c.mu.Lock()
 		// Re-check under the write lock: another goroutine may have stored an
 		// entry this caller can use.
-		if cur, ok := c.cache[key]; ok && !sameType(v, cur.decoded) {
+		if _, ok := c.cache[key].decoded.(*T); !ok {
 			delete(c.cache, key)
 		}
 		c.mu.Unlock()
-		return cacheEntry{}, false, false
+		return nil, cacheEntry{}, false
 	}
 	// Refreshed coarsely: writing it on every hit would put the exclusive lock
 	// on the read path. Not gated on freshness, so that a stale entry still
@@ -85,7 +85,7 @@ func (c *Client) lookupEntry(key string, v any) (entry cacheEntry, cached, fresh
 		c.mu.Unlock()
 		entry.used = now
 	}
-	return entry, true, now.Before(entry.expires)
+	return value, entry, now.Before(entry.expires)
 }
 
 // usedStampGranularity is how stale an entry's idle stamp may get before a hit
@@ -149,22 +149,6 @@ func (c *Client) reportEviction(dropped, held int) {
 	}
 	c.logger().Warn("the metadata response cache is at its hard cap; evicted entries lose their ETag, so their next lookup re-fetches a full body",
 		"dropped", dropped, "entries", held, "maxEntries", maxCacheEntries)
-}
-
-// sameType reports whether src can be copied into dst: both must be pointers to
-// the same type.
-func sameType(dst, src any) bool {
-	if src == nil {
-		return false
-	}
-	dv, sv := reflect.ValueOf(dst), reflect.ValueOf(src)
-	return dv.Kind() == reflect.Pointer && dv.Type() == sv.Type()
-}
-
-// copyDecoded sets *dst = *src. The copy is shallow. Types are checked by
-// lookupEntry.
-func copyDecoded(dst, src any) {
-	reflect.ValueOf(dst).Elem().Set(reflect.ValueOf(src).Elem())
 }
 
 // refreshEntry updates only the snapshot this request validated; a concurrent

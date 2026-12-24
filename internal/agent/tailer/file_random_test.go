@@ -33,12 +33,13 @@ import (
 var fileSeeds = flag.String("file-seeds", defaultFileSeeds(),
 	"seeds TestRandomFileOperations runs: one (17) or an inclusive range (0-99999)")
 
-// defaultFileSeeds takes about three seconds, with and without the race detector.
+// defaultFileSeeds takes about seven seconds, or three with the race detector. The rarer
+// defects this test has found each broke one seed in 240 to 400.
 func defaultFileSeeds() string {
 	if testrace.Enabled {
 		return "0-149"
 	}
-	return "0-999"
+	return "0-2999"
 }
 
 // TestRandomFileOperations applies random writer, rotation, collector and agent

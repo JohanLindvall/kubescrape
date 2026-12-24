@@ -15,7 +15,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -72,17 +71,13 @@ type Store struct {
 	// a write succeeds: a file from an earlier process is not ours to assume.
 	written      [16]byte
 	writtenValid bool
-	// logsJSON caches the encoded log section, so a journald cursor commit does
-	// not re-marshal it. logsDirty says it must be re-encoded.
-	logsJSON  []byte
-	logsDirty bool
 }
 
 // Open loads the store at path, starting empty if the file is missing or corrupt.
 // Any other read error is returned: starting empty on a transient EIO would skip
 // every existing log to its end and then overwrite the good file.
 func Open(path string) (*Store, error) {
-	s := &Store{path: path, logsDirty: true}
+	s := &Store{path: path}
 	// Sweep temp files left by saves that died before Rename. Removing a live
 	// writer's temp (an overlapping agent) only fails that one save.
 	//
@@ -182,7 +177,7 @@ func (s *Store) SetLogs(m map[string]LogPos) error {
 		v.Pending = clonePrefixes(v.Pending)
 		logs[k] = v
 	}
-	s.doc.Logs, s.logsDirty = logs, true
+	s.doc.Logs = logs
 	return s.save()
 }
 
@@ -191,7 +186,7 @@ func (s *Store) SetLogs(m map[string]LogPos) error {
 func (s *Store) SetLogsOwned(m map[string]LogPos) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.doc.Logs, s.logsDirty = m, true
+	s.doc.Logs = m
 	return s.save()
 }
 
@@ -244,7 +239,7 @@ func (s *Store) SetJournalCursor(cursor string) error {
 // overlapping agent's final save may stay in place until ours changes, as "last
 // rename wins" already allows.
 func (s *Store) save() error {
-	data, err := s.encode()
+	data, err := json.Marshal(&s.doc)
 	if err != nil {
 		obs.PositionsSaveErrors.Inc()
 		return err
@@ -261,53 +256,6 @@ func (s *Store) save() error {
 	}
 	s.written, s.writtenValid = sum, true
 	return nil
-}
-
-// encode renders exactly what json.Marshal(&s.doc) would, re-marshalling the log
-// section only when it changed: a journald cursor commit otherwise costs ~1.5 MB
-// at 3000 files, under the mutex. The caller holds the mutex.
-func (s *Store) encode() ([]byte, error) {
-	if s.logsDirty {
-		s.logsJSON = nil
-		if len(s.doc.Logs) > 0 { // omitempty: an empty section is omitted
-			b, err := json.Marshal(s.doc.Logs)
-			if err != nil {
-				return nil, err // still dirty: the next encode retries
-			}
-			s.logsJSON = b
-		}
-		s.logsDirty = false
-	}
-	var cursor []byte
-	if s.doc.JournalCursor != "" {
-		c, err := json.Marshal(s.doc.JournalCursor)
-		if err != nil {
-			return nil, err
-		}
-		cursor = c
-	}
-	const logsKey, cursorKey, startKey = `"logs":`, `"journalCursor":`, `"journalStart":`
-	data := make([]byte, 0, len(logsKey)+len(s.logsJSON)+len(cursorKey)+len(cursor)+len(startKey)+24)
-	data = append(data, '{')
-	if s.logsJSON != nil {
-		data = append(data, logsKey...)
-		data = append(data, s.logsJSON...)
-	}
-	if cursor != nil {
-		if s.logsJSON != nil {
-			data = append(data, ',')
-		}
-		data = append(data, cursorKey...)
-		data = append(data, cursor...)
-	}
-	if s.doc.JournalStart != 0 {
-		if len(data) > 1 {
-			data = append(data, ',')
-		}
-		data = append(data, startKey...)
-		data = strconv.AppendUint(data, s.doc.JournalStart, 10)
-	}
-	return append(data, '}'), nil
 }
 
 func (s *Store) write(data []byte) error {

@@ -102,33 +102,6 @@ func BenchmarkSetLogsUnchanged(b *testing.B) {
 	}
 }
 
-// BenchmarkMarshal isolates the encode from the I/O: logs-changed is a tailer save,
-// cursor-only a journald commit reusing the cached log section.
-func BenchmarkMarshal(b *testing.B) {
-	for _, n := range []int{100, 3000} {
-		for _, logsChanged := range []bool{true, false} {
-			name := strconv.Itoa(n) + "/cursor-only"
-			if logsChanged {
-				name = strconv.Itoa(n) + "/logs-changed"
-			}
-			b.Run(name, func(b *testing.B) {
-				s, m, _ := benchStore(b, n)
-				if err := s.SetLogs(m); err != nil {
-					b.Fatal(err)
-				}
-				s.doc.JournalCursor = "s=0123456789abcdef;i=42"
-				b.ReportAllocs()
-				for b.Loop() {
-					s.logsDirty = logsChanged
-					if _, err := s.encode(); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-		}
-	}
-}
-
 // BenchmarkSetJournalCursor commits a changed cursor beside a tailer's log positions.
 func BenchmarkSetJournalCursor(b *testing.B) {
 	for _, n := range []int{100, 3000} {

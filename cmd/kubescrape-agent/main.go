@@ -24,6 +24,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -227,22 +228,7 @@ func run() error {
 	// Before anything large is allocated.
 	cli.SetMemoryLimit(log)
 
-	// All YAML config lives in one file; each section is optional.
-	var fileCfg agentConfig
-	if *configFile != "" {
-		c, err := loadAgentConfig(*configFile)
-		if err != nil {
-			return fmt.Errorf("config: %w", err)
-		}
-		fileCfg = *c
-	}
-
-	// Compile every section before acquiring anything, and only once: everything
-	// below uses this result.
-	cc, err := compileConfig(fileCfg, *transformsFile,
-		// Injected because metrics cannot import otlpexport. It drops, counted, a
-		// chunk that is definitively rejected instead of re-offering it forever.
-		metrics.WithLogger(log), metrics.WithPermanentClassifier(otlpexport.IsPermanent))
+	fileCfg, cc, err := loadConfig(log)
 	if err != nil {
 		return err
 	}
@@ -257,12 +243,9 @@ func run() error {
 		return runConfigTests(fileCfg, cc, *testConfig, log)
 	}
 
-	// Backs both the log tailer's offsets and the journald cursor.
-	var posStore *positions.Store
-	if *positionsFile != "" {
-		if posStore, err = positions.Open(*positionsFile); err != nil {
-			return fmt.Errorf("positions file: %w", err)
-		}
+	posStore, err := openPositions()
+	if err != nil {
+		return err
 	}
 
 	if fileCfg.LogScrubbing != nil {
@@ -283,13 +266,7 @@ func run() error {
 	// Shared by every metadata client in the process. A second transport would hold
 	// one more idle connection per agent open on the metadata service.
 	metaTransport := metaclient.NewTransport()
-	meta := metaclient.New(metaclient.Config{
-		Base:            *metadataURL,
-		Timeout:         metaTimeout(),
-		Observe:         func(outcome string) { obs.MetadataRequests.WithLabelValues(outcome).Inc() },
-		ScrapeAuthToken: scrapeAuthTok,
-		Transport:       metaTransport,
-	})
+	meta := newMetaClient(metaTransport, scrapeAuthTok)
 
 	// With the OTLP self-metrics push off, kubescrape_* rides /metrics instead, so
 	// the two never double-deliver.
@@ -318,8 +295,7 @@ func run() error {
 
 	selfPod := startSelfPod(ctx, metaTransport, log)
 
-	baseExport := baseExportConfig()
-	exporter, err := otlpexport.BuildExporter(baseExport, fileCfg.Export)
+	exporter, err := otlpexport.BuildExporter(baseExportConfig(), fileCfg.Export)
 	if err != nil {
 		return fmt.Errorf("creating OTLP exporter: %w", err)
 	}
@@ -340,18 +316,18 @@ func run() error {
 	// startBuffered is Buffered.Run, held until the drain defer below exists.
 	var startBuffered func(context.Context)
 	if *bufferDir != "" {
-		logBuf, err := otlpexport.OpenBuffer(filepath.Join(*bufferDir, "logs"), int64(*bufferMax))
+		logBuf, err := openSpool("log")
 		if err != nil {
-			return fmt.Errorf("log buffer: %w", err)
+			return err
 		}
 		defer func() {
 			if err := logBuf.Close(); err != nil {
 				log.Warn("closing the log buffer", "error", err)
 			}
 		}()
-		metricBuf, err := otlpexport.OpenBuffer(filepath.Join(*bufferDir, "metrics"), int64(*bufferMax))
+		metricBuf, err := openSpool("metric")
 		if err != nil {
-			return fmt.Errorf("metric buffer: %w", err)
+			return err
 		}
 		defer func() {
 			if err := metricBuf.Close(); err != nil {
@@ -362,9 +338,8 @@ func run() error {
 		// pass-through: its sender holds it and retries.
 		var traceBuf *otlpexport.Buffer
 		if *serviceGraphOn && fileCfg.TailSampling.Enabled() { // nil-receiver safe
-			traceBuf, err = otlpexport.OpenBuffer(filepath.Join(*bufferDir, "traces"), int64(*bufferMax))
-			if err != nil {
-				return fmt.Errorf("trace buffer: %w", err)
+			if traceBuf, err = openSpool("trace"); err != nil {
+				return err
 			}
 			defer func() {
 				if err := traceBuf.Close(); err != nil {
@@ -384,23 +359,13 @@ func run() error {
 			"traces", traceBuf != nil)
 	}
 
-	// producers -> transform -> router -> {default buffered chain | route clients}.
-	// Route destinations are unbuffered; see routeExportConfig for what they
-	// inherit.
-	//
-	// Both chains must end in a Router, even without destinations: only it strips
-	// route.ScriptMarker, which would otherwise reach the collector and change the
-	// stream's identity. preRoute is taken before the routes are added, for the
-	// agent's own metrics (selfSink).
-	preRoute := route.New(out, nil)
 	var dests []route.Destination
 	if fileCfg.Routing != nil && len(fileCfg.Routing.Routes) > 0 {
 		for i, rt := range fileCfg.Routing.Routes {
-			// cc.routes matches Routes index for index. The report names the route, so
-			// the client narrates its own failures and the router need not.
-			rc, err := otlpexport.New(cc.routes[i], otlpexport.WithReport(nil, "a routing destination", "route", rt.Name))
+			// cc.routes matches Routes index for index.
+			rc, err := newRouteClient(rt.Name, cc.routes[i])
 			if err != nil {
-				return fmt.Errorf("routing route %q: %w", rt.Name, err)
+				return err
 			}
 			defer func() {
 				if err := rc.Close(); err != nil {
@@ -411,23 +376,8 @@ func run() error {
 		}
 		log.Info("routing enabled", "routes", len(dests))
 	}
-	out = route.New(out, dests)
-
-	// Between the transforms and the router, so the debug stream shows payloads as
-	// they will ship. The agent's own metrics bypass it.
-	debugTap := debugtap.New(out)
-	out = debugTap
-
-	// Transforms wrap the exporter above the disk buffer, so spooled bytes are
-	// final and a reload never re-interprets a durable backlog.
-	var transforms *transform.Wrapper
-	if prog := cc.transforms; prog != nil {
-		traceNext, _ := out.(transform.TracesExporter)
-		transforms = transform.Wrap(out, traceNext, prog)
-		out = transforms
-		// The watcher, too, is started below the drain defer.
-		log.Info("transforms enabled", "path", *transformsFile, "hash", prog.Hash)
-	}
+	chain := newExportChain(out, dests, cc.transforms, log)
+	out, transforms := chain.out, chain.transforms
 
 	// Registered after the exporter and spool closes (LIFO), so that an early
 	// return drains every goroutine before what it uses is closed. Nothing the
@@ -471,7 +421,7 @@ func run() error {
 	}
 
 	// The sink for the metrics the agent generates about itself.
-	selfOut := selfmeta.Wrap(selfSink(preRoute, transforms), selfPod,
+	selfOut := selfmeta.Wrap(selfSink(chain.preRoute, transforms), selfPod,
 		selfBuild(cc.attrs.Self, nodeInfo))
 
 	var selfRes pcommon.Resource
@@ -505,32 +455,13 @@ func run() error {
 
 	var fatalErr atomic.Pointer[error]
 
-	p = &pipelines{
-		wg:           &wg,
-		stop:         stop,
-		log:          log,
-		out:          out,
-		selfOut:      selfOut,
-		selfPod:      selfPod,
-		meta:         meta,
-		nodeInfo:     nodeInfo,
-		attrBuilders: cc.attrs,
-		fileCfg:      fileCfg,
-		posStore:     posStore,
-		ready:        ready,
-		logAttrs:     cc.logAttrs,
-		scrub:        cc.scrub,
-		transforms:   transforms,
-		debugTap:     debugTap,
-		logMetrics:   logMetrics,
-		logRules:     cc.logRules,
-		logSources:   cc.logSources,
-		ingestMode:   otlpingest.MetricsMode(*ingestMetrics), // vetted by checkFlagChoices
-		filters:      cc.metricFilters,
-		splitters:    cc.splitters,
-		kubeletBase:  cc.kubeletBase,
-		fatalErr:     &fatalErr,
-	}
+	p = newPipelines(fileCfg, cc)
+	p.wg, p.stop, p.log, p.fatalErr = &wg, stop, log, &fatalErr
+	p.out, p.selfOut = out, selfOut
+	p.transforms, p.debugTap = transforms, chain.debugTap
+	p.selfPod, p.nodeInfo, p.meta = selfPod, nodeInfo, meta
+	p.posStore, p.ready = posStore, ready
+
 	// Acquire before serving: the token read is fatal, and once the receivers ack,
 	// an early return risks spans the tail buffer has not decided.
 	var guard *debugGuard
@@ -646,6 +577,121 @@ func run() error {
 		return *ferr
 	}
 	return nil
+}
+
+// loadConfig reads -config, every section of which is optional, and compiles it
+// with the transforms file. It acquires nothing, and compiles only once: everything
+// a start uses comes from this result.
+func loadConfig(log *slog.Logger) (agentConfig, *compiledConfig, error) {
+	var fileCfg agentConfig
+	if *configFile != "" {
+		c, err := loadAgentConfig(*configFile)
+		if err != nil {
+			return agentConfig{}, nil, fmt.Errorf("config: %w", err)
+		}
+		fileCfg = *c
+	}
+	cc, err := compileConfig(fileCfg, *transformsFile,
+		// Injected because metrics cannot import otlpexport. It drops, counted, a
+		// chunk that is definitively rejected instead of re-offering it forever.
+		metrics.WithLogger(log), metrics.WithPermanentClassifier(otlpexport.IsPermanent))
+	if err != nil {
+		return agentConfig{}, nil, err
+	}
+	return fileCfg, cc, nil
+}
+
+// openPositions opens the store behind both the log tailer's offsets and the
+// journald cursor; nil without -positions-file.
+func openPositions() (*positions.Store, error) {
+	if *positionsFile == "" {
+		return nil, nil
+	}
+	store, err := positions.Open(*positionsFile)
+	if err != nil {
+		return nil, fmt.Errorf("positions file: %w", err)
+	}
+	return store, nil
+}
+
+// newMetaClient builds the metadata client the pipelines share.
+func newMetaClient(rt http.RoundTripper, scrapeAuthTok func() string) *metaclient.Client {
+	return metaclient.New(metaclient.Config{
+		Base:            *metadataURL,
+		Timeout:         metaTimeout(),
+		Observe:         func(outcome string) { obs.MetadataRequests.WithLabelValues(outcome).Inc() },
+		ScrapeAuthToken: scrapeAuthTok,
+		Transport:       rt,
+	})
+}
+
+// openSpool opens the -buffer-dir spool of one signal ("log", "metric" or
+// "trace"). The caller must close it.
+func openSpool(signal string) (*otlpexport.Buffer, error) {
+	buf, err := otlpexport.OpenBuffer(filepath.Join(*bufferDir, signal+"s"), int64(*bufferMax))
+	if err != nil {
+		return nil, fmt.Errorf("%s buffer: %w", signal, err)
+	}
+	return buf, nil
+}
+
+// newRouteClient builds the client of one routing destination, unbuffered. The
+// report names the route, so the client narrates its own failures and the router
+// need not. The caller must close it.
+func newRouteClient(name string, cfg otlpexport.Config) (*otlpexport.Client, error) {
+	rc, err := otlpexport.New(cfg, otlpexport.WithReport(nil, "a routing destination", "route", name))
+	if err != nil {
+		return nil, fmt.Errorf("routing route %q: %w", name, err)
+	}
+	return rc, nil
+}
+
+// exportChain is what the producers export through.
+type exportChain struct {
+	out otlpexport.Exporter
+	// preRoute carries the agent's own metrics past the routes (selfSink).
+	preRoute   otlpexport.Exporter
+	debugTap   *debugtap.Tap
+	transforms *transform.Wrapper // nil without -transforms-file
+}
+
+// newExportChain wraps def, the default destination:
+// producers -> transform -> debug tap -> router -> {def | dests}.
+func newExportChain(def otlpexport.Exporter, dests []route.Destination, prog *transform.Program, log *slog.Logger) exportChain {
+	// Both chains must end in a Router, even without destinations: only it strips
+	// route.ScriptMarker, which would otherwise reach the collector and change the
+	// stream's identity.
+	c := exportChain{preRoute: route.New(def, nil)}
+	// Between the transforms and the router, so the debug stream shows payloads as
+	// they will ship. The agent's own metrics bypass it.
+	c.debugTap = debugtap.New(route.New(def, dests))
+	c.out = c.debugTap
+	// Above the disk buffer, so spooled bytes are final and a reload never
+	// re-interprets a durable backlog.
+	if prog != nil {
+		c.transforms = transform.Wrap(c.debugTap, c.debugTap, prog)
+		c.out = c.transforms
+		log.Info("transforms enabled", "path", *transformsFile, "hash", prog.Hash)
+	}
+	return c
+}
+
+// newPipelines sets the configuration-derived half of pipelines; run() sets the
+// live half.
+func newPipelines(fileCfg agentConfig, cc *compiledConfig) *pipelines {
+	return &pipelines{
+		fileCfg:      fileCfg,
+		attrBuilders: cc.attrs,
+		logAttrs:     cc.logAttrs,
+		scrub:        cc.scrub,
+		logMetrics:   cc.logMetrics,
+		logRules:     cc.logRules,
+		logSources:   cc.logSources,
+		ingestMode:   otlpingest.MetricsMode(*ingestMetrics), // vetted by checkFlagChoices
+		filters:      cc.metricFilters,
+		splitters:    cc.splitters,
+		kubeletBase:  cc.kubeletBase,
+	}
 }
 
 // startLogs starts the log tailer. The returned Tailer (nil when -logs is off) is

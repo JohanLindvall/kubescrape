@@ -14,15 +14,11 @@ package logchain
 // its key is not boxed.
 
 import (
-	"log/slog"
-	"time"
-
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/logenrich"
 	"github.com/JohanLindvall/kubescrape/internal/agent/logscrub"
-	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -101,38 +97,24 @@ type Input[K comparable] struct {
 	Observed bool
 }
 
-// promiseWarn throttles the perRecordRules drift warning in Emit.
-var promiseWarn logdedupe.Throttle
-
 // Chain holds the per-flush state: the key resolver with its closures bound
 // once, the one-record scratch slice, and the bound log-metric handles.
 type Chain[K comparable] struct {
-	cfg      Config
+	cfg Config
+	// resolver and scratch are created by the first record that needs them, since
+	// only the record shows whether it carries Input.PodRules.
 	resolver *Resolver
-	scratch  plog.LogRecordSlice
-	bound    map[K]metrics.BoundResource
-	// rules is true when some record in this batch may be dropped, so records
-	// are built in scratch.
-	rules bool
+	// scratch holds a record the rules may drop. Only kept records move on, so a
+	// drop never materialises a record in the payload.
+	scratch plog.LogRecordSlice
+	bound   map[K]metrics.BoundResource
 }
 
 // NewChain prepares one flush's chain state.
-//
-// perRecordRules says some record in this batch may carry Input.PodRules. A
-// caller that wrongly says false costs one allocation (Emit upgrades the chain),
-// not a panic on the goroutine tailing every file on the node.
-func NewChain[K comparable](cfg Config, perRecordRules bool) *Chain[K] {
-	c := &Chain[K]{cfg: cfg, rules: cfg.Rules != nil || perRecordRules}
-	if c.cfg.LogMetrics != nil || c.rules {
-		c.resolver = New()
-	}
+func NewChain[K comparable](cfg Config) *Chain[K] {
+	c := &Chain[K]{cfg: cfg}
 	if c.cfg.LogMetrics != nil {
 		c.bound = make(map[K]metrics.BoundResource, 4)
-	}
-	if c.rules {
-		// Build in scratch and move only kept records, so a drop never
-		// materialises a record in the payload.
-		c.scratch = plog.NewLogRecordSlice()
 	}
 	return c
 }
@@ -159,22 +141,14 @@ func (c *Chain[K]) Line(body string, observed bool) (string, logattrs.Result) {
 // dropped it: the producer must still advance its offsets.
 func (c *Chain[K]) Emit(p Producer, in Input[K]) bool {
 	scratched := c.cfg.Rules != nil || in.PodRules != nil
-	if scratched && !c.rules {
-		// The perRecordRules promise was broken; no data is lost, so warn about
-		// the drift rather than count it.
-		if promiseWarn.Allow(time.Minute) {
-			slog.Warn("a log producer said no record would carry its own rules and one did; the chain " +
-				"upgraded itself, which costs one allocation per flush — the producer's pre-pass has drifted " +
-				"from what it hands the chain")
-		}
-		c.rules = true
-		c.scratch = plog.NewLogRecordSlice()
-		if c.resolver == nil {
-			c.resolver = New()
-		}
+	if c.resolver == nil && (scratched || c.cfg.LogMetrics != nil) {
+		c.resolver = New()
 	}
 	var lr plog.LogRecord
 	if scratched {
+		if c.scratch == (plog.LogRecordSlice{}) {
+			c.scratch = plog.NewLogRecordSlice()
+		}
 		lr = c.scratch.AppendEmpty()
 	} else {
 		lr = p.Dest().AppendEmpty()

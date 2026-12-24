@@ -183,9 +183,6 @@ func (r *Reader) exportUntil(ctx context.Context, keep int) error {
 // keeping the watermark to filter the replay.
 func (r *Reader) expire(stage string) {
 	r.committed.ResourceVersion = ""
-	// A bookmark carried into the replay would secure it while the backlog is only partly
-	// read.
-	r.pendingRV = ""
 	// The in-process resume point expired with it.
 	r.seenRV = ""
 	// Never disarm an armed relist: loadPosition arms one with a zero watermark, and an
@@ -230,12 +227,8 @@ func (r *Reader) maybeSecureReplay() {
 }
 
 // secureReplay marks the replay's backlog fully exported: it releases the position, commits
-// the list snapshot's revision and folds in the held watermark. It does nothing outside a
-// replay.
+// the list snapshot's revision and folds in the held watermark.
 func (r *Reader) secureReplay() {
-	if r.replaySecured && r.heldWatermark.IsZero() {
-		return
-	}
 	r.replaySecured = true
 	// The snapshot's revision, not the entries' maximum: everything up to it is handled,
 	// and on an idle cluster the lower one would expire again.

@@ -33,10 +33,10 @@ func (d *Dynamic) kind() (seriesKind, error) {
 // maxAge parses and clamps the expiration duration. Zero is not legal: every sample
 // would go idle at the next export.
 func (d *Dynamic) maxAge() (time.Duration, error) {
-	age, err := config.Duration("maxAge", d.MaxAge, defaultMaxAge,
-		config.Positive("every sample would go idle at the next export: a running gauge would be zeroed every interval, "+
+	age, err := config.PositiveDuration("maxAge", d.MaxAge, defaultMaxAge,
+		"every sample would go idle at the next export: a running gauge would be zeroed every interval, "+
 			"turning it into a per-interval delta, and a counter, histogram or summary would be exported only when observed "+
-			"and restart from zero after 4 idle minutes"))
+			"and restart from zero after 4 idle minutes")
 	if err != nil {
 		return 0, err
 	}

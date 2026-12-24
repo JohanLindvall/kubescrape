@@ -5,16 +5,27 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/JohanLindvall/logfmt"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/informers"
+	"k8s.io/client-go/kubernetes/fake"
+	coretesting "k8s.io/client-go/testing"
 
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
+	"github.com/JohanLindvall/kubescrape/internal/services"
 	"github.com/JohanLindvall/kubescrape/internal/store"
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
@@ -180,34 +191,82 @@ func TestUntrimmableInformerObjectIsReportedOnce(t *testing.T) {
 }
 
 // The self-pod lookup waits for the pod gate, or it misses an empty store on
-// every clean start. It must not wait for unrelated gates, nor outlive its
-// context.
+// every clean start. It must not wait for unrelated gates.
 func TestSelfLookupWaitsOnlyForThePodGate(t *testing.T) {
-	var pods, monitors atomic.Bool
-	gates := []syncGate{
-		{podGate, pods.Load},
-		{"servicemonitors", monitors.Load},
+	const nPods = 1000
+	objs := make([]k8sruntime.Object, 0, nPods)
+	for i := range nPods {
+		objs = append(objs, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Namespace: "ns", Name: fmt.Sprintf("pod-%d", i), UID: types.UID(fmt.Sprintf("uid-%d", i)),
+		}})
 	}
-	ctx := t.Context()
-	ch := gatesSynced(ctx, gates, podGate)
+	client := fake.NewSimpleClientset(objs...)
+	// Pods wait for the test. Services never sync, like an informer without its RBAC rule.
+	listing, listPods := make(chan struct{}, 1), make(chan struct{})
+	client.PrependReactor("list", "pods", func(coretesting.Action) (bool, k8sruntime.Object, error) {
+		select {
+		case listing <- struct{}{}:
+		default:
+		}
+		<-listPods
+		return false, nil, nil
+	})
+	client.PrependReactor("list", "services", func(coretesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, errors.New("forbidden")
+	})
+
+	factory := informers.NewSharedInformerFactory(client, 0)
+	st := store.New(time.Minute)
+	gates, podsSynced, err := registerCoreInformers(factory, st, services.NewIndex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		factory.Shutdown()
+	})
+	factory.Start(ctx.Done())
+
+	<-listing
 	select {
-	case <-ch:
+	case <-podsSynced:
 		t.Fatal("released before the pod gate synced: the first lookup would miss an empty store")
-	case <-time.After(250 * time.Millisecond):
+	default:
 	}
-	pods.Store(true) // monitors stay pending
+	close(listPods)
 	select {
-	case <-ch:
+	case <-podsSynced:
 	case <-time.After(30 * time.Second):
 		t.Fatal("not released after the pod gate synced: an unrelated pending gate is holding the self lookup")
 	}
+	// The informer's own checker would be done before the handler filled the store.
+	if pods, _ := st.Stats(); pods != nPods {
+		t.Errorf("released with %d of %d pods in the store", pods, nPods)
+	}
+	if got := pendingGates(gates); !slices.Equal(got, []string{"services"}) {
+		t.Errorf("pending gates = %v, want only services", got)
+	}
+}
 
-	ctx2, cancel2 := context.WithCancel(context.Background())
-	never := gatesSynced(ctx2, []syncGate{{podGate, func() bool { return false }}}, podGate)
-	cancel2()
+// A shutdown before the pods sync must not look like a sync.
+func TestPodGateStaysPendingWhenStoppedBeforeTheSync(t *testing.T) {
+	client := fake.NewSimpleClientset()
+	client.PrependReactor("list", "pods", func(coretesting.Action) (bool, k8sruntime.Object, error) {
+		return true, nil, errors.New("forbidden")
+	})
+	factory := informers.NewSharedInformerFactory(client, 0)
+	_, podsSynced, err := registerCoreInformers(factory, store.New(time.Minute), services.NewIndex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	factory.Start(ctx.Done())
+	cancel()
+	factory.Shutdown()
 	select {
-	case <-never:
+	case <-podsSynced:
 		t.Fatal("a cancelled wait reported the gate synced")
-	case <-time.After(250 * time.Millisecond):
+	default:
 	}
 }

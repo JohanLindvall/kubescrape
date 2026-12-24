@@ -54,7 +54,7 @@ func (c Config) Enabled() bool {
 // Exported so that configWarnings (cmd/kubescrape-agent) reads the field exactly
 // as the sampler does.
 func (c Config) SlowerThan() (time.Duration, error) {
-	return config.Duration("traceSampling.keepSlowerThan", c.KeepSlowerThan, 0, config.ZeroDisables())
+	return config.Duration("traceSampling.keepSlowerThan", c.KeepSlowerThan, 0)
 }
 
 // KeepsErrors reports whether the keepErrors guard rail is armed (unset means

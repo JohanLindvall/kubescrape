@@ -331,31 +331,6 @@ func TestShedBacklogEntriesStopBeingOwed(t *testing.T) {
 	}
 }
 
-// A bookmark still secures a replay early, though nothing may depend on one.
-//
-// The state is forced: an unsecured replay has owed entries in the batch, and a bookmark
-// arriving then stays pending. This pins the branch, not a scenario.
-func TestBookmarkStillSecuresAReplay(t *testing.T) {
-	r, _, _ := newReader(t, Config{Exporter: &captureExporter{}})
-	r.replaySecured = false
-	r.replayRV = "9900500"
-	r.heldWatermark = time.Now().Add(-time.Minute)
-
-	bm := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "9900600"}}
-	if err := r.handle(context.Background(), watch.Event{Type: watch.Bookmark, Object: bm}); err != nil {
-		t.Fatal(err)
-	}
-	if !r.replaySecured {
-		t.Fatal("a bookmark must still secure the replay")
-	}
-	if got := r.committed.ResourceVersion; got != "9900600" {
-		t.Fatalf("committed = %q, want the bookmark's revision", got)
-	}
-	if r.committed.Watermark.IsZero() {
-		t.Fatal("the held watermark must fold in when the replay secures")
-	}
-}
-
 // The walk blocks the reader goroutine, so no ticker runs and the count trigger is the
 // only export. With a BatchSize above the retention cap a raw count would never trigger,
 // and the whole backlog would be shed unexported.

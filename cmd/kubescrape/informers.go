@@ -104,36 +104,35 @@ var freshness informerFreshness
 // The gates must be the handler REGISTRATIONS' HasSynced, never the informer's:
 // that one flips once the initial LIST is drained, before our handlers have run,
 // so /readyz would report 200 over a half-filled store.
-func registerCoreInformers(factory informers.SharedInformerFactory, st *store.Store, svcIndex *services.Index) ([]syncGate, error) {
+//
+// podsSynced closes with the pod gate, for a consumer that needs only that cache:
+// waiting for every gate would let an unrelated informer stuck on RBAC block it.
+func registerCoreInformers(factory informers.SharedInformerFactory, st *store.Store, svcIndex *services.Index) (gates []syncGate, podsSynced <-chan struct{}, err error) {
 	podInformer := factory.Core().V1().Pods().Informer()
 	if err := watchErrors(podInformer, "pods"); err != nil {
-		return nil, fmt.Errorf("pod watch error handler: %w", err)
+		return nil, nil, fmt.Errorf("pod watch error handler: %w", err)
 	}
 	podReg, err := podInformer.AddEventHandler(typedHandler(freshness.slot("pods"),
 		func(pod *corev1.Pod) { st.UpsertPod(pod) },
 		func(pod *corev1.Pod) { st.DeletePod(pod.UID) },
 	))
 	if err != nil {
-		return nil, fmt.Errorf("registering pod event handler: %w", err)
+		return nil, nil, fmt.Errorf("registering pod event handler: %w", err)
 	}
 
 	svcInformer := factory.Core().V1().Services().Informer()
 	if err := watchErrors(svcInformer, "services"); err != nil {
-		return nil, fmt.Errorf("service watch error handler: %w", err)
+		return nil, nil, fmt.Errorf("service watch error handler: %w", err)
 	}
 	svcReg, err := svcInformer.AddEventHandler(typedHandler(freshness.slot("services"),
 		func(svc *corev1.Service) { svcIndex.Upsert(svc) },
 		func(svc *corev1.Service) { svcIndex.Delete(svc.Namespace, svc.UID) },
 	))
 	if err != nil {
-		return nil, fmt.Errorf("registering service event handler: %w", err)
+		return nil, nil, fmt.Errorf("registering service event handler: %w", err)
 	}
-	return []syncGate{{podGate, podReg.HasSynced}, {"services", svcReg.HasSynced}}, nil
+	return []syncGate{{"pods", podReg.HasSynced}, {"services", svcReg.HasSynced}}, podReg.HasSyncedChecker().Done(), nil
 }
-
-// podGate is shared by readiness and the self-pod lookup: gatesSynced waits for
-// nothing when a name is misspelled.
-const podGate = "pods"
 
 // registerOwnerInformers wires a metadata-only informer per owner GVR,
 // returning the listers the owner resolver reads and their sync gates.

@@ -9,7 +9,6 @@ import (
 	"context"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -102,33 +101,6 @@ func waitForCaches(ctx context.Context, gates []syncGate, st *store.Store, log *
 	log.Info("informer caches synced", "pods", pods, "containers", containers,
 		"elapsed", waited.Round(time.Millisecond))
 	close(ready)
-}
-
-// gatesSynced returns a channel closed once every named gate has synced, and never
-// closed if ctx ends first. It is for a consumer that needs one cache: waiting on
-// all of them would let an unrelated informer stuck on RBAC block it forever.
-// An unknown name is not waited for. waitForCaches does the reporting.
-func gatesSynced(ctx context.Context, gates []syncGate, names ...string) <-chan struct{} {
-	var want []syncGate
-	for _, g := range gates {
-		if slices.Contains(names, g.name) {
-			want = append(want, g)
-		}
-	}
-	done := make(chan struct{})
-	go func() {
-		t := time.NewTicker(min(100*time.Millisecond, cacheSyncGrace))
-		defer t.Stop()
-		for len(pendingGates(want)) > 0 {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-			}
-		}
-		close(done)
-	}()
-	return done
 }
 
 // pendingGates is the unsynced gates in registration order.

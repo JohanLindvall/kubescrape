@@ -88,11 +88,11 @@ func TestCoreGatesWaitForTheHandlersNotTheInformer(t *testing.T) {
 		factory := informers.NewSharedInformerFactory(client, 0)
 		st := store.New(time.Minute)
 		svcIndex := services.NewIndex()
-		gates, err := registerCoreInformers(factory, st, svcIndex)
+		gates, _, err := registerCoreInformers(factory, st, svcIndex)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := gateNames(gates), []string{podGate, "services"}; !slices.Equal(got, want) {
+		if got, want := gateNames(gates), []string{"pods", "services"}; !slices.Equal(got, want) {
 			t.Fatalf("core gates = %v, want %v", got, want)
 		}
 		ctx, cancel := context.WithCancel(context.Background())

@@ -22,7 +22,7 @@ import (
 // def is returned alongside every error, so a constructor can keep aggregating
 // while Validate reports the value.
 func ParseStaleAfter(field, value string, def time.Duration) (time.Duration, error) {
-	d, err := config.Duration(field, value, def, config.ZeroDisables())
+	d, err := config.Duration(field, value, def)
 	if err != nil {
 		return def, fmt.Errorf("%w (use \"0\" to disable eviction)", err)
 	}

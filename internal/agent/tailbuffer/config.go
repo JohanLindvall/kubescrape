@@ -110,12 +110,12 @@ func (c *Config) settings() (settings, error) {
 		cacheTTL:         defaultCacheTTL,
 	}
 	var err error
-	if s.wait, err = config.Duration("tailSampling.decisionWait", c.DecisionWait, defaultDecisionWait,
-		config.Positive("a zero window decides every trace on its first span")); err != nil {
+	if s.wait, err = config.PositiveDuration("tailSampling.decisionWait", c.DecisionWait, defaultDecisionWait,
+		"a zero window decides every trace on its first span"); err != nil {
 		return s, err
 	}
-	if s.cacheTTL, err = config.Duration("tailSampling.decisionCacheTTL", c.DecisionCacheTTL, defaultCacheTTL,
-		config.Positive("with no cache every late span re-decides its trace")); err != nil {
+	if s.cacheTTL, err = config.PositiveDuration("tailSampling.decisionCacheTTL", c.DecisionCacheTTL, defaultCacheTTL,
+		"with no cache every late span re-decides its trace"); err != nil {
 		return s, err
 	}
 	for _, b := range []struct {

@@ -52,13 +52,8 @@ func readMachineID() string {
 	// sd_id128_get_machine() parses the file with sd_id128_from_string, which
 	// takes either case; compare in the lowercase form journalSubdirID returns.
 	id := strings.ToLower(strings.TrimSpace(string(b)))
-	if len(id) != 32 {
+	if len(id) != 32 || !allHex(id) {
 		return ""
-	}
-	for i := 0; i < len(id); i++ {
-		if c := id[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return ""
-		}
 	}
 	return id
 }
@@ -71,36 +66,17 @@ func readMachineID() string {
 // Such a directory counts as neither found nor refused: no machine id makes libsystemd open
 // it, so the machine-id remedy would mislead.
 func journalSubdirID(name string) (id string, ok bool) {
-	switch len(name) {
-	case 32:
-		for i := 0; i < len(name); i++ {
-			if !isHex(name[i]) {
-				return "", false
-			}
-		}
-		return strings.ToLower(name), true
-	case 36:
-		for i := 0; i < len(name); i++ {
-			switch i {
-			case 8, 13, 18, 23:
-				if name[i] != '-' {
-					return "", false
-				}
-			default:
-				if !isHex(name[i]) {
-					return "", false
-				}
-			}
-		}
-		return strings.ToLower(strings.ReplaceAll(name, "-", "")), true
+	if len(name) == 36 && name[8] == '-' && name[13] == '-' && name[18] == '-' && name[23] == '-' {
+		name = strings.ReplaceAll(name, "-", "")
 	}
-	// Any other length, which includes a `.<namespace>` suffix.
-	return "", false
+	// Any other length includes a `.<namespace>` suffix.
+	if len(name) != 32 || !allHex(name) {
+		return "", false
+	}
+	return strings.ToLower(name), true
 }
 
-func isHex(c byte) bool {
-	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
-}
+func allHex(s string) bool { return strings.Trim(s, "0123456789abcdefABCDEF") == "" }
 
 // machineGate is libsystemd's rule for a root's subdirectories under SD_JOURNAL_LOCAL_ONLY,
 // which go-systemd sets: outside /run, only the one named after this process's own machine

@@ -146,7 +146,7 @@ func assertClassified(t *testing.T, what string, parsed, classified []string) {
 
 // jsonFields lists a spec struct's json tag names, descending into the nested
 // anonymous structs whose arms are reported under a dotted name (tlsConfig) and
-// through the inline embedding (smSpec's specLimits).
+// through the inline embedding (specCommon's specLimits).
 func jsonFields(t reflect.Type, prefix string) []string {
 	var out []string
 	for f := range t.Fields() {

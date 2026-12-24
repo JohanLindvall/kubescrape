@@ -3,7 +3,6 @@
 package servicegraph
 
 import (
-	"context"
 	"log/slog"
 	"math"
 	"slices"
@@ -161,25 +160,10 @@ func (p *Processor) Consume(td ptrace.Traces) {
 	}
 }
 
-// Tap returns a TracesExporter that forwards each batch to inner first and feeds it
-// to Consume only on success: the sender re-pushes a failed batch, which would
-// otherwise pair twice and inflate the cumulative edge counters. (A retry after a
-// lost ack still double-counts.)
+// Tap returns a TracesExporter that feeds the batches inner accepts to Consume (see
+// cumagg.Tap).
 func (p *Processor) Tap(inner TracesExporter) TracesExporter {
-	return &pairTap{proc: p, inner: inner}
-}
-
-type pairTap struct {
-	proc  *Processor
-	inner TracesExporter
-}
-
-func (t *pairTap) ExportTraces(ctx context.Context, td ptrace.Traces) error {
-	if err := t.inner.ExportTraces(ctx, td); err != nil {
-		return err
-	}
-	t.proc.Consume(td)
-	return nil
+	return &cumagg.Tap{Inner: inner, Consume: p.Consume}
 }
 
 // edgeCapableSpans counts the spans pairing would have used.

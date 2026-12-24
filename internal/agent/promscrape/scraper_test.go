@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
@@ -879,6 +880,37 @@ func TestStaleTargetListExpires(t *testing.T) {
 	}
 }
 
+// From the expiry on, the outage costs discovered targets data, so that line is logged
+// whether or not a repeat is due in the same cycle.
+func TestTargetListExpiryIsLoggedWhateverTheThrottleSays(t *testing.T) {
+	for name, tick := range map[string]time.Duration{"repeat due": time.Minute, "repeat suppressed": 50 * time.Second} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				src := &flakyTargets{list: []kubemeta.ScrapeTarget{testTarget("http://a:1")}}
+				var buf strings.Builder
+				s := debugScraper(Config{Node: "node1", Targets: src, Exporter: &captureExporter{}}, &buf)
+				s.fetchTargets(t.Context())
+				src.fail.Store(true)
+				for reused := true; reused; {
+					if strings.Contains(buf.String(), "too old to reuse") {
+						t.Fatalf("the expiry was announced while the list was still reused:\n%s", buf.String())
+					}
+					time.Sleep(tick)
+					_, reused = s.fetchTargets(t.Context())
+				}
+				if n := strings.Count(buf.String(), "too old to reuse"); n != 1 {
+					t.Errorf("the expiry was reported %d times in its own cycle, want once:\n%s", n, buf.String())
+				}
+				src.fail.Store(false)
+				s.fetchTargets(t.Context())
+				if !strings.Contains(buf.String(), "fetching scrape targets recovered") {
+					t.Errorf("the recovery was not reported:\n%s", buf.String())
+				}
+			})
+		})
+	}
+}
+
 // A failing fetch is noticed every cycle on every node, so it is logged on the transition
 // and then at most once per window.
 func TestTargetFetchFailureIsNarratedNotRepeated(t *testing.T) {
@@ -897,8 +929,8 @@ func TestTargetFetchFailureIsNarratedNotRepeated(t *testing.T) {
 	if !strings.Contains(out, "no discovered target is scraped") {
 		t.Errorf("with no last known list the line must say nothing is scraped:\n%s", out)
 	}
-	if s.fetchFail.failures != 5 {
-		t.Errorf("failures = %d, want 5 (the repeat line carries the count)", s.fetchFail.failures)
+	if s.fetchFail.Failures() != 5 {
+		t.Errorf("failures = %d, want 5 (the repeat line carries the count)", s.fetchFail.Failures())
 	}
 }
 

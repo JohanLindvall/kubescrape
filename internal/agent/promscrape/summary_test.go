@@ -12,7 +12,6 @@ package promscrape
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -987,53 +986,20 @@ func TestSummaryRollupFlagDoesNotDropPodStats(t *testing.T) {
 	}
 }
 
-// /stats/* authorizes against nodes/stats, not nodes/metrics, so this scrape can get a 403
-// while the other two kubelet scrapes keep working. The line must name the rule.
-func TestSummaryForbiddenNamesTheRBACRule(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-	}))
-	defer srv.Close()
-
-	var logged strings.Builder
-	exp := &captureExporter{}
-	s := newSummaryScraper(t, srv.URL, &fakeMetaSource{}, exp)
-	s.log = slog.New(slog.NewTextHandler(&logged, nil))
-
-	_, err := s.scrapeSummary(context.Background())
-	if err == nil {
-		t.Fatal("a 403 reported success")
-	}
-	var se *statusError
-	if !errors.As(err, &se) || se.code != http.StatusForbidden {
-		t.Fatalf("the 403 did not survive as a typed status: %v", err)
-	}
-	if !strings.Contains(logged.String(), "nodes/stats") {
-		t.Fatalf("the 403 was not explained; an operator sees only %q. log: %s", err, logged.String())
-	}
+// /stats/* authorizes against nodes/stats, not nodes/metrics, so this scrape can be refused
+// while the other two kubelet scrapes keep working.
+func TestSummaryRefusalNamesTheRemedyAndRepeats(t *testing.T) {
+	const url = "https://node1:10250/stats/summary"
+	checkKubeletRefusal(t, pipelineSummary, http.StatusForbidden,
+		"url="+url, "status=403", "ClusterRole", "authorizes /stats/summary against nodes/stats")
+	checkKubeletRefusal(t, pipelineSummary, http.StatusUnauthorized,
+		"url="+url, "status=401", "-kubelet-token-file", "projected", "--authentication-token-webhook")
 }
 
-// A kubelet refusal is described by the once-per-process line and by the note on the
-// throttled "scrape failed" line. Both must name THIS pipeline's remedy: nodes/metrics is
-// not the rule /stats/summary needs.
+// The note must name THIS pipeline's rule: nodes/metrics is not the one /stats/summary
+// needs.
 func TestKubeletRefusalNamesThePipelinesOwnRemedy(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-	}))
-	defer srv.Close()
-
-	var logged strings.Builder
-	s := newSummaryScraper(t, srv.URL, &fakeMetaSource{}, &captureExporter{})
-	s.log = slog.New(slog.NewTextHandler(&logged, nil))
-	if _, err := s.scrapeSummary(context.Background()); err == nil {
-		t.Fatal("a 401 reported success")
-	}
-	for _, want := range []string{"kubelet refused the scrape", "pipeline=summary", "status=401", "--authentication-token-webhook"} {
-		if !strings.Contains(logged.String(), want) {
-			t.Errorf("the summary 401 line is missing %q; log: %s", want, logged.String())
-		}
-	}
-
+	forbidden := &statusError{code: http.StatusForbidden}
 	for _, c := range []struct {
 		pipeline, want, not string
 	}{
@@ -1041,13 +1007,13 @@ func TestKubeletRefusalNamesThePipelinesOwnRemedy(t *testing.T) {
 		{pipelineCadvisor, "nodes/metrics", "nodes/stats"},
 		{pipelineNode, "nodes/metrics", "nodes/stats"},
 	} {
-		note := failureNote(c.pipeline, reasonUnauthorized)
+		note := failureNote(c.pipeline, reasonUnauthorized, forbidden)
 		if !strings.Contains(note, c.want) || strings.Contains(note, c.not) {
 			t.Errorf("%s: the unauthorized note must name %s and not %s: %q", c.pipeline, c.want, c.not, note)
 		}
 	}
 	// A discovered target's note is the monitor's credential, never an RBAC rule.
-	if note := failureNote(pipelineTargets, reasonUnauthorized); strings.Contains(note, "nodes/") {
+	if note := failureNote(pipelineTargets, reasonUnauthorized, forbidden); strings.Contains(note, "nodes/") {
 		t.Errorf("a target's unauthorized note names a kubelet subresource: %q", note)
 	}
 }

@@ -410,12 +410,7 @@ func (t *Tailer) Run(ctx context.Context) {
 	// debounce coalesces write events into one dirty sweep. Later events do NOT
 	// re-arm it: under sustained writes that would postpone the sweep forever, and
 	// a fast rename rotation would lose its segment.
-	debounce := time.NewTimer(0)
-	if !debounce.Stop() {
-		<-debounce.C
-	}
-	defer debounce.Stop()
-	debouncePending := false
+	var debounce <-chan time.Time // nil while no sweep is pending
 
 	for {
 		select {
@@ -437,14 +432,13 @@ func (t *Tailer) Run(ctx context.Context) {
 		case <-dirTicker.C:
 			t.scanDir(nil, false)
 		case ev := <-events:
-			if t.handleEvent(ev) && !debouncePending {
-				debouncePending = true
-				debounce.Reset(50 * time.Millisecond)
+			if t.handleEvent(ev) && debounce == nil {
+				debounce = time.After(50 * time.Millisecond)
 			}
 		case err := <-watchErrs:
 			t.log.Warn("fsnotify", "error", err)
-		case <-debounce.C:
-			debouncePending = false
+		case <-debounce:
+			debounce = nil
 			t.sweep(ctx, false)
 			t.housekeeping(ctx)
 		case <-poll.C:

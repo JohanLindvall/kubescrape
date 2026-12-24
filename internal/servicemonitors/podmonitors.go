@@ -7,7 +7,6 @@ package servicemonitors
 // has no node affinity and does not fit the node-local model.
 
 import (
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -24,17 +23,12 @@ func (m *PodMonitor) PodNamespaces() []string { return m.namespaces() }
 
 // pmSpec mirrors the PodMonitor spec fields we interpret.
 type pmSpec struct {
-	Selector            metav1.LabelSelector `json:"selector"`
-	NamespaceSelector   namespaceSelector    `json:"namespaceSelector"`
-	PodMetricsEndpoints []endpointSpec       `json:"podMetricsEndpoints"`
-	specLimits          `json:",inline"`
+	specCommon          `json:",inline"`
+	PodMetricsEndpoints []endpointSpec `json:"podMetricsEndpoints"`
 }
 
-func (s *pmSpec) labelSelector() *metav1.LabelSelector { return &s.Selector }
-func (s *pmSpec) nsSelector() namespaceSelector        { return s.NamespaceSelector }
-func (s *pmSpec) endpointSpecs() []endpointSpec        { return s.PodMetricsEndpoints }
-func (s *pmSpec) endpointsField() string               { return "podMetricsEndpoints" }
-func (s *pmSpec) monitorIgnored() []string             { return s.ignored() }
+func (s *pmSpec) endpointSpecs() []endpointSpec { return s.PodMetricsEndpoints }
+func (s *pmSpec) endpointsField() string        { return "podMetricsEndpoints" }
 
 // ParsePodMonitor converts an unstructured PodMonitor.
 func ParsePodMonitor(u *unstructured.Unstructured) (*PodMonitor, error) {

@@ -3,6 +3,7 @@
 package attrs
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -174,34 +175,16 @@ func NewBuilders(cfg *Config, filter *Filter) (*Builders, error) {
 	return b, nil
 }
 
-// mergeConfig overlays a pipeline config onto the base (nil base allowed); maps
+// mergeConfig overlays a pipeline config onto the base (either may be nil); maps
 // merge with the pipeline winning.
 func mergeConfig(base, over *Config) *Config {
-	out := &Config{}
-	if base != nil {
-		out.Defaults = base.Defaults
-		out.InstancePrefix = base.InstancePrefix
+	base, over = cmp.Or(base, &Config{}), cmp.Or(over, &Config{})
+	return &Config{
+		Defaults:       cmp.Or(over.Defaults, base.Defaults),
+		InstancePrefix: cmp.Or(over.InstancePrefix, base.InstancePrefix),
+		Static:         mergeMaps(base.Static, over.Static),
+		Attributes:     mergeMaps(base.Attributes, over.Attributes),
 	}
-	if over != nil {
-		if over.Defaults != nil {
-			out.Defaults = over.Defaults
-		}
-		if over.InstancePrefix != nil {
-			out.InstancePrefix = over.InstancePrefix
-		}
-	}
-	out.Static = mergeMaps(overMap(base, func(c *Config) map[string]string { return c.Static }),
-		overMap(over, func(c *Config) map[string]string { return c.Static }))
-	out.Attributes = mergeMaps(overMap(base, func(c *Config) map[string]string { return c.Attributes }),
-		overMap(over, func(c *Config) map[string]string { return c.Attributes }))
-	return out
-}
-
-func overMap(c *Config, get func(*Config) map[string]string) map[string]string {
-	if c == nil {
-		return nil
-	}
-	return get(c)
 }
 
 func mergeMaps(base, over map[string]string) map[string]string {

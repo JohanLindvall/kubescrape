@@ -224,14 +224,7 @@ func (p *pipelines) startResharder() (*servicegraph.Resharder, error) {
 	}
 	p.sgResharder = resharder
 	obs.RegisterServiceGraphResharder(func() obs.ServiceGraphReshardStat {
-		st := resharder.Stats() // nil-receiver safe
-		return obs.ServiceGraphReshardStat{
-			SpansForwarded: st.SpansForwarded,
-			SpansLocal:     st.SpansLocal,
-			SpansUnkeyed:   st.SpansUnkeyed,
-			SendsFailed:    st.SendsFailed,
-			LoopsBlocked:   st.LoopsBlocked,
-		}
+		return obs.ServiceGraphReshardStat(resharder.Stats()) // nil-receiver safe
 	})
 	if resharder != nil {
 		shards := resharder.Ring().Shards()

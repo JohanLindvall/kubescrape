@@ -405,9 +405,9 @@ func TestSegmentReplayCarryBufferIsReused(t *testing.T) {
 	}
 	defer func() { _ = fh.Close() }()
 
-	f.newTail()
+	f.newIncarnation()
 	p := &segment{id: f.tail, to: int64(len(data)), fd: fh, fed: true}
-	f.newTail()
+	f.newIncarnation()
 	f.segments = []*segment{p}
 	f.feeding = p.id
 

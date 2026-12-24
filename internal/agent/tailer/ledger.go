@@ -188,15 +188,55 @@ func (l *ledger) restore(off int64, pending []positions.Prefix) {
 			to:        p.To,
 		})
 	}
-	l.newTail()
+	l.newIncarnation()
 	l.committed = off
 }
 
-// newTail starts a new incarnation at offset 0.
-func (l *ledger) newTail() {
+// newIncarnation starts a new tail at offset 0, for a path whose content was replaced.
+// The old tail is gone with its content, so entries naming it commit nothing. The
+// pipeline's lines stay live.
+func (l *ledger) newIncarnation() {
 	l.segSeq++
 	l.tail = l.segSeq
 	l.committed = 0
+	l.skipEnd = 0
+}
+
+// rotate is newIncarnation for a file that was renamed away. If the old tail still owes
+// lines, it is recorded as a segment and returned, for the caller to attach the file.
+// drained reports whether the file was read to its end.
+//
+// Withheld commits are kept, because the old tail's belong to that segment.
+func (l *ledger) rotate(inode uint64, fp fingerprint, drained bool) *segment {
+	// Not the read position: bytes never fed never commit, and the segment could then
+	// never retire.
+	end := l.fedEnd()
+	var sg *segment
+	if !drained {
+		// The replay pins the end at EOF. fedTo keeps it from delivering twice what
+		// was fed. After a flush failure fedEnd is back at committed.
+		sg = l.record(&segment{inode: inode, fp: fp, fedTo: end, to: -1})
+	} else if end > l.committed {
+		// The rotated file is the only copy of [committed, end) if the export fails.
+		sg = l.record(&segment{inode: inode, fp: fp, to: end, fed: true})
+	}
+	l.newIncarnation()
+	return sg
+}
+
+// rotateUnread is rotate for a file of which nothing past the frontier was read.
+func (l *ledger) rotateUnread(inode uint64, fp fingerprint) {
+	l.record(&segment{inode: inode, fp: fp, to: -1})
+	l.newIncarnation()
+}
+
+// record makes sg the tail's segment. Older segments keep their feed state: what was
+// live still is, and after a failed export their lines are not.
+func (l *ledger) record(sg *segment) *segment {
+	l.segmentsFed = l.replayDone() && sg.fed
+	sg.id, sg.committed = l.tail, l.committed
+	l.segments = append(l.segments, sg)
+	return sg
 }
 
 // segmentByID resolves a recorded segment; nil for the tail and for dead ids

@@ -189,6 +189,7 @@ func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
 	}
 	t.stopPipeline(ctx, f)
 	t.rebuildPipeline(f)
+	f.newIncarnation()
 	f.beginIncarnation()
 	f.fp = fingerprint{}
 	t.extendFingerprint(f)
@@ -337,9 +338,7 @@ func (t *Tailer) ensureOpen(f *file) error {
 		obs.LogRotations.Inc()
 		t.log.Debug("log file was replaced while no descriptor was held; recording its unread remainder for replay",
 			"path", f.path, "inode", oldInode, "newInode", inode, "committed", oldCommitted)
-		f.segments = append(f.segments, &segment{
-			id: f.tail, inode: oldInode, fp: oldFp, committed: oldCommitted, to: -1, fed: false,
-		})
+		f.rotateUnread(oldInode, oldFp)
 		hop = true
 	}
 	if truncated {
@@ -352,6 +351,9 @@ func (t *Tailer) ensureOpen(f *file) error {
 	case replaced || truncated:
 		// A stale high would advance committed past bytes never read.
 		f.exportedHighs = nil
+		if !hop {
+			f.newIncarnation()
+		}
 		f.beginIncarnation()
 		t.newPipeline(f) // fresh stages; its purge re-arms the segment replay
 	case !resumeDiscard:

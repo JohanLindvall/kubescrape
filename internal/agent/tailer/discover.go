@@ -338,15 +338,15 @@ func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 		obs.LogRotations.Inc()
 		t.log.Debug("log file rotated before it was opened; recording it for replay",
 			"path", f.path, "inode", f.inode, "newInode", inode, "committed", f.frontier())
-		f.segments = append(f.segments, &segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.frontier(), to: -1,
-		})
-		f.segmentsFed = false
+		f.rotateUnread(f.inode, f.fp)
 		// Resolve now: the replay may run after the path is gone.
 		if target, err := filepath.EvalSymlinks(f.path); err == nil {
 			f.targetDir = filepath.Dir(target)
 		}
 		recorded = true
+	}
+	if !recorded {
+		f.newIncarnation()
 	}
 	f.beginIncarnation()
 	f.inode, f.fp = inode, fingerprint{}

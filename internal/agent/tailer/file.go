@@ -224,14 +224,13 @@ func (f *file) restartAt(off int64) {
 	f.skipEnd = 0
 }
 
-// beginIncarnation starts a new incarnation of the path at offset 0. Every path
-// that finds different content must go through it.
+// beginIncarnation starts reading a new incarnation of the path at offset 0. Every path
+// that finds different content must go through it, after the ledger's newIncarnation,
+// rotate or rotateUnread.
 //
-// Left to the caller: exportedHighs, because reopen's belong to the segment it
-// just recorded; and the pipeline and identity, which reopen may carry and
-// ensureOpen adopts.
+// Left to the caller: the pipeline and identity, which reopen may carry and ensureOpen
+// adopts.
 func (f *file) beginIncarnation() {
-	f.newTail()
 	f.goneEnd, f.goneDrained = 0, false
 	f.goneSince = time.Time{}
 	f.restartAt(0)

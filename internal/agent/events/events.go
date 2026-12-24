@@ -160,8 +160,8 @@ type Reader struct {
 	// settled. They are always a prefix, because the batch is emptied before the list
 	// starts.
 	replayOwed int
-	// heldWatermark is the watermark of what an unsecured replay has exported; secureReplay
-	// commits it. It survives stream restarts, because it covers only exported entries.
+	// heldWatermark is the watermark of what an unsecured replay has exported;
+	// maybeSecureReplay commits it. It survives stream restarts, because it covers only exported entries.
 	heldWatermark time.Time
 	// overflowWarned limits the shedOldest warning to one per outage; the flush that
 	// recovers re-arms it.

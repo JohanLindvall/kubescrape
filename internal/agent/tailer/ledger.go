@@ -48,13 +48,8 @@ type ledger struct {
 
 	// committed is the tail's commit frontier.
 	committed int64
-	// skipEnd is the end of the newest line consumed without being fed:
-	// rate-dropped, blank or oversized. No entry ever commits such a line, so
-	// absorbSkipped uses this to move committed past a trailing run of them;
-	// otherwise a restart would re-deliver dropped lines.
-	//
-	// Always a line boundary, never a position inside an unfinished oversized
-	// line, or a restart could resume mid-line.
+	// skipEnd is the end of the newest skipped line. absorbSkipped moves committed
+	// past a trailing run of them; otherwise a restart would re-deliver dropped lines.
 	skipEnd int64
 	// exportedHighs are the ends of exported entries whose commit was withheld by
 	// a group still buffered on another stream; the next settle offers them again.
@@ -99,8 +94,12 @@ func (l *ledger) fedEnd() int64 {
 	return end
 }
 
-// absorbSkipped advances committed across bytes that were read but never fed
-// (skipEnd), which no entry can commit. fedEnd() == committed proves that no
+// skip records the end of a line that was read but is not fed: rate-dropped, blank or
+// oversized. end must be a line boundary, never a position inside an unfinished
+// oversized line, or a restart could resume mid-line.
+func (l *ledger) skip(end int64) { l.skipEnd = end }
+
+// absorbSkipped advances committed across skipped lines, which no entry can commit. fedEnd() == committed proves that no
 // tail line is still buffered or unflushed.
 func (l *ledger) absorbSkipped() {
 	if l.skipEnd > l.committed && l.fedEnd() == l.committed {

@@ -71,3 +71,16 @@ func TestLedgerWithholdsACommitUntilEarlierLinesAreDelivered(t *testing.T) {
 	l.deliver("out", 1)
 	l.wantFrontier(30)
 }
+
+func TestLedgerPassesSkippedBytesOnceTheLinesBeforeThemAreDelivered(t *testing.T) {
+	l := newEventLedger(t)
+	l.feed("out", 0, 10)
+	l.skip(15)
+	l.absorbSkipped()
+	l.wantFrontier(0)
+	l.deliver("out", 1)
+	l.wantFrontier(15)
+	l.skip(20)
+	l.absorbSkipped()
+	l.wantFrontier(20)
+}

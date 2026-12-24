@@ -349,7 +349,7 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			f.lineStart += int64(i + 1)
 			f.discarding = false
 			// A checkpoint may name this offset, never a mid-line one.
-			f.skipEnd = f.lineStart
+			f.skip(f.lineStart)
 			continue
 		}
 		if i == 0 {
@@ -359,7 +359,7 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			f.limited = false
 			f.pending = f.pending[1:]
 			f.lineStart++
-			f.skipEnd = f.lineStart
+			f.skip(f.lineStart)
 			continue
 		}
 		if !draining && !t.allowLine(f, fedAt) {
@@ -372,7 +372,7 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			}
 			f.pending = f.pending[i+1:]
 			f.lineStart += int64(i + 1)
-			f.skipEnd = f.lineStart
+			f.skip(f.lineStart)
 			t.rateLimitedCounter().Inc()
 			continue
 		}

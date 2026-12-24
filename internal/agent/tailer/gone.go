@@ -129,7 +129,7 @@ func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 	case f.discarding:
 		// The end of an oversized dropped line is not a record.
 		f.discarding = false
-		f.skipEnd = f.readPos
+		f.skip(f.readPos)
 	case len(f.pending) > 0:
 		t.feedLine(ctx, f, string(f.pending), f.lineStart, f.readPos, time.Now())
 	}

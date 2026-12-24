@@ -86,6 +86,7 @@ func optionalPipelineFlags() map[string]any {
 		"events-position-configmap":             eventsConfigMap,
 		"events-lease":                          eventsLease,
 		"events-lease-namespace":                eventsLeaseNS,
+		"kubeconfig":                            kubeconfig,
 	}
 }
 

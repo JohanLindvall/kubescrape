@@ -1777,6 +1777,13 @@ built-in `summary-`; only `pipelines.summary.instancePrefix: ""` does.
   (e.g. `.Container` on a pod-level resource) are omitted. Order: defaults →
   static → templates → filter.
 
+  Startup and `-check-config` refuse an unknown field, unless an earlier error
+  or a branch not taken with empty metadata hides it, and a bad or oversized
+  literal regex in any branch. A pattern counts as literal unless it uses the
+  metadata or a variable; one from `env` is checked with the environment of that
+  process. Other patterns are compiled per resource, and one that does not
+  compile omits the attribute, with a `debug` log line.
+
 **Starlark transforms** (`-transforms-file`, opt-in). For the cases the
 declarative rules don't cover, a separate YAML file holds one optional
 [Starlark](https://github.com/google/starlark-go) script per signal

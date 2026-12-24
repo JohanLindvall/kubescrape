@@ -121,13 +121,15 @@ func serve(srv *http.Server, name, path string, log *slog.Logger) (func(), error
 	if err != nil {
 		return func() {}, fmt.Errorf("%s endpoint %s: %w", name, srv.Addr, err)
 	}
+	served := make(chan struct{})
 	go func() {
+		defer close(served)
 		log.Info(name+" endpoint started", "addr", srv.Addr, "path", path)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error(name+" endpoint failed", "addr", srv.Addr, "error", err)
 		}
 	}()
-	return stopper(srv), nil
+	return stopper(srv, served), nil
 }
 
 // ListenerShutdownTimeout bounds each ServeMetrics/ServePprof stopper's Shutdown.
@@ -136,13 +138,17 @@ func serve(srv *http.Server, name, path string, log *slog.Logger) (func(), error
 const ListenerShutdownTimeout = 5 * time.Second
 
 // stopper returns an idempotent shutdown func for srv, which is its only shutdown.
+// It waits for served, closed once Serve has returned: Shutdown misses a listener
+// Serve has not registered yet.
+//
 // It must not be tied to the process signal context: that ends when shutdown
 // starts, and the diagnostic listeners must stay up to observe the shutdown.
-func stopper(srv *http.Server) func() {
+func stopper(srv *http.Server, served <-chan struct{}) func() {
 	return sync.OnceFunc(func() {
 		sctx, cancel := context.WithTimeout(context.Background(), ListenerShutdownTimeout)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
+		<-served
 	})
 }
 

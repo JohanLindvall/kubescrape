@@ -451,7 +451,7 @@ func TestIsSandboxIdentifiesTheSandboxPositively(t *testing.T) {
 		for _, l := range c.labels {
 			switch l.Name {
 			case "id":
-				_, wantCID = cgroupid.Identity(l.Value)
+				_, wantCID, _ = cgroupid.Parse(l.Value)
 			case "image":
 				wantImage = l.Value
 			}

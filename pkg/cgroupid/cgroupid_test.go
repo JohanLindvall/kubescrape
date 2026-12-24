@@ -41,9 +41,9 @@ func TestCgroupIdentity(t *testing.T) {
 		{"/system.slice/containerd.service", "", ""},
 	}
 	for _, c := range cases {
-		uid, cid := cgroupid.Identity(c.id)
+		uid, cid, _ := cgroupid.Parse(c.id)
 		if uid != c.uid || cid != c.cid {
-			t.Errorf("cgroupid.Identity(%q) = (%q, %q), want (%q, %q)", c.id, uid, cid, c.uid, c.cid)
+			t.Errorf("cgroupid.Parse(%q) = (%q, %q), want (%q, %q)", c.id, uid, cid, c.uid, c.cid)
 		}
 	}
 }
@@ -110,13 +110,9 @@ func TestParseReportsAContainerDirectlyUnderThePodSlice(t *testing.T) {
 		{"/kubepods", false, "no ids at all"},
 	}
 	for _, c := range cases {
-		podUID, containerID, podContainer := cgroupid.Parse(c.id)
+		_, _, podContainer := cgroupid.Parse(c.id)
 		if podContainer != c.want {
 			t.Errorf("cgroupid.Parse(%q) podContainer = %v, want %v (%s)", c.id, podContainer, c.want, c.why)
-		}
-		if uid, cid := cgroupid.Identity(c.id); uid != podUID || cid != containerID {
-			t.Errorf("Identity(%q) = (%q, %q) but Parse says (%q, %q): the two must be one parse",
-				c.id, uid, cid, podUID, containerID)
 		}
 	}
 }

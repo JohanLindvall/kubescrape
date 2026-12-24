@@ -15,15 +15,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/JohanLindvall/kubescrape/internal/servicemonitors"
-	"github.com/JohanLindvall/kubescrape/internal/services"
-	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
 type erroringSecrets struct {
@@ -35,7 +32,8 @@ func (s erroringSecrets) Get(_ context.Context, _, _, _ string) (string, error) 
 	return s.value, s.err
 }
 
-func secretsServer(t *testing.T, sec SecretReader) *httptest.Server {
+// tokenMonitors indexes one monitor, which references monitoring/tok/token.
+func tokenMonitors(t *testing.T) *servicemonitors.Index {
 	t.Helper()
 	monitors := servicemonitors.NewIndex()
 	if err := monitors.Upsert(&unstructured.Unstructured{Object: map[string]any{
@@ -50,17 +48,12 @@ func secretsServer(t *testing.T, sec SecretReader) *httptest.Server {
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(New(Config{
-		Store:            store.New(time.Minute),
-		Services:         services.NewIndex(),
-		Monitors:         monitors,
-		Resolver:         stubResolver{},
-		MaxWait:          500 * time.Millisecond,
-		Ready:            closedChan(),
-		Secrets:          sec,
-		ScrapeAuthTokens: staticTokens(testScrapeToken),
-	}).Handler())
-	t.Cleanup(srv.Close)
+	return monitors
+}
+
+func secretsServer(t *testing.T, sec SecretReader) *httptest.Server {
+	t.Helper()
+	srv, _ := authFixture(t, sec, tokenMonitors(t))
 	return srv
 }
 

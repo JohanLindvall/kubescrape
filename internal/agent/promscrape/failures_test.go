@@ -14,6 +14,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -285,15 +286,7 @@ func TestKubeletTokenAuthFailureNamesTheTokenFile(t *testing.T) {
 	if got := obs.ScrapeFailures.WithLabelValues(pipelineNode, reasonAuth).Value(); got != before+1 {
 		t.Fatalf("node auth failures = %v, want %v", got, before+1)
 	}
-	var line string
-	for l := range strings.SplitSeq(buf.String(), "\n") {
-		if strings.Contains(l, "scrape failed") && strings.Contains(l, "pipeline=node") {
-			line = l
-		}
-	}
-	if line == "" {
-		t.Fatalf("no scrape-failed line for the node pipeline; log:\n%s", buf.String())
-	}
+	line := scrapeFailedLine(t, buf.String(), pipelineNode)
 	if !strings.Contains(line, "-kubelet-token-file") || strings.Contains(line, "-scrape-auth-secrets") {
 		t.Errorf("the kubelet token failure's note must name -kubelet-token-file and not the metadata service's secret flags; got %q", line)
 	}
@@ -344,5 +337,94 @@ func TestShutdownCancellationIsCountedButNotLogged(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "scrape failed") {
 		t.Errorf("a shutdown-cancelled scrape logged: %q", buf.String())
+	}
+}
+
+// scrapeFailedLine returns the "scrape failed" line logged for pipeline.
+func scrapeFailedLine(t *testing.T, log, pipeline string) string {
+	t.Helper()
+	for l := range strings.SplitSeq(log, "\n") {
+		if strings.Contains(l, "scrape failed") && strings.Contains(l, "pipeline="+pipeline+" ") {
+			return l
+		}
+	}
+	t.Fatalf("no scrape-failed line for the %s pipeline; log:\n%s", pipeline, log)
+	return ""
+}
+
+// net/http replaces the TLS error with its own when the port answers in plaintext HTTP, so
+// only a real server shows what a scrape sees.
+func TestTLSScrapeOfAPlaintextPortIsATLSFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("up 1\n"))
+	}))
+	defer srv.Close()
+
+	var buf strings.Builder
+	before := obs.ScrapeFailures.WithLabelValues(pipelineTargets, reasonTLS).Value()
+	s := debugScraper(Config{
+		Node: "node1", Interval: time.Hour, Timeout: 5 * time.Second, Exporter: &captureExporter{},
+		Targets: staticTargets{testTarget(strings.Replace(srv.URL, "http://", "https://", 1))},
+	}, &buf)
+	s.cycle(context.Background())
+
+	line := scrapeFailedLine(t, buf.String(), pipelineTargets)
+	if got := obs.ScrapeFailures.WithLabelValues(pipelineTargets, reasonTLS).Value(); got != before+1 {
+		t.Errorf("tls failures = %v, want %v; log: %s", got, before+1, line)
+	}
+	for _, want := range []string{"reason=tls", "check the endpoint's scheme", "tlsConfig.ca", "insecureSkipVerify"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("log is missing %q; got %q", want, line)
+		}
+	}
+}
+
+// The kubelet is configured by the agent's flags: a note about a monitor's tlsConfig sends
+// the operator to an object that does not exist.
+func TestKubeletTLSFailureNamesTheKubeletFlags(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("up 1\n"))
+	})
+	plain := httptest.NewServer(handler)
+	defer plain.Close()
+	selfSigned := httptest.NewUnstartedServer(handler)
+	selfSigned.Config.ErrorLog = log.New(io.Discard, "", 0) // the refused handshake is the point
+	selfSigned.StartTLS()
+	defer selfSigned.Close()
+
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		insecure bool
+	}{
+		{"unverifiable certificate", selfSigned.URL, false},
+		{"plaintext port", strings.Replace(plain.URL, "http://", "https://", 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf strings.Builder
+			s := debugScraper(Config{
+				Node: "node1", Interval: time.Hour, Timeout: 5 * time.Second,
+				Exporter: &captureExporter{}, Targets: staticTargets{},
+				Kubelet: KubeletConfig{
+					Endpoint: tc.endpoint, InsecureTLS: tc.insecure,
+					Cadvisor: true, NodeMetrics: true, Summary: true,
+				},
+			}, &buf)
+			s.cycle(context.Background())
+
+			for _, p := range []string{pipelineCadvisor, pipelineNode, pipelineSummary} {
+				line := scrapeFailedLine(t, buf.String(), p)
+				for _, want := range []string{"reason=tls", "-kubelet-endpoint", "-kubelet-insecure-tls"} {
+					if !strings.Contains(line, want) {
+						t.Errorf("log is missing %q; got %q", want, line)
+					}
+				}
+				for _, wrong := range []string{"monitor", "tlsConfig", "insecureSkipVerify"} {
+					if strings.Contains(line, wrong) {
+						t.Errorf("a kubelet failure names %q; got %q", wrong, line)
+					}
+				}
+			}
+		})
 	}
 }

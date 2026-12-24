@@ -84,14 +84,16 @@ func (c Config) Validate() error {
 // failures.
 var ErrSecretKeyNotFound = errors.New("key not in secret")
 
-// SecretReader resolves one Secret key's value.
+// SecretReader resolves one Secret key's value. ctx is the service's own, not a
+// request's: it carries the read's timeout, so a deadline exceeded is the cluster's
+// failure, and it is cancelled only at shutdown. Get must return when it ends.
 type SecretReader interface {
 	Get(ctx context.Context, namespace, name, key string) (string, error)
 }
 
 // Server serves container metadata and node scrape targets.
 type Server struct {
-	secrets          SecretReader
+	secretReads      *secretReads // nil when /v1/scrape-auth is off
 	scrapeAuthTokens func() []string
 	store            *store.Store
 	services         *services.Index
@@ -178,8 +180,7 @@ type Server struct {
 
 // New creates a Server.
 func New(cfg Config) *Server {
-	return &Server{
-		secrets:           cfg.Secrets,
+	s := &Server{
 		scrapeAuthTokens:  cfg.ScrapeAuthTokens,
 		store:             cfg.Store,
 		services:          cfg.Services,
@@ -202,6 +203,10 @@ func New(cfg Config) *Server {
 		warnAuthDenied:    logdedupe.New(maxScrapeAuthDeniedRefs, scrapeAuthWarnEvery),
 		draining:          make(chan struct{}),
 	}
+	if cfg.Secrets != nil {
+		s.secretReads = newSecretReads(cfg.Secrets, s.noteAbandonedRead)
+	}
+	return s
 }
 
 // Drain releases every request parked waiting for metadata and refuses later
@@ -226,6 +231,15 @@ func (s *Server) Drain() int {
 		}
 	})
 	return released
+}
+
+// StopSecretReads cancels the Secret reads still running, which outlive their
+// requests, and refuses later ones. Call it after http.Server.Shutdown, so that
+// requests in flight still get their credential.
+func (s *Server) StopSecretReads() {
+	if s.secretReads != nil {
+		s.secretReads.stop()
+	}
 }
 
 // log returns the configured logger, or the process default.

@@ -110,7 +110,7 @@ const (
 
 type wireField struct {
 	num  int32  // truncated exactly as pdata's ConsumeTag truncates it
-	typ  uint32 // not uint64: a 40-byte struct makes the whole walk about 3x slower
+	typ  uint32 // not uint64: that grows the struct to 40 bytes and slows the whole walk
 	data []byte
 }
 

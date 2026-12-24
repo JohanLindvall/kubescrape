@@ -62,6 +62,15 @@ func wrep(num int, payload []byte, n int) []byte {
 	return out
 }
 
+// nest wraps payload in one message per field number, outermost first, so payload
+// sits at wire depth len(path).
+func nest(path []int, payload []byte) []byte {
+	for _, num := range slices.Backward(path) {
+		payload = wf(num, payload)
+	}
+	return payload
+}
+
 // amplifierShape is one wire payload of a single repeated sub-message.
 type amplifierShape struct {
 	name   string
@@ -282,8 +291,8 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 	for num := range 40 {
 		nums = append(nums, num+1)
 	}
-	const varint, fixed64, groupStart, groupEnd, fixed32 = 0, 1, 3, 4, 5 // wire types
-	scalarValues := map[uint64][]byte{varint: {0}, fixed64: make([]byte, 8), fixed32: make([]byte, 4)}
+	const groupStart, groupEnd, fixed32 = 3, 4, 5 // the wire types decodedsize.go does not name
+	scalarValues := map[uint64][]byte{wireVarint: {0}, wireI64: make([]byte, 8), fixed32: make([]byte, 4)}
 	// What pdata skips and reads on past, so the estimate must too.
 	skipped := map[string][]byte{
 		"a group start":  wireTag(50, groupStart),
@@ -315,7 +324,7 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 		{name: "key value", signals: "logs", path: []int{1, 2, 2, 6}, empty: 1088, fields: costs{2: 16}},
 		{name: "any value", signals: "logs", path: []int{1, 2, 2, 5}, empty: 1024,
 			fields:  costs{1: 16, 5: 80, 6: 112, 7: 16},
-			scalars: map[tag]int64{{2, varint}: 16, {3, varint}: 16, {8, varint}: 16, {4, fixed64}: 16}},
+			scalars: map[tag]int64{{2, wireVarint}: 16, {3, wireVarint}: 16, {8, wireVarint}: 16, {4, wireI64}: 16}},
 		{name: "array value", signals: "logs", path: []int{1, 2, 2, 5, 5}, empty: 1072, fields: costs{1: 48}},
 		{name: "kvlist value", signals: "logs", path: []int{1, 2, 2, 5, 6}, empty: 1072, fields: costs{1: 80}},
 
@@ -336,9 +345,9 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 		{name: "histogram exemplar", signals: "metrics", path: []int{1, 2, 2, 9, 1, 8}, empty: 1456, fields: costs{7: 80}},
 		{name: "exponential exemplar", signals: "metrics", path: []int{1, 2, 2, 10, 1, 11}, empty: 1456, fields: costs{7: 80}},
 		{name: "positive buckets", signals: "metrics", path: []int{1, 2, 2, 10, 1, 8}, empty: 1328,
-			fields: costs{2: 176}, scalars: map[tag]int64{{2, varint}: 16}},
+			fields: costs{2: 176}, scalars: map[tag]int64{{2, wireVarint}: 16}},
 		{name: "negative buckets", signals: "metrics", path: []int{1, 2, 2, 10, 1, 9}, empty: 1328,
-			fields: costs{2: 176}, scalars: map[tag]int64{{2, varint}: 16}},
+			fields: costs{2: 176}, scalars: map[tag]int64{{2, wireVarint}: 16}},
 
 		{name: "span", signals: "traces", path: []int{1, 2, 2}, empty: 1024, fields: costs{9: 80, 11: 160, 13: 176}},
 		{name: "span event", signals: "traces", path: []int{1, 2, 2, 11}, empty: 1120, fields: costs{3: 80}},
@@ -352,10 +361,7 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 			t.Run(signal+" "+m.name, func(t *testing.T) {
 				check := func(what string, payload []byte, want int64) {
 					t.Helper()
-					for _, num := range slices.Backward(m.path) {
-						payload = wf(num, payload)
-					}
-					if got := (amplifierShape{m.name, signal, payload}).size(); got != want {
+					if got := (amplifierShape{m.name, signal, nest(m.path, payload)}).size(); got != want {
 						t.Errorf("%s: estimated %d bytes, want %d", what, got, want)
 					}
 				}
@@ -377,34 +383,70 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 	}
 }
 
-// A chain deeper than the nesting guard admits must cost more than any budget. The
-// first message past the limit is an AnyValue in a chain of arrays, and a KeyValue
-// in a chain of maps in a body.
+// A KeyValue or AnyValue at wire depth 100, the deepest the nesting guard admits, is
+// charged like any other, and one at 101 costs more than any budget. Every route into
+// attributes counts its own depth, so each is tested at both.
 func TestEstimateSaturatesPastTheNestingBound(t *testing.T) {
-	maps := func(levels int, inner []byte) []byte {
-		for range levels {
-			inner = wf(2, wf(6, wf(1, inner))) // KeyValue{value: AnyValue{kvlist: {inner}}}
-		}
-		return inner
-	}
-	record := func(rec []byte) []byte { return wf(1, wf(2, wf(2, rec))) }
-	const saturated = 1 << 40
-	for _, tc := range []struct {
-		name string
-		body []byte
-		want int64
+	const limit, saturated = 100, 1 << 40
+	for _, route := range []struct {
+		name    string
+		signals []string
+		path    []int // field numbers from the request down to the first AnyValue
+		empty   int64 // the estimate with nothing in that AnyValue
 	}{
-		{"any value at depth 100", record(wf(5, nestedAnyValue(48, nil))), 4864},
-		{"any value at depth 102", record(wf(5, nestedAnyValue(49, nil))), saturated},
-		{"key value at depth 100", record(wf(6, maps(32, nil))), 4672},
-		{"key value at depth 102", record(wf(5, wf(6, wf(1, maps(32, nil))))), saturated},
+		{"resource attribute", []string{"logs", "metrics", "traces"}, []int{1, 1, 1, 2}, 576},
+		{"scope attribute", []string{"logs", "metrics", "traces"}, []int{1, 2, 1, 3, 2}, 832},
+		{"record body", []string{"logs"}, []int{1, 2, 2, 5}, 1024},
+		{"record attribute", []string{"logs"}, []int{1, 2, 2, 6, 2}, 1088},
+		{"metric metadata", []string{"metrics"}, []int{1, 2, 2, 12, 2}, 1088},
+		{"gauge point attribute", []string{"metrics"}, []int{1, 2, 2, 5, 1, 7, 2}, 1392},
+		{"sum point attribute", []string{"metrics"}, []int{1, 2, 2, 7, 1, 7, 2}, 1392},
+		{"histogram point attribute", []string{"metrics"}, []int{1, 2, 2, 9, 1, 9, 2}, 1392},
+		{"exponential point attribute", []string{"metrics"}, []int{1, 2, 2, 10, 1, 1, 2}, 1392},
+		{"summary point attribute", []string{"metrics"}, []int{1, 2, 2, 11, 1, 7, 2}, 1392},
+		{"gauge exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 5, 1, 5, 7, 2}, 1520},
+		{"sum exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 7, 1, 5, 7, 2}, 1520},
+		{"histogram exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 9, 1, 8, 7, 2}, 1520},
+		{"exponential exemplar attribute", []string{"metrics"}, []int{1, 2, 2, 10, 1, 11, 7, 2}, 1520},
+		{"span attribute", []string{"traces"}, []int{1, 2, 2, 9, 2}, 1088},
+		{"span event attribute", []string{"traces"}, []int{1, 2, 2, 11, 3, 2}, 1184},
+		{"span link attribute", []string{"traces"}, []int{1, 2, 2, 13, 4, 2}, 1200},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := amplifierShape{tc.name, "logs", tc.body}.size()
-			if got != tc.want && (tc.want < saturated || got < saturated) {
-				t.Errorf("estimated %d bytes, want %d", got, tc.want)
+		// An array level is two messages and a map level three, so up to two arrays
+		// reach any depth exactly.
+		chain := func(depth int) (path []int, cost int64) {
+			path, cost = slices.Clone(route.path), route.empty
+			for (depth-len(path))%3 != 0 {
+				path, cost = append(path, 5, 1), cost+80 // array_value, values
 			}
-		})
+			for len(path) < depth {
+				path, cost = append(path, 6, 1, 2), cost+112 // kvlist_value, values, value
+			}
+			return path, cost
+		}
+		for _, signal := range route.signals {
+			for _, depth := range []int{limit, limit + 1} {
+				anyPath, anyCost := chain(depth)
+				kvPath, kvCost := chain(depth + 1)
+				kvPath = kvPath[:depth] // without the last KeyValue's value, which costs nothing
+				for _, tc := range []struct {
+					last string
+					path []int
+					cost int64
+				}{{"any value", anyPath, anyCost}, {"key value", kvPath, kvCost}} {
+					t.Run(fmt.Sprintf("%s %s/%s at depth %d", signal, route.name, tc.last, depth), func(t *testing.T) {
+						got := amplifierShape{route.name, signal, nest(tc.path, nil)}.size()
+						if depth > limit {
+							if got < saturated {
+								t.Errorf("estimated %d bytes, want at least %d", got, int64(saturated))
+							}
+						} else if got != tc.cost {
+							t.Errorf("estimated %d bytes, want %d", got, tc.cost)
+						}
+					})
+				}
+			}
+		}
 	}
 }
 

@@ -171,12 +171,11 @@ func (b *batcher) addSummary(family string, acc *summAcc) {
 	if !ok {
 		m = b.createMetric(family, acc.meta, shapeSummary)
 	}
-	dp, ok := summaryDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeSummary(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillSummaryPoint(dp, acc)
-	putLabels(dp.Attributes(), acc.labels)
+	putLabels(attrs, acc.labels)
 	b.points++
-	b.bytes += summBytes(acc)
+	b.bytes += bytes
 }

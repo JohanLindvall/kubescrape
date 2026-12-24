@@ -222,15 +222,17 @@ func writeExponential(m pmetric.Metric, startTS, scrapeTS pcommon.Timestamp, p e
 	return dp.Attributes(), expHistBytes(&p), true
 }
 
-func summaryDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.SummaryDataPoint, bool) {
+func writeSummary(m pmetric.Metric, startTS, scrapeTS pcommon.Timestamp, acc *summAcc) (attrs pcommon.Map, bytes int, ok bool) {
 	if m.Type() != pmetric.MetricTypeSummary {
 		obs.ScrapeCollisions.Inc()
-		return pmetric.SummaryDataPoint{}, false
+		return pcommon.Map{}, 0, false
 	}
+	ts := pointTS(acc.ts, scrapeTS)
 	dp := m.Summary().DataPoints().AppendEmpty()
 	dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
 	dp.SetTimestamp(ts)
-	return dp, true
+	fillSummaryPoint(dp, acc)
+	return dp.Attributes(), summBytes(acc), true
 }
 
 // The shape funcs initialize a just-created metric's kind. A function taking one

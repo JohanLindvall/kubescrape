@@ -360,12 +360,11 @@ func (b *splitBatcher) addExponential(family string, p expPoint) {
 
 func (b *splitBatcher) addSummary(family string, acc *summAcc) {
 	m, rule, dpa := b.metric(family, acc.meta, acc.labels, shapeSummary)
-	dp, ok := summaryDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeSummary(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillSummaryPoint(dp, acc)
-	b.putSplitLabels(dp.Attributes(), rule, acc.labels, dpa)
+	b.putSplitLabels(attrs, rule, acc.labels, dpa)
 	b.points++
-	b.bytes += summBytes(acc) + labelBytes(dpa)
+	b.bytes += bytes + labelBytes(dpa)
 }

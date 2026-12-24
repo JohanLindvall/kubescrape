@@ -474,14 +474,13 @@ func (cb *cadvisorBatcher) addSummary(family string, acc *summAcc) {
 		return
 	}
 	m, podScoped := cb.metric(ident, family, acc.meta, shapeSummary)
-	dp, ok := summaryDataPoint(m, cb.startTS, pointTS(acc.ts, cb.scrapeTS))
+	attrs, bytes, ok := writeSummary(m, cb.startTS, cb.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillSummaryPoint(dp, acc)
-	cb.putFilteredLabels(dp.Attributes(), acc.labels, podScoped, ident.keepsCgroupID())
+	cb.putFilteredLabels(attrs, acc.labels, podScoped, ident.keepsCgroupID())
 	cb.points++
-	cb.bytes += summBytes(acc)
+	cb.bytes += bytes
 }
 
 func (cb *cadvisorBatcher) putFilteredLabels(attrs pcommon.Map, labels []Label, podScoped, keepID bool) {

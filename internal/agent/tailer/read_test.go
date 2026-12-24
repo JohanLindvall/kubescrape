@@ -615,8 +615,13 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	}
 	_ = f.f.Close()
 	f.f = nil
-	f.restore(401, nil)
-	f.exportedHighs = map[int]int64{f.tail: 401}
+	f.restore(301, nil)
+	// A line delivered while an earlier one is still buffered.
+	f.stStdout.push(logItem{start: pos{f.tail, 301}, end: pos{f.tail, 350}})
+	f.settle(claims{f.tail: 401})
+	if !f.withholds() {
+		t.Fatal("setup: no withheld high")
+	}
 	tailBefore := f.tail
 
 	// Below the committed offset with the head intact, so only the size shows the
@@ -638,9 +643,9 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 			"incarnation that is gone, so a batched entry (or a withheld high) from it still commits against them",
 			f.tail)
 	}
-	if len(f.exportedHighs) != 0 {
-		t.Fatalf("exportedHighs = %v, want empty: those positions name bytes the truncation destroyed, and "+
-			"re-offering them advances `committed` past content this file never read", f.exportedHighs)
+	if f.withholds() {
+		t.Fatalf("the withheld highs survived: those positions name bytes the truncation destroyed, and " +
+			"re-offering them advances `committed` past content this file never read")
 	}
 	if got := obs.LogRotations.Value() - rotations; got != 1 {
 		t.Fatalf("kubescrape_log_rotations_total moved by %v, want 1: handleRotation's truncated arm counts the "+

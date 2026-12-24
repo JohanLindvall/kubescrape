@@ -1399,7 +1399,7 @@ func TestRotationKeepsAnUnflushedReplayFeedFrontier(t *testing.T) {
 
 // A rotation that does not carry the pipeline leaves older segments' replay frontiers
 // (fedTo, skipTo, discarding) and `fed` alone: what was live still is. The new segment's
-// lines were just fed, so it is fed either way. proposeCandidates reads those flags.
+// lines were just fed, so it is fed either way. claim reads those flags.
 func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 	for _, wasFed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("wasFed=%v", wasFed), func(t *testing.T) {

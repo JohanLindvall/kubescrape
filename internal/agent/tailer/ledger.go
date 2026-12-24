@@ -48,6 +48,19 @@ type ledger struct {
 
 	// committed is the tail's commit frontier.
 	committed int64
+	// skipEnd is the end of the newest line consumed without being fed:
+	// rate-dropped, blank or oversized. No entry ever commits such a line, so
+	// absorbSkipped uses this to move committed past a trailing run of them;
+	// otherwise a restart would re-deliver dropped lines.
+	//
+	// Always a line boundary, never a position inside an unfinished oversized
+	// line, or a restart could resume mid-line.
+	skipEnd int64
+	// exportedHighs are the ends of exported entries whose commit was withheld by
+	// a group still buffered on another stream; the next settle offers them again.
+	// Keyed by segment id: a single maximum would lose an older segment's high,
+	// and that segment could then never retire.
+	exportedHighs map[int]int64
 
 	// segSeq issues segment ids; tail is the live file's. A truncation starts a
 	// new tail without recording the old segment, and batch entries naming the
@@ -87,11 +100,11 @@ func (l *ledger) fedEnd() int64 {
 }
 
 // absorbSkipped advances committed across bytes that were read but never fed
-// (file.skipEnd), which no entry can commit. fedEnd() == committed proves that no
+// (skipEnd), which no entry can commit. fedEnd() == committed proves that no
 // tail line is still buffered or unflushed.
-func (f *file) absorbSkipped() {
-	if f.skipEnd > f.committed && f.fedEnd() == f.committed {
-		f.committed = f.skipEnd
+func (l *ledger) absorbSkipped() {
+	if l.skipEnd > l.committed && l.fedEnd() == l.committed {
+		l.committed = l.skipEnd
 	}
 }
 
@@ -210,6 +223,85 @@ func (l *ledger) committedIn(seg int) (int64, bool) {
 	return 0, false
 }
 
+// claims are the positions one export covers in one file, by segment id. A position in
+// a dead segment commits nothing.
+type claims map[int]int64
+
+// claim adds one entry to c. Segments the entry traversed are claimed through their
+// recorded end, but only when fed: a budget-cut replay leaves part of one unread, and
+// committing it would lose those lines. Test segment.fed, not segmentsFed, which is
+// false during every mid-replay flush: the claim is never offered again, so the segment
+// could not retire.
+func (l *ledger) claim(c claims, start, end pos) {
+	if end.off > c[end.seg] {
+		c[end.seg] = end.off
+	}
+	if start.seg != end.seg {
+		for _, sg := range l.segments {
+			if sg.id >= start.seg && sg.id < end.seg && sg.fed && sg.to > c[sg.id] {
+				c[sg.id] = sg.to
+			}
+		}
+	}
+}
+
+// settle commits what a delivered or permanently rejected export claimed, as far as
+// nothing before it is still buffered. It returns the segments this completes, whose
+// files the caller must close.
+func (l *ledger) settle(c claims) (retired []*segment) {
+	for seg, off := range l.exportedHighs {
+		if off > c[seg] {
+			c[seg] = off
+		}
+	}
+	l.exportedHighs = nil
+	wm, buffered := l.watermark()
+	for seg, off := range c {
+		// Older segments than the watermark's are unconstrained.
+		to := off
+		if buffered && wm.seg < seg {
+			to = 0
+		} else if buffered && wm.seg == seg {
+			to = min(off, wm.off)
+		}
+		if sg := l.commit(seg, to); sg != nil {
+			retired = append(retired, sg)
+		}
+		// Not for a dead id, which would be offered again forever.
+		if committed, ok := l.committedIn(seg); ok && off > committed {
+			if l.exportedHighs == nil {
+				l.exportedHighs = make(map[int]int64, 1)
+			}
+			l.exportedHighs[seg] = off
+		}
+	}
+	// This may have covered the last fed line ahead of skipped bytes. On a quiet file
+	// nothing else would move committed past them.
+	l.absorbSkipped()
+	return retired
+}
+
+// commit moves a segment's frontier up to off. It drops and returns a segment whose whole
+// range is then committed.
+func (l *ledger) commit(seg int, off int64) *segment {
+	if seg == l.tail {
+		l.committed = max(l.committed, off)
+		return nil
+	}
+	s := l.segmentByID(seg)
+	if s == nil || off <= s.committed {
+		return nil
+	}
+	s.committed = off
+	// to < 0 is open-ended. Without this check the first commit would retire the
+	// segment and lose the rest of its range.
+	if s.to < 0 || s.committed < s.to {
+		return nil
+	}
+	l.drop(s)
+	return s
+}
+
 // segment is a rotated-away file incarnation whose byte range is not yet fully
 // committed.
 type segment struct {
@@ -219,7 +311,7 @@ type segment struct {
 	// fed reports whether the owed range is live (in the pipeline or the unflushed
 	// batch), so an entry traversing the segment covers it through to. Per
 	// segment, because segmentsFed stays false until the whole replay pass
-	// finishes (see proposeCandidates).
+	// finishes (see claim).
 	fed bool
 	// [committed, to) is the range still owed; the segment retires once
 	// committed reaches to. A negative to is open-ended: the end was never

@@ -81,17 +81,9 @@ type file struct {
 	lastFed      time.Time
 
 	f         *os.File
-	readPos   int64 // fd position
-	lineStart int64 // offset of the first byte not yet consumed as a line
-	// skipEnd is the end of the newest line consumed without being fed:
-	// rate-dropped, blank or oversized. No entry ever commits such a line, so
-	// absorbSkipped uses this to move committed past a trailing run of them;
-	// otherwise a restart would re-deliver dropped lines.
-	//
-	// Always a line boundary, never a position inside an unfinished oversized
-	// line, or a restart could resume mid-line.
-	skipEnd int64
-	pending []byte // incomplete physical line carried between sweeps
+	readPos   int64  // fd position
+	lineStart int64  // offset of the first byte not yet consumed as a line
+	pending   []byte // incomplete physical line carried between sweeps
 	// pendingBase is the backing array of pending. consume re-slices pending
 	// forward, and appendPending moves the remainder back to the front, so that
 	// reads do not allocate.
@@ -154,11 +146,6 @@ type file struct {
 	// rewindGen counts rewinds. A loop that flushes mid-pass must stop when it
 	// moved: what it had fed was purged unemitted.
 	rewindGen int
-	// exportedHighs are the ends of exported entries whose commit was withheld by
-	// a group still buffered on another stream; the next flush offers them again.
-	// Keyed by segment id: a single maximum would lose an older segment's high,
-	// and that segment could then never retire.
-	exportedHighs map[int]int64
 	// observed identifies entries already through the per-record chain that a
 	// rewind may re-read (logchain.Input.Observed).
 	//

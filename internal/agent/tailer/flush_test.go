@@ -490,8 +490,7 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 	f.restore(7, nil) // the old id is now dead
 
 	inf := &batchInfo{
-		cands: map[*file]map[int]int64{f: {deadSeg: 100}},
-		highs: map[*file]map[int]int64{f: {deadSeg: 100}},
+		claimed: map[*file]claims{f: {deadSeg: 100}},
 	}
 	tl.commitBatch(inf)
 	if f.frontier() != 7 {
@@ -511,7 +510,7 @@ func TestDeadSegmentCandidateCommitsNothing(t *testing.T) {
 }
 
 // While another stream's group is buffered, the watermark clamp withholds a delivered
-// record's commit. It must be offered again once the group resolves (file.exportedHighs),
+// record's commit. It must be offered again once the group resolves (ledger.exportedHighs),
 // or committed stays below readPos for good: a phantom lag, a held fd and duplicates after
 // a restart.
 func TestWithheldCommitReleasedOnceGroupResolves(t *testing.T) {
@@ -616,34 +615,34 @@ func TestPermanentRejectionDropsAndKeepsShipping(t *testing.T) {
 // segment's `to` would retire it over lines nobody has fed.
 func TestTraversedSegmentsAreNotClaimedWhileUnfed(t *testing.T) {
 	sg := &segment{id: 1, committed: 100, to: 5000}
-	f := &file{ledger: ledger{segments: []*segment{sg}, tail: 2}}
-	e := entry{file: f, start: pos{seg: 1, off: 4000}, end: pos{seg: 2, off: 80}}
+	l := ledger{segments: []*segment{sg}, tail: 2}
+	start, end := pos{seg: 1, off: 4000}, pos{seg: 2, off: 80}
 
 	// Interrupted: segment 1 still owes [committed, to).
-	cands := map[*file]map[int]int64{}
-	proposeCandidates(cands, e)
-	if off, ok := cands[f][1]; ok {
+	c := claims{}
+	l.claim(c, start, end)
+	if off, ok := c[1]; ok {
 		t.Errorf("claimed segment 1 through %d while its range was still unfed; committing it retires the segment over unread lines", off)
 	}
-	if cands[f][2] != 80 {
-		t.Errorf("the entry's own end must still commit, got %d", cands[f][2])
+	if c[2] != 80 {
+		t.Errorf("the entry's own end must still commit, got %d", c[2])
 	}
 
 	// Fed: every owed line is live, so the entry covers the segment.
 	sg.fed = true
-	cands = map[*file]map[int]int64{}
-	proposeCandidates(cands, e)
-	if cands[f][1] != 5000 {
-		t.Errorf("a fed traversed segment must be proposed complete, got %d", cands[f][1])
+	c = claims{}
+	l.claim(c, start, end)
+	if c[1] != 5000 {
+		t.Errorf("a fed traversed segment must be proposed complete, got %d", c[1])
 	}
 
 	// The gate is per segment: the file-level segmentsFed is false for the whole replay
 	// pass, and a claim dropped at flush time is never made again.
-	f.segmentsFed = false
-	cands = map[*file]map[int]int64{}
-	proposeCandidates(cands, e)
-	if cands[f][1] != 5000 {
-		t.Errorf("a fed segment was not claimed during a replay pass (segmentsFed false), got %d; nothing re-offers it, so the segment can never retire", cands[f][1])
+	l.segmentsFed = false
+	c = claims{}
+	l.claim(c, start, end)
+	if c[1] != 5000 {
+		t.Errorf("a fed segment was not claimed during a replay pass (segmentsFed false), got %d; nothing re-offers it, so the segment can never retire", c[1])
 	}
 }
 
@@ -663,20 +662,16 @@ func TestWithheldCommitsAreRememberedPerSegment(t *testing.T) {
 	f.newTail()
 	newSeg := f.tail
 
-	// Both segments have highs that were delivered while the clamp held their candidates
-	// back.
-	inf := &batchInfo{
-		cands: map[*file]map[int]int64{f: {oldSeg: 10, newSeg: 0}},
-		highs: map[*file]map[int]int64{f: {oldSeg: 100, newSeg: 50}},
-	}
-	tl.advanceBatch(inf)
+	// Both segments have lines that are delivered while one before them is still buffered.
+	f.stStdout.push(logItem{start: pos{oldSeg, 10}, end: pos{oldSeg, 20}})
+	tl.advanceBatch(&batchInfo{claimed: map[*file]claims{f: {oldSeg: 100, newSeg: 50}}})
 
-	if got := f.exportedHighs[oldSeg]; got != 100 {
-		t.Errorf("the OLDER segment's withheld high was forgotten: exportedHighs[%d] = %d, want 100 "+
+	if got := f.withheld(oldSeg); got != 100 {
+		t.Errorf("the OLDER segment's withheld high was forgotten: withheld(%d) = %d, want 100 "+
 			"(it can never retire, so its fd and checkpoint entry leak)", oldSeg, got)
 	}
-	if got := f.exportedHighs[newSeg]; got != 50 {
-		t.Errorf("the newer segment's withheld high was forgotten: exportedHighs[%d] = %d, want 50", newSeg, got)
+	if got := f.withheld(newSeg); got != 50 {
+		t.Errorf("the newer segment's withheld high was forgotten: withheld(%d) = %d, want 50", newSeg, got)
 	}
 }
 
@@ -778,10 +773,10 @@ func TestCandidateInANewerSegmentThanTheWatermarkIsWithheld(t *testing.T) {
 		t.Fatalf("committed = %d, want 0: the checkpoint advanced past frag-b, still buffered at [0,%d) "+
 			"of the new inode — a crash here loses the middle of the joined record", f.frontier(), end2)
 	}
-	if f.exportedHighs[f.tail] != end3 {
-		t.Fatalf("exportedHighs = %v, want the withheld high %d re-offered at the next flush "+
+	if f.withheld(f.tail) != end3 {
+		t.Fatalf("withheld high = %v, want %d re-offered at the next flush "+
 			"(without it `committed` never catches up: the fd is pinned and the lag gauges show phantom backlog)",
-			f.exportedHighs, end3)
+			f.withheld(f.tail), end3)
 	}
 }
 
@@ -818,9 +813,9 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 	if f.frontier() != 0 {
 		t.Fatalf("precondition: committed = %d, want 0 (the open P run should clamp every commit)", f.frontier())
 	}
-	high := f.exportedHighs[f.tail]
+	high := f.withheld(f.tail)
 	if high != off {
-		t.Fatalf("precondition: exportedHighs = %v, want the withheld high %d", f.exportedHighs, off)
+		t.Fatalf("precondition: withheld high = %v, want %d", high, off)
 	}
 	tailBefore := f.tail
 
@@ -834,10 +829,10 @@ func TestARewoundFilesWithheldHighsCannotCommitReplacementBytes(t *testing.T) {
 		t.Fatalf("a rewind issued a fresh tail id (%d -> %d); this test's premise is that it does NOT, "+
 			"which is what leaves a stale high live against the reused id", tailBefore, f.tail)
 	}
-	if len(f.exportedHighs) != 0 {
-		t.Fatalf("exportedHighs = %v after a rewind, want empty: every one of those positions lies above "+
+	if f.withholds() {
+		t.Fatalf("the withheld highs survived a rewind: every one of those positions lies above "+
 			"`committed`, so the re-read re-proposes them — keeping them buys nothing and lets a replacement's "+
-			"checkpoint jump to %d", f.exportedHighs, high)
+			"checkpoint jump to %d", high)
 	}
 
 	// The file is truncated and rewritten shorter. readPos is 0, so nothing detects the

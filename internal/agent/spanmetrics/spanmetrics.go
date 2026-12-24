@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/cumagg"
+	"github.com/JohanLindvall/kubescrape/internal/metrics"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
@@ -395,7 +396,7 @@ func (g *Generator) renderRED(sm pmetric.ScopeMetrics, now time.Time) {
 	dur := cumagg.HistMetric(sm, g.prefix+".duration", "Span duration in seconds, by dimensions.")
 	for i := range snap {
 		s := &snap[i]
-		start := cumagg.StartBefore(pcommon.NewTimestampFromTime(s.start), ts)
+		start := metrics.StartBefore(pcommon.NewTimestampFromTime(s.start), ts)
 		cp := calls.AppendEmpty()
 		putDims(cp.Attributes(), g.names, s.dims)
 		cp.SetStartTimestamp(start)

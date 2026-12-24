@@ -123,6 +123,15 @@ func TestJoinErrsClassification(t *testing.T) {
 	if got := JoinErrs([]error{nil, bad}); got != error(bad) {
 		t.Errorf("a lone failure came back as %v, want it unchanged", got)
 	}
+	for _, errs := range [][]error{{bad, down}, {bad, grpcBad}, {down, bad}} {
+		if isPartlyDelivered(JoinErrs(errs)) {
+			t.Errorf("JoinErrs(%v) claims a partial delivery", errs)
+		}
+		errs[0] = MarkPartlyDelivered(errs[0])
+		if err := JoinErrs(errs); !isPartlyDelivered(err) {
+			t.Errorf("JoinErrs(%v) lost the partial delivery", errs)
+		}
+	}
 	for _, errs := range [][]error{{bad, grpcBad}, {bad, down}} {
 		msg := JoinErrs(errs).Error()
 		if strings.Contains(msg, "\n") {

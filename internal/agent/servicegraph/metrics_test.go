@@ -674,7 +674,7 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 
 	r.Record(edge("frontend", "checkout"))
 	r.Record(edge("frontend", "checkout"))
-	now = now.Add(time.Second) // a start equal to the export's time is omitted
+	now = now.Add(time.Second) // so that the points carry a start
 	exp := &capExporter{}
 	export(t, r, exp)
 	first := exp.last(t)["traces_service_graph_request_total"].Sum().DataPoints().At(0)

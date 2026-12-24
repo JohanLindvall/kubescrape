@@ -43,10 +43,6 @@ func forEachNumberPoint(exp *capExporter, fn func(m pmetric.Metric, dp pmetric.N
 	}
 }
 
-// StartTimeUnixNano == TimeUnixNano encodes a point that RESET at that instant, and
-// snapshot() does not reset counters. Stamping the export time on both would make a
-// cumulative-to-delta consumer report the whole running total every interval, and
-// Google Cloud Monitoring rejects such a point.
 func TestCumulativeStartIsNotTheExportTime(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)

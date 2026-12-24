@@ -662,6 +662,10 @@ func (s *series) snapshot(ts time.Time) []sample {
 	out := make([]sample, 0, s.count)
 	add := func(samp *expiringSample, emit sample) {
 		samp.endedAt = ts.Unix() + 1
+		// Without a start the baseline zeros cannot be sent, so they stay due.
+		if startOf(emit, ts) != 0 {
+			samp.initial = false
+		}
 		out = append(out, emit)
 	}
 	for samp := range s.all() {
@@ -689,7 +693,6 @@ func (s *series) snapshot(ts time.Time) []sample {
 			// replaces it, and a failed export already retained it.
 			emit.final = !samp.sealed
 			add(samp, emit)
-			samp.initial = false
 			samp.sealed = true
 			samp.exported = true
 			continue
@@ -703,7 +706,6 @@ func (s *series) snapshot(ts time.Time) []sample {
 				if !samp.exported {
 					add(samp, samp.emit())
 				}
-				samp.initial = false
 				samp.exported = true
 				continue
 			}
@@ -712,7 +714,6 @@ func (s *series) snapshot(ts time.Time) []sample {
 			if !samp.exported {
 				add(samp, samp.emitFinal())
 			}
-			samp.initial = false
 			samp.count = 0
 			samp.value = 0
 			samp.start = now
@@ -720,20 +721,22 @@ func (s *series) snapshot(ts time.Time) []sample {
 			continue
 		}
 		add(samp, samp.emit())
-		samp.initial = false
 		samp.exported = true
 	}
 	return out
 }
 
 // rearm hands a FAILED export's claims back to the live samples it read: without
-// `initial` the next export skips the baseline zeros, and without clearing `exported`
-// a series that then goes quiet is never emitted.
+// clearing `exported`, a series that then goes quiet is never emitted.
+//
+// baseline also makes the baseline zeros due again. It must be false when any of the
+// payload was delivered: a value of this series may have arrived, and zeros after it
+// read as a counter reset.
 //
 // Final samples are not in the store; the caller retains them. An aggregating series
 // needs nothing: its window's first emission is final, and clearing `exported` would
 // have the grace delete emit the window twice.
-func (s *series) rearm(samples []sample) {
+func (s *series) rearm(samples []sample, baseline bool) {
 	if s.aggregating() {
 		return
 	}
@@ -745,7 +748,7 @@ func (s *series) rearm(samples []sample) {
 		}
 		if e := s.find(samples[i].key); e != nil {
 			e.exported = false
-			if samples[i].initial {
+			if baseline && samples[i].initial {
 				e.initial = true
 			}
 		}

@@ -189,3 +189,27 @@ func TestBaselineGivenBackAfterALongOutageStaysAfterTheFinalPoint(t *testing.T) 
 		f.wantValues(fresh, 0, 1)
 	})
 }
+
+// A counter seen again within the second of its old stream's final point gets a start
+// after the export, which is omitted; the baseline must wait for the next export.
+func TestBaselineWaitsForAStartThatCanBeSent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newBaselineFixture(t)
+		f.observe()
+		f.export(errors.New("collector unavailable"))
+		time.Sleep(10 * time.Minute)
+		old := f.export(nil) // the grace delete
+
+		f.observe()
+		first := f.export(nil)
+		f.wantValues(first, 1)
+		if first[0].start != 0 {
+			t.Fatalf("start = %v, want it omitted", first[0].start.AsTime())
+		}
+		time.Sleep(20 * time.Second)
+		f.observe()
+		next := f.export(nil)
+		f.wantNewStreamAfter(old[len(old)-1].at, next)
+		f.wantValues(next, 0, 2)
+	})
+}

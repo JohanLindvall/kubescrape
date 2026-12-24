@@ -494,8 +494,11 @@ func (c *Client) exportLogsOnce(ctx context.Context, ld plog.Logs) error {
 // sendParts sends a split payload's parts in order and stops at the first failure. The
 // caller retries the whole payload, so parts already delivered are duplicated.
 func sendParts[T any](ctx context.Context, parts []T, send func(context.Context, T) error) error {
-	for _, part := range parts {
+	for i, part := range parts {
 		if err := send(ctx, part); err != nil {
+			if i > 0 {
+				return MarkPartlyDelivered(err)
+			}
 			return err
 		}
 	}
@@ -609,7 +612,8 @@ func (c *Client) noteSend(signal string, err error, started time.Time) error {
 
 // Retry runs send up to attempts times, waiting between attempts with a doubling
 // backoff capped at backoff.Cap. A PERMANENT rejection returns immediately, and ctx
-// cancellation between attempts returns the last error.
+// cancellation between attempts returns the last error, marked as partly delivered if any
+// attempt was.
 func Retry(ctx context.Context, attempts int, initial time.Duration, send func() error) error {
 	// Always send at least once: attempts <= 0 must not report success for a send that
 	// never happened.
@@ -622,8 +626,12 @@ func Retry(ctx context.Context, attempts int, initial time.Duration, send func()
 		if attempt > 0 && !retryWait(bo, ctx) {
 			return err
 		}
+		partly := isPartlyDelivered(err)
 		if err = send(); err == nil {
 			return nil
+		}
+		if partly {
+			err = MarkPartlyDelivered(err)
 		}
 		if IsPermanent(err) {
 			return err

@@ -25,6 +25,9 @@ func newTestSet(metrics []Dynamic, opts ...Option) (*DynamicMetricSet, error) {
 	return NewDynamicMetricSet(metrics, append(opts, withClock(testNow))...)
 }
 
+// WithClock is withClock for the tests in package metrics_test.
+var WithClock = withClock
+
 // newTestSeries builds a bare series on the pinned clock.
 func newTestSeries(spec seriesSpec) *series {
 	spec.now = testNow

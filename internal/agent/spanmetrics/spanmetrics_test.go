@@ -702,7 +702,7 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	g.now = func() time.Time { return now }
 
 	g.Consume(span("op"))
-	now = now.Add(time.Second) // a start equal to the export's time is omitted
+	now = now.Add(time.Second) // so that the points carry a start
 	exp1 := &capExporter{}
 	_ = g.Export(ctx, exp1, res)
 	calls1, _ := exp1.find("traces.span.metrics.calls")

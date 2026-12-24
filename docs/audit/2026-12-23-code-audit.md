@@ -248,7 +248,7 @@ Each has callers in tests only, or none.
 - **Fixed** `internal/agent/tailer/tailer.go:569-609`: the debounce timer can be a nil channel set by `time.After`. **Fixed** in #79: done as described.
 - `internal/agent/tailer/flush.go:29-92`: `logGrouper` keeps two maps where one keyed by scope covers both. **Open:** tracked in #80.
 - **Rejected** `internal/agent/otlpingest/httpbody.go:420-437`: `openGzip`'s fallback for a missing gzip compressor, which grpc registers in its own init. **Rejected** in #79: it is unreachable today, but gives a safe default if the registration ever goes away.
-- `internal/agent/otlpingest/logchain.go:613-668`: `dedupeResourceKeys` builds two maps.
+- `internal/agent/otlpingest/logchain.go:613-668`: `dedupeResourceKeys` builds two maps. **Recheck:** #79 rejected this because wide resources without duplicates would run the removal pass. That was wrong: comparing the map's length with the attribute count shows that no key repeats, so they need not run it. It needs a benchmark. **Open:** tracked in #80.
 - **Rejected** `internal/agent/otlpexport/otlpexport.go:493, 564`: a protocol default arm and a certificate-pair guard that `Validate` already refuses. **Rejected** in #79: they are unreachable today, but turn a future caller that skips `Validate` into a clear failure.
 - `internal/agent/logchain/resolver.go:282-335`: `LowerSeverity`'s ASCII loop repeats `strings.ToLower`. **Open:** tracked in #80.
 - **Fixed** `internal/agent/attrs/builder.go:214-250`: `overMap` and its closures go away if a nil config becomes `&Config{}`. **Fixed** in #79: `mergeConfig` replaces nil configs, and `overMap` is gone.

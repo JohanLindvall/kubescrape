@@ -32,7 +32,8 @@ import (
 const (
 	decodedResourceBytes = 512
 	decodedScopeBytes    = 256
-	// A log record, a metric shell, a data point or a span.
+	// A log record, a metric shell, a data point or a span. The shell is charged like
+	// an item because point-less metrics are pruned only after they are resident.
 	decodedItemBytes = 256
 	// A KeyValue (40 B) in a []KeyValue: 41 B measured in a long list, ~70 B just
 	// past a doubling. 64 is deliberately between the two, so that an honest 16 MiB
@@ -206,7 +207,8 @@ const (
 )
 
 // wireEdge is one field of a message: the bytes charged for each occurrence, the only
-// wire type pdata accepts for it, and the message it holds.
+// wire type charged (ignored for msgCounts, which pdata accepts in two), and the
+// message it holds.
 type wireEdge struct {
 	cost uint16
 	typ  uint8
@@ -217,15 +219,16 @@ type wireEdge struct {
 // scope_logs, scope_metrics and scope_spans, which pdata still decodes.
 const (
 	fieldDeprecated = 1000
-	slotDeprecated  = 14 // past the highest charged field number
+	slotDeprecated  = 14 // past the highest charged field number (TestDeprecatedSlotIsReserved)
 	wireSlots       = slotDeprecated + 1
 )
 
 // wireSchema holds the charged fields of each message. A field left out costs nothing.
 //
-// One walk over this table is slower than a function per message type, most of all on
-// traces. That is accepted: a field missed here is decoded uncharged on an
-// unauthenticated listener, so the layouts must be easy to check against the protos.
+// One walk over this table is slower on metrics, and most of all on traces, than a
+// function per message type. That is accepted: a field missed here is decoded uncharged
+// on an unauthenticated listener, so the layouts must be easy to check against the
+// protos.
 var wireSchema = [msgTypes][wireSlots]wireEdge{
 	msgLogsRequest:    {1: {decodedResourceBytes, wireLen, msgResourceLogs}},
 	msgMetricsRequest: {1: {decodedResourceBytes, wireLen, msgResourceMetrics}},
@@ -258,16 +261,16 @@ var wireSchema = [msgTypes][wireSlots]wireEdge{
 		2: {decodedItemBytes, wireLen, msgSpan},
 	},
 	msgLogRecord: {
-		5: {0, wireLen, msgAnyValue},
+		5: {0, wireLen, msgAnyValue}, // body
 		6: {decodedAttrBytes, wireLen, msgKeyValue},
 	},
 	msgMetric: {
-		5:  {decodedNodeBytes, wireLen, msgNumberData},
-		7:  {decodedNodeBytes, wireLen, msgNumberData},
+		5:  {decodedNodeBytes, wireLen, msgNumberData}, // gauge
+		7:  {decodedNodeBytes, wireLen, msgNumberData}, // sum
 		9:  {decodedNodeBytes, wireLen, msgHistogramData},
 		10: {decodedNodeBytes, wireLen, msgExpHistogramData},
 		11: {decodedNodeBytes, wireLen, msgSummaryData},
-		12: {decodedAttrBytes, wireLen, msgKeyValue},
+		12: {decodedAttrBytes, wireLen, msgKeyValue}, // metadata
 	},
 	msgNumberData:       {1: {decodedItemBytes, wireLen, msgNumberPoint}},
 	msgHistogramData:    {1: {decodedItemBytes, wireLen, msgHistogramPoint}},
@@ -283,16 +286,16 @@ var wireSchema = [msgTypes][wireSlots]wireEdge{
 	},
 	msgExpHistogramPoint: {
 		1:  {decodedAttrBytes, wireLen, msgKeyValue},
-		8:  {0, wireLen, msgBuckets},
-		9:  {0, wireLen, msgBuckets},
+		8:  {0, wireLen, msgBuckets}, // positive
+		9:  {0, wireLen, msgBuckets}, // negative
 		11: {decodedExemplarBytes, wireLen, msgExemplar},
 	},
 	msgSummaryPoint: {
-		6: {decodedQuantileBytes, wireLen, msgNone},
+		6: {decodedQuantileBytes, wireLen, msgNone}, // quantile_values
 		7: {decodedAttrBytes, wireLen, msgKeyValue},
 	},
 	msgBuckets:  {2: {decodedBucketBytes, wireVarint, msgCounts}},
-	msgExemplar: {7: {decodedAttrBytes, wireLen, msgKeyValue}},
+	msgExemplar: {7: {decodedAttrBytes, wireLen, msgKeyValue}}, // filtered_attributes
 	msgSpan: {
 		9:  {decodedAttrBytes, wireLen, msgKeyValue},
 		11: {decodedEventBytes, wireLen, msgSpanEvent},
@@ -305,20 +308,20 @@ var wireSchema = [msgTypes][wireSlots]wireEdge{
 		3: {decodedEntityBytes, wireLen, msgEntityRef},
 	},
 	msgEntityRef: {
-		3: {decodedKeyStrBytes, wireLen, msgNone},
-		4: {decodedKeyStrBytes, wireLen, msgNone},
+		3: {decodedKeyStrBytes, wireLen, msgNone}, // id_keys
+		4: {decodedKeyStrBytes, wireLen, msgNone}, // description_keys
 	},
 	msgScope:    {3: {decodedAttrBytes, wireLen, msgKeyValue}},
 	msgKeyValue: {2: {0, wireLen, msgAnyValue}},
 	msgAnyValue: {
-		1: {decodedValueBytes, wireLen, msgNone},
-		2: {decodedValueBytes, wireVarint, msgNone},
-		3: {decodedValueBytes, wireVarint, msgNone},
-		4: {decodedValueBytes, wireI64, msgNone},
-		5: {decodedNodeBytes, wireLen, msgArrayValue},
-		6: {decodedNodeBytes, wireLen, msgKeyValueList},
-		7: {decodedValueBytes, wireLen, msgNone},
-		8: {decodedValueBytes, wireVarint, msgNone},
+		1: {decodedValueBytes, wireLen, msgNone},        // string
+		2: {decodedValueBytes, wireVarint, msgNone},     // bool
+		3: {decodedValueBytes, wireVarint, msgNone},     // int
+		4: {decodedValueBytes, wireI64, msgNone},        // double
+		5: {decodedNodeBytes, wireLen, msgArrayValue},   // array
+		6: {decodedNodeBytes, wireLen, msgKeyValueList}, // kvlist
+		7: {decodedValueBytes, wireLen, msgNone},        // bytes
+		8: {decodedValueBytes, wireVarint, msgNone},     // string-table index
 	},
 	msgArrayValue:   {1: {decodedElemBytes, wireLen, msgAnyValue}},
 	msgKeyValueList: {1: {decodedAttrBytes, wireLen, msgKeyValue}},
@@ -336,7 +339,7 @@ func decodedTracesSize(b []byte) int64 { return wireSize(b, msgTracesRequest, 0)
 // for the msg itself. A repeated oneof arm replaces the first, so counting each only
 // over-counts.
 func wireSize(b []byte, msg wireMsg, depth int) int64 {
-	// Only a chain of these two can pass the bound.
+	// Every chain past the bound passes through one of these two.
 	if depth > maxNestingDepth && (msg == msgKeyValue || msg == msgAnyValue) {
 		return decodedSizeSaturated
 	}

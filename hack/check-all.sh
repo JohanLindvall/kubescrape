@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 
-# `make check-all`: `make check` plus the race, tag-less and vulnerability runs,
+# `make check-all`: `make check` plus the race, tag-less, lint-variant and vulnerability runs,
 # side by side and in two stages. The second stage repeats the first
 # one's tests in slower forms, so it starts only once the first has passed.
 # Prints one line per check, and the relevant part of the log for a failure.
@@ -40,12 +40,13 @@ check fmt-check fmt-check &
 check vet vet &
 check lint lint &
 check test test &
-gate "race, test-no-tags, vulncheck, verify-tags"
+gate "race, test-no-tags, lint-variants, vulncheck, verify-tags"
 
 # Two suites at once: -p keeps their timing-sensitive tests from starving.
 half=$((($(getconf _NPROCESSORS_ONLN) + 1) / 2))
 check race race PKG= TESTFLAGS="-p=$half" &
 check test-no-tags test TAGS= TESTFLAGS="-p=$(((half + 1) / 2))" &
+check lint-variants lint-variants &
 check vulncheck vulncheck &
 check verify-tags verify-tags &
 gate

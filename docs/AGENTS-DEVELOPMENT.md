@@ -6,12 +6,13 @@
 
 The comments in the [Makefile](../Makefile) describe every target. `make check` tests
 the default tags and only compiles the other variants' stubs. `make check-all` adds the
-race, tag-less and vulnerability runs. CI also runs
+race, tag-less, lint-variant and vulnerability runs. CI also runs
 `hack/check-image.sh` on both images: it starts both binaries and checks their version.
 
 `make e2e` does not deploy the events singleton or the trace tier, and kind's journal is
-volatile, so test those changes another way. It leaves the cluster running for
-`make chaos`; `make cluster-down` removes it.
+volatile, so test those changes another way; `hack/chaos/events-restart.sh` covers the
+events singleton. It leaves the cluster running for `make chaos`; `make cluster-down`
+removes it.
 
 ## Toolchain and optional builds
 
@@ -32,8 +33,20 @@ volatile, so test those changes another way. It leaves the cluster running for
 - Agent guides live directly under `docs/`, where the documentation tests find them.
 - Use `t.Parallel` only in a package without shared mutable state: command flags and the
   metrics test clock are global.
-- Quote allocation counts for performance, not timings or warm-path B/op. Charge trailing
-  work inside the benchmark: `b.Loop()` stops the timer when it returns false.
+- In code comments and guides, quote allocation counts for performance, not timings or
+  warm-path B/op. Commit messages and the verdicts in `docs/audit/` carry the timings.
+- Charge trailing work inside the benchmark: `b.Loop()` stops the timer when it returns
+  false.
+
+## Benchmark verdicts
+
+Compare each change with its parent on an idle machine: `make bench-compare BASE=HEAD~1`,
+at least 10 rounds. Unless the spec sets other limits, a change fails when it
+
+- adds an allocation, or
+- is slower by a statistically significant 3% or more **and** 2 ns or more per operation.
+
+Report a smaller significant slowdown with its numbers, and keep the change.
 
 ## Releases
 

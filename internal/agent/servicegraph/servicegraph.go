@@ -79,8 +79,8 @@ type Config struct {
 // wait parses Wait. Empty takes the default and an explicit zero is refused. The
 // default is also returned with an error, so the constructor can fall back.
 func (c Config) wait() (time.Duration, error) {
-	d, err := config.Duration("serviceGraph.wait", c.Wait, DefaultWait,
-		config.Positive("a zero pairing window would expire every half-edge before its partner arrives"))
+	d, err := config.PositiveDuration("serviceGraph.wait", c.Wait, DefaultWait,
+		"a zero pairing window would expire every half-edge before its partner arrives")
 	if err != nil {
 		return DefaultWait, err
 	}

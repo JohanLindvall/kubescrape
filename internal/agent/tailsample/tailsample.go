@@ -140,12 +140,12 @@ type LatencyConfig struct {
 
 // threshold parses Threshold; empty is zero (no lower bound).
 func (c *LatencyConfig) threshold() (time.Duration, error) {
-	return config.Duration("latency.threshold", c.Threshold, 0, config.ZeroDisables())
+	return config.Duration("latency.threshold", c.Threshold, 0)
 }
 
 // upper parses Upper; empty or zero is unbounded.
 func (c *LatencyConfig) upper() (time.Duration, error) {
-	return config.Duration("latency.upper", c.Upper, 0, config.ZeroDisables())
+	return config.Duration("latency.upper", c.Upper, 0)
 }
 
 // StatusCodeConfig keeps traces where ANY span carries one of the listed codes.

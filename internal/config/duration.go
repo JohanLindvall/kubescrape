@@ -13,36 +13,12 @@ import (
 	"time"
 )
 
-type durOpts struct {
-	positive bool
-	why      string
-}
-
-type DurationOption func(*durOpts)
-
-// ZeroDisables states that an explicit "0" turns the feature off. It is the
-// default, spelled out for the reader of a call site.
-func ZeroDisables() DurationOption { return func(o *durOpts) { o.positive = false } }
-
-// Positive requires a value strictly greater than zero. why says what a zero would
-// do, and lands in the error message.
-func Positive(why string) DurationOption {
-	return func(o *durOpts) {
-		o.positive = true
-		o.why = why
-	}
-}
-
 // Duration parses an optional Go-duration config string, taking def for "". A
-// negative value is always an error, and an explicit "0" is legal unless Positive.
+// negative value is an error; an explicit "0" is legal, and usually disables.
 //
 // field is the config path as an operator spells it ("tailSampling.decisionWait"),
 // which every error names.
-func Duration(field, value string, def time.Duration, opts ...DurationOption) (time.Duration, error) {
-	var o durOpts
-	for _, opt := range opts {
-		opt(&o)
-	}
+func Duration(field, value string, def time.Duration) (time.Duration, error) {
 	d := def
 	if value != "" {
 		var err error
@@ -53,11 +29,18 @@ func Duration(field, value string, def time.Duration, opts ...DurationOption) (t
 	if d < 0 {
 		return 0, fmt.Errorf("%s %q is negative", field, quoted(value, d))
 	}
-	if o.positive && d == 0 {
-		if o.why != "" {
-			return 0, fmt.Errorf("%s must be greater than zero (%s)", field, o.why)
-		}
-		return 0, fmt.Errorf("%s must be greater than zero", field)
+	return d, nil
+}
+
+// PositiveDuration is Duration for a setting that also refuses zero. why says what
+// a zero would do, and lands in the error message.
+func PositiveDuration(field, value string, def time.Duration, why string) (time.Duration, error) {
+	d, err := Duration(field, value, def)
+	if err != nil {
+		return 0, err
+	}
+	if d == 0 {
+		return 0, fmt.Errorf("%s must be greater than zero (%s)", field, why)
 	}
 	return d, nil
 }

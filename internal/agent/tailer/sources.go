@@ -124,7 +124,7 @@ func ValidateSources(sources []Source) ([]Source, error) {
 
 // parseIgnoreOlder resolves the source's mtime cutoff; empty and zero mean none.
 func parseIgnoreOlder(v string) (time.Duration, error) {
-	return config.Duration("ignoreOlder", v, 0, config.ZeroDisables())
+	return config.Duration("ignoreOlder", v, 0)
 }
 
 type compiledSource struct {

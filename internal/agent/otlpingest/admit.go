@@ -81,6 +81,12 @@ func (b *byteBudget) reserve(n int64) bool {
 	return true
 }
 
+// reserveOrAlone is reserve, except that n over the whole limit is admitted while
+// nothing else is held: refusing it retryably would refuse it forever.
+func (b *byteBudget) reserveOrAlone(n int64) bool {
+	return b.reserve(n) || (n > b.limit && b.used.CompareAndSwap(0, n))
+}
+
 func (b *byteBudget) release(n int64) {
 	if n > 0 {
 		b.used.Add(-n)

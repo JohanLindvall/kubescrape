@@ -120,6 +120,8 @@ refusal policies stay with the caller.
   the StatefulSet shares.
 - The internal hop keeps no copy, so an error must travel back to the application, which
   is the only one that can retry.
+- The internal hop's admission budget must stay separate from the application receiver's,
+  and refuse rather than wait: otherwise two full shards block each other.
 - Derive metrics above the samplers and only after a successful forward. Otherwise
   sampling lowers the request counts, and a retried push counts twice.
 

@@ -45,7 +45,7 @@ var testTokens = tokenSet{tokens: []string{"s3cr3t"}, cached: []string{"s3cr3t"}
 
 // runInternalReceiver serves cfg until the test ends and returns once it is ready.
 // Tokens, Consume and Logger have defaults that accept, ignore and discard.
-func runInternalReceiver(t *testing.T, cfg InternalConfig) {
+func runInternalReceiver(t *testing.T, cfg InternalConfig) *InternalReceiver {
 	t.Helper()
 	if cfg.Tokens == nil {
 		cfg.Tokens = testTokens
@@ -56,7 +56,9 @@ func runInternalReceiver(t *testing.T, cfg InternalConfig) {
 	cfg.Logger = slog.New(slog.DiscardHandler)
 	ready := make(chan struct{})
 	cfg.Ready = func() { close(ready) }
-	runUntilCleanup(t, NewInternalReceiver(cfg).Run, ready)
+	r := NewInternalReceiver(cfg)
+	runUntilCleanup(t, r.Run, ready)
+	return r
 }
 
 // runUntilCleanup runs a receiver until the test ends and returns once it is ready.

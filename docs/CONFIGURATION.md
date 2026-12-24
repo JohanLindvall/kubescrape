@@ -437,6 +437,30 @@ for the text and body shapes your applications write, and drop or rewrite
 sensitive attributes with a [transform](CONFIGURATION-EXPORT.md#agent-transforms-starlark) or in the
 sender.
 
+**9. A trace-tier shard can still exceed a 512 MiB memory limit.** The internal hop's
+receiver holds at most 96 MiB of decoded pushes
+([The internal hop cannot shed](CONFIGURATION-TRACES.md#the-internal-hop-cannot-shed)),
+but three things are left:
+
+* *The application ports have their own budgets*, 64 MiB of raw bodies and 128 MiB of
+  decoded structure. Full, they alone were measured at a peak of 427 MiB, so both
+  listeners full, or tail sampling's buffer on top, can exceed the limit. Lowering
+  those budgets was rejected because it refuses ordinary pushes, and one shared budget
+  because two full shards could then refuse each other forever.
+* *A forwarded push larger than the whole hop budget is admitted when no other is
+  held*, since refusing it retryably would refuse it forever. A sibling only forwards
+  what its own application ports admitted, but a holder of the hop's token can send
+  8 MiB that decode to 550 MiB.
+* *Uploads in progress* can take up to three copies of a message in each of the three
+  receive slots: about 150 MiB, for a token holder or for siblings that all forward
+  the largest push at once.
+
+**What you can do**: raise `serviceGraph.resources.limits.memory`, add shards, lower
+`-ingest-max-in-flight` on the tier, scope the application ports with
+`serviceGraph.ingest.allowFrom`, and keep the hop's token secret.
+`kubescrape_service_graph_over_budget_total` and `kubescrape_ingest_rejected_total`
+show which budget is full.
+
 **A smaller one is documented at its flag rather than here**: what
 [`-debug-token-file`](#agent-general) means for the `/debug/otlp/ui` page.
 

@@ -172,14 +172,14 @@ var codecBufferPool = mem.NewTieredBufferPool(
 	16<<20,  // this receiver's raised cap
 )
 
-// depthGuardCodec is the registered proto codec plus the wire-shape check and, on
-// the application-facing receiver, the decoded-structure charge.
+// depthGuardCodec is the registered proto codec plus the wire-shape check and the
+// decoded charge.
 type depthGuardCodec struct {
 	delegate encoding.CodecV2
 	// tooDeep reports a refusal; nil reports nothing.
 	tooDeep func()
 	// admit charges the decoded budget before the decode (see decodedClaims).
-	// nil on a receiver without one, the trace tier's internal hop.
+	// nil charges nothing.
 	admit decodeAdmission
 }
 

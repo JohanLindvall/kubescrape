@@ -16,3 +16,14 @@ _Avoid_: Truncated archive, partial archive
 A compressed log file whose stream cannot be decoded for any reason other than
 ending early. Its remainder is lost.
 _Avoid_: Broken archive, bad archive
+
+**Commit frontier**:
+The position in a log file before which every line has been delivered,
+deliberately skipped, or counted as lost.
+_Avoid_: Committed offset, watermark, checkpoint
+
+### Traces
+
+**Internal hop**:
+The forwarding of spans from the trace-tier shard that received them to the
+shard that owns their trace.

@@ -35,9 +35,9 @@ func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	ready := make(chan struct{})
-	l := Listeners{
+	l := listeners{
 		Name:          "test",
-		HTTP:          NewPushHTTPServer(addr, h),
+		HTTP:          newPushHTTPServer(addr, h),
 		Ready:         func() { close(ready) },
 		shutdownGrace: 50 * time.Millisecond,
 	}
@@ -111,11 +111,11 @@ func TestListenersStopBothDoorsTogetherUnderOneGrace(t *testing.T) {
 
 	const grace = time.Second
 	ready := make(chan struct{})
-	l := Listeners{
+	l := listeners{
 		Name:          "test",
 		GRPC:          gs,
 		GRPCAddr:      grpcAddr,
-		HTTP:          NewPushHTTPServer(httpAddr, ok),
+		HTTP:          newPushHTTPServer(httpAddr, ok),
 		Ready:         func() { close(ready) },
 		shutdownGrace: grace,
 	}

@@ -26,7 +26,7 @@ func (s *Server) grpcExport(ctx context.Context, signal string, forward func(ctx
 	}
 	// The receiver's own refusal keeps its words (receiveRefusal).
 	if r, ok := errors.AsType[receiveRefusal](err); ok {
-		return GRPCForwardStatus(r.err)
+		return grpcForwardStatus(r.err)
 	}
 	return redactedForwardStatus(err, s.noteForwardFailure(signal, grpcPeerAddr(ctx), err))
 }

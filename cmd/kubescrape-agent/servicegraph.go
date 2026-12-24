@@ -22,12 +22,14 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/lifecycle"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
@@ -66,7 +68,10 @@ func (p *pipelines) startServiceGraph(ctx context.Context) error {
 	}
 	// Tokens() re-reads only when called, so without Run a rotation goes unnoticed
 	// on a quiet listener and the revoked token stays accepted. Run is also the
-	// only thing that refreshes the set the gRPC auth tap reads (sgReceiver.cached).
+	// only thing that refreshes the set the gRPC auth tap reads (Rotating.Cached).
+	//
+	// Outside the lifecycle: it holds nothing, and a read on a wedged mount must not
+	// delay the shutdown.
 	go tok.Run(ctx)
 
 	reg := servicegraph.NewRegistry(cfg, p.log)
@@ -84,17 +89,28 @@ func (p *pipelines) startServiceGraph(ctx context.Context) error {
 	// The edge's two services are data-point labels, never the emitting process's
 	// identity.
 	res := agentSelfResource(*nodeName)
-	p.serviceGraphProc, p.serviceGraphReg, p.serviceGraphRes = proc, reg, res
-	p.spawn(func() { reg.Run(ctx, p.selfOut, *serviceGraphIv, res, p.log) })
-	p.spawn(func() { sweepServiceGraph(ctx, proc) })
+	p.lc.Add(lifecycle.Aggregators, lifecycle.Part{
+		Name: "service graph",
+		Run: func(ctx context.Context) {
+			var wg sync.WaitGroup
+			wg.Go(func() { sweepServiceGraph(ctx, proc) })
+			reg.Run(ctx, p.selfOut, *serviceGraphIv, res, p.log)
+			wg.Wait()
+		},
+		Final: func(ctx context.Context) error {
+			// A half-edge that came due during the shutdown is an edge. Those not yet
+			// due are lost, by design.
+			proc.Sweep()
+			return reg.Export(ctx, p.selfOut, res)
+		},
+	})
 
-	owner, err := p.buildOwnerChain(ctx, proc)
+	owner, err := p.buildOwnerChain(proc, reg)
 	if err != nil {
 		return err
 	}
-	// Acquire before serving: the resharder is the last step that can fail, and once
-	// the internal receiver accepts pushes the tail buffer acks spans that an early
-	// return would drop uncounted.
+	// Acquire before serving: the resharder is the last step here that can fail, and a
+	// start that is going to fail must not acknowledge pushes first.
 	var resharder *servicegraph.Resharder
 	if tierIngestOn() {
 		if resharder, err = p.startResharder(); err != nil {
@@ -102,23 +118,15 @@ func (p *pipelines) startServiceGraph(ctx context.Context) error {
 		}
 	}
 
-	rcv := &sgReceiver{
-		grpcAddr: *serviceGraphListen,
-		httpAddr: *serviceGraphHTTPListen,
-		tokens:   tok.Tokens,
-		cached:   tok.Cached,
-		consume:  ownerReceive(owner),
-		ready:    p.ready.gate(gateServiceGraph),
-		log:      p.log,
-	}
-	p.spawn(func() {
+	rcv := p.newInternalReceiver(tok, owner)
+	p.spawn("service-graph receiver", func(ctx context.Context) {
 		if err := rcv.Run(ctx); err != nil {
 			// Fatal: a shard with a dead internal receiver would look healthy while
 			// its siblings' pushes fail.
-			p.fatal("service-graph receiver", err)
+			p.lc.Fail("service-graph receiver", err)
 		}
 	})
-	p.startServiceGraphIngest(ctx, owner, resharder)
+	p.startServiceGraphIngest(owner, resharder)
 	p.log.Info("trace tier started", "serviceGraphInternalGRPC", *serviceGraphListen, "serviceGraphInternalHTTP", *serviceGraphHTTPListen,
 		"wait", proc.Wait(), "interval", *serviceGraphIv)
 	return nil
@@ -149,7 +157,9 @@ func ownerReceive(owner servicegraph.TracesExporter) func(context.Context, ptrac
 // two nest rather than compound, since both hash the trace id against the same
 // threshold. The head's guard rails are per span, so keepErrors can hand the tail
 // sampler a fragment of a trace.
-func (p *pipelines) buildOwnerChain(ctx context.Context, proc *servicegraph.Processor) (servicegraph.TracesExporter, error) {
+//
+// reg is nil when there are no edge metrics whose exemplars must follow the sampler.
+func (p *pipelines) buildOwnerChain(proc *servicegraph.Processor, reg *servicegraph.Registry) (servicegraph.TracesExporter, error) {
 	// Buffered passes forwarded traces through, since the sender owns the retry, but
 	// spools what the tail sampler marks otlpexport.Own: those senders were already
 	// acked.
@@ -168,12 +178,20 @@ func (p *pipelines) buildOwnerChain(ctx context.Context, proc *servicegraph.Proc
 		if err != nil {
 			return nil, fmt.Errorf("tailSampling: %w", err)
 		}
-		p.tailBuffer = tb
 		obs.RegisterTailSamplingStats(func() obs.TailSamplingStat {
 			st := tb.Stats()
 			return obs.TailSamplingStat{Traces: st.Traces, Spans: st.Spans}
 		})
-		p.spawn(func() { tb.Run(ctx) })
+		p.lc.Add(lifecycle.TailBuffer, lifecycle.Part{
+			Name: "tail sampling",
+			Run:  tb.Run,
+			// The receivers may still deliver a straggler: Flush latches the buffer, so
+			// a later push is decided at once instead of waiting for another flush.
+			Final: func(ctx context.Context) error {
+				tb.Flush(ctx)
+				return nil
+			},
+		})
 		chain = tb
 		// Said at startup because this pipeline acks payloads it has not delivered.
 		p.log.Info("tail sampling enabled", "policies", len(cfg.Policies), "decisionWait", tb.Wait(),
@@ -185,8 +203,8 @@ func (p *pipelines) buildOwnerChain(ctx context.Context, proc *servicegraph.Proc
 		chain = sampler
 		// The aggregators above count every request, but an exemplar links to a
 		// trace, and must not link to one this sampler drops.
-		if p.serviceGraphReg != nil {
-			p.serviceGraphReg.SetExemplarKeep(sampler.TraceKept)
+		if reg != nil {
+			reg.SetExemplarKeep(sampler.TraceKept)
 		}
 		p.log.Info("trace sampling enabled", "probability", cfg.Probability,
 			"maxSpansPerSecond", cfg.MaxSpansPerSecond, "keepSlowerThan", cfg.KeepSlowerThan)
@@ -202,8 +220,11 @@ func (p *pipelines) buildOwnerChain(ctx context.Context, proc *servicegraph.Proc
 		gen := spanmetrics.New(smCfg)
 		chain = gen.Tap(chain)
 		smRes := agentSelfResource(*nodeName)
-		p.spanMetricsGen, p.spanMetricsRes = gen, smRes
-		p.spawn(func() { gen.Run(ctx, p.selfOut, *spanMetricsIv, smRes, p.log) })
+		p.lc.Add(lifecycle.Aggregators, lifecycle.Part{
+			Name:  "span metrics",
+			Run:   func(ctx context.Context) { gen.Run(ctx, p.selfOut, *spanMetricsIv, smRes, p.log) },
+			Final: func(ctx context.Context) error { return gen.Export(ctx, p.selfOut, smRes) },
+		})
 		p.log.Info("span metrics from traces enabled", "interval", *spanMetricsIv)
 	}
 	return proc.Tap(chain), nil
@@ -222,11 +243,11 @@ func (p *pipelines) startResharder() (*servicegraph.Resharder, error) {
 	if err != nil {
 		return nil, fmt.Errorf("service-graph shards: %w", err)
 	}
-	p.sgResharder = resharder
 	obs.RegisterServiceGraphResharder(func() obs.ServiceGraphReshardStat {
 		return obs.ServiceGraphReshardStat(resharder.Stats()) // nil-receiver safe
 	})
 	if resharder != nil {
+		p.lc.Add(lifecycle.Closers, closer("service-graph shard clients", resharder.Close))
 		shards := resharder.Ring().Shards()
 		p.log.Info("trace re-sharding enabled", "shards", len(shards), "self", *serviceGraphSelf, "ring", strings.Join(shards, ","))
 	} else {
@@ -237,7 +258,7 @@ func (p *pipelines) startResharder() (*servicegraph.Resharder, error) {
 
 // startServiceGraphIngest starts the tier's OTLP trace receiver for applications.
 // Nothing here can fail: the caller acquires whatever could first.
-func (p *pipelines) startServiceGraphIngest(ctx context.Context, owner servicegraph.TracesExporter, resharder *servicegraph.Resharder) {
+func (p *pipelines) startServiceGraphIngest(owner servicegraph.TracesExporter, resharder *servicegraph.Resharder) {
 	if !tierIngestOn() {
 		return
 	}
@@ -260,9 +281,9 @@ func (p *pipelines) startServiceGraphIngest(ctx context.Context, owner servicegr
 		Ready: p.ready.gate(gateServiceGraphIngest),
 	}
 	srv := p.newAppIngestServer(ecfg, scfg)
-	p.spawn(func() {
+	p.spawn("service-graph trace ingest", func(ctx context.Context) {
 		if err := srv.Run(ctx); err != nil {
-			p.fatal("service-graph trace ingest", err)
+			p.lc.Fail("service-graph trace ingest", err)
 		}
 	})
 	p.log.Info("trace ingest listening", "serviceGraphIngestGRPC", *serviceGraphIngestGRPC, "serviceGraphIngestHTTP", *serviceGraphIngestHTTP,

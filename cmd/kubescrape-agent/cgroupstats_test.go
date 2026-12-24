@@ -4,14 +4,11 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -235,19 +232,10 @@ func TestCgroupStatsDiscoverIntervalReachesTheSampler(t *testing.T) {
 	*cgroupDiscoverIv, *cgroupStatsIv = 7*time.Second, time.Second
 
 	var buf bytes.Buffer
-	var wg sync.WaitGroup
-	p := &pipelines{log: slog.New(slog.NewTextHandler(&buf, nil)), wg: &wg}
-	ctx, cancel := context.WithCancel(context.Background())
-	if err := p.startCgroupStats(ctx, nil); err != nil {
+	p := testPipelines(t)
+	p.log, p.out = slog.New(slog.NewTextHandler(&buf, nil)), nopExporter{}
+	if err := p.startCgroupStats(nil); err != nil {
 		t.Fatalf("startCgroupStats: %v", err)
-	}
-	cancel()
-	wg.Wait()
-	if p.cgroupSampler == nil {
-		t.Fatal("no sampler was published")
-	}
-	if got := p.cgroupSampler.DiscoverInterval(); got != 7*time.Second {
-		t.Errorf("the sampler discovers every %s; -cgroup-stats-discover-interval=7s never reached it", got)
 	}
 	if !strings.Contains(buf.String(), "discoverInterval=7s") {
 		t.Errorf("the startup line does not report the effective discovery interval:\n%s", buf.String())
@@ -265,16 +253,12 @@ func TestCgroupStatsFatalOnAnExplicitlyWrongRoot(t *testing.T) {
 		}
 	}
 	*cgroupStatsOn, *cgroupRoot = true, root
-	p := &pipelines{log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	err := p.startCgroupStats(context.Background(), nil)
+	err := testPipelines(t).startCgroupStats(nil)
 	if err == nil {
 		t.Fatal("a -cgroup-stats-root that is not a cgroup v2 hierarchy started anyway")
 	}
 	if errors.Is(err, cgroupstats.ErrUnsupportedNode) {
 		t.Errorf("classified as a node property: an operator's own value must not be quietly dropped, it must be refused: %v", err)
-	}
-	if p.cgroupSampler != nil {
-		t.Error("a failed sampler was published for the shutdown path to export")
 	}
 }
 

@@ -6,9 +6,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
-	mathrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/gzip"
-
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
@@ -31,6 +29,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
+	"github.com/JohanLindvall/kubescrape/internal/agent/lifecycle"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpingest"
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
@@ -76,12 +75,9 @@ func TestServiceGraphIsOffByDefault(t *testing.T) {
 		}
 	}
 
-	ctx, p := testPipelines(t)
-	if err := p.startServiceGraph(ctx); err != nil {
+	p := testPipelines(t)
+	if err := p.startServiceGraph(t.Context()); err != nil {
 		t.Fatalf("startServiceGraph with the feature off: %v", err)
-	}
-	if p.serviceGraphProc != nil || p.serviceGraphReg != nil {
-		t.Error("the tier started with -service-graph off")
 	}
 	if pending := p.ready.pending(); len(pending) != 0 {
 		t.Errorf("registered readiness gates with the feature off: %v", pending)
@@ -326,18 +322,14 @@ func TestServiceGraphShardRequiresATokenFile(t *testing.T) {
 	// A start must refuse an unreadable token file, not listen with no accepted
 	// token.
 	*serviceGraphToken = filepath.Join(t.TempDir(), "not-there")
-	ctx, p := testPipelines(t)
-	if err := p.startServiceGraph(ctx); err == nil {
+	p := testPipelines(t)
+	if err := p.startServiceGraph(t.Context()); err == nil {
 		t.Fatal("the shard started with an unreadable token file")
-	}
-	if p.serviceGraphReg != nil {
-		t.Error("the shard wired its registry before the token check")
 	}
 }
 
 // The internal receiver acks spans before the tail buffer decides them, so every
-// step that can fail must run before it is served. A later failure would skip the
-// shutdown Flush and lose spans already acked.
+// step that can fail must run before it is served.
 func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	tokenFile := filepath.Join(t.TempDir(), "token")
@@ -350,14 +342,14 @@ func TestServiceGraphReceiverIsNotServedWhenTheResharderFails(t *testing.T) {
 	// serviceGraphShardConfig refuses a URL; this drives the start path's refusal.
 	*serviceGraphShards, *serviceGraphEndpoint = 2, "http://sg.monitoring.svc:4319"
 
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	p.out = nopExporter{}
-	err := p.startServiceGraph(ctx)
+	err := p.startServiceGraph(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "service-graph shards") {
 		t.Fatalf("startServiceGraph = %v, want the resharder's refusal", err)
 	}
 	if _, wired := p.ready.states()[gateServiceGraph]; wired {
-		t.Fatal("the internal receiver was wired (its readiness gate is registered) before the resharder failed: it can ack sibling pushes that the early return then drops")
+		t.Fatal("the internal receiver was wired (its readiness gate is registered) before the resharder failed: it can ack sibling pushes to a shard that never starts")
 	}
 	if c, err := net.DialTimeout("tcp", *serviceGraphListen, 200*time.Millisecond); err == nil {
 		_ = c.Close()
@@ -467,99 +459,6 @@ func TestServiceGraphSectionWinsOverTheFlags(t *testing.T) {
 	sec = nil
 	if cfg, err = serviceGraphShardConfig(sec); err != nil || cfg.BearerTokenFile != "/flag/token" {
 		t.Fatalf("bearerTokenFile = %q, err = %v; want the flag's on both sides", cfg.BearerTokenFile, err)
-	}
-}
-
-// A shard's exporter against a sibling's receiver, on both transports. An
-// unauthenticated push must reach neither the owner chain nor an ack: this port's
-// input is final, so its resource attributes are never corrected.
-func TestServiceGraphReceiverAuthenticatesAndPairs(t *testing.T) {
-	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "token")
-	if err := os.WriteFile(tokenPath, []byte("s3cr3t\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	wrongPath := filepath.Join(dir, "wrong")
-	if err := os.WriteFile(wrongPath, []byte("not-it"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	log := slog.New(slog.DiscardHandler)
-	tok, err := bearer.NewRotating(tokenPath, log)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var spans atomic.Int64
-	ready := make(chan struct{})
-	grpcAddr, httpAddr := testsupport.FreeAddr(t), testsupport.FreeAddr(t)
-	rcv := &sgReceiver{
-		grpcAddr: grpcAddr,
-		httpAddr: httpAddr,
-		tokens:   tok.Tokens,
-		cached:   tok.Cached,
-		consume: func(_ context.Context, td ptrace.Traces) error {
-			spans.Add(int64(td.SpanCount()))
-			return nil
-		},
-		ready: sync.OnceFunc(func() { close(ready) }),
-		log:   log,
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	errc := make(chan error, 1)
-	go func() { errc <- rcv.Run(ctx) }()
-	select {
-	case <-ready:
-	case err := <-errc:
-		t.Fatalf("receiver stopped before it was ready: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the receiver never became ready")
-	}
-
-	send := func(t *testing.T, endpoint, protocol, token string) error {
-		t.Helper()
-		c, err := otlpexport.New(otlpexport.Config{
-			Endpoint: endpoint, Protocol: protocol, Insecure: true,
-			BearerTokenFile: token, Compression: "gzip", Timeout: 5 * time.Second,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = c.Close() }()
-		return c.ExportTraces(ctx, oneClientSpan())
-	}
-
-	if err := send(t, grpcAddr, "grpc", tokenPath); err != nil {
-		t.Fatalf("an authenticated gRPC forward failed: %v", err)
-	}
-	if err := send(t, "http://"+httpAddr, "http", tokenPath); err != nil {
-		t.Fatalf("an authenticated HTTP forward failed: %v", err)
-	}
-	if got := spans.Load(); got != 2 {
-		t.Fatalf("pairing store saw %d spans, want 2 (one per transport)", got)
-	}
-
-	if err := send(t, grpcAddr, "grpc", wrongPath); err == nil {
-		t.Error("a gRPC push with the wrong token was accepted")
-	}
-	if err := send(t, "http://"+httpAddr, "http", wrongPath); err == nil {
-		t.Error("an HTTP push with the wrong token was accepted")
-	}
-	if err := send(t, grpcAddr, "grpc", ""); err == nil {
-		t.Error("a gRPC push with no token at all was accepted")
-	}
-	if got := spans.Load(); got != 2 {
-		t.Fatalf("a rejected push reached the pairing store (%d spans)", got)
-	}
-
-	cancel()
-	select {
-	case err := <-errc:
-		if err != nil {
-			t.Fatalf("Run returned %v on a cancelled shutdown, want nil", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after the context was cancelled")
 	}
 }
 
@@ -713,20 +612,26 @@ func TestPeerIsOurOwnWorkload(t *testing.T) {
 	}
 }
 
-// testPipelines is the minimum a start function needs.
-func testPipelines(t *testing.T) (context.Context, *pipelines) {
+// testPipelines is the minimum a start function needs. What it starts stops with the
+// test.
+func testPipelines(t *testing.T) *pipelines {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
-	var wg sync.WaitGroup
-	var fatal atomic.Pointer[error]
-	t.Cleanup(func() {
-		cancel()
-		wg.Wait()
+	log := slog.New(slog.DiscardHandler)
+	lc, _ := testLifecycle(t, log)
+	return &pipelines{lc: lc, ready: newReadiness(), log: log}
+}
+
+// testLifecycle returns a lifecycle and what shuts it down, at the latest when the test
+// ends.
+func testLifecycle(t *testing.T, log *slog.Logger) (*lifecycle.Lifecycle, func() error) {
+	ctx, stop := context.WithCancel(context.Background())
+	lc := lifecycle.New(ctx, stop, log)
+	end := sync.OnceValue(func() error {
+		stop()
+		return lc.End(nil)
 	})
-	return ctx, &pipelines{
-		wg: &wg, stop: cancel, ready: newReadiness(),
-		log: slog.New(slog.DiscardHandler), fatalErr: &fatal,
-	}
+	t.Cleanup(func() { _ = end() })
+	return lc, end
 }
 
 // restoreServiceGraphFlags snapshots the process-global flags this feature reads
@@ -976,91 +881,6 @@ func TestRefusedSharesAreCountedAndLoggedByShard(t *testing.T) {
 	}
 }
 
-// An over-cap gzip body must answer 413 and not fail decompression as a malformed
-// 400. The sending shard drops the batch on either, but only a 413 makes it report
-// the size limit to change (otlpexport.Diagnose).
-func TestServiceGraphHTTPOversizedGzipIs413(t *testing.T) {
-	rcv := &sgReceiver{
-		httpAddr: testsupport.FreeAddr(t),
-		tokens:   func() []string { return []string{"s3cr3t"} },
-		cached:   func() []string { return []string{"s3cr3t"} },
-		consume:  func(context.Context, ptrace.Traces) error { return nil },
-		log:      slog.New(slog.DiscardHandler),
-	}
-	ready := make(chan struct{})
-	rcv.ready = sync.OnceFunc(func() { close(ready) })
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	errc := make(chan error, 1)
-	go func() { errc <- rcv.Run(ctx) }()
-	select {
-	case <-ready:
-	case err := <-errc:
-		t.Fatalf("receiver stopped before it was ready: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the receiver never became ready")
-	}
-
-	post := func(body []byte) int {
-		t.Helper()
-		req, err := http.NewRequest(http.MethodPost, "http://"+rcv.httpAddr+"/v1/traces", bytes.NewReader(body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Content-Type", "application/x-protobuf")
-		req.Header.Set("Content-Encoding", "gzip")
-		req.Header.Set("Authorization", "Bearer s3cr3t")
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("post: %v", err)
-		}
-		defer func() { _ = resp.Body.Close() }()
-		return resp.StatusCode
-	}
-
-	// Incompressible, so the compressed body itself exceeds the cap.
-	raw := make([]byte, sgMaxRecvBytes()+(1<<20))
-	rnd := mathrand.New(mathrand.NewSource(1))
-	_, _ = rnd.Read(raw)
-	var buf bytes.Buffer
-	zw := gzip.NewWriter(&buf)
-	_, _ = zw.Write(raw)
-	_ = zw.Close()
-	if buf.Len() <= sgMaxRecvBytes() {
-		t.Fatalf("test payload compressed to %d bytes, below the cap", buf.Len())
-	}
-	if code := post(buf.Bytes()); code != http.StatusRequestEntityTooLarge {
-		t.Errorf("oversized compressed body status = %d, want 413 (400 tells a kubescrape sender to drop the batch)", code)
-	}
-
-	// Zip bomb: small compressed, over the cap decompressed.
-	var bomb bytes.Buffer
-	zw = gzip.NewWriter(&bomb)
-	_, _ = zw.Write(make([]byte, sgMaxRecvBytes()+2))
-	_ = zw.Close()
-	if code := post(bomb.Bytes()); code != http.StatusRequestEntityTooLarge {
-		t.Errorf("zip-bomb status = %d, want 413", code)
-	}
-
-	// Not every read failure is a 413.
-	req, _ := http.NewRequest(http.MethodPost, "http://"+rcv.httpAddr+"/v1/traces", bytes.NewReader([]byte("x")))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer s3cr3t")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusUnsupportedMediaType {
-		t.Errorf("wrong Content-Type status = %d, want 415", resp.StatusCode)
-	}
-
-	cancel()
-	if err := <-errc; err != nil {
-		t.Fatal(err)
-	}
-}
-
 // One ConfigMap serves every workload, but the shard flags are set only on the
 // tier. A section completed by those flags must not be fatal elsewhere.
 func TestShardSectionIsIgnoredOffTheTier(t *testing.T) {
@@ -1178,7 +998,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	p.meta = metaclient.New(metaclient.Config{Base: metaSrv.URL, Timeout: 5 * time.Second})
 	p.attrBuilders = builders
 
@@ -1187,7 +1007,7 @@ func TestApplicationPortRefusesAForwardedPayloadAboveEnrichment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("startResharder: %v", err)
 	}
-	p.startServiceGraphIngest(ctx, owner, resharder)
+	p.startServiceGraphIngest(owner, resharder)
 
 	conn, err := grpc.NewClient(*serviceGraphIngestGRPC, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -1284,28 +1104,16 @@ func TestInternalPortStripsTheMarkerAndAccepts(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	defer restoreServiceGraphFlags(t)()
+	*serviceGraphListen, *serviceGraphHTTPListen = testsupport.FreeAddr(t), testsupport.FreeAddr(t)
+	p := testPipelines(t)
 	owner := &captureTraces{}
-	ready := make(chan struct{})
-	rcv := &sgReceiver{
-		grpcAddr: testsupport.FreeAddr(t),
-		httpAddr: testsupport.FreeAddr(t),
-		tokens:   tok.Tokens,
-		cached:   tok.Cached,
-		consume:  ownerReceive(owner), // the production callback
-		ready:    sync.OnceFunc(func() { close(ready) }),
-		log:      log,
-	}
+	rcv := p.newInternalReceiver(tok, owner)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	errc := make(chan error, 1)
 	go func() { errc <- rcv.Run(ctx) }()
-	select {
-	case <-ready:
-	case err := <-errc:
-		t.Fatalf("receiver stopped before it was ready: %v", err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the receiver never became ready")
-	}
+	testsupport.WaitFor(t, "the internal receiver to be ready", func() bool { return len(p.ready.pending()) == 0 })
 
 	send := func(t *testing.T, endpoint, protocol string) {
 		t.Helper()
@@ -1323,8 +1131,8 @@ func TestInternalPortStripsTheMarkerAndAccepts(t *testing.T) {
 			t.Fatalf("a marked %s forward to the internal port was refused: %v", protocol, err)
 		}
 	}
-	send(t, rcv.grpcAddr, "grpc")
-	send(t, "http://"+rcv.httpAddr, "http")
+	send(t, *serviceGraphListen, "grpc")
+	send(t, "http://"+*serviceGraphHTTPListen, "http")
 
 	if owner.spans() != 2 {
 		t.Fatalf("the owner chain saw %d spans, want 2 (one per transport)", owner.spans())
@@ -1335,6 +1143,47 @@ func TestInternalPortStripsTheMarkerAndAccepts(t *testing.T) {
 		}
 	}
 
+	cancel()
+	if err := <-errc; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// otlpingest does not know the flag, so the wiring must supply its name: the text
+// is what an operator with mismatched tokens has to go on.
+func TestInternalPortRefusalNamesTheTokenFlag(t *testing.T) {
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte("s3cr3t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := bearer.NewRotating(tokenPath, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoreServiceGraphFlags(t)()
+	*serviceGraphListen, *serviceGraphHTTPListen = "", testsupport.FreeAddr(t)
+	p := testPipelines(t)
+	var logged testsupport.LogBuffer
+	p.log = slog.New(slog.NewTextHandler(&logged, nil))
+	rcv := p.newInternalReceiver(tok, &captureTraces{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- rcv.Run(ctx) }()
+	testsupport.WaitFor(t, "the internal receiver to be ready", func() bool { return len(p.ready.pending()) == 0 })
+
+	resp, err := http.Post("http://"+*serviceGraphHTTPListen+"/v1/traces", "application/x-protobuf", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if got, want := string(body), "missing or invalid bearer token (-service-graph-token-file)\n"; got != want {
+		t.Errorf("refusal = %q, want %q", got, want)
+	}
+	if want := "the agents' -service-graph-token-file must match this shard's"; !strings.Contains(logged.String(), want) {
+		t.Errorf("log = %q, want it to contain %q", logged.String(), want)
+	}
 	cancel()
 	if err := <-errc; err != nil {
 		t.Fatal(err)

@@ -5,8 +5,6 @@
 package main
 
 import (
-	"context"
-
 	"github.com/JohanLindvall/kubescrape/internal/agent/journald"
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 )
@@ -14,7 +12,7 @@ import (
 // journaldBuilt: see buildtags.go for the pair.
 const journaldBuilt = true
 
-func (p *pipelines) startJournald(ctx context.Context) error {
+func (p *pipelines) startJournald() error {
 	if !*journaldOn {
 		return nil
 	}
@@ -32,9 +30,7 @@ func (p *pipelines) startJournald(ctx context.Context) error {
 		Exporter:      p.out,
 		Logger:        p.log,
 	})
-	p.spawn(func() {
-		jr.Run(ctx)
-	})
+	p.spawn("journald reader", jr.Run)
 	p.log.Info("journald reader started", "dir", *journaldDir, "units", *journaldUnits, "positionsFile", *positionsFile)
 	return nil
 }

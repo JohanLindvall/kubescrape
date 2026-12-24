@@ -21,7 +21,7 @@ import (
 
 // By default grpc-go lets a peer send a 16 MiB header block, decoded per
 // stream before the tap, the interceptor or the codec runs.
-// MaxHeaderListSizeOption must refuse it at the protocol level.
+// newPushGRPCServer must refuse it at the protocol level.
 func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
 	addr := testsupport.FreeAddr(t)
 
@@ -82,8 +82,8 @@ func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
 // budget. This runs the real listener because net/http refuses before any
 // handler runs.
 func TestIngestHTTPBoundsTheHeaderBlock(t *testing.T) {
-	if got := NewPushHTTPServer(":0", http.NotFoundHandler()).MaxHeaderBytes; got != maxHeaderListBytes {
-		t.Fatalf("NewPushHTTPServer MaxHeaderBytes = %d, want maxHeaderListBytes (%d): both arms of one receiver share one header bound", got, maxHeaderListBytes)
+	if got := newPushHTTPServer(":0", http.NotFoundHandler()).MaxHeaderBytes; got != maxHeaderListBytes {
+		t.Fatalf("newPushHTTPServer MaxHeaderBytes = %d, want maxHeaderListBytes (%d): both arms of one receiver share one header bound", got, maxHeaderListBytes)
 	}
 
 	addr := testsupport.FreeAddr(t)

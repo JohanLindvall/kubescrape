@@ -2,8 +2,8 @@
 
 package otlpingest
 
-// The run/shutdown skeleton shared by this package's Server and the trace tier's
-// internal receiver (cmd/kubescrape-agent/sgreceiver.go).
+// What Server and InternalReceiver share: the guards every OTLP listener needs, and
+// the run/shutdown skeleton. The HTTP body cap and nesting guard are bodyReader's.
 
 import (
 	"context"
@@ -18,16 +18,16 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-// KeepaliveOption is the gRPC server keepalive policy of every kubescrape OTLP
+// keepaliveOption is the gRPC server keepalive policy of every kubescrape OTLP
 // receiver. MaxConnectionIdle does not reap a connection with an open stream, which
 // is why the ingest Server's reservations carry their own decode window; the age
 // bounds limit what a peer can accumulate on one socket.
 //
 // An upload longer than the 30s grace can be cut when its connection ages out. It
 // was never acked, so the sender retries it. The grace is not derived from
-// reserveWindowFor, which exceeds it above ~12 MiB messages, because the trace
-// tier's internal receiver shares this option and has no decode window.
-func KeepaliveOption() grpc.ServerOption {
+// reserveWindowFor, which exceeds it above ~12 MiB messages, because
+// InternalReceiver shares this option and has no decode window.
+func keepaliveOption() grpc.ServerOption {
 	return grpc.KeepaliveParams(keepalive.ServerParameters{
 		MaxConnectionIdle:     120 * time.Second,
 		MaxConnectionAge:      30 * time.Minute,
@@ -41,9 +41,23 @@ func KeepaliveOption() grpc.ServerOption {
 // times what any OTLP sender writes.
 const maxHeaderListBytes = 64 << 10
 
-// MaxHeaderListSizeOption applies maxHeaderListBytes to a gRPC server.
-func MaxHeaderListSizeOption() grpc.ServerOption {
-	return grpc.MaxHeaderListSize(maxHeaderListBytes)
+// newPushGRPCServer returns a gRPC server with the guards every OTLP receiver needs.
+// opts are the caller's own admission.
+//
+// maxStreams is per connection and connections are not capped, so neither it nor
+// maxRecv is a server-wide bound.
+func newPushGRPCServer(maxRecv int, maxStreams uint32, codec *depthGuardCodec, opts ...grpc.ServerOption) *grpc.Server {
+	return grpc.NewServer(append([]grpc.ServerOption{
+		keepaliveOption(),
+		grpc.MaxRecvMsgSize(maxRecv),
+		// grpc-go decodes the header block before a tap runs, so no admission or
+		// authentication covers it.
+		grpc.MaxHeaderListSize(maxHeaderListBytes),
+		grpc.MaxConcurrentStreams(maxStreams),
+		// Nesting costs stack that the message size does not bound, and the decode
+		// runs before any interceptor.
+		grpc.ForceServerCodecV2(codec),
+	}, opts...)...)
 }
 
 // httpShutdownGrace bounds the shutdown of both transports: how long in-flight
@@ -52,7 +66,7 @@ func MaxHeaderListSizeOption() grpc.ServerOption {
 // stopped.
 const httpShutdownGrace = 5 * time.Second
 
-// NewPushHTTPServer returns the *http.Server shape for an OTLP/HTTP push listener.
+// newPushHTTPServer returns the *http.Server shape for an OTLP/HTTP push listener.
 // ReadTimeout covers the body, so 60s must fit a 16 MiB upload. WriteTimeout is
 // omitted because its clock would race a slow but legal upload plus the forward.
 //
@@ -60,7 +74,7 @@ const httpShutdownGrace = 5 * time.Second
 // costs ~3x its wire size while the body is read, charged to no budget, and the
 // connection count is uncapped (docs/CONFIGURATION.md, Accepted security
 // residuals).
-func NewPushHTTPServer(addr string, h http.Handler) *http.Server {
+func newPushHTTPServer(addr string, h http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           h,
@@ -71,11 +85,11 @@ func NewPushHTTPServer(addr string, h http.Handler) *http.Server {
 	}
 }
 
-// Listeners runs an optional gRPC server and an optional HTTP server as one unit:
+// listeners runs an optional gRPC server and an optional HTTP server as one unit:
 // both are bound before Ready fires, either failing takes the pair down, and both
 // shut down when ctx is cancelled. With neither, Run is a no-op and Ready never
 // fires.
-type Listeners struct {
+type listeners struct {
 	// Name prefixes log lines and errors ("otlp ingest", "service-graph
 	// internal").
 	Name   string
@@ -98,7 +112,7 @@ type Listeners struct {
 
 // Run serves until ctx is cancelled, then shuts both listeners down and returns
 // nil. A runtime listener failure is returned; callers treat it as fatal.
-func (l Listeners) Run(ctx context.Context) error {
+func (l listeners) Run(ctx context.Context) error {
 	log := l.Logger
 	if log == nil {
 		log = slog.Default()
@@ -159,7 +173,7 @@ func (l Listeners) Run(ctx context.Context) error {
 // shutdown stops both listeners at once, under one grace. In sequence, the second
 // would go on acking new pushes that the process' final flush no longer covers.
 // Whatever is still in flight at the end is force-closed, and its sender retries.
-func (l Listeners) shutdown(log *slog.Logger) {
+func (l listeners) shutdown(log *slog.Logger) {
 	grace := l.shutdownGrace
 	if grace <= 0 {
 		grace = httpShutdownGrace

@@ -3,15 +3,12 @@
 package main
 
 import (
-	"context"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -82,10 +79,10 @@ func TestKubeletSummaryIsScheduledFromItsFlag(t *testing.T) {
 	*healthMetrics = false
 	*scrapeInterval = time.Hour // one cycle, then park
 
-	var wg sync.WaitGroup
-	p := &pipelines{wg: &wg, log: slog.New(slog.NewTextHandler(io.Discard, nil)), kubeletBase: srv.URL}
-	ctx, cancel := context.WithCancel(context.Background())
-	sc := p.startScraper(ctx)
+	log := slog.New(slog.DiscardHandler)
+	lc, end := testLifecycle(t, log)
+	p := &pipelines{lc: lc, log: log, kubeletBase: srv.URL}
+	sc := p.startScraper()
 	if sc == nil {
 		t.Fatal("no Scraper was built for an agent whose only pipeline is -kubelet-summary: kubeletScrapes does not count it")
 	}
@@ -94,12 +91,11 @@ func TestKubeletSummaryIsScheduledFromItsFlag(t *testing.T) {
 	select {
 	case got = <-paths:
 	case <-time.After(10 * time.Second):
-		cancel()
-		wg.Wait()
 		t.Fatal("the kubelet was never asked for anything; -kubelet-summary reached no schedule")
 	}
-	cancel()
-	wg.Wait()
+	if err := end(); err != nil {
+		t.Fatal(err)
+	}
 
 	if got != "/stats/summary" {
 		t.Fatalf("the kubelet was asked for %q, want /stats/summary", got)

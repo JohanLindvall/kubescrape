@@ -79,11 +79,15 @@ func (s *Shutdown) Begun() bool { return !s.by.IsZero() }
 //
 // The first zero is logged, once, because a step without budget returns instantly
 // and looks like a clean shutdown. So do not ask for a budget nothing will spend.
-func (s *Shutdown) Budget(limit time.Duration) time.Duration {
+func (s *Shutdown) Budget(limit time.Duration) time.Duration { return s.BudgetBefore(limit, 0) }
+
+// BudgetBefore is Budget for a step that must leave reserve of the deadline to the
+// steps after it.
+func (s *Shutdown) BudgetBefore(limit, reserve time.Duration) time.Duration {
 	if !s.Begun() {
 		return limit
 	}
-	budget := max(0, min(limit, time.Until(s.by)))
+	budget := max(0, min(limit, time.Until(s.by)-reserve))
 	if budget == 0 && !s.blown {
 		s.blown = true
 		s.log.Warn("shutdown deadline exceeded; the remaining shutdown steps get no budget and their final exports are lost",

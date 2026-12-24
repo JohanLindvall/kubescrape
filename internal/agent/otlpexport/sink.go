@@ -139,12 +139,22 @@ func (s *sink[T]) bufOf() *Buffer {
 	return s.buf
 }
 
-func (s *sink[T]) drain(ctx context.Context) { s.drainLoop(ctx, false) }
+func (s *sink[T]) drain(ctx context.Context) {
+	sendCtx, abort := context.WithCancel(context.WithoutCancel(ctx))
+	defer abort()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(drainSendGrace, abort) })()
+	s.drainLoop(ctx, sendCtx, false)
+}
+
+// drainSendGrace is how long a send in flight may go on once Run is cancelled. The
+// collector may have accepted a send that is aborted, and FinalDrain sends it again.
+const drainSendGrace = time.Second
 
 // drainUntilEmpty is drain that returns when the spool runs dry (see FinalDrain).
-func (s *sink[T]) drainUntilEmpty(ctx context.Context) { s.drainLoop(ctx, true) }
+func (s *sink[T]) drainUntilEmpty(ctx context.Context) { s.drainLoop(ctx, ctx, true) }
 
-func (s *sink[T]) drainLoop(ctx context.Context, untilEmpty bool) {
+// drainLoop takes batches until ctx ends, and sends them on sendCtx.
+func (s *sink[T]) drainLoop(ctx, sendCtx context.Context, untilEmpty bool) {
 	if s == nil {
 		return
 	}
@@ -234,13 +244,13 @@ func (s *sink[T]) drainLoop(ctx context.Context, untilEmpty bool) {
 			s.commit(q, rd, off)
 			continue
 		}
-		send := func(c context.Context) error { return s.send(c, v) }
+		send := func(context.Context) error { return s.send(sendCtx, v) }
 		if sendable {
 			// Copy per batch: data aliases the reader's buffer, which the next queue
 			// operation reuses, while a transport can still reference the body after a
 			// FAILED attempt returns (net/http's writeLoop, grpc's loopyWriter).
 			payload := append([]byte(nil), data...)
-			send = func(c context.Context) error { return s.sendRaw(c, payload) }
+			send = func(context.Context) error { return s.sendRaw(sendCtx, payload) }
 		}
 		// data still aliases the reader's buffer: hash it before any queue operation.
 		switch s.trySend(ctx, send, s.accountableLap(data)) {

@@ -4,8 +4,6 @@
 
 package main
 
-import "context"
-
 // azureBuilt is false without the `azure` build tag. This file must not import
 // internal/agent/azurediag, which would link the Kafka client.
 const azureBuilt = false
@@ -15,7 +13,7 @@ const azureBuilt = false
 func validateAzureFlags() error { return nil }
 
 // startAzure is unreachable in practice: validateConfig raises the same error first.
-func (p *pipelines) startAzure(context.Context) error {
+func (p *pipelines) startAzure() error {
 	if !*azureOn {
 		return nil
 	}

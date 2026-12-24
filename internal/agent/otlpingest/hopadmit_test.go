@@ -86,8 +86,6 @@ type hopFixture struct {
 	entered chan struct{}
 	release chan struct{}
 	answers chan hopAnswer
-	// pushFrom pushes over HTTP a body that arrives as the test writes it.
-	pushFrom func(context.Context, io.Reader) hopAnswer
 }
 
 func newHopFixture(t *testing.T) *hopFixture {
@@ -97,9 +95,6 @@ func newHopFixture(t *testing.T) *hopFixture {
 	f.r = runInternalReceiver(t, InternalConfig{
 		GRPCAddr: grpcAddr, HTTPAddr: httpAddr, MaxRecvBytes: 17 << 20,
 		Consume: func(ctx context.Context, _ ptrace.Traces) error {
-			if ctx.Err() != nil {
-				return ctx.Err() // a cancelled RPC can still read what had already arrived
-			}
 			f.entered <- struct{}{}
 			select {
 			case <-f.release:
@@ -109,10 +104,10 @@ func newHopFixture(t *testing.T) *hopFixture {
 			}
 		},
 	})
-	f.pushFrom = httpHopPush(http.DefaultClient, httpAddr)
+	pushHTTP := httpHopPush(http.DefaultClient, httpAddr)
 	f.push = map[string]hopPusher{
 		"grpc": grpcHopPusher(t, grpcAddr),
-		"http": func(ctx context.Context, body []byte) hopAnswer { return f.pushFrom(ctx, bytes.NewReader(body)) },
+		"http": func(ctx context.Context, body []byte) hopAnswer { return pushHTTP(ctx, bytes.NewReader(body)) },
 	}
 	return f
 }
@@ -130,22 +125,40 @@ func (f *hopFixture) hold(t *testing.T, transport string, body []byte) {
 	}
 }
 
-// refused pushes body and fails unless it is refused retryably. An admitted push would
-// be held, so the wait is bounded.
-func (f *hopFixture) refused(t *testing.T, transport, what string, body []byte) {
+// answered pushes body and returns its answer. The test fails without one, as when the
+// push is admitted and held.
+func answered(t *testing.T, push hopPusher, what string, body []byte) hopAnswer {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if a := f.push[transport](ctx, body); !a.retryable {
+	a := push(ctx, body)
+	if ctx.Err() != nil {
+		t.Fatalf("%s was not answered in time: %s", what, a.detail)
+	}
+	return a
+}
+
+// refused pushes body and fails unless it is refused retryably.
+func (f *hopFixture) refused(t *testing.T, transport, what string, body []byte) {
+	t.Helper()
+	if a := answered(t, f.push[transport], what, body); !a.retryable {
 		t.Fatalf("%s = %s, want a retryable refusal", what, a.detail)
 	}
 }
 
-// finish releases one held push and waits for its ack.
+// finish releases one held push and waits for its ack. Consume cannot tell pushes apart,
+// so all of them must be ones that hold started.
 func (f *hopFixture) finish(t *testing.T) {
 	t.Helper()
-	f.release <- struct{}{}
-	if a := <-f.answers; !a.ok {
+	testsupport.WaitFor(t, "a held push to release", func() bool {
+		select {
+		case f.release <- struct{}{}:
+			return true
+		default:
+			return false
+		}
+	})
+	if a := testsupport.Receive(t, "the released push's answer", f.answers); !a.ok {
 		t.Fatalf("a held push failed: %s", a.detail)
 	}
 }
@@ -217,7 +230,7 @@ func TestInternalHopReturnsTheChargeOfAPushItNeverConsumes(t *testing.T) {
 	for _, transport := range []string{"grpc", "http"} {
 		t.Run("malformed/"+transport, func(t *testing.T) {
 			f := newHopFixture(t)
-			if a := f.push[transport](t.Context(), malformed); a.ok || a.retryable {
+			if a := answered(t, f.push[transport], "a malformed push", malformed); a.ok || a.retryable {
 				t.Fatalf("a malformed push = %s, want a permanent refusal", a.detail)
 			}
 			f.hold(t, transport, halfBudget())
@@ -231,59 +244,10 @@ func TestInternalHopReturnsTheChargeOfAPushItNeverConsumes(t *testing.T) {
 			GRPCAddr: addr, MaxRecvBytes: 17 << 20,
 			Tokens: tokenSet{cached: []string{"s3cr3t"}, tokens: []string{"rotated"}},
 		})
-		if a := grpcHopPusher(t, addr)(t.Context(), halfBudget()); a.ok {
+		if a := answered(t, grpcHopPusher(t, addr), "a push with a rotated-out token", halfBudget()); a.ok {
 			t.Fatal("a push with a rotated-out token was accepted")
 		}
 		// The answer can overtake the RPC's End event.
 		testsupport.WaitFor(t, "the charge to be returned", func() bool { return r.hop.budget.used.Load() == 0 })
 	})
-}
-
-// Uploads wait for a receive slot, on either transport, and are not refused.
-func TestInternalHopBoundsConcurrentUploads(t *testing.T) {
-	f := newHopFixture(t)
-	small := marshalTraces(t, oneTrace())
-	slots := cap(f.r.hop.receiving)
-	uploads := make([]*io.PipeWriter, slots)
-	for i := range uploads {
-		pr, pw := io.Pipe()
-		uploads[i] = pw
-		go func() { f.answers <- f.pushFrom(t.Context(), pr) }()
-		if _, err := pw.Write(small[:1]); err != nil {
-			t.Fatal(err)
-		}
-	}
-	testsupport.WaitFor(t, "every receive slot to be taken", func() bool { return len(f.r.hop.receiving) == slots })
-
-	for _, transport := range []string{"grpc", "http"} {
-		if a := f.push[transport](cancelledSoon(t), small); a.ok || a.retryable {
-			t.Fatalf("%s: a push without a slot = %s, want it to wait", transport, a.detail)
-		}
-	}
-	select {
-	case <-f.entered:
-		t.Fatal("a push was consumed while every slot was taken")
-	default:
-	}
-	// One upload ends, and a waiting push takes its slot.
-	go func() { f.answers <- f.push["grpc"](t.Context(), small) }()
-	for _, pw := range uploads {
-		if _, err := pw.Write(small[1:]); err != nil {
-			t.Fatal(err)
-		}
-		_ = pw.Close()
-	}
-	for range slots + 1 {
-		f.finish(t)
-	}
-	if n := len(f.r.hop.receiving); n != 0 {
-		t.Errorf("%d slots are still taken after every push was answered", n)
-	}
-}
-
-func cancelledSoon(t *testing.T) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	t.Cleanup(cancel)
-	return ctx
 }

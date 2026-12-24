@@ -28,6 +28,18 @@ func WaitFor(t testing.TB, what string, cond func() bool) {
 	}
 }
 
+// Receive returns the next value from ch and fails the test if none arrives.
+func Receive[T any](t testing.TB, what string, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(waitLimit):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}
+
 func poll(cond func() bool) bool {
 	deadline := time.Now().Add(waitLimit)
 	for !cond() {

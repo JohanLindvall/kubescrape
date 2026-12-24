@@ -10,8 +10,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -206,10 +208,17 @@ func TestInternalHopBoundsTheWaitForASlot(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				ahead := make(chan hopAnswer, 4*slots)
-				for range 4 * slots {
-					go func() { ahead <- b.push[transport](ctx, &stalled{ctx: ctx}, 1000) }()
+				stall := func(n int) {
+					for range n {
+						go func() { ahead <- b.push[transport](ctx, &stalled{ctx: ctx}, 1000) }()
+					}
+					synctest.Wait()
 				}
-				synctest.Wait()
+				stall(slots)
+				// Slots come free 5s and 10s after the first uploads. Without this pause a wait
+				// would end at the instant a slot does, and either outcome would be right.
+				time.Sleep(time.Second)
+				stall(3 * slots)
 				small := marshalTraces(t, oneTrace())
 				start := time.Now()
 				a := b.push[transport](t.Context(), bytes.NewReader(small), len(small))
@@ -219,14 +228,116 @@ func TestInternalHopBoundsTheWaitForASlot(t *testing.T) {
 				if took := time.Since(start); took != 10*time.Second {
 					t.Errorf("the refusal took %v, want 10s", took)
 				}
+				synctest.Wait() // the stalled pushes still waiting are refused at this instant too
+				if n := len(b.r.hop.receiving); n != slots {
+					t.Errorf("%d of %d slots are taken", n, slots)
+				}
 				cancel()
 				b.idle(t)
-				if up, w := receiveExpired(hopExpiredUpload)-uploads, receiveExpired(hopExpiredWait)-waits; w < 1 || up < float64(2*slots) {
-					t.Errorf("counted %v expired uploads and %v expired waits", up, w)
+				if up, w := receiveExpired(hopExpiredUpload)-uploads, receiveExpired(hopExpiredWait)-waits; up != float64(2*slots) || w != float64(slots+1) {
+					t.Errorf("counted %v expired uploads and %v expired waits, want %d and %d", up, w, 2*slots, slots+1)
 				}
 				if !strings.Contains(b.log.String(), "reason=wait") {
 					t.Errorf("the refused wait was not logged:\n%s", b.log)
 				}
+			})
+		})
+	}
+}
+
+// Uploads wait for a receive slot, on either transport, and are not refused. Consume
+// holds none, or a slow collector would keep every upload out.
+func TestInternalHopBoundsConcurrentUploads(t *testing.T) {
+	for _, transport := range []string{"grpc", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var consuming atomic.Int64
+				release := make(chan struct{})
+				b := newHopBubble(t, func(ctx context.Context) error {
+					consuming.Add(1)
+					select {
+					case <-release:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				})
+				small := marshalTraces(t, oneTrace())
+				slots := cap(b.r.hop.receiving)
+				pushes := slots + len(b.push)
+				answers := make(chan hopAnswer, pushes)
+				// check lets the receiver settle first.
+				check := func(when string, receiving, consumed int) {
+					t.Helper()
+					synctest.Wait()
+					if r, c, a := len(b.r.hop.receiving), consuming.Load(), len(answers); r != receiving || c != int64(consumed) || a != 0 {
+						t.Fatalf("%s: %d slots taken, %d pushes consumed and %d answered, want %d, %d and 0", when, r, c, a, receiving, consumed)
+					}
+				}
+
+				uploads := make([]*io.PipeWriter, slots)
+				for i := range uploads {
+					pr, pw := io.Pipe()
+					uploads[i] = pw
+					go func() { answers <- b.push[transport](t.Context(), pr, len(small)) }()
+					if _, err := pw.Write(small[:1]); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check("with an upload on every slot", slots, 0)
+				for _, push := range b.push {
+					go func() { answers <- push(t.Context(), bytes.NewReader(small), len(small)) }()
+				}
+				check("with more pushes than slots", slots, 0)
+
+				for i, pw := range uploads {
+					if _, err := pw.Write(small[1:]); err != nil {
+						t.Fatal(err)
+					}
+					_ = pw.Close()
+					// The first slot to come free serves all the waiting pushes in turn.
+					check("after an upload ended", slots-1-i, len(b.push)+1+i)
+				}
+				close(release)
+				for range pushes {
+					if a := <-answers; !a.ok {
+						t.Errorf("a push = %s, want an ack", a.detail)
+					}
+				}
+				b.idle(t)
+			})
+		})
+	}
+}
+
+// net/http does not notice that a sender left before its body is read, so such a push
+// still takes a slot and can reach Consume.
+func TestInternalHopHoldsNothingOfAPushWhoseSenderLeftWaiting(t *testing.T) {
+	for _, transport := range []string{"grpc", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newHopBubble(t, func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				})
+				slots := cap(b.r.hop.receiving)
+				answers := make(chan hopAnswer, slots+1)
+				for range slots {
+					go func() { answers <- b.push[transport](t.Context(), &stalled{ctx: t.Context()}, 1000) }()
+				}
+				synctest.Wait()
+				small := marshalTraces(t, oneTrace())
+				ctx, cancel := context.WithCancel(t.Context())
+				go func() { answers <- b.push[transport](ctx, bytes.NewReader(small), len(small)) }()
+				synctest.Wait()
+				cancel()
+				if a := <-answers; a.ok || a.retryable {
+					t.Errorf("a push that left while it waited = %s, want no answer", a.detail)
+				}
+				for range slots {
+					<-answers // the stalled uploads expire, which frees the slots
+				}
+				b.idle(t)
 			})
 		})
 	}
@@ -277,11 +388,12 @@ func TestInternalHopExpiryRacesWithACompletedUpload(t *testing.T) {
 					before := receiveExpired(hopExpiredUpload)
 					body := marshalTraces(t, oneTrace())
 					a := b.push[transport](t.Context(), pacedOver(body, hopReceiveMin), len(body))
+					synctest.Wait() // the answer can overtake the count
 					expired := receiveExpired(hopExpiredUpload) - before
 					switch {
 					case a.ok && expired == 0:
 						acked++
-					case a.retryable && expired <= 1:
+					case a.retryable && expired == 1:
 						refused++
 					default:
 						t.Errorf("the push = %s, with %v expired uploads", a.detail, expired)
@@ -292,6 +404,30 @@ func TestInternalHopExpiryRacesWithACompletedUpload(t *testing.T) {
 			t.Logf("%d acked, %d refused", acked, refused)
 		})
 	}
+}
+
+// The race above for HTTP, pinned: net/http cancels a request whose deadline passes once
+// its body is read, so a push admitted then would be refused without being counted.
+func TestInternalHopCountsAnHTTPUploadThatEndsAsItExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHopAdmission(17<<20, slog.New(slog.DiscardHandler))
+		before := receiveExpired(hopExpiredUpload)
+		body := marshalTraces(t, oneTrace())
+		w := httptest.NewRecorder()
+		decode := func([]byte) error { t.Error("the push was decoded"); return nil }
+		if _, ok := h.receiveHTTP(w, tracesPush(t.Context(), "hop", pacedOver(body, h.receiveLimit)), newBodyReader(17<<20), decode); ok {
+			t.Error("the push was admitted")
+		}
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+			t.Errorf("the answer = %d, want a retryable 429", w.Code)
+		}
+		if d := receiveExpired(hopExpiredUpload) - before; d != 1 {
+			t.Errorf("counted %v expired uploads, want 1", d)
+		}
+		if n, held := len(h.receiving), h.budget.used.Load(); n != 0 || held != 0 {
+			t.Errorf("%d slots and %d bytes are still held", n, held)
+		}
+	})
 }
 
 // A larger cap takes longer to upload, but a push must still be answered before its

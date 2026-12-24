@@ -78,13 +78,16 @@ func runUntilCleanup(t *testing.T, run func(context.Context) error, ready <-chan
 		t.Fatal("the receiver never became ready")
 	}
 	t.Cleanup(func() {
+		// The client can hold a connection it dialed and never used, which
+		// http.Server.Shutdown treats as busy until it is over 5 seconds old.
+		http.DefaultClient.CloseIdleConnections()
 		cancel()
 		select {
 		case err := <-errc:
 			if err != nil {
 				t.Errorf("Run returned %v on a cancelled shutdown, want nil", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(httpShutdownGrace): // nothing is in flight, so none of it is needed
 			t.Error("Run did not return after the context was cancelled")
 		}
 	})

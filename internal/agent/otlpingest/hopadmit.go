@@ -262,7 +262,8 @@ func (h *hopAdmission) receiveHTTP(w http.ResponseWriter, req *http.Request, br 
 	}
 	defer done()
 	conn := http.NewResponseController(w)
-	_ = conn.SetReadDeadline(time.Now().Add(h.receiveLimit))
+	deadline := time.Now().Add(h.receiveLimit)
+	_ = conn.SetReadDeadline(deadline)
 	body, _, err := br.Read(req) // its charge is always 0: br has no budget
 	if err != nil {
 		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
@@ -273,6 +274,11 @@ func (h *hopAdmission) receiveHTTP(w http.ResponseWriter, req *http.Request, br 
 	}
 	// Left in place, it would cancel the request while the collector is slow to answer.
 	_ = conn.SetReadDeadline(time.Time{})
+	if !time.Now().Before(deadline) { // then it may have cancelled the request already
+		h.noteExpired(hopExpiredUpload, req.RemoteAddr)
+		writeShed(w, errHopReceive)
+		return 0, false
+	}
 	charged, ok = h.charge(body)
 	if !ok {
 		writeShed(w, errHopBudget)

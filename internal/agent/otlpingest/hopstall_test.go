@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
@@ -277,11 +278,12 @@ func TestInternalHopExpiryRacesWithACompletedUpload(t *testing.T) {
 					before := receiveExpired(hopExpiredUpload)
 					body := marshalTraces(t, oneTrace())
 					a := b.push[transport](t.Context(), pacedOver(body, hopReceiveMin), len(body))
+					synctest.Wait() // the answer can overtake the count
 					expired := receiveExpired(hopExpiredUpload) - before
 					switch {
 					case a.ok && expired == 0:
 						acked++
-					case a.retryable && expired <= 1:
+					case a.retryable && expired == 1:
 						refused++
 					default:
 						t.Errorf("the push = %s, with %v expired uploads", a.detail, expired)
@@ -292,6 +294,30 @@ func TestInternalHopExpiryRacesWithACompletedUpload(t *testing.T) {
 			t.Logf("%d acked, %d refused", acked, refused)
 		})
 	}
+}
+
+// The race above for HTTP, pinned: net/http cancels a request whose deadline passes once
+// its body is read, so a push admitted then would be refused without being counted.
+func TestInternalHopCountsAnHTTPUploadThatEndsAsItExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHopAdmission(17<<20, slog.New(slog.DiscardHandler))
+		before := receiveExpired(hopExpiredUpload)
+		body := marshalTraces(t, oneTrace())
+		w := httptest.NewRecorder()
+		decode := func([]byte) error { t.Error("the push was decoded"); return nil }
+		if _, ok := h.receiveHTTP(w, tracesPush(t.Context(), "hop", pacedOver(body, h.receiveLimit)), newBodyReader(17<<20), decode); ok {
+			t.Error("the push was admitted")
+		}
+		if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+			t.Errorf("the answer = %d, want a retryable 429", w.Code)
+		}
+		if d := receiveExpired(hopExpiredUpload) - before; d != 1 {
+			t.Errorf("counted %v expired uploads, want 1", d)
+		}
+		if n, held := len(h.receiving), h.budget.used.Load(); n != 0 || held != 0 {
+			t.Errorf("%d slots and %d bytes are still held", n, held)
+		}
+	})
 }
 
 // A larger cap takes longer to upload, but a push must still be answered before its

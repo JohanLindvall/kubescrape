@@ -18,6 +18,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestStatus(t *testing.T) {
@@ -29,16 +30,16 @@ func TestStatus(t *testing.T) {
 	defer stop()
 
 	rateLines(t, dir, 0, 3)
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 records")
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.get()) == 3 })
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "a caught-up file status", func() bool {
 		for _, fs := range tl.Status() {
 			if fs.Path != "" && fs.Committed > 0 && fs.Lag == 0 && fs.Resolved {
 				return true
 			}
 		}
 		return false
-	}, "a caught-up file status")
+	})
 
 	st := tl.Status()
 	if len(st) != 1 || st[0].ContainerID == "" || st[0].Size != st[0].Committed {
@@ -135,7 +136,7 @@ func TestStatusConcurrentScrape(t *testing.T) {
 	if scrapes.Load() == 0 {
 		t.Fatal("no scrapes completed")
 	}
-	waitFor(t, func() bool { return len(tl.Status()) == 1 }, "status to include the file")
+	testsupport.WaitFor(t, "status to include the file", func() bool { return len(tl.Status()) == 1 })
 	t.Logf("status scrapes: %d in %v (%.0f/s)", scrapes.Load(), duration, float64(scrapes.Load())/duration.Seconds())
 }
 

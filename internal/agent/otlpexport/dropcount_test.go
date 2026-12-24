@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // A producer that cannot rewind (the scraper, self-metrics) loses the batch
@@ -57,7 +58,7 @@ func TestCorruptBatchDropIsCounted(t *testing.T) {
 	go b.Run(ctx)
 
 	// The good batch behind it still gets through (the queue must not wedge).
-	waitFor(t, func() bool { return len(send.gotMetrics()) == 1 }, "the valid metric batch delivered")
+	testsupport.WaitFor(t, "the valid metric batch delivered", func() bool { return len(send.gotMetrics()) == 1 })
 	if got := obs.BufferDroppedBatches.WithLabelValues("metrics").Value() - before; got != 1 {
 		t.Fatalf("BufferDropped{metrics} rose by %v, want 1: the corrupt batch drop must be counted", got)
 	}
@@ -98,10 +99,10 @@ func TestPermanentRejectionCountsRecords(t *testing.T) {
 	if err := b.ExportLogs(ctx, logsWith("good")); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "good batch delivered past the poison one", func() bool {
 		got := send.gotLogs()
 		return len(got) == 1 && got[0] == "good"
-	}, "good batch delivered past the poison one")
+	})
 
 	if got := obs.BufferDroppedBatches.WithLabelValues("logs").Value() - beforeBatches; got != 1 {
 		t.Fatalf("dropped batches = %v, want 1", got)
@@ -150,7 +151,7 @@ func TestPermanentRejectionCountsMetricDataPoints(t *testing.T) {
 	if err := b.ExportMetrics(ctx, md); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return ms.Bytes() == 0 }, "poison metric batch dropped from the spool")
+	testsupport.WaitFor(t, "poison metric batch dropped from the spool", func() bool { return ms.Bytes() == 0 })
 	if got := obs.BufferDroppedRecords.WithLabelValues("metrics").Value() - beforeRecords; got != want {
 		t.Fatalf("dropped metric data points = %v, want %v", got, want)
 	}

@@ -17,6 +17,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // Where the reader starts and resumes, driven through the journal interface by
@@ -312,7 +313,7 @@ func startOn(t *testing.T, f *fakeJournal, store *positions.Store) (exp *capture
 	go func() { defer close(done); r.Run(ctx) }()
 	stop = func() { cancel(); <-done }
 	t.Cleanup(stop)
-	waitFor(t, "the journal positioned", func() bool { return f.opened() > opens })
+	testsupport.WaitFor(t, "the journal positioned", func() bool { return f.opened() > opens })
 	return exp, stop
 }
 
@@ -375,7 +376,7 @@ func TestEntriesWrittenAfterAKillAreDelivered(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "positions.json")
 		startOn(t, f, mustOpenPositions(t, path))
 		var left []byte
-		waitFor(t, "the starting position on disk", func() bool {
+		testsupport.WaitFor(t, "the starting position on disk", func() bool {
 			left, _ = os.ReadFile(path)
 			return len(left) > 0
 		})
@@ -443,11 +444,11 @@ func TestAFailedWriteOfTheStartIsRetried(t *testing.T) {
 		}
 		failed := obs.PositionsSaveErrors.Value()
 		startOn(t, f, store)
-		waitFor(t, "a failed write", func() bool { return obs.PositionsSaveErrors.Value() > failed })
+		testsupport.WaitFor(t, "a failed write", func() bool { return obs.PositionsSaveErrors.Value() > failed })
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the starting position on disk", func() bool {
+		testsupport.WaitFor(t, "the starting position on disk", func() bool {
 			_, err := os.Stat(path)
 			return err == nil
 		})

@@ -26,6 +26,8 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // budgetTestServer wires the HTTP handlers with a small buffer budget.
@@ -58,15 +60,18 @@ func probedBudgetTestServer(t *testing.T, limit int64) (*Server, *httptest.Serve
 //
 // reading counts handlers that have entered their first body Read, by when
 // everything done on the strength of the headers alone has happened. returned
-// counts handlers that have finished.
+// counts handlers that have finished. parked counts handlers that read on
+// after expect body bytes, so one refused on its last bytes is not among them.
 type handlerProbe struct {
-	next              http.Handler
-	reading, returned atomic.Int64
+	next                      http.Handler
+	expect                    int64 // set before the first request
+	reading, parked, returned atomic.Int64
 }
 
 func (p *handlerProbe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer p.returned.Add(1)
-	r.Body = &firstReadBody{ReadCloser: r.Body, first: func() { p.reading.Add(1) }}
+	r.Body = &firstReadBody{ReadCloser: r.Body, first: func() { p.reading.Add(1) },
+		expect: p.expect, parked: func() { p.parked.Add(1) }}
 	p.next.ServeHTTP(w, r)
 }
 
@@ -85,13 +90,19 @@ func (p *handlerProbe) await(t *testing.T, what string, n *atomic.Int64, want in
 
 type firstReadBody struct {
 	io.ReadCloser
-	once  sync.Once
-	first func()
+	once, full    sync.Once
+	first, parked func()
+	expect, read  int64
 }
 
 func (b *firstReadBody) Read(p []byte) (int, error) {
 	b.once.Do(b.first)
-	return b.ReadCloser.Read(p)
+	if b.expect > 0 && b.read >= b.expect {
+		b.full.Do(b.parked)
+	}
+	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
+	return n, err
 }
 
 // The HTTP arm reads the whole body before taking an in-flight slot (a
@@ -105,7 +116,8 @@ func TestHTTPBufferBudgetBoundsResidentBytes(t *testing.T) {
 		body    = 4 << 20
 		senders = 16
 	)
-	_, srv := budgetTestServer(t, limit)
+	_, srv, probe := probedBudgetTestServer(t, limit)
+	probe.expect = body - 1
 	addr := srv.Listener.Addr().String()
 
 	var (
@@ -114,6 +126,8 @@ func TestHTTPBufferBudgetBoundsResidentBytes(t *testing.T) {
 		holding atomic.Int64
 	)
 	release := make(chan struct{})
+	// Shared, so that senders still writing add nothing to the measured heap.
+	payload := make([]byte, body-1)
 	for range senders {
 		wg.Go(func() {
 			conn, err := net.Dial("tcp", addr)
@@ -125,7 +139,7 @@ func TestHTTPBufferBudgetBoundsResidentBytes(t *testing.T) {
 				"Content-Type: application/x-protobuf\r\nContent-Length: %d\r\n\r\n", body)
 			// All but the last byte: an admitted handler is now parked in its
 			// read.
-			if _, err := conn.Write(make([]byte, body-1)); err != nil {
+			if _, err := conn.Write(payload); err != nil {
 				// The 429 arrived while we were still writing, and closing on an
 				// undrained body reset the socket before the response could be
 				// read. TestHTTPBufferBudgetRefusalIsRetryable pins the response
@@ -148,8 +162,9 @@ func TestHTTPBufferBudgetBoundsResidentBytes(t *testing.T) {
 		})
 	}
 
-	// Give every sender time to either be parked mid-body or be refused.
-	time.Sleep(1500 * time.Millisecond)
+	testsupport.WaitFor(t, "every sender to be parked on its last byte or refused", func() bool {
+		return probe.parked.Load()+probe.returned.Load() == senders
+	})
 	runtime.GC()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)

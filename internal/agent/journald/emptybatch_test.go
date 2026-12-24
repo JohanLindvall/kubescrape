@@ -10,6 +10,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // An all-dropped batch must commit without exporting: a record-less payload still costs
@@ -35,7 +36,7 @@ func TestAllDroppedBatchCommitsWithoutExporting(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "the all-dropped batch committed", func() bool { return pos.JournalCursor() == "c2" })
+	testsupport.WaitFor(t, "the all-dropped batch committed", func() bool { return pos.JournalCursor() == "c2" })
 	// attempts counts refused calls too.
 	if n := exp.attempts(); n != 0 {
 		t.Fatalf("%d export calls for an all-dropped batch; want none", n)

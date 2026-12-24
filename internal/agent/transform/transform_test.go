@@ -18,6 +18,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // compileStarlark compiles one batch section; src must define transform(batch).
@@ -207,20 +208,6 @@ func writeAtomic(t *testing.T, path, content string) {
 	}
 }
 
-// waitFor polls cond to a deadline. The reloader is woken by fsnotify and a
-// ticker, so tests wait on what it publishes, never on elapsed time.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
 // A good edit swaps the active program and a broken one keeps the last good.
 // The swap is awaited by v2's exact hash and the rejection by the failed-reload
 // counter, which moves only once the reloader has read and declined the file.
@@ -251,7 +238,7 @@ func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 	}
 
 	writeAtomic(t, path, v2)
-	waitFor(t, "the v2 program to go active", func() bool { return w.Active().Hash == h2 })
+	testsupport.WaitFor(t, "the v2 program to go active", func() bool { return w.Active().Hash == h2 })
 
 	// Broken edit: v2 must survive it.
 	mustBeV2 := func(when string) {
@@ -263,7 +250,7 @@ func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 	failed := obs.TransformReloads.WithLabelValues("failed")
 	before := failed.Value()
 	writeAtomic(t, path, broken)
-	waitFor(t, "the broken file to be read and rejected", func() bool { return failed.Value() > before })
+	testsupport.WaitFor(t, "the broken file to be read and rejected", func() bool { return failed.Value() > before })
 	mustBeV2("at the moment the reload was rejected")
 	// And after the reloader has exited: nothing is left that could swap late.
 	cancel()
@@ -614,7 +601,7 @@ func TestReloadFailingGaugeTracksTheFileNotTheEvent(t *testing.T) {
 			defer close(stopped)
 			Reload(ctx, Wrap(next, next, prog), path, 5*time.Millisecond, testLogger())
 		}()
-		waitFor(t, "the running reloader to notice the missing file", func() bool {
+		testsupport.WaitFor(t, "the running reloader to notice the missing file", func() bool {
 			return reloadsFailing.Load() == before+1
 		})
 		cancel()

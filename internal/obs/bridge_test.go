@@ -5,13 +5,11 @@
 package obs
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func scrapeBody(t *testing.T, internal bool) string {
@@ -122,7 +121,7 @@ func TestBridgeRefusalIsCountedAndNamed(t *testing.T) {
 	r.CounterVec("kubescrape_bridge_badvalue_total", "bad value", "gate").WithLabelValues("\xff").Inc()
 	r.CounterVec("kubescrape_bridge_badname_total", "bad name", "__reserved").WithLabelValues("x").Inc()
 
-	buf := &lockedBuf{}
+	buf := &testsupport.LogBuffer{}
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
 	defer slog.SetDefault(prev)
@@ -157,22 +156,4 @@ func TestBridgeRefusalIsCountedAndNamed(t *testing.T) {
 	if out := buf.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "metric=kubescrape_bridge_bad") {
 		t.Errorf("want a WARN naming the refused metric, got:\n%s", out)
 	}
-}
-
-// lockedBuf is a log sink safe to read after a handler goroutine wrote to it.
-type lockedBuf struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (l *lockedBuf) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *lockedBuf) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
 }

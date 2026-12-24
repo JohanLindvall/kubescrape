@@ -11,14 +11,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -214,7 +215,7 @@ func TestPollRetriesUntilResolved(t *testing.T) {
 // metric. The provider reads nil with or without the guard, so assert that the attempt
 // warns and never reaches OnFirst.
 func TestPollTreatsNilValueAsFailure(t *testing.T) {
-	var out syncBuffer
+	var out testsupport.LogBuffer
 	log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	var firsts atomic.Int32
 	cfg := podPollConfig(time.Minute, log)
@@ -222,7 +223,7 @@ func TestPollTreatsNilValueAsFailure(t *testing.T) {
 	cfg.OnFirst = func(p *kubemeta.Pod) { firsts.Add(1); onFirst(p) }
 	pod := startPoll(t, func(context.Context) (*kubemeta.Pod, error) { return nil, nil }, cfg)
 
-	waitFor(t, &out, "the failure warning", func(s string) bool {
+	out.WaitFor(t, "the failure warning", func(s string) bool {
 		return strings.Contains(s, `level=WARN msg="resolving this pod's own metadata failed`)
 	})
 	if p := pod(); p != nil {
@@ -410,24 +411,6 @@ func TestNamespaceFromProjection(t *testing.T) {
 	}
 }
 
-// syncBuffer collects log output written from Poll's background goroutine.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
-}
-
 // Under hostNetwork the hostname is the node's, so the pod-name check cannot match;
 // that is supported and must not read as a misconfiguration. The proxy advice belongs
 // only where nothing else explains the mismatch.
@@ -514,7 +497,7 @@ func TestStartPodLogsTheResolutionReport(t *testing.T) {
 	if err != nil || host == "" {
 		t.Skipf("no hostname to confirm against: %v", err)
 	}
-	var out syncBuffer
+	var out testsupport.LogBuffer
 	log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	pod := testPod()
 	pod.Name = host
@@ -536,44 +519,43 @@ func TestStartPodLogsTheResolutionReport(t *testing.T) {
 // PollConfig.After holds the first lookup until the source can answer; otherwise every
 // clean start warns about nothing but startup order.
 func TestPollWaitsForAfterBeforeItsFirstLookup(t *testing.T) {
-	var calls atomic.Int32
-	resolve := func(context.Context) (*kubemeta.Pod, error) {
-		calls.Add(1)
-		return testPod(), nil
-	}
-	after := make(chan struct{})
-	cfg := podPollConfig(time.Minute, discardLog())
-	cfg.After = after
-	pod := startPoll(t, resolve, cfg)
+	synctest.Test(t, func(t *testing.T) {
+		var calls atomic.Int32
+		resolve := func(context.Context) (*kubemeta.Pod, error) {
+			calls.Add(1)
+			return testPod(), nil
+		}
+		after := make(chan struct{})
+		cfg := podPollConfig(time.Minute, discardLog())
+		cfg.After = after
+		pod := startPoll(t, resolve, cfg)
 
-	time.Sleep(50 * time.Millisecond)
-	if n := calls.Load(); n != 0 {
-		t.Fatalf("resolve ran %d times before After closed: the first lookup of a source that cannot answer yet "+
-			"is a guaranteed miss, and a Warn on every clean start", n)
-	}
-	close(after)
-	deadline := time.Now().Add(30 * time.Second)
-	for pod() == nil && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if pod() == nil || calls.Load() != 1 {
-		t.Fatalf("after After closed: pod=%v calls=%d, want the first lookup to run and succeed once", pod(), calls.Load())
-	}
+		synctest.Wait() // the resolver is parked on After
+		if n := calls.Load(); n != 0 {
+			t.Fatalf("resolve ran %d times before After closed: the first lookup of a source that cannot answer yet "+
+				"is a guaranteed miss, and a Warn on every clean start", n)
+		}
+		close(after)
+		synctest.Wait()
+		if pod() == nil || calls.Load() != 1 {
+			t.Fatalf("after After closed: pod=%v calls=%d, want the first lookup to run and succeed once", pod(), calls.Load())
+		}
 
-	var never atomic.Int32
-	ctx, cancel := context.WithCancel(context.Background())
-	stopped := make(chan struct{})
-	cfg = podPollConfig(time.Minute, discardLog())
-	cfg.After = make(chan struct{}) // never closed
-	cfg.stopped = stopped
-	Poll(ctx, func(context.Context) (*kubemeta.Pod, error) { never.Add(1); return testPod(), nil }, cfg)
-	cancel()
-	select {
-	case <-stopped:
-	case <-time.After(30 * time.Second):
-		t.Fatal("a resolver waiting on After did not stop when its context ended")
-	}
-	if n := never.Load(); n != 0 {
-		t.Fatalf("resolve ran %d times after the context ended while waiting", n)
-	}
+		var never atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		stopped := make(chan struct{})
+		cfg = podPollConfig(time.Minute, discardLog())
+		cfg.After = make(chan struct{}) // never closed
+		cfg.stopped = stopped
+		Poll(ctx, func(context.Context) (*kubemeta.Pod, error) { never.Add(1); return testPod(), nil }, cfg)
+		cancel()
+		select {
+		case <-stopped:
+		case <-time.After(30 * time.Second):
+			t.Fatal("a resolver waiting on After did not stop when its context ended")
+		}
+		if n := never.Load(); n != 0 {
+			t.Fatalf("resolve ran %d times after the context ended while waiting", n)
+		}
+	})
 }

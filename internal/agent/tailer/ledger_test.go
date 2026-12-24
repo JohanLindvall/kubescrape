@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // Hashing in chunks must equal hashing the whole head: otherwise persisted fingerprints
@@ -90,7 +91,7 @@ func TestFingerprintGuardsCheckpointResume(t *testing.T) {
 	stop1 := startTailer(t, tl1)
 	// A pre-existing file is skipped to its end, so append something to commit.
 	writeLog(t, dir, "2026-07-05T09:00:02Z stdout F old-three")
-	waitFor(t, func() bool { return len(exp1.get()) == 1 }, "first run record")
+	testsupport.WaitFor(t, "first run record", func() bool { return len(exp1.get()) == 1 })
 	stop1()
 
 	// Different content, longer than the committed offset. The inode may be reused, so the
@@ -111,7 +112,7 @@ func TestFingerprintGuardsCheckpointResume(t *testing.T) {
 	stop2 := startTailer(t, tl2)
 	defer stop2()
 	// Read from the top, not from the stale offset.
-	waitFor(t, func() bool { return len(exp2.get()) == 4 }, "replacement read from zero")
+	testsupport.WaitFor(t, "replacement read from zero", func() bool { return len(exp2.get()) == 4 })
 	if got := exp2.get(); got[0] != "new-one" {
 		t.Fatalf("records = %v", got)
 	}
@@ -126,7 +127,7 @@ func TestFingerprintAllowsResume(t *testing.T) {
 	tl1.cfg.FingerprintBytes = 64
 	stop1 := startTailer(t, tl1)
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F one", "2026-07-05T10:00:01Z stdout F two")
-	waitFor(t, func() bool { return len(exp1.get()) == 2 }, "first run records")
+	testsupport.WaitFor(t, "first run records", func() bool { return len(exp1.get()) == 2 })
 	stop1()
 
 	writeLog(t, dir, "2026-07-05T10:00:02Z stdout F three")
@@ -135,7 +136,7 @@ func TestFingerprintAllowsResume(t *testing.T) {
 	tl2.cfg.FingerprintBytes = 64
 	stop2 := startTailer(t, tl2)
 	defer stop2()
-	waitFor(t, func() bool { return len(exp2.get()) == 1 }, "resumed record")
+	testsupport.WaitFor(t, "resumed record", func() bool { return len(exp2.get()) == 1 })
 	if got := exp2.get(); got[0] != "three" {
 		t.Fatalf("records = %v (history re-ingested?)", got)
 	}

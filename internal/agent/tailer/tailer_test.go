@@ -13,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
+
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
-	"go.opentelemetry.io/collector/pdata/pcommon"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestTailAndExport(t *testing.T) {
@@ -32,7 +34,7 @@ func TestTailAndExport(t *testing.T) {
 		"2026-07-05T10:00:02Z stdout P multi ",
 		"2026-07-05T10:00:03Z stdout F line",
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 log records")
+	testsupport.WaitFor(t, "3 log records", func() bool { return len(exp.get()) == 3 })
 
 	got := exp.get()
 	if got[0] != "hello" || got[1] != "oops" || got[2] != "multi line" {
@@ -40,7 +42,7 @@ func TestTailAndExport(t *testing.T) {
 	}
 
 	writeLog(t, dir, "2026-07-05T10:00:04Z stdout F more")
-	waitFor(t, func() bool { return len(exp.get()) == 4 }, "4th record")
+	testsupport.WaitFor(t, "4th record", func() bool { return len(exp.get()) == 4 })
 }
 
 // The debounce must not re-arm per event: under sustained writes it would never fire,
@@ -72,7 +74,7 @@ func TestEventSweepsNotStarvedByContinuousWrites(t *testing.T) {
 		}
 	}()
 
-	waitFor(t, func() bool { return len(exp.get()) > 0 }, "event-driven sweep exports under sustained writes")
+	testsupport.WaitFor(t, "event-driven sweep exports under sustained writes", func() bool { return len(exp.get()) > 0 })
 }
 
 // A caught-up idle file's fd closes through housekeeping, the production wiring, and

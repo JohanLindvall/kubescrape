@@ -15,11 +15,12 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/plog"
+
 	"github.com/JohanLindvall/kubescrape/internal/agent/attrs"
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
-	"go.opentelemetry.io/collector/pdata/plog"
 )
 
 type fakeMeta struct{}
@@ -177,20 +178,8 @@ func startTailer(t *testing.T, tl *Tailer) (stop func()) {
 	}
 }
 
-func waitFor(t *testing.T, cond func() bool, what string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
 // driveUntil sweeps and flushes a tailer without a Run goroutine until cond holds, failing
-// after 10s. waitFor is its twin for a running tailer.
+// after 10s. testsupport.WaitFor is its twin for a running tailer.
 func driveUntil(t *testing.T, ctx context.Context, tl *Tailer, cond func() bool, what string) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

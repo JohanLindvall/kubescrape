@@ -5,6 +5,8 @@ package otlpexport
 import (
 	"context"
 	"testing"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // A filling buffer must be observable before it refuses writes: the other
@@ -45,7 +47,7 @@ func TestBufferStatsTrackBacklog(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { b.Run(ctx); close(done) }()
-	waitFor(t, func() bool { return b.Stats()["logs"].Backlog == 0 }, "the backlog to drain to zero")
+	testsupport.WaitFor(t, "the backlog to drain to zero", func() bool { return b.Stats()["logs"].Backlog == 0 })
 	cancel()
 	<-done
 }

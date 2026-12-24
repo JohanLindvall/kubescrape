@@ -3,38 +3,21 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
-
-type lockedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *lockedBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *lockedBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
 
 // The pending gates are logged as `gates`, the first warning comes at the grace
 // and repeats are throttled, and readiness is reported once the last gate clears.
 func TestWatchGatesWarnsUnderGatesThenReportsReady(t *testing.T) {
 	var clear atomic.Bool
-	var buf lockedBuffer
+	var buf testsupport.LogBuffer
 	w := GateWatch{
 		Pending: func() []string {
 			if clear.Load() {
@@ -88,7 +71,7 @@ func TestWatchGatesWarnsUnderGatesThenReportsReady(t *testing.T) {
 // A shutdown with gates pending says so once; one with none pending says nothing.
 func TestWatchGatesReportsAShutdownBeforeReady(t *testing.T) {
 	for _, pending := range [][]string{{"metadata-service"}, nil} {
-		var buf lockedBuffer
+		var buf testsupport.LogBuffer
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		ready, _ := WatchGates(ctx, slog.New(NewLogfmtHandler(&buf, slog.LevelInfo)), GateWatch{

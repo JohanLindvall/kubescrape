@@ -3,12 +3,10 @@
 package server
 
 import (
-	"bytes"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -18,33 +16,16 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/services"
 	"github.com/JohanLindvall/kubescrape/internal/store"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // A counter never says which lookup parked or was refused, so Debug lines name
 // it. Every agent polls this route for every log file, so the warm path must
 // stay silent and nothing may be evaluated below Debug.
 
-// logBuf is written by handler goroutines while the test reads it.
-type logBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *logBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *logBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // loggedAPI is newAPI with a captured log and a chosen readiness channel.
-func loggedAPI(st *store.Store, maxWait time.Duration, level slog.Level, ready <-chan struct{}) (*Server, *logBuf) {
-	buf := &logBuf{}
+func loggedAPI(st *store.Store, maxWait time.Duration, level slog.Level, ready <-chan struct{}) (*Server, *testsupport.LogBuffer) {
+	buf := &testsupport.LogBuffer{}
 	return New(Config{
 		Store:    st,
 		Services: services.NewIndex(),

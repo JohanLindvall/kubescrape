@@ -16,6 +16,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/tailsample"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -334,7 +335,7 @@ func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 	go func() { defer close(done); Reload(ctx, w, path, 20*time.Millisecond, testLogger()) }()
 	defer func() { cancel(); <-done }()
 	writeAtomic(t, path, withoutSample)
-	waitFor(t, "the sectionless program to go active", func() bool {
+	testsupport.WaitFor(t, "the sectionless program to go active", func() bool {
 		return w.Active().Hash == contentHash([]byte(withoutSample))
 	})
 
@@ -355,7 +356,7 @@ func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 
 	// Restoring the section resumes decisions through the same closure.
 	writeAtomic(t, path, withSample)
-	waitFor(t, "the restored program to go active", func() bool {
+	testsupport.WaitFor(t, "the restored program to go active", func() bool {
 		return w.Active().Hash == contentHash([]byte(withSample))
 	})
 	before = errs.Value()

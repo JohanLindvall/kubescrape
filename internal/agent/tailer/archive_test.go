@@ -11,45 +11,49 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestCompressedSourceReadWhole(t *testing.T) {
-	dir := t.TempDir()
-	exp := &fakeExporter{}
-	// Multiline is on, to show that archives use the pipeline too.
-	tl := newSourceTailer(exp, []Source{{
-		Name:    "archives",
-		Include: []string{filepath.Join(dir, "*.log.gz")},
-	}}, true)
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		exp := &fakeExporter{}
+		// Multiline is on, to show that archives use the pipeline too.
+		tl := newSourceTailer(exp, []Source{{
+			Name:    "archives",
+			Include: []string{filepath.Join(dir, "*.log.gz")},
+		}}, true)
+		stop := startTailer(t, tl)
+		defer stop()
 
-	// An archive that appears is read in full, not skipped to the end like a plain file.
-	writeGzip(t, filepath.Join(dir, "old.log.gz"),
-		"line one",
-		"Traceback (most recent call last):",
-		`  File "x.py", line 3, in <module>`,
-		"    raise RuntimeError('boom')",
-		"line after")
+		// An archive that appears is read in full, not skipped to the end like a plain file.
+		writeGzip(t, filepath.Join(dir, "old.log.gz"),
+			"line one",
+			"Traceback (most recent call last):",
+			`  File "x.py", line 3, in <module>`,
+			"    raise RuntimeError('boom')",
+			"line after")
 
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 records (line + joined traceback + line)")
-	got := exp.get()
-	if got[0] != "line one" || got[2] != "line after" {
-		t.Fatalf("records = %q", got)
-	}
-	if !strings.Contains(got[1], "Traceback") || !strings.Contains(got[1], "raise RuntimeError") {
-		t.Fatalf("traceback not joined from archive: %q", got[1])
-	}
+		testsupport.WaitFor(t, "3 records (line + joined traceback + line)", func() bool { return len(exp.get()) == 3 })
+		got := exp.get()
+		if got[0] != "line one" || got[2] != "line after" {
+			t.Fatalf("records = %q", got)
+		}
+		if !strings.Contains(got[1], "Traceback") || !strings.Contains(got[1], "raise RuntimeError") {
+			t.Fatalf("traceback not joined from archive: %q", got[1])
+		}
 
-	// The archive is read once.
-	time.Sleep(200 * time.Millisecond)
-	if n := len(exp.get()); n != 3 {
-		t.Fatalf("archive re-read: %d records", n)
-	}
+		// The archive is read once, however many sweeps follow.
+		time.Sleep(200 * time.Millisecond)
+		if n := len(exp.get()); n != 3 {
+			t.Fatalf("archive re-read: %d records", n)
+		}
+	})
 }
 
 // An archive is read to EOF, its export fails (so the fd is retained) and another archive

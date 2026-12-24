@@ -431,15 +431,23 @@ func TestRunReturnsListenerError(t *testing.T) {
 	}
 	addr := free.Addr().String()
 	_ = free.Close()
+	ready := make(chan struct{})
 	srv2 := NewServer(ServerConfig{
 		HTTPAddr: addr,
+		Ready:    func() { close(ready) },
 		Enricher: newEnricher(newMeta(), MetricsAuto),
 		Exporter: &captureExporter{},
 	})
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv2.Run(ctx2) }()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-ready:
+	case err := <-errCh:
+		t.Fatalf("Run returned %v before its listener was bound", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run never reported its listener bound")
+	}
 	cancel2()
 	if err := <-errCh; err != nil {
 		t.Fatalf("Run after ctx cancel = %v, want nil", err)

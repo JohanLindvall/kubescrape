@@ -6,7 +6,6 @@ package tailer
 // the rate and a log line for the context.
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,36 +14,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// capture collects log lines; the sweep goroutine writes them, hence the mutex.
-type capture struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (c *capture) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.Write(p)
-}
-
-func (c *capture) String() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.String()
-}
-
-func logTo(tl *Tailer, level slog.Level) *capture {
-	c := &capture{}
+func logTo(tl *Tailer, level slog.Level) *testsupport.LogBuffer {
+	c := &testsupport.LogBuffer{}
 	tl.log = slog.New(slog.NewTextHandler(c, &slog.HandlerOptions{Level: level}))
 	return c
 }

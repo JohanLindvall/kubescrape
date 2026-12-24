@@ -13,6 +13,8 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 // A counter exports as a monotonic CUMULATIVE Sum whose StartTimestamp moves only
@@ -457,7 +459,7 @@ func TestRegistryRefusalLogsThroughTheHandlerInstalledAfterConstruction(t *testi
 	r := NewRegistry() // built under whatever default the test binary started with
 	c := r.Counter("kubescrape_test_late_handler_total", "help")
 
-	buf := &syncBuf{}
+	buf := &testsupport.LogBuffer{}
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	defer slog.SetDefault(prev)

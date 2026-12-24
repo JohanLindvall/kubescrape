@@ -1,55 +1,21 @@
 // SPDX-License-Identifier: MIT
 
-// Package tailbuffer is the BUFFERING/DECISION half of tail sampling: it holds a
-// trace's spans, calls the policy engine (agent/tailsample) once the trace has had time
-// to arrive, and exports the whole trace or discards it. It runs on the trace tier's
-// OWNING shard, the one place where every span of a trace is in one process.
+// Package tailbuffer is the buffering half of tail sampling: it holds a trace's spans
+// until the trace has had time to arrive, asks the policy engine (agent/tailsample) and
+// exports or discards the whole trace. It runs on the trace's owning shard, the one
+// process that sees every span.
 //
-// # The delivery contract: a buffered span is ACKED, not durable
+// A buffered span is acked before it is decided, because holding the sender's RPC open
+// would pin a receiver in-flight slot per push. So undecided spans are lost if the shard
+// is killed: at most maxSpans, about one decisionWait's worth, shown by
+// kubescrape_tail_sampling_buffered_spans. A graceful stop calls Flush.
 //
-// Unlike the rest of this repo the ack comes FIRST: holding the sender's RPC open for
-// the decision window would pin one of the receiver's in-flight slots per push and
-// stall every sender. So SPANS BUFFERED BUT NOT YET DECIDED ARE LOST IF THE SHARD DIES.
-// The exposure is bounded:
+// Do not spool at buffer time instead: that puts an fsync in the ack path, and a FIFO
+// queue cannot retire a payload until every trace in it is decided.
 //
-//   - by TIME: a trace is decided about decisionWait after its first span, plus up to one
-//     tick (tickFor), plus however long the decision loop's own EXPORT takes, because the
-//     loop decides nothing while its send is in flight;
-//   - by SIZE: at most maxSpans, which is sized against the container's memory limit
-//     because the likeliest hard kill is an OOM (applyMemoryBudget);
-//   - by SHUTDOWN: a graceful stop calls Flush, which decides every buffered trace,
-//     exports the keeps, and LATCHES the buffer, so a push that outlives the receivers'
-//     stop is decided inside its own take rather than buffered where nothing will flush
-//     it.
-//
-// kubescrape_tail_sampling_buffered_spans is what a hard kill would lose.
-//
-// A decided keep is marked otlpexport.Own. With -buffer-dir it is then SPOOLED and
-// survives a collector outage; without, it is retried a few times, then dropped and
-// counted (kubescrape_tail_sampling_spans_total{outcome="lost"}). Spans of an
-// already-decided trace ride out on the receiving goroutine, where a failed send fails
-// the push and the sender retries.
-//
-// Spooling at buffer time was rejected: it puts an fsync in the ack path, writes every
-// span to protect the few a sampler keeps, and a FIFO queue cannot retire a payload
-// until every trace in it is decided.
-//
-// # Composition: tail sampling sits at the BOTTOM
-//
-//	pair the edge -> RED metrics -> head sample -> TAIL SAMPLE -> export
-//
-// The service-graph and span-metrics taps count REQUESTS, so they must see 100% of
-// spans, not the sampled subset. The head sampler (agent/tracesample) hashes the trace
-// id the same way as tailsample's probabilistic policy, so the two NEST rather than
-// compound (tailsample.TestProbabilisticNestsWithTheHeadSampler). Its keepErrors and
-// keepSlowerThan are per SPAN, so with them on a trace can arrive here as a fragment.
-//
-// # Bounds
-//
-// Three, all hard. At a bound the OLDEST trace is DECIDED EARLY on the spans present
-// rather than evicted unjudged: tailsample treats a partial trace as a lower bound, so
-// a slow trace can be missed but none is lost blind. Early decisions are counted by the
-// bound that caused them.
+// Place it after the service-graph and span-metrics taps, which must count every
+// request, and after the head sampler, whose per-span keep rules can leave a trace here
+// as a fragment.
 package tailbuffer
 
 import (

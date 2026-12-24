@@ -106,20 +106,16 @@ func (s *Store) releaseIPLocked(rec *record, ip string) {
 // LATER ACQUIRER holds it (ipSeq): pod IPs are recycled, and a stale pod's
 // status updates keep reporting an address already handed to another pod.
 //
-// A terminating pod gets no lower precedence, because it holds its address
-// until its sandbox is torn down; its deletion releases the address and
-// promotes a survivor. Preferring the live pod would let a stale one take the
-// address back from a later acquirer that is draining.
+// A terminating pod gets no lower precedence: preferring the live pod would let a
+// stale one take the address back from a later acquirer that is draining.
 //
 // ipSeq is evidence only of transitions this store observed. A pod first seen
-// ALREADY DRAINING (after a restart, in list order) sets noEvidence and gets no
-// sequence, so it never displaces another claimant. Two LIVE pods first seen
-// with one address are ordered by delivery, so after a restart the wrong one may
-// win; noteContested counts them.
+// ALREADY DRAINING (noEvidence) gets no sequence, so it never displaces another
+// claimant. Two LIVE pods first seen with one address are ordered by delivery, so
+// after a restart the wrong one may win; noteContested counts them.
 //
 // An address that leaves a pod's status and returns counts as a new
-// acquisition; the status cannot tell the two apart
-// (TestAnAddressReportedAgainIsANewAcquisition).
+// acquisition; the status cannot tell the two apart.
 func (s *Store) claimOneIPLocked(rec *record, ip string, oldIPs []string, noEvidence bool) {
 	s.addClaimantLocked(ip, rec)
 	if !noEvidence && !slices.Contains(oldIPs, ip) {

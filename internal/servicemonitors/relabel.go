@@ -13,20 +13,13 @@ import (
 )
 
 // Bounds on the metricRelabelings chain one monitor endpoint may impose. The
-// chain is tenant-supplied, and a match-everything monitor attaches it to every
-// Service in the cluster. It is copied into every target of every node-targets
-// document, and the agent walks every rule for every sample.
+// chain is tenant-supplied, copied into every target the monitor matches, and
+// walked by the agent for every sample.
 //
-// An excess is reported through Endpoint.Ignored, and which way it fails
-// matters:
-//
-//   - The aggregate ceilings (maxRelabelRules, maxRelabelChainBytes,
-//     maxRelabelChainCost over several rules) keep the chain's PREFIX. This
-//     fails open for the refused tail: without a refused `keep`, the target
-//     exports what it excluded.
-//   - One rule over the whole chain budget, in bytes or cost, refuses the
-//     ENDPOINT. The legitimate rule of that size is a `keep` allowlist, and
-//     scraping without it would silently export everything.
+// Past an aggregate ceiling the chain's PREFIX is kept, which fails open: without
+// a refused `keep`, the target exports what it excluded. One rule over the whole
+// budget refuses the ENDPOINT, because the legitimate rule of that size is a
+// `keep` allowlist, and scraping without it would silently export everything.
 //
 // Cost is bounded separately because bytes do not predict it: 8 KiB of repeated
 // `a{1000}` compiles to ~350 MB of allocations. Accepted residual: a

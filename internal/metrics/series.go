@@ -544,7 +544,8 @@ func (s *series) warnCapped(lbls labels, now int64, res pcommon.Map, resLabels l
 // claims the hour when it may (caller holds mu). Each line has its own stamp,
 // because the conditions co-occur and one must not silence another.
 //
-// Not internal/logdedupe, because that reads time.Now and this clock is injectable.
+// Not logdedupe.Throttle: the stamp is in epoch seconds and guarded by mu, like the
+// other stamps here.
 func hourly(last *int64, now int64) bool {
 	if now-*last < 3600 {
 		return false

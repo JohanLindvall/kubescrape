@@ -11,44 +11,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// SplitterConfig re-attributes series of exposition-style targets whose
-// samples describe OTHER objects — kube-state-metrics being the archetype:
-// its series carry pod identity in labels (namespace/pod/uid/container), so
-// they must be split into one OTLP resource per identified object instead of
-// landing under the kube-state-metrics pod. Declared in the metrics config
-// file:
-//
-//	splitters:
-//	  - match:
-//	      podLabels:
-//	        app.kubernetes.io/name: kube-state-metrics
-//	    rules:
-//	      - metrics: 'kube_pod_.+'
-//	        groupBy:
-//	          namespace: k8s.namespace.name
-//	          pod: k8s.pod.name
-//	          uid: k8s.pod.uid
-//	          container: k8s.container.name
-//	        enrich: true
-//	      - metrics: 'kube_.+_labels'
-//	        groupBy:
-//	          namespace: k8s.namespace.name
-//
-// Rules are evaluated in order per series (first metrics match wins); series
-// matching no rule stay on the target's own resource. The groupBy labels move
-// into the resource attributes under the mapped names; the remaining labels
-// stay on the data points. datapointAttributes (default ["k8s.node.name"])
-// lists resource attributes to emit on the data points instead of the resource
-// — a described object's node is a property of the object, not the exporter's
-// identity, so it must not become part of the resource / target_info; set it to
-// [] to keep everything on the resource, or list more attributes to demote.
-// With enrich, the resource is resolved through the metadata service (by
-// container.id when mapped, else by k8s.namespace.name + k8s.pod.name,
-// cross-checked against a mapped k8s.pod.uid) and carries the full metadata
-// set; otherwise (or when resolution fails) the mapped label values are used
-// as-is. A mapped container.id the store does not know yet keeps its OWN value:
-// the pod is still resolved for the owner/label enrichment, but its current
-// container is a DIFFERENT incarnation and is never adopted for it.
+// SplitterConfig re-attributes series that describe OTHER objects, as
+// kube-state-metrics' do, to one OTLP resource per identified object. The first
+// rule whose metrics match a series wins; a series matching none stays on the
+// target's own resource.
 type SplitterConfig struct {
 	Match SplitterMatch `json:"match"`
 	Rules []SplitRule   `json:"rules"`
@@ -93,7 +59,8 @@ type SplitRule struct {
 	// for label-derived resources).
 	Attributes map[string]string `json:"attributes,omitempty"`
 	// Enrich resolves the identified pod/container through the metadata
-	// service.
+	// service. Without it, or when that fails, the mapped label values are used
+	// as they are.
 	Enrich bool `json:"enrich,omitempty"`
 }
 

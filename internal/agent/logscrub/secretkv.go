@@ -76,44 +76,38 @@ func kvExpand(parts []string) []string {
 // ordinary fields such as secretName, token_count and passwordPolicy.
 var keySuffix = `(?:[_-]?(?:` + kvSuffixAlt() + `))?`
 
-// secretKVRegexp is the secret-kv built-in's pattern.
+// secretKVRegexp is the secret-kv built-in's pattern. The keyword may end a compound
+// key (DB_PASSWORD), hence the leading walk-back rather than `\b`, which treats `_` as a
+// word character.
 //
-// The keyword may end a compound key (DB_PASSWORD, access_token), hence the
-// leading walk-back rather than `\b`, which treats `_` as a word character. It
-// may also start one (see keySuffix).
-//
-// Value branches, in order. RE2 has no backreference, so there is one branch per
-// opening quote, each capturing its opener so the replacement can re-emit it:
-//
-//   - Bracketed lists of quoted values collapse to one element. First, or the
-//     unquoted branch would take the bracket and stop at the quote. The openers
-//     are a closed list: a quote after other unquoted text usually closes the
-//     string around the assignment (`{"msg":"password=hunter2"}`).
-//   - Bracketed lists of bare words go whole. The class has no `=` or `:`, so it
-//     cannot take a neighbouring key.
-//   - Escaped quotes (`\"…\"`, a payload stringified into a message field):
-//     `\"` terminates, and `\` before anything else is content.
-//   - Plain quotes: only a bare quote of the same kind terminates. `\"`, the
-//     other quote kind and all delimiters are content; stopping at any of them
-//     would ship the tail in clear on a line that reads as redacted. An escape is
-//     `\\[\s\S]`, not `\\.`, so that a newline does not stop it either. A lone
-//     backslash before the closing quote over-redacts, which is accepted.
-//   - Unquoted: stops at a delimiter, including closing brackets, so that JSON
-//     stays well formed for the steps after scrubbing. A `\` before a quote is a
-//     terminator; before anything else it is content (`C:\Users`).
-//
-// Outside a list every branch needs a value byte: `password=""` does not match.
+// RE2 has no backreference, so there is one value branch per opening quote, each
+// capturing its opener so the replacement can re-emit it. Outside a list every branch
+// needs a value byte: `password=""` does not match.
 var secretKVRegexp = regexp.MustCompile(`((?:^|[^0-9A-Za-z_.-])[0-9A-Za-z_.-]*?(?:` +
 	kvKeywordAlt() +
 	`)` + keySuffix + `(?:\\?["\'])?\s*(?::=|=>|==|[:=])\s*)` +
+	// Lists of quoted values collapse to one element. First, or the unquoted branch
+	// would take the bracket and stop at the quote.
 	`(?:` + kvListOpener + `(?:` +
 	`(` + kvEscapedOpener + `\\")(?:[^"\\]|\\[^"]|\\"(?:[\s,]|\\[fnrt])*\\")*|(\\')(?:[^'\\]|\\[^']|\\'[\s,]*\\')*|` +
 	`(")(?:[^"\\]|\\[\s\S]|"[\s,]*")*|(` + kvEscapedOpener + `')(?:[^'\\]|\\[\s\S]|'(?:[\s,]|\\[fnrt])*')*)|` +
+	// Lists of bare words go whole. Without `=` and `:` in the class it cannot take a
+	// neighbouring key.
 	`\[(?:[\w\s,.+-]|\\[fnrt])*\]|` +
+	// Escaped quotes (a payload stringified into a message field), plain quotes, then
+	// unquoted. Only the same kind of quote may end a quoted value: stopping at `\"`, the
+	// other quote or a delimiter would ship the tail in clear on a line that reads as
+	// redacted. An escape is `\\[\s\S]`, not `\\.`, so that a newline does not stop it
+	// either. A lone backslash before the closing quote over-redacts, which is accepted.
+	//
+	// Unquoted stops at closing brackets too, so that JSON stays well formed, and at a `\`
+	// only before a quote (`C:\Users`).
 	`(\\")(?:[^"\\]|\\[^"])+|(\\')(?:[^'\\]|\\[^'])+|(")(?:[^"\\]|\\[\s\S])+|(')(?:[^'\\]|\\[\s\S])+|(?:[^\s"\'&,;}\])\\]|\\[^"\'])+)`)
 
 const (
-	// kvListOpener is the closed list of openers before a quoted value or list.
+	// kvListOpener is the closed list of openers before a quoted value or list. Closed,
+	// because a quote after other unquoted text usually closes the string around the
+	// assignment (`{"msg":"password=hunter2"}`).
 	kvListOpener = `((?:Some)?[\[(][\[(\s]*)`
 	// kvEscapedOpener continues it after a line break inside a JSON string. Only
 	// the quotes that can stand there take it: a bare " closes that string.

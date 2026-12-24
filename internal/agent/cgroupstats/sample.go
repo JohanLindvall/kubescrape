@@ -89,6 +89,8 @@ func (s *Sampler) sampleOne(c *container) {
 	} else {
 		c.readOK = true
 	}
+	// Not on a slower cadence than memory.current: the working set is their
+	// difference, so a stale value biases exactly the peaks wanted here.
 	inactive, inactErr := readField(c.fds.memStat, s.buf, keyInactiveFile)
 	if inactErr != nil {
 		s.c.readMemStat.Inc()

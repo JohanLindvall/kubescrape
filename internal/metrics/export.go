@@ -17,8 +17,8 @@ import (
 var metricsMarshaler pmetric.ProtoMarshaler
 
 // Run exports the set's metrics to exp every interval until ctx is done. The caller
-// must Export once more after every producer has stopped, or the last window's samples
-// are lost.
+// must Export once more after every producer has stopped, EmitDirect's callers included,
+// or the last window's samples are lost.
 func (s *DynamicMetricSet) Run(ctx context.Context, exp Exporter, interval time.Duration, maxBytes int) {
 	if interval <= 0 {
 		// time.NewTicker panics on a non-positive duration, which the flag allows.

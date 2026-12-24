@@ -453,6 +453,12 @@ Beyond the fields above: log records also expose `time_unix_nano` and
   counts per receive attempt, for rules and scripts alike). When a count must
   stay exact across collector outages, declare it as a `logMetrics` rule
   rather than emitting it from a script.
+  **A graceful shutdown** exports the log metrics after the cgroup, span and
+  service-graph metrics and before the agent's own `kubescrape_*` metrics, so
+  two losses remain. A script that emits on self-metrics loses what it emits
+  during their last export. One that emits on the log metrics themselves always
+  leaves a residue, because each export of them adds observations that only the
+  next one can send.
 
 ### Hooks
 

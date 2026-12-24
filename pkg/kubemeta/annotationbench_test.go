@@ -40,8 +40,7 @@ func BenchmarkFilterAnnotationsOversizedValue(b *testing.B) {
 	}
 }
 
-// A tenant chooses how many keys go over the budget, up to the API server's 256 KiB per
-// object, and the filter runs per owner per request.
+// The key counts stay within the API server's 256 KiB of annotations per object.
 func BenchmarkFilterAnnotationsManyKeys(b *testing.B) {
 	for _, bc := range []struct {
 		name             string

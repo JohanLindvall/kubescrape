@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/JohanLindvall/haste/xxh3"
+	"github.com/JohanLindvall/kubescrape/internal/clip"
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -275,7 +276,7 @@ func FuzzResourceIdentityMatchesItsRender(f *testing.F) {
 // values that differ only past the truncation bound.
 var (
 	fuzzKeys   = []string{"svc", "node", "", "k8s.pod.name", "svc ", "a=b"}
-	fuzzValues = []string{"p", "q", "", "a", strings.Repeat("x", maxLabelValueBytes+3) + "1", strings.Repeat("x", maxLabelValueBytes+3) + "2"}
+	fuzzValues = []string{"p", "q", "", "a", strings.Repeat("x", clip.LabelBytes+3) + "1", strings.Repeat("x", clip.LabelBytes+3) + "2"}
 )
 
 func fuzzPairs(seed []byte) []string {

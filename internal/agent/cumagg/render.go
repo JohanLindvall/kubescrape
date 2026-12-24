@@ -4,13 +4,14 @@ package cumagg
 
 import (
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
+
+	"github.com/JohanLindvall/kubescrape/internal/clip"
 )
 
 // AppendKeyPart appends one length-prefixed value to a series key, so distinct
@@ -36,48 +37,19 @@ func BucketIndex(bounds []float64, v float64) int {
 	return len(bounds)
 }
 
-// MaxLabelBytes bounds one label value. The cardinality cap counts series, not
-// bytes, and these values come from unauthenticated senders, who could otherwise
-// pin arbitrary memory for staleAfter.
-const MaxLabelBytes = 256
+// MaxLabelBytes bounds one label value.
+const MaxLabelBytes = clip.LabelBytes
 
 // Trunc bounds a value that is consumed at once, such as a key part. The result
 // keeps the WHOLE original alive; use Retain for a value that is kept.
 //
 // A key part must be cut exactly where the rendered label is. An untruncated key
 // is finer than its label, so two series would render identical attribute sets.
-func Trunc(v string) string {
-	if len(v) <= MaxLabelBytes {
-		return v
-	}
-	return v[:truncLen(v)]
-}
+func Trunc(v string) string { return clip.Label(v) }
 
-// truncLen is where a value longer than MaxLabelBytes is cut: the byte bound,
-// backed off to a rune boundary, since invalid UTF-8 in an OTLP string can get
-// the whole payload rejected.
-func truncLen(v string) int {
-	end := MaxLabelBytes
-	for end > 0 && v[end]&0xC0 == 0x80 {
-		end--
-	}
-	if end == 0 {
-		// Already invalid UTF-8, all continuation bytes. An empty label would
-		// merge series that differ only in it, so cut at the byte bound.
-		return MaxLabelBytes
-	}
-	return end
-}
-
-// Retain is Trunc for a value something KEEPS. It clones when it truncates,
-// because a slice would pin the sender's whole string. Do not use it for a
-// consumed value: that allocates per span.
-func Retain(v string) string {
-	if len(v) <= MaxLabelBytes {
-		return v
-	}
-	return strings.Clone(v[:truncLen(v)])
-}
+// Retain is Trunc for a value something KEEPS. Do not use it for a consumed
+// value: the copy it makes when it cuts would be one allocation per span.
+func Retain(v string) string { return clip.RetainLabel(v) }
 
 // AttrStr is an attribute's value as a string, "" when absent.
 func AttrStr(m pcommon.Map, key string) string {

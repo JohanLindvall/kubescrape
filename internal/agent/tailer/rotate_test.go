@@ -1774,3 +1774,53 @@ func TestTruncationBeforeTheFirstReadIsNoticed(t *testing.T) {
 		t.Fatalf("exported %q, want %q", got, want)
 	}
 }
+
+// Between two sweeps the log is truncated, rewritten and then renamed away or replaced.
+// The descriptor is then the only way to the new content, which starts at offset 0.
+func TestTruncatedThenRenamedFileIsReadFromItsStart(t *testing.T) {
+	long := strings.Repeat("x", 200)
+	for name, tc := range map[string]struct {
+		rewritten     []string
+		replaced      bool
+		noticedByScan bool // that the path is gone
+	}{
+		"renamed, noticed by discovery":   {rewritten: []string{long + "-1", "2"}, noticedByScan: true},
+		"renamed, noticed by the read":    {rewritten: []string{long + "-1", "2"}},
+		"replaced":                        {rewritten: []string{long + "-1", "2"}, replaced: true},
+		"replaced, shorter than was read": {rewritten: []string{"1"}, replaced: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			tl := driveTailer(dir, exp)
+			tl.scanDir(nil, true)
+			writeLog(t, dir, timeNowCRI()+" stdout F old-one", timeNowCRI()+" stdout F old-two")
+			tl.scanDir(nil, false)
+			tl.sweep(ctx, true)
+			tl.flush(ctx)
+
+			var lines []string
+			for _, l := range tc.rewritten {
+				lines = append(lines, timeNowCRI()+" stdout F "+l)
+			}
+			rewriteInPlace(t, dir, lines...)
+			rotateAway(t, dir, 1)
+			want := slices.Concat([]string{"old-one", "old-two"}, tc.rewritten)
+			if tc.replaced {
+				writeLog(t, dir, timeNowCRI()+" stdout F next")
+				want = append(want, "next")
+			}
+			if tc.noticedByScan {
+				tl.scanDir(nil, false)
+			}
+			for range 3 {
+				tl.sweep(ctx, true)
+				tl.flush(ctx)
+			}
+			if got := exp.get(); !slices.Equal(got, want) {
+				t.Fatalf("exported %q, want %q", got, want)
+			}
+		})
+	}
+}

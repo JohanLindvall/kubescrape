@@ -99,6 +99,7 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 	if f.compressed {
 		drained = t.drainArchive(ctx, f)
 	} else {
+		t.restartRewritten(ctx, f)
 		drained = t.drainFile(ctx, f)
 	}
 	if !drained {

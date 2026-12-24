@@ -66,13 +66,17 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		if st, err := f.f.Stat(); err == nil &&
 			st.Size() >= f.readPos &&
 			!st.ModTime().Equal(f.lastMod) && f.rewrittenInPlace() {
-			t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
-				"inode", f.inode, "bytes", st.Size(), "readPos", f.readPos)
-			t.reopen(ctx, f, false, true)
-			f.lastMod = st.ModTime()
-			if err := t.ensureOpen(f); err != nil {
-				return err
+			if f.atPath() {
+				t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
+					"inode", f.inode, "bytes", st.Size(), "readPos", f.readPos)
+				t.reopen(ctx, f, false, true)
+				if err := t.ensureOpen(f); err != nil {
+					return err
+				}
+			} else {
+				t.restartRewritten(ctx, f)
 			}
+			f.lastMod = st.ModTime()
 		}
 	}
 
@@ -156,10 +160,41 @@ func (f *file) replacedAtPath() (os.FileInfo, bool) {
 func (f *file) rewrittenInPlace() bool {
 	same, err := f.fp.check(f.f)
 	if err != nil {
-		st, statErr := os.Stat(f.path)
-		return statErr == nil && inodeOf(st) == f.inode
+		return f.atPath()
 	}
 	return !same
+}
+
+// atPath reports whether the path still names the open file.
+func (f *file) atPath() bool {
+	st, err := os.Stat(f.path)
+	return err == nil && inodeOf(st) == f.inode
+}
+
+// restartRewritten starts a new incarnation on the open descriptor if its content was
+// rewritten in place. Call it before draining or recording a file that the path no longer
+// names: reopen would close the only handle to the new content, and reading on would
+// start in the middle of it.
+func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
+	st, err := f.f.Stat()
+	if err != nil || st.Size() >= f.readPos && !f.rewrittenInPlace() {
+		return
+	}
+	if _, err := f.f.Seek(0, io.SeekStart); err != nil {
+		return // the drain fails too, and counts it
+	}
+	obs.LogRotations.Inc()
+	t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
+		"inode", f.inode, "bytes", st.Size(), "readPos", f.readPos)
+	// As reopen does for a truncation.
+	if len(f.pending) > 0 {
+		t.consume(ctx, f, true)
+	}
+	t.stopPipeline(ctx, f)
+	t.rebuildPipeline(f)
+	f.beginIncarnation(0)
+	f.fp = fingerprint{}
+	t.extendFingerprint(f)
 }
 
 // handleRotation classifies what happened to the file since the last read
@@ -181,6 +216,7 @@ func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, re
 		// Complete the rotation even after an unfinished drain: staying on the old
 		// inode would lose the new file if a second rotation came first. reopen
 		// records the remainder as an open-ended segment.
+		t.restartRewritten(ctx, f)
 		drained := drain && t.drainFile(ctx, f)
 		t.reopen(ctx, f, true, drained)
 		// Now, because without an fd or identity another rotation would lose the

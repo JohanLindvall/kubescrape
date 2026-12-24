@@ -235,9 +235,9 @@ func (l *Lifecycle) endPart(ctx context.Context, p *part, runBudget time.Duratio
 	select {
 	case <-p.stopped:
 	case <-giveUp.C:
-		l.log.Warn("a part did not stop in time; making its final step beside it", "pipeline", p.Name, "budget", runBudget)
+		l.log.Warn("a pipeline did not stop in time; taking its final shutdown step beside it", "pipeline", p.Name, "budget", runBudget)
 	}
 	if err := p.Final(ctx); err != nil {
-		l.log.Warn("the final step of a part failed", "pipeline", p.Name, "error", err)
+		l.log.Warn("a final shutdown step failed", "pipeline", p.Name, "error", err)
 	}
 }

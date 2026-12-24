@@ -111,7 +111,7 @@ const debugShutdownGrace = 5 * time.Second
 // -listen. It stops with the producers, so that a request under way is still answered
 // and /readyz refuses connections as soon as the agent is stopping.
 //
-// guard is nil exactly when -listen is empty. run() must build it before any
+// guard is nil exactly when -listen is empty. start must build it before any
 // pipeline starts, because its token read is fatal.
 func (p *pipelines) startDebugServer(guard *debugGuard, tl *tailer.Tailer, sc *promscrape.Scraper) {
 	if *listen == "" {

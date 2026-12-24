@@ -16,7 +16,7 @@ refusal policies stay with the caller.
 | Config durations and globs | `internal/config`: `Duration`, `Glob` |
 | prometheus-operator durations | `internal/promdur` |
 | Shared CLI flags | `cli.RegisterOTLPFlags`, `cli.RegisterObsFlags`, `otlpexport.ConfigFromFlags` |
-| Startup and shutdown | `cli.CheckListeners`, `cli.WatchGates`, `cli.ShutdownContext`, `cli.Shutdown`, `cli.WaitFor` |
+| Startup and shutdown | `cli.CheckListeners`, `cli.WatchGates`, `cli.ShutdownContext`; `internal/agent/lifecycle` in the agent, `cli.Shutdown` and `cli.WaitFor` in the metadata service |
 | Retry delays | `internal/agent/backoff` |
 | Repeated complaints | `internal/logdedupe`: `Throttle`, `Table` per key, `Outage` for a run of failures |
 | Clipping text | `internal/clip` |
@@ -50,6 +50,10 @@ refusal policies stay with the caller.
   `type: script` policies).
 - **Gauges.** Register an optional feature's gauge only when the feature runs, so that 0 means
   "running and empty" and an absent series means "off".
+- **Agent shutdown.** `internal/agent/lifecycle` owns the order, the budget and both exit
+  paths. Add every new part to the stage it stops in. Anything started outside it is not
+  waited for, so it must hold no data and use nothing the lifecycle closes. A `Run` loop
+  does not export when it is cancelled: the part's `Final` does, once.
 - **Shutdown.** Give a final flush `context.WithTimeout(context.WithoutCancel(ctx), ...)`, not
   `context.Background()`: the export markers below travel as context values.
 - **Log levels.** Error: a pipeline is dead and needs action. Warn: unexpected but handled.

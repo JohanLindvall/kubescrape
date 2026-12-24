@@ -132,9 +132,10 @@ func serve(srv *http.Server, name, path string, log *slog.Logger) (func(), error
 	return stopper(srv, served), nil
 }
 
-// ListenerShutdownTimeout bounds each ServeMetrics/ServePprof stopper's Shutdown.
-// Both binaries run those after their own shutdown sequence, so it counts towards
-// the termination grace budget they are tested against.
+// ListenerShutdownTimeout bounds each ServeMetrics/ServePprof stopper's Shutdown. Both
+// binaries stop these listeners last, the agent the two together and the metadata
+// service one after the other, and count it towards the termination grace period that
+// they are tested against.
 const ListenerShutdownTimeout = 5 * time.Second
 
 // stopper returns an idempotent shutdown func for srv, which is its only shutdown.

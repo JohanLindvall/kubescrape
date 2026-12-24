@@ -25,11 +25,9 @@ image:
 # below — see `metrics.enabled`.)
 
 # Grace period for ALL THREE workloads — the agent DaemonSet, the events/Azure
-# singleton AND the service-graph StatefulSet. It has to cover the bounded
-# shutdown sequence: producers stop, then each workload's final exports run
-# (log-metrics and self-metrics everywhere, cgroup-stats on the DaemonSet,
-# span-metrics and the service graph on the trace tier), then, where a
-# -buffer-dir is set, the disk buffer drains. Lowering it to speed up node
+# singleton AND the service-graph StatefulSet. Do not set less than 60: the
+# shutdown sequence may take 55 seconds when the collector does not answer
+# (docs/CONFIGURATION-RUNTIME.md lists its steps). Lowering it to speed up node
 # drains truncates the trace tier too, where the shutdown flush is the only
 # thing that emits the pairing store's due half-edges and decides the
 # tail-sampling buffer's undecided spans — those have no sender still holding

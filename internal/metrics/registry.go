@@ -489,9 +489,9 @@ func (r *Registry) ExportEvery(ctx context.Context, exp Exporter, interval time.
 // FinalExportTimeout is the budget Run's own shutdown branch gives the last export.
 const FinalExportTimeout = 10 * time.Second
 
-// FinalExport pushes one last snapshot. Both mains call it after their producers have
-// stopped, so that counters bumped by the final flushes are not lost. ctx is the caller's
-// shutdown budget.
+// FinalExport pushes one last snapshot. The metadata service calls it once more after its
+// producers have stopped, so that counters bumped by the final flushes are not lost. ctx
+// is the caller's shutdown budget.
 func (r *Registry) FinalExport(ctx context.Context, exp Exporter, res pcommon.Resource, log *slog.Logger) {
 	if log == nil {
 		log = slog.Default()

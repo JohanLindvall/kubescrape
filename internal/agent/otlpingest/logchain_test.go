@@ -592,6 +592,27 @@ func TestDedupeResourceKeysCompactsWithoutBoxing(t *testing.T) {
 	}
 }
 
+// A resource too wide for the array scan keeps the same occurrences: the last
+// of each key, in their original order.
+func TestDedupeResourceKeysKeepsTheLastOccurrenceWhenWide(t *testing.T) {
+	const width, keys = 100, 70 // app.attribute.0 to .29 come twice
+	m := repeatedKeyAttrs(t, width, keys)
+	dedupeResourceKeys(m)
+
+	next := width - keys
+	m.Range(func(k string, v pcommon.Value) bool {
+		wantKey, wantValue := fmt.Sprintf("app.attribute.%d", next%keys), fmt.Sprintf("value-%d", next)
+		if k != wantKey || v.Str() != wantValue {
+			t.Errorf("entry %d = %s=%s, want %s=%s", next-(width-keys), k, v.Str(), wantKey, wantValue)
+		}
+		next++
+		return true
+	})
+	if m.Len() != keys {
+		t.Errorf("%d attributes left, want %d", m.Len(), keys)
+	}
+}
+
 // Enrichment looks up the first value under an id key, so the dedupe must run
 // before it. Otherwise a resource repeating container.id [A, B] resolves as A
 // and is forwarded carrying B.

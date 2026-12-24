@@ -36,13 +36,13 @@ func TestUnchangedDocumentIsNotRewritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	first := inodeOf(t, path)
 
 	for range 5 {
-		if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+		if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -84,7 +84,7 @@ func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	before := inodeOf(t, path)
@@ -93,7 +93,7 @@ func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.SetLogs(s2.Logs()); err != nil {
+	if err := s2.SetLogsOwned(s2.Logs()); err != nil {
 		t.Fatal(err)
 	}
 	if got := inodeOf(t, path); got == before {
@@ -114,7 +114,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if !s.writtenValid {
@@ -125,7 +125,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 2}}); err == nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 2}}); err == nil {
 		t.Fatal("a save into a read-only directory reported success")
 	}
 	if s.writtenValid {
@@ -137,7 +137,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 2}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	s2, err := Open(path)
@@ -241,7 +241,7 @@ func TestCursorCommitDoesNotReencodeTheLogSection(t *testing.T) {
 	for i := range 1000 {
 		logs[fmt.Sprintf("/var/log/containers/pod-%d_ns_app-%016x.log", i, i)] = LogPos{Offset: int64(i), Inode: uint64(i)}
 	}
-	if err := s.SetLogs(logs); err != nil {
+	if err := s.SetLogsOwned(logs); err != nil {
 		t.Fatal(err)
 	}
 	s.doc.JournalCursor = "s=abc;i=1"

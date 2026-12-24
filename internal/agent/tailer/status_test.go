@@ -162,7 +162,7 @@ func TestStalledIsNotRaisedForAHealthyBudgetCutReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, timeNowCRI()+" stdout F tail-one")
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {

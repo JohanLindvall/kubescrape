@@ -16,7 +16,7 @@ import (
 func TestFailedListingDoesNotWipeCheckpoints(t *testing.T) {
 	posPath := filepath.Join(t.TempDir(), "pos.json")
 	pos := mustOpenPositions(t, posPath)
-	if err := pos.SetLogs(map[string]positions.LogPos{
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{
 		"/var/log/containers/a.log": {Offset: 100, Inode: 1},
 		"/var/log/containers/b.log": {Offset: 200, Inode: 2},
 	}); err != nil {
@@ -98,7 +98,7 @@ func TestFailedStartupListingStillResumesFromCheckpoints(t *testing.T) {
 
 	posPath := filepath.Join(base, "pos.json")
 	pos := mustOpenPositions(t, posPath)
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: shipped, Inode: inodeOf(st),
 		Pending: []positions.Prefix{{Inode: 4242, From: 10, To: 90}},
 	}}); err != nil {
@@ -267,7 +267,7 @@ func TestFailedSourceKeepsItsOwnStartupPolicy(t *testing.T) {
 	}()
 
 	pos := mustOpenPositions(t, filepath.Join(base, "pos.json"))
-	if err := pos.SetLogs(map[string]positions.LogPos{
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{
 		resumed: {Offset: shipped, Inode: inodeOf(st)},
 	}); err != nil {
 		t.Fatal(err)

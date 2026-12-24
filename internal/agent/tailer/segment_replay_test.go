@@ -38,7 +38,7 @@ func TestFeedSegmentsSurvivesRetireDuringReplay(t *testing.T) {
 	}
 
 	// Pending[0] names a pruned inode and is retired mid-loop; Pending[1] is recoverable.
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: ino,
 		Pending: []positions.Prefix{
 			{Inode: rotIno + 999999, From: 0, To: 50},
@@ -90,7 +90,7 @@ func TestRotationWhileDownRecoveredAtZeroOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = fh.Close()
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: oldIno,
 		FingerprintLen: fp.Len, FingerprintHash: fp.Hash,
 	}}); err != nil {
@@ -141,7 +141,7 @@ func TestBudgetCutReplayDefersTailRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, timeNowCRI()+" stdout F tail-one")
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {
@@ -220,7 +220,7 @@ func replayOversizedSegment(t *testing.T) (*file, *fakeExporter) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, timeNowCRI()+" stdout F live-tail")
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {
@@ -275,7 +275,7 @@ func TestGoneDrainWaitsForAnUnfinishedSegmentReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, ts+" stdout F tail-one")
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {
@@ -361,7 +361,7 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeLog(t, dir, timeNowCRI()+" stdout F tail-one")
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {
@@ -443,7 +443,7 @@ func rotatedLookup(t *testing.T) (tl *Tailer, exp *fakeExporter, targetDir, rota
 		t.Fatal(err)
 	}
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Inode:   inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: inodeOf(st), To: st.Size()}},
 	}}); err != nil {

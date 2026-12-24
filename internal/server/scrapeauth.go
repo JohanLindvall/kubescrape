@@ -30,6 +30,10 @@ const maxScrapeAuthWarnRefs = 1024
 // keys the caller chooses (see Server.warnAuthDenied).
 const maxScrapeAuthDeniedRefs = 1024
 
+// statusCallerLeft is the code kubescrape_http_requests_total records for a request
+// whose caller left; nobody receives it. A 5xx would read as this service failing.
+const statusCallerLeft = 499
+
 // handleScrapeAuth serves GET /v1/scrape-auth/{namespace}/{name}/{key}: the
 // credential a monitor endpoint references. It is 404 unless the service runs
 // with -scrape-auth-secrets, and the only authenticated route (see auth.go).
@@ -38,7 +42,7 @@ func (s *Server) handleScrapeAuth(w http.ResponseWriter, r *http.Request) {
 	// 404s heuristically (RFC 9111 4.2.2), and a cached "secret not found" would
 	// outlive the RBAC fix or rotation that resolved it.
 	w.Header().Set("Cache-Control", "no-store")
-	if s.secrets == nil {
+	if s.secretReads == nil {
 		// Nothing to protect when the feature is off, so 404 rather than 401.
 		// Warned because nothing else reports the mismatch: agents ask only for
 		// refs this service served them, and those scrapes run without a
@@ -147,27 +151,29 @@ func (s *Server) handleScrapeAuth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "secret is not referenced by any monitor endpoint")
 		return
 	}
-	val, err := s.secrets.Get(r.Context(), ns, name, key)
-	if err != nil {
+	ref := secretRef{ns, name, key}
+	val, err := s.secretReads.get(r.Context(), ref)
+	switch {
+	case err == nil:
+	case errors.Is(err, errCallerLeft):
+		writeError(w, statusCallerLeft, err.Error())
+		return
+	case errors.Is(err, errDraining):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	default:
 		// Only a missing Secret or key is the client's 404. Anything else, an
 		// RBAC denial above all, is a retryable upstream failure and must not
 		// read as "no such secret".
-		status, reason := http.StatusBadGateway, "upstream"
-		if apierrors.IsNotFound(err) || errors.Is(err, ErrSecretKeyNotFound) {
-			status, reason = http.StatusNotFound, "not_found"
-		}
-		if status != http.StatusNotFound {
-			// Only the service can explain this one; the agent sees just the
-			// status. Throttled per ref so a second broken credential is not
-			// masked by the first.
-			if s.allowKeyed(s.warnRefs, "read:"+ns+"/"+name+"/"+key, "scrape-auth", "refs", maxScrapeAuthWarnRefs) {
-				s.log().Warn("resolving scrape-auth secret",
-					"namespace", ns, "name", name, "key", key, "error", err,
-					"note", "further failures for this ref are suppressed for "+scrapeAuthWarnEvery.String())
-			}
+		status := http.StatusNotFound
+		if secretMissing(err) {
+			obs.ScrapeAuthFailures.WithLabelValues("not_found").Inc()
+		} else {
+			status = http.StatusBadGateway
+			s.noteSecretUpstream(ref, err)
 			w.Header().Set("Retry-After", "5")
 		}
-		obs.ScrapeAuthFailures.WithLabelValues(reason).Inc()
 		writeError(w, status, fmt.Sprintf("secret %s/%s key %s: %v", ns, name, key, err))
 		return
 	}
@@ -189,6 +195,32 @@ func (s *Server) handleScrapeAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, map[string]string{"value": val})
+}
+
+// secretMissing reports whether a failed read means there is no such Secret or key.
+func secretMissing(err error) bool {
+	return apierrors.IsNotFound(err) || errors.Is(err, ErrSecretKeyNotFound)
+}
+
+// noteSecretUpstream counts and logs a read the API server refused or did not
+// answer. Only the service can explain it: the agent sees just the status.
+func (s *Server) noteSecretUpstream(ref secretRef, err error) {
+	obs.ScrapeAuthFailures.WithLabelValues("upstream").Inc()
+	// Throttled per ref so a second broken credential is not masked by the first.
+	if s.allowKeyed(s.warnRefs, "read:"+ref.namespace+"/"+ref.name+"/"+ref.key, "scrape-auth", "refs", maxScrapeAuthWarnRefs) {
+		s.log().Warn("resolving scrape-auth secret",
+			"namespace", ref.namespace, "name", ref.name, "key", ref.key, "error", err,
+			"note", "further failures for this ref are suppressed for "+scrapeAuthWarnEvery.String())
+	}
+}
+
+// noteAbandonedRead reports an outage no request was left to report: with an
+// agent's -scrape-timeout below secretReadTimeout, every caller of a hung API
+// server leaves first.
+func (s *Server) noteAbandonedRead(ref secretRef, err error) {
+	if err != nil && !secretMissing(err) && !errors.Is(err, errDraining) {
+		s.noteSecretUpstream(ref, err)
+	}
 }
 
 // clipSegment bounds a caller-supplied path segment before it reaches a log

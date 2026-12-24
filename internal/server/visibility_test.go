@@ -29,12 +29,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// authFixture builds a scrape-auth server with a recording logger. Nil secrets
+// authServer builds a scrape-auth server with a recording logger. Nil secrets
 // or monitors turn that half of the feature off.
-func authFixture(t *testing.T, sec SecretReader, monitors *servicemonitors.Index) (*httptest.Server, *recordingHandler) {
-	t.Helper()
+func authServer(sec SecretReader, monitors *servicemonitors.Index) (*Server, *recordingHandler) {
 	h := &recordingHandler{}
-	s := New(Config{
+	return New(Config{
 		Store:            store.New(time.Minute),
 		Services:         services.NewIndex(),
 		Monitors:         monitors,
@@ -44,7 +43,13 @@ func authFixture(t *testing.T, sec SecretReader, monitors *servicemonitors.Index
 		Secrets:          sec,
 		ScrapeAuthTokens: staticTokens(testScrapeToken),
 		Log:              slog.New(h),
-	})
+	}), h
+}
+
+// authFixture serves an authServer over HTTP.
+func authFixture(t *testing.T, sec SecretReader, monitors *servicemonitors.Index) (*httptest.Server, *recordingHandler) {
+	t.Helper()
+	s, h := authServer(sec, monitors)
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	return srv, h

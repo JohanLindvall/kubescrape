@@ -103,15 +103,10 @@ func NewRing(shards []string, tokensPerShard int) *Ring {
 
 // Owner returns the shard owning traceID, or "" when the ring is empty.
 func (r *Ring) Owner(traceID []byte) string {
-	return r.OwnerForTenant("", traceID)
-}
-
-// OwnerForTenant is Owner under Tempo's tenant-qualified key (see TokenFor).
-func (r *Ring) OwnerForTenant(tenant string, traceID []byte) string {
 	if len(r.tokens) == 0 {
 		return ""
 	}
-	return r.shards[r.owner[r.index(TokenFor(tenant, traceID))]]
+	return r.shards[r.owner[r.index(TokenFor("", traceID))]]
 }
 
 // index is the ring position owning key: the first token >= key, wrapping. It runs

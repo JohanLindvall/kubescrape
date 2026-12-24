@@ -6,6 +6,7 @@ package azurediag
 // apart per record, because a diagnostic setting may send both to one hub.
 
 import (
+	"bytes"
 	"errors"
 	"time"
 
@@ -87,27 +88,27 @@ var errNotJSON = errors.New("message is not a JSON object or array")
 // splitEnvelope invokes fn with each raw record of one message: {"records":[...]}, a bare
 // array or a bare record. The slices alias msg.
 func splitEnvelope(msg []byte, fn func(raw []byte) error) error {
-	i := skipWS(msg, 0)
-	if i >= len(msg) {
+	msg = bytes.TrimLeft(msg, " \t\n\r")
+	if len(msg) == 0 {
 		return errNotJSON
 	}
-	switch msg[i] {
+	switch msg[0] {
 	case '{':
-		obj, emitted := msg[i:], false
-		err := ljson.ArrayEach(obj, func(raw []byte) error {
+		emitted := false
+		err := ljson.ArrayEach(msg, func(raw []byte) error {
 			emitted = true
 			return fn(raw)
 		}, "records")
 		if errors.Is(err, ljson.ErrKeyNotFound) || errors.Is(err, ljson.ErrExpectArray) ||
-			(err == nil && !emitted && recordsIsNull(obj)) {
+			(err == nil && !emitted && recordsIsNull(msg)) {
 			// No records array: the object is the record, and fn has not run. The null arm
 			// is explicit because ArrayEach walks a null as an empty array, which would
 			// drop the object uncounted.
-			return fn(obj)
+			return fn(msg)
 		}
 		return err
 	case '[':
-		return ljson.ArrayEach(msg[i:], fn)
+		return ljson.ArrayEach(msg, fn)
 	}
 	return errNotJSON
 }
@@ -116,13 +117,6 @@ func splitEnvelope(msg []byte, fn func(raw []byte) error) error {
 func recordsIsNull(obj []byte) bool {
 	v, err := ljson.Lookup(obj, "records")
 	return err == nil && ljson.KindOf(v) == ljson.KindNull
-}
-
-func skipWS(b []byte, i int) int {
-	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
-		i++
-	}
-	return i
 }
 
 // decodeRecord extracts the envelope fields of one record. It retains raw, which becomes

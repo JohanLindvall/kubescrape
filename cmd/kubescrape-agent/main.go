@@ -740,15 +740,7 @@ func (p *pipelines) startLogs(ctx context.Context) *tailer.Tailer {
 		w := p.transforms
 		cfg.ParseLine = func(line string) (tailer.ParsedLine, bool) {
 			parsed, ok := w.ParseLine(line)
-			if !ok {
-				return tailer.ParsedLine{}, false
-			}
-			return tailer.ParsedLine{
-				Body:         parsed.Body,
-				HasBody:      parsed.HasBody,
-				SeverityText: parsed.SeverityText,
-				TimeUnixNano: parsed.TimeUnixNano,
-			}, true
+			return tailer.ParsedLine(parsed), ok
 		}
 	}
 	tl := tailer.New(cfg)

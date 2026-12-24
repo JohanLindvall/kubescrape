@@ -431,7 +431,7 @@ func run() error {
 			// Consumed: the Registry renders fresh pdata per export and never re-offers
 			// a failed payload. Marked here because internal/metrics cannot import the
 			// transform package.
-			obs.Registry.Run(transform.Consumed(ctx), selfOut, *selfMetricsIntv, selfRes, log)
+			obs.Registry.ExportEvery(transform.Consumed(ctx), selfOut, *selfMetricsIntv, selfRes, log)
 		})
 		log.Info("self-metrics export started", "interval", *selfMetricsIntv)
 	}
@@ -551,8 +551,7 @@ func run() error {
 		})
 	}
 	if p.spanMetricsGen != nil {
-		// Generator.Run's own final export races the RPCs the receiver completes
-		// while stopping. Those spans ship, so their RED metrics must too.
+		// Generator.Run does not export on cancel.
 		step(shutdownStep, func(sctx context.Context) {
 			if err := p.spanMetricsGen.Export(sctx, p.selfOut, p.spanMetricsRes); err != nil {
 				log.Warn("final span-metrics export failed", "error", err)
@@ -583,8 +582,7 @@ func run() error {
 		})
 	}
 	if *selfMetricsIntv > 0 {
-		// After the exports above, whose counters this carries: Registry.Run's own
-		// final export raced them and the producers' last flushes.
+		// After the exports above, whose counters this carries.
 		step(metrics.FinalExportTimeout, func(sctx context.Context) {
 			obs.Registry.FinalExport(transform.Consumed(sctx), selfOut, selfRes, log)
 		})

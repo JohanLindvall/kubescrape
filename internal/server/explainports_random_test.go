@@ -35,12 +35,13 @@ func TestExplainPortsMatchTheServedTargetsOverGeneratedPods(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x6578706c61696e, 0x706f727473))
 	names := []string{"metrics", "http", "web", "admin"}
 	nums := []int32{80, 8080, 9090, 9100}
+	protocols := []corev1.Protocol{"", corev1.ProtocolTCP, corev1.ProtocolUDP, corev1.ProtocolSCTP}
 	entries := []string{"metrics", "http", "web", "nope", "80", "8080", "9090", "9999", "+80", "0080", "0", "70000", " "}
 	pick := func(n int) int { return rng.IntN(n) }
 	portList := func() (string, bool) {
 		switch pick(4) {
 		case 0:
-			return "", false // absent: every declared port
+			return "", false // absent: every declared TCP port
 		case 1:
 			return " ", true // all-blank: the same fallback
 		}
@@ -85,7 +86,7 @@ func TestExplainPortsMatchTheServedTargetsOverGeneratedPods(t *testing.T) {
 		for c := range 1 + pick(3) {
 			ctr := corev1.Container{Name: "c" + strconv.Itoa(c), Image: "img"}
 			for range pick(4) {
-				p := corev1.ContainerPort{ContainerPort: nums[pick(len(nums))]}
+				p := corev1.ContainerPort{ContainerPort: nums[pick(len(nums))], Protocol: protocols[pick(len(protocols))]}
 				if pick(3) > 0 {
 					p.Name = names[pick(len(names))]
 				}
@@ -110,7 +111,7 @@ func TestExplainPortsMatchTheServedTargetsOverGeneratedPods(t *testing.T) {
 			svc.Annotations[scrape.AnnotationPort] = v
 		}
 		for range pick(4) {
-			sp := corev1.ServicePort{Port: nums[pick(len(nums))], Name: names[pick(len(names))]}
+			sp := corev1.ServicePort{Port: nums[pick(len(nums))], Name: names[pick(len(names))], Protocol: protocols[pick(len(protocols))]}
 			if pick(3) == 0 {
 				sp.Name = "" // an unnamed port must never match an empty name
 			}

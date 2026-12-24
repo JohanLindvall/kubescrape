@@ -39,7 +39,7 @@ func OptedIn(annotations map[string]string) bool {
 
 // portAnnotation reads a door's prometheus.io/port annotation and whether it is
 // explicit: present and not blank. Otherwise the door falls back to every
-// declared port. An explicit one never falls back, even if it has no entries
+// declared TCP port. An explicit one never falls back, even if it has no entries
 // (","): it selects nothing.
 func portAnnotation(annotations map[string]string) (raw string, explicit bool) {
 	raw, ok := annotations[AnnotationPort]
@@ -61,8 +61,8 @@ const MaxPortsPerPod = 16
 // nil if the pod is not annotated for scraping or not scrapeable.
 //
 // Each entry of the port annotation is a port number or a declared container
-// port's name (containerPortByName). Without one, every declared container port
-// becomes a target.
+// port's name (containerPortByName). Without one, every container port declared
+// as TCP becomes a target.
 func PodTargets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 	scheme, path, refused := annotationDoor(pod.Annotations)
 	if refused != 0 || !Scrapeable(pod) {
@@ -87,8 +87,8 @@ func PodTargets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 // annotated for scraping or the pod is not scrapeable.
 //
 // Each entry of the port annotation is a service port number or name; without
-// one every service port is used. Service ports are translated to pod ports via
-// their targetPort.
+// one every TCP service port is used. Service ports are translated to pod ports
+// via their targetPort.
 func ServiceTargets(pod kubemeta.Pod, svc *services.Service) []kubemeta.ScrapeTarget {
 	if svc == nil || !Scrapeable(pod) {
 		return nil
@@ -107,7 +107,9 @@ type ServiceDoor struct {
 	scheme string
 	path   string
 	ports  []services.Port
-	info   *kubemeta.Service
+	// defaulted: no annotation names the ports, so only TCP ones are used.
+	defaulted bool
+	info      *kubemeta.Service
 }
 
 // NewServiceDoor resolves a Service's annotation door. A Service that is not
@@ -121,12 +123,14 @@ func NewServiceDoor(svc *services.Service) ServiceDoor {
 	if refused != 0 {
 		return ServiceDoor{}
 	}
+	_, explicit := portAnnotation(svc.Annotations)
 	return ServiceDoor{
-		open:   true,
-		scheme: scheme,
-		path:   path,
-		ports:  selectServicePorts(svc, nil),
-		info:   serviceInfo(svc),
+		open:      true,
+		scheme:    scheme,
+		path:      path,
+		ports:     selectServicePorts(svc, nil),
+		defaulted: !explicit,
+		info:      serviceInfo(svc),
 	}
 }
 
@@ -155,19 +159,19 @@ func (d *ServiceDoor) Targets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 // told what became of each selected port, those past the ceiling included.
 func (d *ServiceDoor) podPorts(dst []int32, pod kubemeta.Pod, tr *portTrace) []int32 {
 	for _, sp := range d.ports {
-		if len(dst) >= MaxPortsPerPod {
-			if tr == nil {
-				break
-			}
-			tr.settle(portCapped, 0)
-			continue
+		if tr == nil && len(dst) >= MaxPortsPerPod {
+			break
 		}
 		port, ok := targetPodPort(pod, sp)
 		switch {
+		case d.defaulted && !targetsTCP(pod, sp):
+			tr.settle(portNotTCP, 0)
+		case ok && slices.Contains(dst, port): // at most MaxPortsPerPod long
+			tr.settle(portDuplicate, port)
+		case len(dst) >= MaxPortsPerPod:
+			tr.settle(portCapped, 0)
 		case !ok:
 			tr.settle(portUnresolved, 0)
-		case slices.Contains(dst, port): // at most MaxPortsPerPod long
-			tr.settle(portDuplicate, port)
 		default:
 			dst = append(dst, port)
 			tr.settle(portServed, port)
@@ -343,61 +347,62 @@ func targetPortOnPod(pod kubemeta.Pod, tp intstr.IntOrString) (int32, bool) {
 
 // containerPortByName resolves a container-port name to one pod port. Every path
 // that resolves a name must use it, so that a name declared twice gets one answer.
-//
-// Regular containers come first, as in Kubernetes' podutil.FindPort and so in
-// Prometheus. Pod.Containers lists init containers first, so a plain walk would pick
-// a mesh sidecar's "metrics" port over the app's. FindPort has no fallback, but
-// without one a port only a native sidecar declares would not be scraped.
+func containerPortByName(pod kubemeta.Pod, name string) (int32, bool) {
+	p, ok := namedPort(pod, name)
+	return p.port, ok
+}
+
+// portDeclaration is the container port a name resolves to, and what decided it.
+type portDeclaration struct {
+	port    int32
+	tcp     bool
+	regular bool // declared in spec.containers
+}
+
+// namedPort prefers TCP, then regular containers, then the first declaration. For
+// a TCP Service port that is the order of Kubernetes' podutil.FindPort, which
+// requires the protocol to match and, since v1.32, searches native sidecars after
+// spec.containers. Pod.Containers lists init containers first, so a plain walk
+// would pick a mesh sidecar's "metrics" port over the app's. FindPort has no
+// answer for the other cases; here they resolve, because the user named the port.
 //
 // The empty-name check must stay: a `targetPort: ""` would otherwise match the
 // first unnamed container port and create a target nobody declared.
-func containerPortByName(pod kubemeta.Pod, name string) (int32, bool) {
+func namedPort(pod kubemeta.Pod, name string) (best portDeclaration, ok bool) {
 	if name == "" {
-		return 0, false
+		return portDeclaration{}, false
 	}
-	if p, ok := portByName(pod, name, true); ok {
-		return p, true
-	}
-	return portByName(pod, name, false)
-}
-
-// portByName returns the first declaration of the name among the regular
-// containers, or among the others.
-func portByName(pod kubemeta.Pod, name string, regular bool) (int32, bool) {
 	for _, c := range pod.Containers {
-		if regularContainer(c) != regular {
-			continue
-		}
 		for _, p := range c.Ports {
-			if p.Name == name {
-				return p.Port, true
+			if p.Name != name {
+				continue
+			}
+			d := portDeclaration{port: p.Port, tcp: isTCP(p.Protocol), regular: regularContainer(c)}
+			if !ok || d.preferredTo(best) {
+				best, ok = d, true
 			}
 		}
 	}
-	return 0, false
+	return best, ok
+}
+
+func (d portDeclaration) preferredTo(o portDeclaration) bool {
+	if d.tcp != o.tcp {
+		return d.tcp
+	}
+	return d.regular && !o.regular
+}
+
+// isTCP reports whether a declared port can be scraped. Kubernetes defaults an
+// empty protocol to TCP.
+func isTCP(protocol string) bool {
+	return protocol == "" || protocol == "TCP"
 }
 
 // regularContainer reports whether this is one of spec.containers. It tests for
 // the other two types, so a container without a Type counts as regular.
 func regularContainer(c kubemeta.Container) bool {
 	return c.Type != "init" && c.Type != "ephemeral"
-}
-
-// containerPortDeclarations counts how many containers declare a port under this
-// name, for explain's duplicate-name note.
-func containerPortDeclarations(pod kubemeta.Pod, name string) int {
-	if name == "" {
-		return 0
-	}
-	n := 0
-	for _, c := range pod.Containers {
-		for _, p := range c.Ports {
-			if p.Name == name {
-				n++
-			}
-		}
-	}
-	return n
 }
 
 // monitorPortNumber extracts a numeric targetPort within the valid port range.
@@ -620,8 +625,8 @@ func appendTargetURL(dst []byte, scheme, ip string, port int32, path string) (ou
 }
 
 // podPorts appends to dst the ports the pod's port annotation resolves to, each
-// once, up to MaxPortsPerPod; without an annotation, all declared container
-// ports. tr, when not nil, is told what became of every entry or declaration.
+// once, up to MaxPortsPerPod; without an annotation, all container ports declared
+// as TCP. tr, when not nil, is told what became of every entry or declaration.
 func podPorts(dst []int32, pod kubemeta.Pod, tr *portTrace) []int32 {
 	offer := func(st portStep) {
 		switch {
@@ -642,7 +647,13 @@ func podPorts(dst []int32, pod kubemeta.Pod, tr *portTrace) []int32 {
 	if !explicit {
 		for _, c := range pod.Containers {
 			for _, p := range c.Ports {
-				offer(portStep{portName: p.Name, port: p.Port})
+				st := portStep{portName: p.Name, port: p.Port, protocol: p.Protocol}
+				if !isTCP(p.Protocol) {
+					st.outcome = portNotTCP
+					tr.record(st)
+					continue
+				}
+				offer(st)
 			}
 		}
 		return dst
@@ -799,6 +810,16 @@ func (ix *servicePortIndex) appendMatches(dst []int32, entry string) []int32 {
 		}
 	}
 	return dst
+}
+
+// targetsTCP reports whether nothing on a Service port's way to the pod is
+// declared as UDP or SCTP. A targetPort name the pod lacks is not its concern.
+func targetsTCP(pod kubemeta.Pod, sp services.Port) bool {
+	if !isTCP(sp.Protocol) {
+		return false
+	}
+	d, ok := namedPort(pod, sp.TargetPortName)
+	return !ok || d.tcp
 }
 
 // targetPodPort translates a service port to the pod port it targets.

@@ -39,6 +39,8 @@ type Service struct {
 type Port struct {
 	Name string
 	Port int32
+	// Protocol is TCP, UDP or SCTP; empty means TCP.
+	Protocol string
 	// TargetPortName is set when targetPort references a named container
 	// port; otherwise TargetPortNum holds the numeric target port (0 means
 	// unset, in which case the target port equals Port).
@@ -109,9 +111,10 @@ func (ix *Index) Upsert(svc *corev1.Service) {
 		obs.MetadataAnnotationsOmitted.WithLabelValues("Service").Inc()
 	}
 	// A plain copy: the selector is matching input, so the annotation filter
-	// must not apply.
+	// must not apply. An ExternalName Service has no endpoints: Kubernetes ignores
+	// its selector, which the API server keeps when a Service changes to that type.
 	var selector map[string]string
-	if len(svc.Spec.Selector) > 0 {
+	if len(svc.Spec.Selector) > 0 && svc.Spec.Type != corev1.ServiceTypeExternalName {
 		selector = maps.Clone(svc.Spec.Selector)
 	}
 	rec := &Service{
@@ -124,7 +127,7 @@ func (ix *Index) Upsert(svc *corev1.Service) {
 		resourceVersion: svc.ResourceVersion,
 	}
 	for _, p := range svc.Spec.Ports {
-		port := Port{Name: p.Name, Port: p.Port}
+		port := Port{Name: p.Name, Port: p.Port, Protocol: string(p.Protocol)}
 		switch p.TargetPort.Type {
 		case intstr.String:
 			port.TargetPortName = p.TargetPort.StrVal

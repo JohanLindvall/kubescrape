@@ -46,7 +46,8 @@ var (
 		"+80", "0080", "-0", "0", "-1", "70000", "4294967297", "8_0", "0x50",
 		" 9090 ", " ", "",
 	}
-	parityTypes = []string{"", "init", "ephemeral"}
+	parityTypes     = []string{"", "init", "ephemeral"}
+	parityProtocols = []string{"", "TCP", "UDP", "SCTP"}
 )
 
 func genParityCase(c *parityChoices) (kubemeta.Pod, *services.Service) {
@@ -57,7 +58,7 @@ func genParityCase(c *parityChoices) (kubemeta.Pod, *services.Service) {
 	for ci := range c.pick(4) {
 		ctr := kubemeta.Container{Name: "c" + string(rune('0'+ci)), Type: parityTypes[c.pick(len(parityTypes))]}
 		for range c.pick(4) {
-			p := kubemeta.ContainerPort{Port: parityNums[c.pick(len(parityNums))]}
+			p := kubemeta.ContainerPort{Port: parityNums[c.pick(len(parityNums))], Protocol: parityProtocols[c.pick(len(parityProtocols))]}
 			if c.pick(3) > 0 {
 				p.Name = parityNames[c.pick(len(parityNames))]
 			}
@@ -70,7 +71,7 @@ func genParityCase(c *parityChoices) (kubemeta.Pod, *services.Service) {
 		Annotations: map[string]string{}, Selector: map[string]string{"app": "web"},
 	}
 	for range c.pick(5) {
-		sp := services.Port{Port: parityNums[c.pick(len(parityNums))]}
+		sp := services.Port{Port: parityNums[c.pick(len(parityNums))], Protocol: parityProtocols[c.pick(len(parityProtocols))]}
 		if c.pick(3) > 0 {
 			sp.Name = parityNames[c.pick(len(parityNames))]
 		}
@@ -90,7 +91,7 @@ func genParityCase(c *parityChoices) (kubemeta.Pod, *services.Service) {
 			ann[AnnotationScrape] = "false"
 		}
 		switch c.pick(4) {
-		case 0: // absent: the fallback to every declared port
+		case 0: // absent: the fallback to every declared TCP port
 		case 1:
 			ann[AnnotationPort] = " "
 		default:

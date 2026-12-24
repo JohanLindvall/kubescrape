@@ -78,3 +78,29 @@ func TestEveryDoorSpellsACeilingRefusalTheSameWay(t *testing.T) {
 		t.Errorf("CeilingNote must say the target is not scraped: %q", CeilingNote("this endpoint"))
 	}
 }
+
+// Both doors must call a port that is already served a duplicate, also past the
+// ceiling: raising it would add nothing.
+func TestDuplicatePastTheCeilingIsNotCalledCapped(t *testing.T) {
+	pod := basePod()
+	pod.Containers[0].Ports = nil
+	svc := baseService()
+	svc.Ports = nil
+	var entries []string
+	for i := range MaxPortsPerPod + 1 {
+		n := int32(9000 + i%MaxPortsPerPod) // the last repeats the first
+		svc.Ports = append(svc.Ports, services.Port{Name: "p" + strconv.Itoa(i), Port: int32(80 + i), TargetPortNum: n})
+		entries = append(entries, strconv.Itoa(int(n)))
+	}
+	entries[MaxPortsPerPod] = "+9000" // a repeated entry would be folded into the first
+	pod.Annotations[AnnotationPort] = strings.Join(entries, ",")
+
+	podVerdicts, _ := ExplainPodPorts(pod)
+	svcVerdicts, _ := ExplainServicePorts(pod, svc)
+	for door, verdicts := range map[string][]PortVerdict{"pod": podVerdicts, "service": svcVerdicts} {
+		last := verdicts[len(verdicts)-1]
+		if strings.Contains(last.Note, "ceiling") || !strings.Contains(last.Note, "already") {
+			t.Errorf("%s door: duplicate past the ceiling = %+v, want the duplicate note", door, last)
+		}
+	}
+}

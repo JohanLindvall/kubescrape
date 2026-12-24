@@ -21,7 +21,8 @@ import (
 )
 
 // logGrouper places records into ResourceLogs/ScopeLogs by file and line-derived
-// attributes. plain is the case without any, which needs no key formatting.
+// attributes. plain is the case without any, which needs no key formatting; one map
+// for both was measured slower (BenchmarkIngestFlush/plain).
 type logGrouper struct {
 	ld     plog.Logs
 	plain  map[*file]group

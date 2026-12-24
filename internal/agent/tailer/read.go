@@ -349,15 +349,13 @@ func (t *Tailer) ensureOpen(f *file) error {
 	}
 	switch {
 	case replaced || truncated:
-		// A stale high would advance committed past bytes never read.
-		f.exportedHighs = nil
 		if !hop {
 			f.newIncarnation()
 		}
 		f.beginIncarnation()
-		t.newPipeline(f) // fresh stages; its purge re-arms the segment replay
+		t.newPipeline(f) // fresh stages; its rewind re-arms the segment replay
 	case !resumeDiscard:
-		f.restartAt(start)
+		f.restart()
 	}
 	switch {
 	case hop:

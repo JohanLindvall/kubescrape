@@ -36,13 +36,13 @@ func (t *Tailer) boundGroup(ctx context.Context, f *file, st *streamState, key s
 }
 
 // newPipeline (re)creates the file's aggregation stages, discarding what the old
-// ones buffered; the purge makes feedSegments re-read incomplete segments.
+// ones buffered, to be read again.
 func (t *Tailer) newPipeline(f *file) {
-	f.purgeSegmentFeeds()
+	f.rewind()
 	t.rebuildPipeline(f)
 }
 
-// rebuildPipeline is newPipeline without the segment purge. Only after the old
+// rebuildPipeline is newPipeline without the rewind. Only after the old
 // stages were drained into the batch (stopPipeline): otherwise the segments would
 // claim lines nothing re-feeds.
 func (t *Tailer) rebuildPipeline(f *file) {

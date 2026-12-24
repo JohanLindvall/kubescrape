@@ -81,7 +81,6 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	}
 	t.stopPipeline(ctx, f)
 	t.closeArchive(f)
-	f.exportedHighs = nil
 	f.newIncarnation()
 	f.beginIncarnation()
 	// openArchive returns before adopting an identity for a non-gzip replacement,
@@ -290,7 +289,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	f.gz = gz
 	f.opened = true
 	f.inode = inode
-	f.restartAt(f.frontier())
+	f.restart()
 	f.archiveEOF = false // a retained EOF mark must not outlive a fresh open
 	f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 	t.watchTarget(f)

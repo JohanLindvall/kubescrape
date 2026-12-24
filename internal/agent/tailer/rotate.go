@@ -161,15 +161,12 @@ func (t *Tailer) markHopUnsaved(f *file) {
 // will be re-fed.
 func (t *Tailer) rewind(f *file) {
 	f.rewindGen++
-	// The re-read proposes these again. The tail id stays the same, so if the content
-	// were replaced in place now, a stale high would commit unexported bytes.
-	f.exportedHighs = nil
 	if f.compressed {
 		// gzip cannot seek back, so openArchive decompresses again. Keep the fd: the
 		// archive may be unlinked.
 		f.gz = nil
 		f.archiveEOF = false
-		f.restartAt(f.frontier())
+		f.restart()
 		t.newPipeline(f)
 		return
 	}
@@ -181,6 +178,6 @@ func (t *Tailer) rewind(f *file) {
 			f.f = nil // the next ensureOpen reopens and re-verifies identity
 		}
 	}
-	f.restartAt(f.frontier())
+	f.restart()
 	t.newPipeline(f)
 }

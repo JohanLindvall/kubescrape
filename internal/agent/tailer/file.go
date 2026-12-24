@@ -210,18 +210,16 @@ type entry struct {
 	end   pos
 }
 
-// restartAt resets the byte-consumption state to off, with everything whose
-// lifetime is bound to pending. Every restart and rewind path must use it.
-func (f *file) restartAt(off int64) {
+// restart returns the byte-consumption state to the commit frontier, with everything
+// whose lifetime is bound to pending. Every restart and rewind path must use it.
+func (f *file) restart() {
+	off := f.rereadTail()
 	f.readPos = off
 	f.lineStart = off
 	// From pendingBase, not pending, which may have been re-sliced forward.
 	f.pending = f.pendingBase[:0]
 	f.limited = false
 	f.discarding = false
-	// A stale skipEnd would let absorbSkipped move committed over lines the
-	// re-read is about to feed.
-	f.skipEnd = 0
 }
 
 // beginIncarnation starts reading a new incarnation of the path at offset 0. Every path
@@ -233,7 +231,7 @@ func (f *file) restartAt(off int64) {
 func (f *file) beginIncarnation() {
 	f.goneEnd, f.goneDrained = 0, false
 	f.goneSince = time.Time{}
-	f.restartAt(0)
+	f.restart()
 }
 
 func inodeOf(st os.FileInfo) uint64 {

@@ -94,6 +94,14 @@ func (l *ledger) fedEnd() int64 {
 	return end
 }
 
+// rereadTail returns where to read the tail again: from its frontier. The lines
+// skipped past it are read again too, and a stale skipEnd would let absorbSkipped move
+// committed over lines that are about to be fed.
+func (l *ledger) rereadTail() int64 {
+	l.skipEnd = 0
+	return l.committed
+}
+
 // skip records the end of a line that was read but is not fed: rate-dropped, blank or
 // oversized. end must be a line boundary, never a position inside an unfinished
 // oversized line, or a restart could resume mid-line.
@@ -158,10 +166,15 @@ func (l *ledger) state(key string) *streamState {
 // pointers.
 func (l *ledger) resetStreams() { l.streams = nil }
 
-// purgeSegmentFeeds records that the pipeline's lines were discarded unemitted,
-// so incomplete segments are re-read from committed before the new inode. Not
-// for a drained pipeline, whose lines are still live.
-func (l *ledger) purgeSegmentFeeds() {
+// rewind records that the pipeline's lines were discarded unemitted, so that
+// everything past the frontiers is read again, the segments before the tail. Not for
+// a drained pipeline, whose lines are still live.
+func (l *ledger) rewind() {
+	l.resetStreams()
+	// The re-read claims these again. The tail id stays the same, so if the content
+	// were replaced in place now, a stale high would commit unexported bytes.
+	l.exportedHighs = nil
+	l.rereadTail()
 	l.segmentsFed = false
 	// skipTo/discarding must reset with fedTo: resuming at skipTo would
 	// lose the purged lines below it.

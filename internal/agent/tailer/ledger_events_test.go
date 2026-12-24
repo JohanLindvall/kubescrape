@@ -168,3 +168,25 @@ func TestLedgerATruncatedAwayTailCommitsNothing(t *testing.T) {
 		t.Fatal("a dead position is offered again forever")
 	}
 }
+
+func TestLedgerRewindForgetsWhatIsReadAgain(t *testing.T) {
+	l := newEventLedger(t)
+	l.feed("out", 0, 10)
+	sg := l.rotate(7, fingerprint{}, true)
+	l.feed("out", 0, 10)
+	l.feed("err", 10, 20)
+	l.deliver("err", 1)
+	l.skip(25)
+	l.rewind()
+	if l.withholds() || l.skipped() != 0 || l.replayDone() || sg.fed {
+		t.Fatalf("withholds %v, skipped %d, replay done %v, segment fed %v",
+			l.withholds(), l.skipped(), l.replayDone(), sg.fed)
+	}
+	if _, buffered := l.watermark(); buffered {
+		t.Fatal("a discarded line still holds the watermark")
+	}
+	l.wantFrontier(0)
+	l.feed("err", 0, 10)
+	l.deliver("err", 1)
+	l.wantFrontier(10)
+}

@@ -421,7 +421,7 @@ func (r *Registry) Export(ctx context.Context, exp Exporter, res pcommon.Resourc
 	ts := time.Now()
 	var snaps []seriesSnap
 	for _, s := range series {
-		samples := s.snapshot()
+		samples := s.snapshot(ts)
 		if len(samples) == 0 {
 			continue
 		}

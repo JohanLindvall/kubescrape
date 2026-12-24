@@ -14,23 +14,13 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// The agent's OTLP ingest listeners are reachable at its pod IP and nothing
-// else unless the chart gives an application an address, and the two ways it
-// offers are NOT interchangeable (values.yaml, agent.ingest; CONFIGURATION-INGEST.md,
-// "How an application addresses the local agent"):
-//
-//   - agent.ingest.service.enabled renders a Service whose ONE property that
-//     matters is internalTrafficPolicy: Local. Without it the Service is the
-//     plain round-robin ClusterIP the docs warn against — a push lands on some
-//     other node's agent — and nothing about the rendered object would look
-//     wrong.
-//   - agent.ingest.hostPort binds both listeners on the node.
-//
-// Both branches used to be rendered by no fixture and no test, so these pin the
-// RULES the goldens only freeze an instance of.
+// The chart gives an application two ways to reach its own node's agent: a Service
+// with internalTrafficPolicy: Local, or a hostPort on both listeners. Without the
+// policy the Service sends pushes to other nodes' agents, and the rendered object
+// does not look wrong.
 
-// ingestAgentRender renders every workload (so the Service's selector is
-// checked against the other agent-binary workloads too) with ingest on.
+// ingestAgentRender renders every workload, so the Service's selector is also
+// checked against the other pods that run the agent binary.
 func ingestAgentRender(t *testing.T, helm string, set ...string) []string {
 	t.Helper()
 	out := renderAllWorkloads(t, helm, append([]string{"agent.ingest.enabled=true"}, set...)...)
@@ -48,7 +38,6 @@ func renderedKind(t *testing.T, doc string) string {
 	return o.Kind
 }
 
-// agentIngestServices returns every rendered Service named <release>-agent-ingest.
 func agentIngestServices(t *testing.T, docs []string) []corev1.Service {
 	t.Helper()
 	var svcs []corev1.Service
@@ -67,8 +56,8 @@ func agentIngestServices(t *testing.T, docs []string) []corev1.Service {
 	return svcs
 }
 
-// podWorkloads returns the pod-template labels of every rendered workload, by
-// workload name, plus the agent DaemonSet itself.
+// podWorkloads returns the pod-template labels of every rendered workload by name,
+// and the agent DaemonSet.
 func podWorkloads(t *testing.T, docs []string) (map[string]map[string]string, appsv1.DaemonSet) {
 	t.Helper()
 	labels := map[string]map[string]string{}
@@ -137,8 +126,6 @@ func TestIngestServiceKeepsPushesOnTheSendersNode(t *testing.T) {
 	if svc.Namespace != "monitoring" {
 		t.Errorf("Service in namespace %q, want the release namespace", svc.Namespace)
 	}
-	// THE property. A Cluster-policy (default) Service over a DaemonSet
-	// round-robins pushes to other nodes' agents.
 	if p := svc.Spec.InternalTrafficPolicy; p == nil || *p != corev1.ServiceInternalTrafficPolicyLocal {
 		t.Errorf("internalTrafficPolicy = %v, want Local: without it this is the round-robin ClusterIP the docs tell operators not to build", p)
 	}
@@ -147,16 +134,14 @@ func TestIngestServiceKeepsPushesOnTheSendersNode(t *testing.T) {
 	if !selects(svc.Spec.Selector, ds.Spec.Template.Labels) {
 		t.Errorf("Service selector %v does not select the agent DaemonSet's pods %v", svc.Spec.Selector, ds.Spec.Template.Labels)
 	}
-	// The events singleton and the trace tier run the same binary; a selector
-	// matching them would hand a push to a pod with no ingest listener.
+	// The events singleton and the trace tier run the same binary with no ingest
+	// listener.
 	for _, name := range slices.Sorted(maps.Keys(workloads)) {
 		if name != ds.Name && selects(svc.Spec.Selector, workloads[name]) {
 			t.Errorf("Service selector %v also selects %s's pods %v", svc.Spec.Selector, name, workloads[name])
 		}
 	}
 
-	// Every Service port must land on a port the agent container declares, by
-	// name, with the same number the listener binds.
 	declared := map[string]int32{}
 	for _, p := range agentContainer(t, ds).Ports {
 		declared[p.Name] = p.ContainerPort
@@ -177,8 +162,7 @@ func TestIngestServiceKeepsPushesOnTheSendersNode(t *testing.T) {
 		t.Errorf("Service ports %v, want %v (one per ingest endpoint)", got, want)
 	}
 
-	// Off unless asked for, and never without a listener behind it: a Service
-	// with an empty `ports` list is refused by the API server.
+	// The API server refuses a Service with an empty `ports` list.
 	for _, tc := range []struct {
 		name string
 		set  []string
@@ -192,7 +176,6 @@ func TestIngestServiceKeepsPushesOnTheSendersNode(t *testing.T) {
 		}
 	}
 
-	// One endpoint blanked renders the other alone.
 	if svcs := agentIngestServices(t, ingestAgentRender(t, helm, "agent.ingest.service.enabled=true", "agent.ingest.grpcEndpoint=")); len(svcs) != 1 ||
 		len(svcs[0].Spec.Ports) != 1 || svcs[0].Spec.Ports[0].Name != "otlp-http" {
 		t.Errorf("with gRPC blanked, want one Service exposing otlp-http alone, got %+v", svcs)

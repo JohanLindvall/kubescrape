@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for compressed archives (archive.go): one-shot gzip reads, retained
-// fds, in-place replacement detection and rate-limit interplay.
 package tailer
 
 import (
@@ -13,80 +11,76 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestCompressedSourceReadWhole(t *testing.T) {
-	dir := t.TempDir()
-	exp := &fakeExporter{}
-	// A .gz source; multiline on to prove archives use the pipeline too.
-	tl := newSourceTailer(exp, []Source{{
-		Name:    "archives",
-		Include: []string{filepath.Join(dir, "*.log.gz")},
-	}}, true)
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		exp := &fakeExporter{}
+		// Multiline is on, to show that archives use the pipeline too.
+		tl := newSourceTailer(exp, []Source{{
+			Name:    "archives",
+			Include: []string{filepath.Join(dir, "*.log.gz")},
+		}}, true)
+		stop := startTailer(t, tl)
+		defer stop()
 
-	// Unlike plain tailing, a compressed archive that appears is read in full
-	// (not skipped to the end), including a multi-line Python traceback.
-	writeGzip(t, filepath.Join(dir, "old.log.gz"),
-		"line one",
-		"Traceback (most recent call last):",
-		`  File "x.py", line 3, in <module>`,
-		"    raise RuntimeError('boom')",
-		"line after")
+		// An archive that appears is read in full, not skipped to the end like a plain file.
+		writeGzip(t, filepath.Join(dir, "old.log.gz"),
+			"line one",
+			"Traceback (most recent call last):",
+			`  File "x.py", line 3, in <module>`,
+			"    raise RuntimeError('boom')",
+			"line after")
 
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 records (line + joined traceback + line)")
-	got := exp.get()
-	if got[0] != "line one" || got[2] != "line after" {
-		t.Fatalf("records = %q", got)
-	}
-	if !strings.Contains(got[1], "Traceback") || !strings.Contains(got[1], "raise RuntimeError") {
-		t.Fatalf("traceback not joined from archive: %q", got[1])
-	}
+		testsupport.WaitFor(t, "3 records (line + joined traceback + line)", func() bool { return len(exp.get()) == 3 })
+		got := exp.get()
+		if got[0] != "line one" || got[2] != "line after" {
+			t.Fatalf("records = %q", got)
+		}
+		if !strings.Contains(got[1], "Traceback") || !strings.Contains(got[1], "raise RuntimeError") {
+			t.Fatalf("traceback not joined from archive: %q", got[1])
+		}
 
-	// The archive is read once: no duplicate records over subsequent sweeps.
-	time.Sleep(200 * time.Millisecond)
-	if n := len(exp.get()); n != 3 {
-		t.Fatalf("archive re-read: %d records", n)
-	}
+		// The archive is read once, however many sweeps follow.
+		time.Sleep(200 * time.Millisecond)
+		if n := len(exp.get()); n != 3 {
+			t.Fatalf("archive re-read: %d records", n)
+		}
+	})
 }
 
-// A compressed archive is read to EOF, its export FAILS (so the fd is retained
-// for recovery), and the runtime then REPLACES the .gz at that path with a new
-// archive. The old fd's uncommitted lines must still ship — and the
-// REPLACEMENT's lines must be read too. Regression guard for the fd-reuse path
-// in openArchive, which skips the inode/fingerprint identity check that the
-// open-by-path path performs.
+// An archive is read to EOF, its export fails (so the fd is retained) and another archive
+// takes the path. The old fd's lines and the replacement's must both ship.
 func TestReplacedArchiveAfterFailedExportIsRead(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
-	exp := &fakeExporter{fail: 50} // a sustained outage: every retry fails
+	exp := &fakeExporter{fail: 50} // a sustained outage
 	tl := newArchiveTailer(dir, exp)
 	path := filepath.Join(dir, "app.log.gz")
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeGzip(t, path, "old-1", "old-2")
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // reads to EOF; every export fails -> rewind, fd retained
+	tl.sweep(ctx, true) // reads to EOF; the export fails and rewinds, fd retained
 	tl.flush(ctx)
 	if got := exp.get(); len(got) != 0 {
 		t.Fatalf("nothing should have been exported during the outage, got %v", got)
 	}
 
-	// The archive is UNLINKED and a new one takes its place (logrotate pruning
-	// and re-compressing). The old inode survives only through our retained fd;
-	// its uncommitted lines must still ship, and the replacement must be read.
+	// The old inode survives only through the retained fd.
 	time.Sleep(20 * time.Millisecond)
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	writeGzip(t, path, "new-1", "new-2")
 
-	// Collector recovers.
 	exp.mu.Lock()
 	exp.fail = 0
 	exp.mu.Unlock()
@@ -112,14 +106,9 @@ func TestReplacedArchiveAfterFailedExportIsRead(t *testing.T) {
 	}
 }
 
-// A compressed archive is read into the batch (not yet flushed) and then
-// REWRITTEN in place (same inode). The archiveReplaced restart must issue a
-// fresh tail segment id (newTail): without it the batched entries carry the
-// OLD stream's segment-qualified positions into commitBatch, stamping
-// committed past the replacement stream's readPos — a later rewind (or a
-// restart via the checkpoint) would then skip that many bytes of the NEW
-// stream, silently losing its lines. The fresh id makes the old positions
-// resolve to a dead segment (committing nothing) instead.
+// An archive rewritten in place while its lines sit in the batch must restart under a
+// fresh tail segment id. With the old id, committing them would put `committed` past the
+// new stream's readPos and a rewind or restart would skip its lines.
 func TestInPlaceRewrittenArchiveDoesNotCommitStaleOffsets(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -133,11 +122,10 @@ func TestInPlaceRewrittenArchiveDoesNotCommitStaleOffsets(t *testing.T) {
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true) // old stream in the batch, deliberately NOT flushed
 
-	// Rewritten in place with SHORTER content, so a stale commit is visible as
-	// committed > readPos.
+	// Shorter content, so that a stale commit shows as committed > readPos.
 	writeGzip(t, path, "new-1", "new-2")
-	tl.sweep(ctx, true) // archiveReplaced fires: restart + read the replacement
-	tl.flush(ctx)       // export succeeds
+	tl.sweep(ctx, true) // restarts and reads the replacement
+	tl.flush(ctx)
 
 	f := tl.files[path]
 	if f == nil {
@@ -155,11 +143,8 @@ func TestInPlaceRewrittenArchiveDoesNotCommitStaleOffsets(t *testing.T) {
 	}
 }
 
-// A pause-mode rate-limited archive (f.limited set, pending retained) is
-// rewritten in place. The restart clears pending, and only an ALLOWED line
-// ever clears f.limited — so the restart must also reset the flag, or the
-// file is wedged forever: both read gates sit behind f.limited, tokens refill
-// but nothing consults them, and the replacement is never read.
+// Only an allowed line clears f.limited, and the restart discards the pending ones. So the
+// restart must clear the flag, or the file is never read again.
 func TestInPlaceRewrittenArchiveClearsRateLimitPause(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -184,10 +169,8 @@ func TestInPlaceRewrittenArchiveClearsRateLimitPause(t *testing.T) {
 		"replacement line exported (file not wedged)")
 }
 
-// The general form of the wedge, no rewrite involved: a pause-mode
-// rate-limited archive hits EOF with its tail lines still pending. The
-// end-of-stream short-circuit must not starve the pending retry, or those lines
-// never export while the refilled tokens sit unconsulted.
+// At EOF with lines still pending, a paused archive must keep retrying them: the done
+// short-circuit must not leave refilled tokens unused.
 func TestRateLimitedArchiveTailIsNotStarvedByDoneShortCircuit(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -205,23 +188,13 @@ func TestRateLimitedArchiveTailIsNotStarvedByDoneShortCircuit(t *testing.T) {
 		"archive tail exported (not starved by the done short-circuit)")
 }
 
-// TestArchiveReplacementRead: openArchive's new fd-reuse fast path
-// (f.f != nil -> Seek(0) + re-decompress) is taken WITHOUT the inode/fingerprint
-// identity check the open-by-path path performs. readArchive's own comment still
-// claims "let openArchive's inode+fingerprint identity check decide".
-//
-// logrotate replaces a rotated .gz by RENAME (a new inode at the same path).
-// After a failed export the tailer holds the old inode's fd, so:
-//   - openArchive re-decompresses the OLD inode forever; the NEW file at the
-//     path is never read, and
-//   - at EOF, the NEW file must not count as read: taking its size and mtime
-//     for the old one's would make every later sweep skip it.
-//
-// The replacement archive's lines are lost permanently, with no error.
+// logrotate renames a new inode over the path while the tailer retains the old fd after a
+// failed export. The retained fd must not stand in for the path: the replacement must be
+// read, and the old file's EOF must not mark it consumed.
 func TestArchiveReplacementRead(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
-	exp := &fakeExporter{fail: 1} // one failed export: the fd is retained
+	exp := &fakeExporter{fail: 1} // one failed export, so the fd is retained
 	tl := newArchiveTailer(dir, exp)
 	path := filepath.Join(dir, "app.log.gz")
 
@@ -229,9 +202,9 @@ func TestArchiveReplacementRead(t *testing.T) {
 	writeGzip(t, path, "old-1", "old-2")
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
-	tl.flush(ctx) // FAILS -> rewind, fd retained, gz reader dropped
+	tl.flush(ctx) // fails: rewind, fd retained, gz reader dropped
 
-	// logrotate's actual behaviour: a NEW inode is renamed over the path.
+	// A new inode is renamed over the path.
 	time.Sleep(20 * time.Millisecond)
 	other := filepath.Join(dir, "next.tmp")
 	writeGzip(t, other, "new-1", "new-2")
@@ -247,8 +220,7 @@ func TestArchiveReplacementRead(t *testing.T) {
 
 	got := exp.get()
 	t.Logf("EXPORTED: %v", got)
-	// The old inode is still reachable through the retained fd, so its lines
-	// must ship (that is the fix's whole point) — and so must the new file's.
+	// The old inode's lines ship from the retained fd, and so must the new file's.
 	for _, want := range []string{"old-1", "old-2", "new-1", "new-2"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("line %q never exported (got %v)", want, got)
@@ -256,36 +228,27 @@ func TestArchiveReplacementRead(t *testing.T) {
 	}
 }
 
-// TestArchiveRewriteInPlaceDetected: the same missing identity check,
-// in the case scanDir cannot rescue — the .gz is rewritten IN PLACE (same
-// inode: os.WriteFile/O_TRUNC, `gzip -c > x.gz`), so the file record survives
-// and the retained fd is reused.
-//
-// With a non-zero committed offset (a large archive read across sweeps, the
-// first chunk exported) openArchive's reuse path re-decompresses the fd and
-// io.CopyN-discards `committed` bytes — of the NEW content. Everything the new
-// archive holds below the old decompressed offset is skipped forever, and the
-// first line read is a mid-line fragment: precisely the copytruncate bug this
-// same commit fixed for the plain path, reintroduced for archives by skipping
-// the inode+fingerprint check on the reuse path.
+// Rewritten in place, the archive keeps its inode and the fd is reused. Discarding
+// `committed` bytes of the new content would skip its first lines and start mid-line, so
+// the reuse must check identity.
 func TestArchiveRewriteInPlaceDetected(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := newArchiveTailer(dir, exp)
-	tl.cfg.MaxBytesPerSweep = 40 // read the archive across several sweeps
+	tl.cfg.MaxBytesPerSweep = 40 // read across several sweeps
 	path := filepath.Join(dir, "app.log.gz")
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeGzip(t, path, "old-aaaaaaaaaaaaaaa", "old-bbbbbbbbbbbbbbb", "old-ccccccccccccccc", "old-ddddddddddddddd")
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // partial read (40 bytes of decompressed data)
-	tl.flush(ctx)       // succeeds: committed > 0, mid-archive
+	tl.sweep(ctx, true) // a partial read
+	tl.flush(ctx)       // commits mid-archive
 	if f := tl.files[path]; f.committed == 0 {
 		t.Fatalf("setup: expected a partial commit, committed=%d", f.committed)
 	}
 
-	// The archive is rewritten in place (same inode) with entirely new content.
+	// Same inode, entirely new content.
 	time.Sleep(20 * time.Millisecond)
 	writeGzip(t, path, "new-1", "new-2", "new-3", "new-4")
 
@@ -305,11 +268,9 @@ func TestArchiveRewriteInPlaceDetected(t *testing.T) {
 	}
 }
 
-// openArchive must clear a stale rate-limit pause when it wipes pending: the
-// wiped bytes are re-read from committed and re-metered, but nothing else ever
-// clears the flag, and both read gates sit behind it — the file wedges with a
-// full token bucket. Interleaving: pause lands exactly at archive EOF, then
-// the archive grows (appended gzip member, head intact) and is re-opened.
+// Reopening discards the pending lines, and only an allowed line clears the pause. So the
+// reopen must clear it, or the file wedges with a full token bucket. Here the pause lands
+// at EOF and the archive then grows.
 func TestPausedArchiveReopenDoesNotWedge(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -322,11 +283,10 @@ func TestPausedArchiveReopenDoesNotWedge(t *testing.T) {
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeGzip(t, path, "a-1", "a-2", "a-3")
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // reads to EOF; pause hits mid-consume
+	tl.sweep(ctx, true) // reads to EOF and pauses
 	tl.flush(ctx)
 
-	// Append a second gzip member: valid gzip, head intact — NOT a rewrite,
-	// so the archive is re-opened.
+	// The head stays intact, so this is growth and not a rewrite.
 	appendGzip(t, path, "b-1")
 
 	driveUntil(t, ctx, tl, func() bool {
@@ -336,9 +296,8 @@ func TestPausedArchiveReopenDoesNotWedge(t *testing.T) {
 	}, "the paused archive drains after the reopen (file not wedged)")
 }
 
-// A non-gzip file matched by a compressed source is quarantined under its
-// current identity (no per-sweep reopen/warn loop), and a valid rewrite
-// recovers on its own.
+// A non-gzip file is quarantined under its current identity, so it is not reopened and
+// warned about every sweep. A valid rewrite recovers.
 func TestNonGzipArchiveQuarantinedUntilRewritten(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -357,40 +316,15 @@ func TestNonGzipArchiveQuarantinedUntilRewritten(t *testing.T) {
 		t.Fatalf("non-gzip archive not quarantined (archiveEOF=%v)", f != nil && f.archiveEOF)
 	}
 
-	// Rewritten with valid gzip: the identity change lifts the quarantine.
+	// The new identity lifts the quarantine.
 	time.Sleep(10 * time.Millisecond)
 	writeGzip(t, path, "recovered")
 	driveUntil(t, ctx, tl, func() bool { return slices.Contains(exp.get(), "recovered") },
 		"rewritten archive recovers from quarantine")
 }
 
-// TestCompressedArchiveSurvivesDeletionAfterFailedExport: readArchive closes
-// the archive's fd at EOF (tailer.go:1430-1438, closeArchive) BEFORE its entries
-// have been exported. If that export fails, rewind() (tailer.go:2169-2177) plans
-// to re-decompress from the path on the next sweep — but if the archive is
-// removed in the meantime (logrotate deleting its own .gz, a pod's log dir being
-// cleaned) there is no fd left to recover it from, and drainGone/drainArchive
-// (tailer.go:1491-1494) returns immediately because f.gz == nil. goneEnd is then
-// max(goneEnd, readPos) with readPos already rewound to committed, so
-// settledGone() reports the file as fully shipped and it is released. The whole
-// archive is silently lost.
-//
-// state: 3-line .gz fully read (committed=0, readPos=N) -> export FAILS ->
-//
-//	rewind (fd already closed, readPos=0) -> file removed -> drainGone drains
-//	nothing, goneEnd=0 == committed -> settledGone -> released. 3 lines lost.
-//
-// Fix: hold the fd (close only the gzip.Reader, or don't close at all) until
-// committed >= readPos, exactly as the incremental path holds the fd of an
-// unlinked inode; drainArchive must then be able to re-decompress the
-// uncommitted suffix from that still-open fd (Seek(0) + a fresh gzip.Reader +
-// CopyN discard of the committed prefix). Alternatively refuse to release a gone
-// compressed file whose committed < goneEnd, and make goneEnd sticky at the
-// archive's true EOF (it already uses max, but readPos is rewound before it is
-// ever recorded here).
-//
-// Severity: MEDIUM — compressed sources are opt-in, but the failure needs only
-// one failed export coinciding with the archive's deletion.
+// The fd must be held until the archive's entries are committed: if the export fails and
+// the file is then deleted, the fd is the only way to read them again.
 func TestCompressedArchiveSurvivesDeletionAfterFailedExport(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -402,12 +336,11 @@ func TestCompressedArchiveSurvivesDeletionAfterFailedExport(t *testing.T) {
 	writeGzip(t, path, "arch-one", "arch-two", "arch-three")
 	tl.scanDir(nil, false)
 
-	exp.fail = 3 // the first flush (3 attempts) fails
+	exp.fail = 3 // the first flush's 3 attempts fail
 
-	tl.sweep(ctx, true) // reads the whole archive, closes it at EOF
-	tl.flush(ctx)       // FAILS -> rewind: plans to re-decompress from the path
+	tl.sweep(ctx, true) // reads the whole archive
+	tl.flush(ctx)       // fails and rewinds
 
-	// The archive is removed before the tailer gets to re-read it.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -433,8 +366,7 @@ func TestCompressedArchiveSurvivesDeletionAfterFailedExport(t *testing.T) {
 	}
 }
 
-// A gzip archive that GROWS after having been read to completion (a second
-// member appended): the new content must be delivered.
+// An archive that grows after it was read to the end: the new member must be delivered.
 func TestCompressedArchiveGrowsAfterFirstRead(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -448,7 +380,7 @@ func TestCompressedArchiveGrowsAfterFirstRead(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 
-	// Append a second gzip member (concatenated gzip = valid multistream).
+	// Concatenated gzip members are one valid stream.
 	appendGzip(t, path, "g-three")
 
 	for range 3 {
@@ -461,8 +393,7 @@ func TestCompressedArchiveGrowsAfterFirstRead(t *testing.T) {
 	}
 }
 
-// A gzip archive whose trailer is cut off: the decodable prefix must still be
-// exported (and the tailer must not spin or wedge).
+// With the trailer cut off, what decodes is still exported.
 func TestCompressedTruncatedArchiveExportsPrefix(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -476,7 +407,7 @@ func TestCompressedTruncatedArchiveExportsPrefix(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, data[:len(data)-8], 0o644); err != nil { // drop the CRC/size trailer
+	if err := os.WriteFile(path, data[:len(data)-8], 0o644); err != nil { // drop the CRC and size
 		t.Fatal(err)
 	}
 	tl.scanDir(nil, false)
@@ -489,8 +420,8 @@ func TestCompressedTruncatedArchiveExportsPrefix(t *testing.T) {
 	}
 }
 
-// A fully-consumed archive's fd is released at EOF (committed >= readPos), and
-// idle sweeps do not reopen it.
+// Once everything is committed the fd is released at EOF, and idle sweeps do not reopen
+// it.
 func TestConsumedArchiveReleasesFd(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -518,7 +449,6 @@ func TestConsumedArchiveReleasesFd(t *testing.T) {
 	if f.f != nil || f.gz != nil {
 		t.Fatalf("consumed archive retains fd (f=%v gz=%v)", f.f != nil, f.gz != nil)
 	}
-	// Idle sweeps stay no-ops (no reopen).
 	before := f.readPos
 	tl.sweep(ctx, true)
 	if f.readPos != before || f.f != nil {
@@ -526,28 +456,27 @@ func TestConsumedArchiveReleasesFd(t *testing.T) {
 	}
 }
 
-// openArchive's retained-fd resume with committed > 0: after a partial commit
-// and an unlink, the re-decompression must discard exactly the committed
-// prefix — every line ships exactly once.
+// After a partial commit and an unlink, resuming from the retained fd must discard exactly
+// the committed prefix.
 func TestArchiveRetainedFdResumeSkipsCommittedPrefix(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	exp := &fakeExporter{}
 	tl := newArchiveTailer(dir, exp)
-	// One decompressed line is ~8 bytes; cap the sweep to read just line A.
+	// One decompressed line is about 8 bytes, so the sweep reads line A only.
 	tl.cfg.MaxBytesPerSweep = 8
 
 	path := filepath.Join(dir, "app.log.gz")
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeGzip(t, path, "line-A", "line-B", "line-C")
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // reads only line-A (byte budget)
-	tl.flush(ctx)       // commits it
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
 	if got := exp.get(); !slices.Equal(got, []string{"line-A"}) {
 		t.Fatalf("first sweep = %v, want [line-A]", got)
 	}
 
-	// Read the rest; the export FAILS (rewind: reader closed, fd retained).
+	// The export fails: the reader is closed, the fd retained.
 	exp.mu.Lock()
 	exp.fail = 3 * 4
 	exp.mu.Unlock()
@@ -555,7 +484,7 @@ func TestArchiveRetainedFdResumeSkipsCommittedPrefix(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 
-	// The archive is pruned; the retained fd is the only handle.
+	// The retained fd is now the only handle.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -583,10 +512,8 @@ func TestArchiveRetainedFdResumeSkipsCommittedPrefix(t *testing.T) {
 	t.Fatalf("archive remainder never shipped from the retained fd: %v", exp.get())
 }
 
-// A corrupt gzip stream (here: trailing garbage after a valid member) must
-// deliver what decoded, count the loss, and SETTLE — not silently re-read
-// the same error from the retained reader every sweep forever, holding the
-// fd and reader with nothing reported.
+// Trailing garbage after a valid member: deliver what decoded, count the loss and settle,
+// instead of retrying the same error every sweep with the fd held.
 func TestCorruptArchiveTailSettlesCounted(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -618,8 +545,7 @@ func TestCorruptArchiveTailSettlesCounted(t *testing.T) {
 	}
 }
 
-// writeGzipRaw writes path as one gzip member of exactly content — no added
-// line terminators, unlike writeGzip.
+// writeGzipRaw writes exactly content as one member; writeGzip adds line terminators.
 func writeGzipRaw(t *testing.T, path, content string) {
 	t.Helper()
 	var buf bytes.Buffer
@@ -635,12 +561,8 @@ func writeGzipRaw(t *testing.T, path, content string) {
 	}
 }
 
-// An archive whose final line is UNTERMINATED keeps its fd while the fragment
-// sits in pending: deletion turns that fragment into a record (drainGone
-// feeds it), and the retained fd is the only recovery handle when the record's
-// first flush fails — released, the rewind had nothing to re-read from, so the
-// tail was lost with no counter moving while settledGone pinned the entry
-// forever.
+// An unterminated last line keeps the fd while it is pending. Deletion turns it into a
+// record, and if that record's flush fails the fd is the only way to read it again.
 func TestUnterminatedArchiveTailSurvivesDeletionAndFailedExport(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -650,19 +572,18 @@ func TestUnterminatedArchiveTailSurvivesDeletionAndFailedExport(t *testing.T) {
 	writeGzipRaw(t, path, "done-line\ntorn-tail")
 	tl.scanDir(tl.loadCheckpoints(), true)
 
-	// Drive to EOF: the terminated line ships; the torn tail stays pending
-	// and holds the fd (the release gate's deliberate exception).
+	// The terminated line ships; the torn tail stays pending and holds the fd.
 	driveUntil(t, ctx, tl, func() bool {
 		f := tl.files[path]
 		return f != nil && f.archiveEOF && slices.Contains(exp.get(), "done-line")
 	}, "terminated prefix delivered and archive at EOF")
 	f := tl.files[path]
-	tl.sweep(ctx, true) // a settling sweep runs the release gate
+	tl.sweep(ctx, true) // runs the release gate
 	if f.f == nil {
 		t.Fatal("fd released while an unterminated fragment sat in pending: deletion would lose it")
 	}
 
-	// The archive is pruned; the gone drain's first flush (3 attempts) fails.
+	// The gone drain's first flush (3 attempts) fails.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -680,15 +601,12 @@ func TestUnterminatedArchiveTailSurvivesDeletionAndFailedExport(t *testing.T) {
 	if !slices.Contains(exp.get(), "torn-tail") {
 		t.Fatalf("torn tail lost after deletion + failed export; exported = %v", exp.get())
 	}
-	// And the settled file releases everything rather than pinning the entry.
 	driveUntil(t, ctx, tl, func() bool { return f.f == nil && f.gz == nil },
 		"gone archive settled and its fd released")
 }
 
-// The fd-release gates compare against the FED boundary, never readPos:
-// trailing decompressed bytes that never feed (here a final blank line) can
-// never produce a committing entry, and a readPos gate pinned one fd per such
-// archive for the file's life.
+// The release gates compare against the fed boundary, not readPos: trailing bytes that
+// never feed never commit, so readPos would hold the fd for the file's life.
 func TestArchiveFdReleasedDespiteUnfeedableTrailingBytes(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -705,9 +623,8 @@ func TestArchiveFdReleasedDespiteUnfeedableTrailingBytes(t *testing.T) {
 		"archive fd released despite the unfed trailing blank line")
 }
 
-// An archive read to EOF while its path was already pruned waits for its commit
-// without being read again: re-reading from `committed` would re-feed lines
-// already sitting in the batch.
+// Consumed while its path is already gone: re-reading from `committed` would feed again
+// the lines still in the batch.
 func TestConsumedArchiveAwaitingCommitIsNotRefed(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -739,18 +656,14 @@ func TestConsumedArchiveAwaitingCommitIsNotRefed(t *testing.T) {
 	}
 }
 
-// An archive replaced while the agent was DOWN loses the old stream's
-// undelivered remainder unavoidably — gzip offsets mean nothing in a different
-// stream, so openArchive's identity-changed arm restarts at zero — but the
-// loss must be REPORTED: the plain path's equivalent (initFile's open-ended
-// synthesis, findRotated missing) counts obs.LogPrefixLost, and this arm was
-// the one silent sibling.
+// Offsets mean nothing in a different stream, so the old remainder is unavoidably lost
+// when an archive is replaced while the agent is down. It must be counted.
 func TestArchiveReplacedWhileDownCountsLostRemainder(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	path := filepath.Join(dir, "app.log.gz")
 
-	// The previous run: a partially shipped archive (committed mid-stream).
+	// The previous run committed mid-stream.
 	writeGzip(t, path, "old-one", "old-two", "old-three")
 	oldIno := inodeOfPath(t, path)
 	fh, err := os.Open(path)
@@ -774,9 +687,8 @@ func TestArchiveReplacedWhileDownCountsLostRemainder(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Replaced while down: a DIFFERENT archive now holds the path. The first
-	// new line is exactly as long as the committed prefix, so a committed
-	// offset that failed to reset would skip it whole.
+	// The first new line is as long as the committed prefix, so an offset that failed to
+	// reset would skip it whole.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -798,17 +710,13 @@ func TestArchiveReplacedWhileDownCountsLostRemainder(t *testing.T) {
 	if got := obs.LogPrefixLost.Value() - prefixBefore; got != 1 {
 		t.Fatalf("replaced-archive loss counted %v times, want exactly once", got)
 	}
-	// A replacement handled, like readArchive's archiveReplaced sibling: it is
-	// a rotation for kubescrape_log_rotations_total ("rotations and
-	// truncations handled"), which openArchive's identity-change arm never
-	// counted.
+	// A handled replacement counts as a rotation.
 	if got := obs.LogRotations.Value() - rotationsBefore; got != 1 {
 		t.Fatalf("kubescrape_log_rotations_total moved by %v for an archive replaced while down, want 1", got)
 	}
 }
 
-// First discovery has no prior identity, so the identity-changed arm (and its
-// loss count) must not fire for it.
+// First discovery has no prior identity, so nothing was lost.
 func TestArchiveFirstDiscoveryDoesNotCountLoss(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -827,9 +735,8 @@ func TestArchiveFirstDiscoveryDoesNotCountLoss(t *testing.T) {
 	}
 }
 
-// The in-process consumed-then-replaced flow reaches the same identity-changed
-// arm with nothing lost (everything fed had committed before the fd was
-// released; archiveEOF is still standing witness). It must not count.
+// Everything fed had committed before the fd was released, so the replacement loses
+// nothing.
 func TestConsumedArchiveReplacementDoesNotCountLoss(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -842,14 +749,13 @@ func TestConsumedArchiveReplacementDoesNotCountLoss(t *testing.T) {
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
-	tl.sweep(ctx, true) // EOF settling sweep: fd released, archive done
+	tl.sweep(ctx, true) // fd released, archive done
 	f := tl.files[path]
 	if f == nil || !f.archiveEOF || f.f != nil {
 		t.Fatal("setup: archive not consumed and settled")
 	}
 
-	// logrotate's shape: a NEW inode renamed over the path (two lines, so the
-	// size differs and the done short-circuit re-opens).
+	// Two lines, so the size differs and the done short-circuit reopens.
 	other := filepath.Join(dir, "next.tmp")
 	writeGzip(t, other, "b-one", "b-two")
 	if err := os.Rename(other, path); err != nil {
@@ -864,16 +770,9 @@ func TestConsumedArchiveReplacementDoesNotCountLoss(t *testing.T) {
 	}
 }
 
-// A gone archive whose PATH is taken by a different archive is resurrected by
-// the next listing (claimPath), and the gone verdict has to be withdrawn
-// WHOLE: goneEnd pinned the previous stream's decompressed EOF, and the new
-// stream's offsets are measured in a different space entirely. Left behind, it
-// either makes the next deletion report a remainder it never owed
-// (obs.LogArchiveErrors + "remainder lost", quoting committed from one stream
-// and owedTo from another, for a file whose every record was delivered) or —
-// when that deletion lands while the retained fd is still held — pins the
-// files-map entry, its fd and its checkpoint line for the process lifetime
-// with no counter and no log at all.
+// When another archive takes a gone one's path, goneEnd must be cleared: it is an offset
+// in the old stream. Kept, it either reports a loss that never happened at the next
+// deletion or holds the entry, fd and checkpoint for the process lifetime.
 func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -894,13 +793,12 @@ func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T)
 		t.Fatal("setup: archive not tracked")
 	}
 
-	// logrotate renames it away: the drain re-reads it from the retained fd
-	// and pins goneEnd at that stream's EOF — correct, it is genuinely owed.
+	// The drain reads it again from the retained fd and pins goneEnd at that stream's EOF.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	tl.scanDir(nil, false) // proves absence: gone
-	tl.sweep(ctx, true)    // drainGone pins goneEnd; its flush fails
+	tl.sweep(ctx, true)    // pins goneEnd; its flush fails
 	oldEnd := f.goneEnd
 	if oldEnd == 0 {
 		t.Fatalf("setup: goneEnd not pinned (committed=%d readPos=%d gone=%v)", f.committed, f.readPos, f.gone)
@@ -909,16 +807,15 @@ func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T)
 		t.Fatal("setup: the gone archive was released before its data shipped")
 	}
 
-	// A DIFFERENT, much smaller archive takes the name; the listing resurrects
-	// the tracked file.
+	// A smaller archive takes the name, and the listing resurrects the tracked file.
 	writeGzip(t, path, "new-1")
 	tl.scanDir(nil, false)
 	if f.gone {
 		t.Fatal("setup: the reappeared path did not resurrect the file")
 	}
 
-	// The collector recovers: the old stream ships from the retained fd, then
-	// the identity check restarts the file on the replacement. Nothing is lost.
+	// The collector recovers: the old stream ships from the retained fd, then the file
+	// restarts on the replacement.
 	exp.mu.Lock()
 	exp.fail = 0
 	exp.mu.Unlock()
@@ -927,7 +824,7 @@ func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T)
 		return slices.Contains(got, "old-3") && slices.Contains(got, "new-1")
 	}, "both streams delivered")
 
-	// And now the path rotates away for good.
+	// Now the path goes for good.
 	errsBefore := obs.LogArchiveErrors.Value()
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -948,14 +845,8 @@ func TestResurrectedArchiveDoesNotInheritThePreviousStreamsGoneEnd(t *testing.T)
 	}
 }
 
-// An archive REWRITTEN IN PLACE (same inode, `gzip -c > x.gz`) while we are
-// mid-read destroys the old stream's unread remainder: decompressed offsets
-// mean nothing in the new content and the inode no longer holds the old bytes,
-// so the restart is unavoidable — but it must be REPORTED. The sibling arm one
-// layer down (openArchive's identity check) already counts obs.LogPrefixLost;
-// this one moved only obs.LogRotations, which also moves for every ordinary
-// rotation of every container log on the node, so an operator had no way to
-// learn the lines had existed.
+// Rewriting in place mid-read destroys the unread remainder. It must be counted as a loss:
+// the rotation counter also moves for every ordinary rotation.
 func TestArchiveRewrittenInPlaceCountsTheLostRemainder(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -967,8 +858,7 @@ func TestArchiveRewrittenInPlaceCountsTheLostRemainder(t *testing.T) {
 	writeGzip(t, path, "old-one", "old-two", "old-three")
 	tl.scanDir(nil, false)
 
-	// Stop mid-stream: the first line ships, the rest is still unread behind
-	// the retained fd.
+	// The first line ships; the rest is unread.
 	tl.cfg.MaxBytesPerSweep = len("old-one\n")
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
@@ -980,7 +870,6 @@ func TestArchiveRewrittenInPlaceCountsTheLostRemainder(t *testing.T) {
 		t.Fatalf("setup: want only the first line shipped, got %v", got)
 	}
 
-	// logrotate recompresses over the same inode.
 	time.Sleep(10 * time.Millisecond) // a distinguishable mtime
 	writeGzip(t, path, "new-one")
 	prefixBefore := obs.LogPrefixLost.Value()

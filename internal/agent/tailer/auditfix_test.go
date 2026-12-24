@@ -2,9 +2,8 @@
 
 package tailer
 
-// Regression tests for the audited discovery/rotation defects: the
-// claim-and-skip ordering, CRI-name parsing, oversized-line accounting, the
-// watcher-less findRotated fallback and the replay pass's byte budget.
+// Tests for namespace claims, CRI name parsing, oversized-line accounting, locating
+// rotated segments and the replay byte budget.
 
 import (
 	"context"
@@ -20,13 +19,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// A PROHIBITION claims the file so no later catch-all source can resurrect it —
-// and that must hold for a STALE file too. claimPath's ignoreOlder test used to
-// short-circuit ahead of both namespace prohibitions, so a file in an excluded
-// namespace that had merely gone quiet past the cutoff fell through unclaimed
-// and the next source (which has no namespace logic at all) tailed it: the
-// observability feedback loop the exclude list exists to prevent, for the
-// process lifetime (once tracked, tooOld never fires again).
+// An excluded namespace claims its file even when the file is past ignoreOlder. Unclaimed,
+// a later catch-all source would tail it: the feedback loop the exclude list prevents.
 func TestIgnoreOlderDoesNotBypassNamespaceProhibition(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -73,11 +67,8 @@ func TestIgnoreOlderDoesNotBypassNamespaceProhibition(t *testing.T) {
 	}
 }
 
-// A name without the <pod>_<namespace>_<container> structure is not a CRI name,
-// and parseFileName must say so: claimPath claims-and-skips an unparseable name
-// (its own comment promises exactly that), while an ok result with an empty
-// namespace fell through and tracked the file with a bogus container ID —
-// blocking on a metadata lookup that can never resolve, once a minute, forever.
+// Accepting a name without the <pod>_<namespace>_<container> structure would track the
+// file under a bogus container ID, retrying a metadata lookup that can never resolve.
 func TestParseFileNameRejectsNonCRIStructure(t *testing.T) {
 	for _, bad := range []string{
 		"kube-proxy.log",             // no underscores at all
@@ -90,8 +81,7 @@ func TestParseFileNameRejectsNonCRIStructure(t *testing.T) {
 	}
 }
 
-// The consequence at the call site: such a file is CLAIMED (so no later source
-// picks it up either) and never tracked.
+// The file is claimed, so no later source picks it up either.
 func TestNonCRIFileNameIsClaimedAndSkipped(t *testing.T) {
 	dir := t.TempDir()
 	tl := driveTailer(dir, &fakeExporter{})
@@ -111,10 +101,8 @@ func TestNonCRIFileNameIsClaimedAndSkipped(t *testing.T) {
 	}
 }
 
-// kubescrape_log_oversized_dropped_total counts LINES ("Unterminated lines
-// discarded ..."), not the over-cap carry-buffer flushes that discard one line's
-// successive slabs: consume runs per 64 KiB read chunk, so one long unterminated
-// line bumped the counter lineLen/(MaxEntryBytes+4096) times.
+// kubescrape_log_oversized_dropped_total counts lines, not the slabs of one line that are
+// discarded per read.
 func TestOversizedLineCountsOncePerLine(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -124,8 +112,7 @@ func TestOversizedLineCountsOncePerLine(t *testing.T) {
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	path := filepath.Join(dir, logName)
-	// One unterminated line spanning several 64 KiB reads, each of which
-	// crosses MaxEntryBytes+oversizeSlack on its own.
+	// Each 64 KiB read crosses MaxEntryBytes+oversizeSlack on its own.
 	if err := os.WriteFile(path, []byte(strings.Repeat("y", 200_000)), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -142,20 +129,16 @@ func TestOversizedLineCountsOncePerLine(t *testing.T) {
 	}
 }
 
-// findRotated resolves a segment's rotated file by name in the log's TARGET
-// directory, and by the time it runs the live path is often gone (a container
-// GC'd after a CrashLoop restart removes the /var/log/containers symlink while
-// its rotated files remain). The cached targetDir is the only route then — and
-// it was only ever set when an fsnotify watcher existed, so with -logs-watch
-// =false (or a failed watcher init) still-on-disk segments were counted lost
-// and retired.
+// findRotated looks in the log's target directory, and the symlink that names it goes with
+// a GC'd container while the rotated files remain. So targetDir must be cached without a
+// watcher (-logs-watch=false) too, or their lines count as lost.
 func TestFindRotatedWithoutWatcherResolvesTargetDir(t *testing.T) {
 	linkDir := t.TempDir()
 	targets := t.TempDir()
 	ctx := context.Background()
 
 	exp := &fakeExporter{}
-	tl := driveTailer(linkDir, exp) // no watcher: tl.watcher stays nil
+	tl := driveTailer(linkDir, exp) // no watcher
 	tl.scanDir(tl.loadCheckpoints(), true)
 
 	target := filepath.Join(targets, "0.log")
@@ -169,8 +152,7 @@ func TestFindRotatedWithoutWatcherResolvesTargetDir(t *testing.T) {
 		"the symlinked log being opened")
 	f := tl.files[link]
 
-	// The container is GC'd: its log rotates away and the symlink goes, so
-	// EvalSymlinks of the live path can no longer name the directory.
+	// The log rotates away and the symlink goes.
 	rotated := target + ".1"
 	if err := os.Rename(target, rotated); err != nil {
 		t.Fatal(err)
@@ -188,19 +170,14 @@ func TestFindRotatedWithoutWatcherResolvesTargetDir(t *testing.T) {
 	}
 }
 
-// replaySegment's per-sweep byte budget must bound the pass. The `overrun`
-// escape exists so a line that straddles the budget still completes, but it was
-// re-derived from `len(carry) > 0` — true after every read whose 64 KiB boundary
-// did not happen to land on a newline — so once the budget ran out mid-line the
-// pass read the WHOLE owed range (a 10 MiB rotated kubelet log) in one go, on
-// the single sweep goroutine that serves every file on the node.
+// The overrun escape lets a line that straddles the budget complete. It must not extend
+// the pass to the whole owed range: one goroutine reads every file on the node.
 func TestReplayBudgetIsNotDefeatedByTheOverrunEscape(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
 	path := filepath.Join(dir, logName)
 
-	// ~300 KiB of equal-length lines in the rotated-away inode.
 	const nLines = 3000
 	base := timeNowCRI() + " stdout F "
 	lines := make([]string, 0, nLines)
@@ -225,7 +202,7 @@ func TestReplayBudgetIsNotDefeatedByTheOverrunEscape(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	// A budget landing MID-LINE — the shape that arms the escape.
+	// Mid-line, which arms the escape.
 	tl.cfg.MaxBytesPerSweep = lineLen + lineLen/2
 	tl.scanDir(tl.loadCheckpoints(), true)
 	f := tl.files[path]
@@ -239,8 +216,7 @@ func TestReplayBudgetIsNotDefeatedByTheOverrunEscape(t *testing.T) {
 	if sg.fedTo == 0 {
 		t.Fatal("the budget-cut pass made no progress at all")
 	}
-	// One read past the budget is the escape doing its job (finish the open
-	// line); the whole file is the bound not being honoured.
+	// One read past the budget is the escape finishing the open line.
 	if max := int64(tl.cfg.MaxBytesPerSweep + 64*1024 + lineLen); sg.fedTo > max {
 		t.Fatalf("one replay pass fed %d bytes against a %d-byte budget (bound %d): the overrun escape read the whole owed range",
 			sg.fedTo, tl.cfg.MaxBytesPerSweep, max)
@@ -250,16 +226,9 @@ func TestReplayBudgetIsNotDefeatedByTheOverrunEscape(t *testing.T) {
 	}
 }
 
-// watchTarget caches the RESOLVED target directory even when the watch itself
-// cannot be established. findRotated locates a rotated segment's file by name
-// in that directory, and by the time it runs the live symlink is frequently
-// gone (a GC'd container takes /var/log/containers/<name>.log while its rotated
-// files remain), so its EvalSymlinks fallback fails and an empty targetDir
-// declares still-on-disk lines unrecoverable — counted obs.LogPrefixLost,
-// warned, retired. The nil-watcher branch was fixed for exactly that; the
-// watcher.Add FAILURE path returned before the assignment and reinstated it for
-// as long as the failure lasts, which on a node that has exhausted
-// fs.inotify.max_user_watches is every newly opened file, indefinitely.
+// targetDir must be cached even when the watch cannot be added, which on a node out of
+// inotify watches is every newly opened file. Without it findRotated counts lines still on
+// disk as lost.
 func TestWatchTargetCachesTheTargetDirWhenTheWatchCannotBeAdded(t *testing.T) {
 	linkDir := t.TempDir()
 	targets := t.TempDir()
@@ -269,8 +238,7 @@ func TestWatchTargetCachesTheTargetDirWhenTheWatchCannotBeAdded(t *testing.T) {
 	if err != nil {
 		t.Skipf("fsnotify unavailable: %v", err)
 	}
-	// A CLOSED watcher fails every Add — the stand-in for ENOSPC on a node out
-	// of inotify watches, which is the condition that makes this permanent.
+	// A closed watcher fails every Add, like a node out of inotify watches.
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +263,7 @@ func TestWatchTargetCachesTheTargetDirWhenTheWatchCannotBeAdded(t *testing.T) {
 		t.Fatalf("watchedDir = %q, want empty: no watch was established, and claiming one makes the "+
 			"short-circuit skip the retry the next open exists to make", f.watchedDir)
 	}
-	// The retry must still happen: a cached directory is not a held watch.
+	// A cached directory is not a held watch, so the add must still be retried.
 	if _, held := tl.watchRefs[targets]; held {
 		t.Fatalf("watchRefs holds a reference for a watch that was never added: %v", tl.watchRefs)
 	}

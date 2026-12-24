@@ -2,70 +2,17 @@
 
 package transform
 
-// Bounding the amplifiers that are OPERATORS.
+// Bounding the operators that amplify.
 //
-// A builtin can be bounded by shadowing it: name resolution consults
-// predeclared before the universe (resolve.useToplevel), so `list` resolves to
-// the wrapper in limits.go. `*` and `+` have no such seam — they compile to a
-// bytecode instruction that calls starlark-go's Binary() directly — and they
-// are precisely the constructs that allocate arbitrarily much in ONE
-// instruction: `[0] * ((1<<30)-1)` is ~15 steps and ~17 GB, `s = s + s`
-// reaches 2 GiB in 74. A watchdog cannot help there, because thread.Cancel is
-// only observed BETWEEN steps, and the allocation happens inside one.
+// `*` and `+` compile to bytecode that calls starlark.Binary directly, and one
+// instruction can allocate gigabytes. No watchdog helps: thread.Cancel is only observed
+// between steps. So the parse tree is rewritten before it is resolved, turning each of
+// them, their augmented forms and slices into a call to a guard that bounds the result.
 //
-// So the parse tree is rewritten before it is resolved: `x * y` becomes
-// __kubescrape_mul__(x, y), `x + y` becomes __kubescrape_add__(x, y), and the
-// augmented forms rewrite in place to the same calls. The guards bound the
-// result and then delegate to starlark.Binary, so every shape's semantics —
-// including the error text for an unsupported operand pair — is the library's.
-//
-// A slice copies at most its operand, so it is charged once built: x[a:b]
-// becomes __kubescrape_slice__(x[a:b]), and a slice with a step
-// __kubescrape_step__(x[a:b:c]), because only a step makes a string or a tuple
-// copy.
-//
-// The augmented forms cost one extra rule, because the target has to appear
-// TWICE in the rewritten tree — once written, once read. It is DUPLICATED
-// (dupTarget: a deep copy, since a node cannot be resolved into two binding
-// sites and the operator rewrite mutates nodes in place), which is faithful
-// only where evaluating the target twice is free of consequence. It is for a
-// name, for a field (`r.body += " tag"`) and for an index (`r.attributes["n"]
-// += 1`): every read a script can perform on a host object of this package is
-// pure — no Attr, Get or Has in hostobj.go or hooks.go mutates anything,
-// blocks, or allocates more than the value it returns — and the same holds for
-// starlark's own dicts, lists and strings. It is NOT free for a target
-// containing a CALL (`d[f()] += 1`), which is refused by name: the call would
-// run twice.
-//
-// Refusing the field and index forms outright, as this used to (only a bare
-// NAME was accepted), was the worse bug: a compile failure is FATAL at startup,
-// so a transforms file using the ordinary `r.body += " tag"` CrashLooped every
-// agent in the fleet on an image upgrade with no config change at all — no
-// operator mistake needed, unlike the OOM this layer exists to prevent.
-//
-// `x += y` gets its own guard (iaddGuard) in ALL THREE forms, because the
-// library's compiler emits INPLACE_ADD for all three (internal/compile, the
-// augmented-assignment case): for a list it EXTENDS the receiver and stores the
-// same object back rather than building a new one, and an aliasing script has
-// to keep seeing that.
-//
-// The ONE behavioural difference the duplication leaves, documented rather than
-// papered over: the library evaluates a target's ADDRESS once, before the
-// right-hand side, and stores through it; the rewrite evaluates the target
-// again for the store. Those differ only if the right-hand side MUTATES a
-// container the target reads its receiver or key from — `d[a[0]] += f()` where
-// f writes a[0], which then stores under the new key. That is exactly what the
-// hand-written `d[a[0]] = d[a[0]] + f()` does, and writing it out by hand was
-// the only spelling available before this, so the rewrite matches the explicit
-// form rather than the augmented one. TestTargetIsReEvaluatedForTheStore pins
-// both halves.
-//
-// The rewriter walks with syntax.Walk and mutates the PARENT's field, so a
-// node type whose Expr children it forgets would silently leave that operator
-// unguarded — the exact hole it exists to close. verifyRewritten re-walks with
-// the library's own exhaustive visitor and refuses the script if any PLUS,
-// STAR or slice survived, so an incomplete rewriter is a clean config error rather than
-// a fleet-wide OOM.
+// An augmented assignment's target is evaluated TWICE after the rewrite, so no Attr, Get
+// or Has in this package may mutate anything. `d[a[0]] += f()` where f writes a[0]
+// therefore stores under the new key, unlike in the library
+// (TestTargetIsReEvaluatedForTheStore).
 
 import (
 	"fmt"
@@ -73,13 +20,12 @@ import (
 	"go.starlark.net/syntax"
 )
 
-// The guard names. Reserved: a script that uses one AS A NAME is refused,
-// because a global of that name would shadow the predeclared guard (globals
-// resolve first) and quietly redefine every operator it bounds. Only as a
-// name — see checkReservedNames for the Idents that cannot bind and are
-// therefore left alone.
+// The guard names. Reserved: a script global of that name would shadow the predeclared
+// guard and redefine every operator it bounds.
 const (
-	addGuard  = "__kubescrape_add__"
+	addGuard = "__kubescrape_add__"
+	// iaddGuard is separate because `x += y` EXTENDS a list in place, which an aliasing
+	// script must keep seeing.
 	iaddGuard = "__kubescrape_iadd__"
 	mulGuard  = "__kubescrape_mul__"
 
@@ -91,7 +37,6 @@ func isGuardName(s string) bool {
 	return s == addGuard || s == iaddGuard || s == mulGuard || s == sliceGuard || s == stepGuard
 }
 
-// guardedSlice returns the slice that n, a call built by guarded, charges.
 func guardedSlice(n *syntax.CallExpr) *syntax.SliceExpr {
 	if id, ok := n.Fn.(*syntax.Ident); ok && (id.Name == sliceGuard || id.Name == stepGuard) {
 		return n.Args[0].(*syntax.SliceExpr)
@@ -99,10 +44,8 @@ func guardedSlice(n *syntax.CallExpr) *syntax.SliceExpr {
 	return nil
 }
 
-// rewriteAmplifiers rewrites f in place. The file must be freshly parsed and
-// not yet resolved.
+// rewriteAmplifiers rewrites f in place. The file must not be resolved yet.
 func rewriteAmplifiers(f *syntax.File) error {
-	// Before the rewrite, because the rewrite INSERTS idents with these names.
 	if err := checkReservedNames(f); err != nil {
 		return err
 	}
@@ -156,8 +99,7 @@ func rewriteAmplifiers(f *syntax.File) error {
 				n.Step = guarded(n.Step)
 			}
 		case *syntax.Comprehension:
-			// For a DICT comprehension the body is a *DictEntry, which guarded
-			// passes through — its halves are rewritten by the DictEntry case.
+			// A DICT comprehension's body is a *DictEntry, which has its own case.
 			n.Body = guarded(n.Body)
 		case *syntax.IfClause:
 			n.Cond = guarded(n.Cond)
@@ -188,24 +130,13 @@ func rewriteAmplifiers(f *syntax.File) error {
 	return verifyRewritten(f)
 }
 
-// checkReservedNames refuses a script that uses a guard name AS A NAME: a
-// global (or a parameter, or a def) of that name resolves before the
-// predeclared guard and would silently redefine every operator it bounds.
+// checkReservedNames refuses a script that uses a guard name AS A NAME (a global, a
+// parameter or a def).
 //
-// Two Ident nodes are NOT names and are skipped, because refusing them would
-// CrashLoop a fleet over a spelling that cannot shadow anything: the attribute
-// of a field access (`r.__kubescrape_add__`, resolved by the host object) and
-// the label of a keyword argument (`f(__kubescrape_add__=1)`, resolved against
-// the callee's parameter list — the resolver itself only descends into the
-// VALUE, see resolve.go's CallExpr case). A guard name in a string literal or a
-// dict key was never an Ident and was never refused. A def or lambda PARAMETER
-// of that name is a binding and stays refused, which is why the skip is keyed
-// on the parent being a CallExpr rather than on the `k=v` shape alone (a
-// parameter default wears the identical BinaryExpr{EQ}).
-//
-// The skip set is filled from the PARENT, which syntax.Walk always visits
-// before the child — the ordering is the library's contract, and
-// TestGuardNameInAnAttributeOrKeywordIsNotRefused is what fails if it changes.
+// An attribute (`r.__kubescrape_add__`) and a keyword argument's label
+// (`f(__kubescrape_add__=1)`) cannot shadow anything and are skipped. The skip is keyed
+// on the parent being a CallExpr because a parameter default, which does bind, has the
+// same BinaryExpr{EQ} shape. It relies on syntax.Walk visiting parents first.
 func checkReservedNames(f *syntax.File) error {
 	notNames := map[*syntax.Ident]bool{}
 	var bad error
@@ -240,10 +171,9 @@ func guardAll(es []syntax.Expr) {
 	}
 }
 
-// guarded replaces `x * y`, `x + y` and a slice with a call to the bounding
-// builtin, and returns everything else untouched. The operands travel into the call
-// unchanged: the walk descends into the new node, so an operand that is itself
-// a product or a sum is rewritten in turn.
+// guarded replaces `x * y`, `x + y` and a slice with a call to the bounding builtin,
+// and returns everything else untouched. The walk descends into the new call, so nested
+// operands are rewritten in turn.
 func guarded(e syntax.Expr) syntax.Expr {
 	if s, ok := e.(*syntax.SliceExpr); ok {
 		if s.Step != nil {
@@ -273,10 +203,8 @@ func guardCall(name string, pos syntax.Position, args ...syntax.Expr) syntax.Exp
 	}
 }
 
-// rewriteAssign turns `t *= y` into `t = __kubescrape_mul__(t, y)` in place,
-// and `t += y` into `t = __kubescrape_iadd__(t, y)`, for the three target
-// shapes starlark can assign to: a name, a field and an index. See the file
-// comment for why duplicating the target is faithful for those and only those.
+// rewriteAssign turns `t *= y` into `t = __kubescrape_mul__(t, y)` in place, and `t +=
+// y` into `t = __kubescrape_iadd__(t, y)`.
 func rewriteAssign(n *syntax.AssignStmt, fail func(syntax.Position, string, ...any)) {
 	var guard string
 	switch n.Op {
@@ -295,9 +223,7 @@ func rewriteAssign(n *syntax.AssignStmt, fail func(syntax.Position, string, ...a
 	switch target.(type) {
 	case *syntax.Ident, *syntax.DotExpr, *syntax.IndexExpr:
 	default:
-		// Not an assignable shape at all — starlark's own resolver refuses a
-		// tuple, a list or a slice target one stage later. Saying so here keeps
-		// the message about the target rather than about the rewrite.
+		// The resolver would refuse this target too, but later and less clearly.
 		pos, _ := n.LHS.Span()
 		fail(pos, "%s is not supported on a %s target: only a name (`x %s= 1`), a field (`r.body %s= \" tag\"`) or an index (`d[k] %s= 1`) can be assigned to",
 			n.Op, targetKind(target), op, op, op)
@@ -319,10 +245,8 @@ func rewriteAssign(n *syntax.AssignStmt, fail func(syntax.Position, string, ...a
 	n.Op = syntax.EQ
 }
 
-// unparen strips the parentheses starlark's own compiler strips before it
-// classifies an assignment target (internal/compile, `unparen(stmt.LHS)`), so
-// `(d["k"]) += 1` is classified as the index it is. The duplicated READ keeps
-// its parens: they cost nothing and change nothing.
+// unparen strips parentheses, as starlark's compiler does before it classifies an
+// assignment target.
 func unparen(e syntax.Expr) syntax.Expr {
 	for {
 		p, ok := e.(*syntax.ParenExpr)
@@ -334,21 +258,12 @@ func unparen(e syntax.Expr) syntax.Expr {
 }
 
 // dupTarget deep-copies an assignment target so the rewrite can READ it in the
-// right-hand side, or reports the node that makes the copy unfaithful.
+// right-hand side, or reports the node that makes the copy unfaithful. A copy, because
+// an Ident cannot resolve to two binding sites and the operator rewrite mutates nodes
+// in place.
 //
-// A copy rather than the node itself, for two independent reasons: an Ident
-// cannot be resolved into two binding sites (the target is a bind, the read is
-// a use), and the operator rewrite mutates nodes in place through their PARENT's
-// field, so one child shared by two parents would be rewritten under one of
-// them only.
-//
-// The switch is the allowlist. A CALL is refused because a second evaluation
-// would run it twice; a comprehension, a lambda and a dict literal are refused
-// because a second evaluation builds a second value, so the write would land on
-// a value the script has already thrown away. Anything the starlark grammar
-// grows that this file has not been taught lands in the default and is refused
-// too — an unknown shape must be a clean config error, never a silent
-// mis-copy.
+// The switch is the allowlist. A call would run twice, and a comprehension, lambda or
+// dict literal would build a second value; an unknown node type is refused too.
 func dupTarget(e syntax.Expr) (syntax.Expr, syntax.Expr) {
 	switch e := e.(type) {
 	case *syntax.Ident:
@@ -366,8 +281,6 @@ func dupTarget(e syntax.Expr) (syntax.Expr, syntax.Expr) {
 		if bad != nil {
 			return nil, bad
 		}
-		// e.Name is the ATTRIBUTE, resolved by the host object rather than
-		// bound — copied anyway, since sharing it would share a node.
 		return &syntax.DotExpr{X: x, Dot: e.Dot, NamePos: e.NamePos, Name: &syntax.Ident{NamePos: e.Name.NamePos, Name: e.Name.Name}}, nil
 	case *syntax.IndexExpr:
 		x, bad := dupTarget(e.X)
@@ -465,8 +378,7 @@ func dupList(es []syntax.Expr) ([]syntax.Expr, syntax.Expr) {
 	return out, nil
 }
 
-// targetKind names a construct for a refusal message, in a spelling an operator
-// reading their own script recognises.
+// targetKind names a construct for a refusal message.
 func targetKind(e syntax.Expr) string {
 	switch e.(type) {
 	case *syntax.CallExpr:
@@ -489,11 +401,9 @@ func targetKind(e syntax.Expr) string {
 	return "expression"
 }
 
-// verifyRewritten is the fail-closed half: the rewriter above enumerates the
-// node types that hold operands, and a missed one would leave an operator
-// unbounded with no symptom until a script hit it. This walks with the
-// library's own visitor — the one that knows every node type — and turns a
-// miss into a refused config.
+// verifyRewritten is the fail-closed half: it walks with the library's own visitor,
+// which knows every node type, and refuses a script in which the rewriter missed an
+// operator.
 func verifyRewritten(f *syntax.File) error {
 	var bad error
 	charged := map[*syntax.SliceExpr]bool{} // filled from the parent, visited first

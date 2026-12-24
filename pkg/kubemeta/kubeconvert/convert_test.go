@@ -26,7 +26,6 @@ func TestFromPod(t *testing.T) {
 		t.Fatalf("pod meta = %+v", pod)
 	}
 
-	// Containers in spec order: init, app, debug — with type, state and ports.
 	if len(pod.Containers) != 3 {
 		t.Fatalf("containers = %d: %+v", len(pod.Containers), pod.Containers)
 	}
@@ -47,8 +46,8 @@ func TestFromPod(t *testing.T) {
 		t.Fatalf("debug = %+v", debug)
 	}
 
-	// The ID index carries the live incarnations AND the restarted container's
-	// previous incarnation from lastState.
+	// The ID index also carries the restarted container's previous incarnation
+	// from lastState.
 	if len(byID) != 3 {
 		t.Fatalf("byID = %v", byID)
 	}
@@ -110,10 +109,8 @@ func TestFromPodNoStatuses(t *testing.T) {
 	}
 }
 
-// Readiness and the deletion timestamp are carried on the model: the phase
-// says neither. A draining pod stays Running for its whole grace period (the
-// only signal it is going away), and a Running pod may be failing every
-// readiness probe.
+// The phase says neither: a draining pod stays Running for its whole grace period, and a
+// Running pod may be failing every readiness probe.
 func TestFromPodReadyAndDeletionTimestamp(t *testing.T) {
 	deleted := time.Date(2026, 7, 26, 12, 0, 0, 0, time.UTC)
 	base := func(conds []corev1.PodCondition, deletionTS *metav1.Time) *corev1.Pod {
@@ -136,7 +133,6 @@ func TestFromPodReadyAndDeletionTimestamp(t *testing.T) {
 	if pod, _ := FromPod(base(notReady, nil)); pod.Ready {
 		t.Error("PodReady=False must not report Ready")
 	}
-	// No conditions at all (freshly scheduled): not ready, not terminating.
 	if pod, _ := FromPod(base(nil, nil)); pod.Ready || pod.DeletionTimestamp != nil {
 		t.Errorf("condition-less pod = %+v", pod)
 	}
@@ -145,18 +141,15 @@ func TestFromPodReadyAndDeletionTimestamp(t *testing.T) {
 	if pod.DeletionTimestamp == nil || !pod.DeletionTimestamp.Equal(deleted) {
 		t.Fatalf("deletionTimestamp = %v, want %v", pod.DeletionTimestamp, deleted)
 	}
-	// Still Running and Ready — which is exactly why the timestamp is needed.
+	// Still Running and Ready, which is why the timestamp is needed.
 	if pod.Phase != "Running" || !pod.Ready || pod.DeletedAt != nil {
 		t.Fatalf("terminating pod = %+v (DeletedAt is the tombstone marker, not this)", pod)
 	}
 }
 
-// A CrashLoopBackOff pod is the shape that breaks previousIncarnation's "a
-// restarted container gets a NEW runtime ID" premise: between restarts the
-// kubelet keeps status.containerID EQUAL to lastState.terminated.containerID
-// (observed live on real clusters). One runtime ID must have exactly ONE state
-// in the response — the live one — or GET /v1/containers/{id} contradicts the
-// pod document embedded in the same body.
+// In CrashLoopBackOff the kubelet keeps status.containerID equal to
+// lastState.terminated.containerID. One ID must have one state, the live one, or
+// GET /v1/containers/{id} contradicts the pod document in the same body.
 func TestFromPodCrashLoopBackOffSameContainerID(t *testing.T) {
 	started := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
 	finished := started.Add(2 * time.Second)
@@ -193,12 +186,11 @@ func TestFromPodCrashLoopBackOffSameContainerID(t *testing.T) {
 	if !ok {
 		t.Fatalf("byID missing the container ID: %v", byID)
 	}
-	// The live status wins: waiting/CrashLoopBackOff, no exit code.
 	if got.State != "waiting" || got.WaitingReason != "CrashLoopBackOff" || got.ExitCode != nil {
 		t.Errorf("byID[sameid] = state %q reason %q exitCode %v, want the live waiting/CrashLoopBackOff view",
 			got.State, got.WaitingReason, got.ExitCode)
 	}
-	// ...and it agrees with the pod document served in the same response.
+	// It agrees with the pod document served in the same response.
 	if len(pod.Containers) != 1 {
 		t.Fatalf("containers = %+v", pod.Containers)
 	}
@@ -275,14 +267,9 @@ func testCorePod() *corev1.Pod {
 	}
 }
 
-// previousIncarnation runs on the informer callback path, once per restarted
-// container per pod upsert. It clears StartedAt/FinishedAt/ExitCode and refills
-// them from lastState, so a clone that copies them first allocates up to three
-// values per call purely to discard them — invisible in behaviour and paid on
-// every update of every crash-looping pod in the cluster.
-//
-// The budget is what the result genuinely needs: its own Ports array plus the
-// three pointers fillTerminated sets.
+// previousIncarnation runs per restarted container on every pod upsert, so it must not
+// clone live values only to discard them. The budget is what the result needs: its own
+// Ports array and the three pointers fillTerminated sets.
 func TestPreviousIncarnationAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -301,8 +288,7 @@ func TestPreviousIncarnationAllocationBudget(t *testing.T) {
 		{"running", corev1.ContainerState{Running: &corev1.ContainerStateRunning{
 			StartedAt: metav1.Time{Time: now},
 		}}},
-		// A crash-looping container caught between restarts: the CURRENT state
-		// carries all three pointers, so all three were cloned and dropped.
+		// Between restarts the current state carries all three pointers.
 		{"terminated", corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
 			ContainerID: "containerd://appid2", ExitCode: 1,
 			StartedAt: metav1.Time{Time: now}, FinishedAt: metav1.Time{Time: now},
@@ -326,29 +312,20 @@ func TestPreviousIncarnationAllocationBudget(t *testing.T) {
 	}
 }
 
-// prevSink defeats the dead-store elimination that would let the budget above
+// prevSink keeps the compiler from eliminating the calls, which would let the budget
 // hold vacuously.
 var prevSink kubemeta.Container
 
-// The previous incarnation is served as HISTORY under the crashed container's
-// own ID, and the struct copy it is built from carried three fields that
-// describe the LIVE container instead — the harm the same-ID guard's comment
-// already names, applied in that branch and not in this one.
-//
-// The image is the sharp one: spec.containers[].image is mutable in place, so
-// `kubectl set image` restarts the container, leaves the crashed incarnation's
-// ID in lastState, and GET /v1/containers/{oldID} answered with the NEW image
-// and the new digest — which the tailer then stamps on every record of that
-// incarnation's still-present log file, and the cadvisor router on its series.
-// ContainerStateTerminated carries no image, so the honest answer is none.
-// RestartCount was wrong by exactly one on every restarted container, image
-// change or not: the kubelet increments it when the NEW container starts.
+// The previous incarnation is served under the crashed container's own ID.
+// spec.containers[].image is mutable in place and ContainerStateTerminated carries no
+// image, so it must have none rather than the live one. The kubelet increments
+// RestartCount when the new container starts, so the old one ran one lower.
 func TestPreviousIncarnationDoesNotCarryTheLiveContainersImageOrRestartCount(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "u"},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{
-			// The image was changed in place; the crashed incarnation ran the
-			// OLD one, which nothing in the API object records any more.
+			// Changed in place: the crashed incarnation ran an image nothing in the
+			// API object records any more.
 			{Name: "app", Image: "app:v2"},
 		}},
 		Status: corev1.PodStatus{
@@ -375,16 +352,13 @@ func TestPreviousIncarnationDoesNotCarryTheLiveContainersImageOrRestartCount(t *
 	if prev.RestartCount != 2 {
 		t.Errorf("previous RestartCount = %d, want 2: the status's 3 counts the live container's start", prev.RestartCount)
 	}
-	// The live container is untouched by any of it.
 	cur := byID["new"]
 	if cur.Image != "app:v2" || cur.ImageID != "sha256:v2" || cur.RestartCount != 3 {
 		t.Errorf("the live container lost its own image/restartCount: %+v", cur)
 	}
 }
 
-// A container replaced without the restart counter moving must not produce a
-// negative count. (Reachable in principle — a lastState beside restartCount 0 —
-// and a negative count is not a thing the model can mean.)
+// A lastState beside restartCount 0 is reachable in principle.
 func TestPreviousIncarnationRestartCountIsNeverNegative(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "default", UID: "u"},
@@ -406,18 +380,9 @@ func TestPreviousIncarnationRestartCountIsNeverNegative(t *testing.T) {
 	}
 }
 
-// previousIncarnation BUILDS the history record rather than copying the live
-// container and clearing it, so a field added to kubemeta.Container defaults to
-// absent on a record presented as history instead of silently inheriting the
-// LIVE container's value — which is how Image, ImageID and RestartCount leaked
-// for as long as the record was a copy-and-clear.
-//
-// Every field of the live container is filled with a non-zero sentinel that
-// lastState does not share, so the result may equal the live value only on the
-// SPEC-derived fields that are meant to carry over. A new field fails here
-// until it is either answered from lastState or added to carried below with a
-// reason; a field of a kind sentinel cannot fill fails loudly rather than being
-// skipped.
+// A field added to kubemeta.Container must not silently carry the live container's value
+// into history. Every live field gets a sentinel that lastState does not share, so a new
+// field fails here until it is answered from lastState or added to carried.
 func TestPreviousIncarnationCarriesOnlyTheSpecFields(t *testing.T) {
 	carried := map[string]bool{"Name": true, "Type": true, "Ports": true}
 	var live kubemeta.Container

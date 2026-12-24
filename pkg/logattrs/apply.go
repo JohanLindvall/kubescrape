@@ -10,8 +10,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// Put sets each attribute on m with its decoded type. Existing keys are
-// overwritten — the rule was configured deliberately.
+// Put sets each attribute on m with its decoded type, overwriting existing keys.
+// A whole float64 within ±2^53 is stored as an int.
 func Put(m pcommon.Map, attrs []Attr) {
 	for _, a := range attrs {
 		switch v := a.Val.(type) {
@@ -25,15 +25,15 @@ func Put(m pcommon.Map, attrs []Attr) {
 			} else {
 				m.PutDouble(a.Key, v)
 			}
-		case int64: // per the Attr contract: decodeScalar yields int64 for an integral token
+		case int64:
 			m.PutInt(a.Key, v)
 		}
 	}
 }
 
-// Key returns a stable identity string for a set of attributes, used to group
-// records that share the same resource- or scope-level attributes. The order
-// is the deterministic rule order, so equal attribute sets yield equal keys.
+// Key returns a stable identity for a set of attributes, for grouping records
+// that share resource- or scope-level attributes. It depends on attribute order,
+// which Extract keeps deterministic.
 func Key(attrs []Attr) string {
 	if len(attrs) == 0 {
 		return ""
@@ -42,9 +42,8 @@ func Key(attrs []Attr) string {
 	for _, a := range attrs {
 		b.WriteString(a.Key)
 		b.WriteByte('=')
-		// Tag the type and quote strings so differently-typed values ("1" vs
-		// 1) or values containing the separators cannot alias to the same key
-		// and merge records into one mis-attributed resource/scope.
+		// Tag the type and quote strings, so different values cannot alias and merge
+		// records into one resource. Every Attr type needs a case for that reason.
 		switch v := a.Val.(type) {
 		case string:
 			b.WriteByte('s')
@@ -53,12 +52,8 @@ func Key(attrs []Attr) string {
 			b.WriteByte('b')
 			b.WriteString(strconv.FormatBool(v))
 		case float64:
-			// A whole float64 keys as the int it will be STORED as (Put maps it
-			// to PutInt inside ±2^53, storedAsInt; past that both key and store
-			// it as a double): keying it 'f' while storing it int meant {"shard":2}
-			// and {"shard":2.0} grouped as two ResourceLogs whose exported
-			// resources were byte-identical — split, never merged, but a
-			// duplicate resource per payload for an emitter mixing spellings.
+			// Key a float as the int Put stores it as, or {"shard":2} and
+			// {"shard":2.0} make two groups with identical resources.
 			if i, ok := storedAsInt(v); ok {
 				b.WriteByte('i')
 				b.WriteString(strconv.FormatInt(i, 10))
@@ -66,10 +61,7 @@ func Key(attrs []Attr) string {
 			}
 			b.WriteByte('f')
 			b.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
-		case int64: // per the Attr contract: decodeScalar yields int64 for an
-			// integral token, Put honors it, and a value must not be silently
-			// dropped from the grouping key (two sets differing only in an
-			// int64 would merge).
+		case int64:
 			b.WriteByte('i')
 			b.WriteString(strconv.FormatInt(v, 10))
 		}
@@ -78,16 +70,9 @@ func Key(attrs []Attr) string {
 	return b.String()
 }
 
-// storedAsInt reports whether Put stores the float v as an INT, and which: a
-// whole value inside ±2^53, where every integer is exact and the decimal the
-// int renders is the one FloatString renders for the double — so the label
-// path (internal/logline's RawScalarString, logchain's attrString, both
-// FloatString) and the stored attribute read the same text. Past 2^53 a whole
-// float is only the nearest representable value: stored as an int it read
-// "70000000000001728" where the other two paths said "70000000000001730" for
-// the same `7.0000000000001728e16` field, so there it stays a double. (It also
-// used to test v == float64(int64(v)), whose conversion is implementation-
-// defined past int64's range.)
+// storedAsInt reports whether Put stores v as an int, and which: whole and inside
+// ±2^53. Past that the int's digits would differ from what FloatString renders for
+// the same field.
 func storedAsInt(v float64) (int64, bool) {
 	if v != math.Trunc(v) || math.Abs(v) >= 1<<53 {
 		return 0, false

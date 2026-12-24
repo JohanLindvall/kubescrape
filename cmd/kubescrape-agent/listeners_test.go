@@ -7,14 +7,8 @@ import (
 	"testing"
 )
 
-// The tier binds up to four listeners from four independent flags, and the
-// chart renders three of them from values — so `serviceGraph.port: 4317` (prose
-// in values.yaml warns against it; nothing enforced it) puts the INTERNAL
-// receiver on the application gRPC port. -check-config exited 0 on that: the
-// ring cross-check compares the ring with its matching listener and never the
-// listeners with each other. At the real start the two servers bind
-// concurrently and whichever loses says `address already in use` and kills the
-// process.
+// The tier binds up to four listeners from four flags. Two on one address pass
+// every other check, and the loser of the bind race kills the process.
 func TestValidateConfigRefusesCollidingTierListeners(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	*serviceGraphOn = true
@@ -23,7 +17,7 @@ func TestValidateConfigRefusesCollidingTierListeners(t *testing.T) {
 	*serviceGraphIngest = true
 	*serviceGraphIngestGRPC, *serviceGraphIngestHTTP = ":4317", ":4318"
 
-	// The chart's one-value mistake.
+	// As the chart renders serviceGraph.port: 4317.
 	*serviceGraphListen, *serviceGraphHTTPListen = ":4317", ""
 	err := validateConfig(agentConfig{}, "")
 	if err == nil {
@@ -33,46 +27,33 @@ func TestValidateConfigRefusesCollidingTierListeners(t *testing.T) {
 		t.Fatalf("error %q does not name both flags", err)
 	}
 
-	// Distinct ports are the working configuration and must stay accepted.
 	*serviceGraphListen = ":4319"
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("rejected the default port layout: %v", err)
 	}
 
-	// A listener the start never binds cannot collide: with the application
-	// ports off, the flags still hold their addresses and refusing them would
-	// make the dry run stricter than the start.
+	// A listener the start never binds cannot collide.
 	*serviceGraphIngest = false
 	*serviceGraphListen = ":4317"
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("refused a collision with a listener -service-graph-ingest=false never binds: %v", err)
 	}
 
-	// The two internal listeners are each other's neighbours too.
 	*serviceGraphIngest = true
 	*serviceGraphListen, *serviceGraphHTTPListen = ":4319", ":4319"
 	if err := validateConfig(agentConfig{}, ""); err == nil {
 		t.Fatal("accepted the internal gRPC and HTTP receivers on one address")
 	}
 
-	// And off the tier none of this is read: the same ConfigMap and the same
-	// flag defaults are shared with the DaemonSet, which binds neither.
+	// Off the tier, neither listener is bound.
 	*serviceGraphOn = false
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("a colliding pair of tier listeners failed a workload that binds neither: %v", err)
 	}
 }
 
-// The collision is not a TIER property, and checking only the tier's four
-// listeners (and only under -service-graph) left two shapes an operator can
-// type and -check-config signed off on:
-//
-//   - -ingest beside -service-graph. The node agent's logs-and-metrics receiver
-//     and the tier's trace receiver DEFAULT to the same :4317/:4318, so one
-//     process asked for both binds each twice; the loser gets `address already
-//     in use`, and which server that is varies per restart.
-//   - -pprof-listen typed onto -metrics-listen's :9090, which needs no feature
-//     flag at all.
+// Collisions are not limited to the tier: -ingest and -service-graph default to
+// the same ports, and -pprof-listen can land on -metrics-listen.
 func TestValidateConfigRefusesAnyTwoListenersOnOneAddress(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	ingest, igrpc, ihttp := *ingestOn, *ingestGRPC, *ingestHTTP
@@ -82,21 +63,19 @@ func TestValidateConfigRefusesAnyTwoListenersOnOneAddress(t *testing.T) {
 		*listen, *metricsListen, *pprofListen = lst, mtr, pprof
 	}()
 
-	// The shipped defaults on a plain DaemonSet agent must stay accepted.
+	// The shipped DaemonSet defaults.
 	*ingestOn, *serviceGraphOn = false, false
 	*listen, *metricsListen, *pprofListen = ":8081", ":9090", ""
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("the default listener layout was refused: %v", err)
 	}
 
-	// -ingest with its default ports, on a plain agent: still fine.
 	*ingestOn, *ingestGRPC, *ingestHTTP = true, ":4317", ":4318"
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("-ingest on its own default ports was refused: %v", err)
 	}
 
-	// ...and the same flags with the tier turned on, which is where they
-	// collide.
+	// The same flags with the tier on, where they collide.
 	*serviceGraphOn = true
 	*serviceGraphToken = "/etc/kubescrape/service-graph/token"
 	*serviceGraphEndpoint, *serviceGraphShards = "", 0
@@ -111,7 +90,6 @@ func TestValidateConfigRefusesAnyTwoListenersOnOneAddress(t *testing.T) {
 		t.Fatalf("error %q does not name both flags", err)
 	}
 
-	// -pprof-listen onto -metrics-listen, with no feature flag involved.
 	*ingestOn, *serviceGraphOn = false, false
 	*pprofListen = ":9090"
 	err = validateConfig(agentConfig{}, "")
@@ -122,33 +100,28 @@ func TestValidateConfigRefusesAnyTwoListenersOnOneAddress(t *testing.T) {
 		t.Fatalf("error %q does not name both flags", err)
 	}
 
-	// One socket spelled two ways is still one socket (cli.SameListenAddr).
+	// The same socket spelled another way (cli.SameListenAddr).
 	*pprofListen = "0.0.0.0:9090"
 	if err := validateConfig(agentConfig{}, ""); err == nil {
 		t.Fatal("-check-config accepted -pprof-listen=0.0.0.0:9090 beside -metrics-listen=:9090")
 	}
 
-	// An address that is not host:port is refused by FLAG here rather than
-	// left to net.Listen, whose error names the value and never the flag.
+	// Refused here because net.Listen's error would not name the flag.
 	*pprofListen = "9091"
 	err = validateConfig(agentConfig{}, "")
 	if err == nil || !strings.Contains(err.Error(), "-pprof-listen") {
 		t.Fatalf("an unparseable -pprof-listen was not refused by name: %v", err)
 	}
 
-	// An empty listener is disabled and collides with nothing, however many of
-	// them there are.
+	// An empty listener is disabled and collides with nothing.
 	*listen, *metricsListen, *pprofListen = "", "", ""
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("three disabled listeners were read as a collision: %v", err)
 	}
 }
 
-// Every listener processListeners derives carries its OWN summary key: the
-// "effective listeners" startup line ranges the same list the collision check
-// refuses on, so a listener added without a key would print under "" (or
-// collide with a sibling's key) — silently, on the one line that answers "what
-// does this process bind?".
+// Without its own key a listener would print under "" or a sibling's key on the
+// "effective listeners" startup line.
 func TestEveryListenerHasADistinctSummaryKey(t *testing.T) {
 	defer restoreServiceGraphFlags(t)()
 	on := *ingestOn

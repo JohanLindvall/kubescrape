@@ -16,9 +16,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// capturingHandler collects records so a test can assert on the LEVEL of what
-// was logged: the campaign's finding was not a missing metric alone, it was a
-// 60-second outage whose entire log was INFO.
+// capturingHandler collects records so a test can assert on their level.
 type capturingHandler struct {
 	mu   sync.Mutex
 	recs []slog.Record
@@ -36,7 +34,6 @@ func (h *capturingHandler) Handle(_ context.Context, r slog.Record) error {
 func (h *capturingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
 func (h *capturingHandler) WithGroup(string) slog.Handler      { return h }
 
-// at returns the messages logged at one level.
 func (h *capturingHandler) at(level slog.Level) []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -49,7 +46,7 @@ func (h *capturingHandler) at(level slog.Level) []string {
 	return out
 }
 
-// attr returns the value of one attribute of the first record at level, or "".
+// attr returns an attribute of the first record at level, or "".
 func (h *capturingHandler) attr(level slog.Level, key string) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -81,8 +78,6 @@ func newCapturingLogger() (*slog.Logger, *capturingHandler) {
 	return slog.New(h), h
 }
 
-// The watchdog's whole job: turn an unreachable API server into a 0 gauge, a
-// rising counter and a WARN — none of which the passive signals produce.
 func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 	var fail atomic.Bool
 	probeErr := errors.New("dial tcp 10.96.0.1:443: connect: connection refused")
@@ -96,7 +91,6 @@ func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Healthy: reachable, nothing counted, nothing said.
 	w.probeOnce(ctx)
 	if !w.reachable.Load() || w.failures.Load() != 0 {
 		t.Fatalf("after a healthy probe: reachable=%v failures=%d", w.reachable.Load(), w.failures.Load())
@@ -105,7 +99,6 @@ func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 		t.Fatalf("healthy probe logged %d records, want silence", got)
 	}
 
-	// The transition to unreachable warns immediately and names the cause.
 	fail.Store(true)
 	w.probeOnce(ctx)
 	if w.reachable.Load() {
@@ -119,8 +112,7 @@ func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 		t.Fatalf("transition warns = %v, want one 'API server unreachable' line", warns)
 	}
 
-	// A PERSISTING outage is throttled: it still counts every probe, but the
-	// condition is unchanged and one line per probe would bury the recovery.
+	// A persisting outage counts every probe but does not warn for each.
 	h.reset()
 	w.probeOnce(ctx)
 	w.probeOnce(ctx)
@@ -131,7 +123,6 @@ func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 		t.Fatalf("persisting outage re-warned per probe: %v", warns)
 	}
 
-	// Recovery flips the gauge back and says so, at INFO.
 	h.reset()
 	fail.Store(false)
 	w.probeOnce(ctx)
@@ -143,8 +134,7 @@ func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 		t.Fatalf("recovery infos = %v, want one 'reachable again' line", infos)
 	}
 
-	// And the next outage warns again immediately — the throttle governs a
-	// persisting state, not the transition into one.
+	// The throttle applies to a persisting outage, not to a new one.
 	h.reset()
 	fail.Store(true)
 	w.probeOnce(ctx)
@@ -153,10 +143,8 @@ func TestAPIServerWatchdogReportsAnOutageAndItsRecovery(t *testing.T) {
 	}
 }
 
-// Both outage lines put a COUNT beside a per-outage DURATION, so the count has
-// to have the same scope. It used to be the process-lifetime total, which reads
-// off one line as "57 probes failed in the 12 seconds this outage lasted"; the
-// lifetime total is what kubescrape_apiserver_probe_failures_total is for.
+// The lines print the count beside the outage's duration, so it must count this
+// outage only and not the process lifetime.
 func TestOutageLogLinesCountOnlyTheCurrentOutage(t *testing.T) {
 	var fail atomic.Bool
 	log, h := newCapturingLogger()
@@ -168,7 +156,6 @@ func TestOutageLogLinesCountOnlyTheCurrentOutage(t *testing.T) {
 	}, time.Minute, log)
 	ctx := context.Background()
 
-	// First outage: three failed probes, then recovery.
 	fail.Store(true)
 	w.probeOnce(ctx)
 	w.probeOnce(ctx)
@@ -176,7 +163,6 @@ func TestOutageLogLinesCountOnlyTheCurrentOutage(t *testing.T) {
 	fail.Store(false)
 	w.probeOnce(ctx)
 
-	// Second outage: two failed probes, then recovery.
 	h.reset()
 	fail.Store(true)
 	w.probeOnce(ctx)
@@ -191,15 +177,12 @@ func TestOutageLogLinesCountOnlyTheCurrentOutage(t *testing.T) {
 		t.Errorf("recovery failures = %q, want 2 (this outage), not the lifetime total", got)
 	}
 
-	// The lifetime total is still complete — it is just not what the log says.
 	if got := w.failures.Load(); got != 5 {
 		t.Errorf("failures = %d, want 5 across both outages", got)
 	}
 }
 
-// Our own shutdown cancels the probe's context. Reporting that as an outage
-// would stamp a 0 on the gauge and a WARN in the log on every clean
-// termination — the failure would be the process, not the cluster.
+// A shutdown cancels the probe's context and is not an outage.
 func TestAPIServerWatchdogIgnoresItsOwnCancellation(t *testing.T) {
 	log, h := newCapturingLogger()
 	w := newAPIServerWatchdog(func(ctx context.Context) error {
@@ -221,9 +204,8 @@ func TestAPIServerWatchdogIgnoresItsOwnCancellation(t *testing.T) {
 	}
 }
 
-// run probes IMMEDIATELY rather than after one interval: at the default 30s an
-// outage present at startup would otherwise go unreported for half a minute,
-// and the interval is an operator's knob that may be much larger.
+// Probing only after the first interval would leave an outage at startup
+// unreported for that long.
 func TestAPIServerWatchdogProbesImmediately(t *testing.T) {
 	probed := make(chan struct{}, 1)
 	log, _ := newCapturingLogger()
@@ -253,17 +235,9 @@ func TestAPIServerWatchdogProbesImmediately(t *testing.T) {
 	}
 }
 
-// The two metrics are published exactly when the probe RUNS. Disabled, the
-// families must stay ABSENT: a published 0 would say "unreachable" and a
-// published 1 would be a claim the process never checked.
-//
-// The assertion is a DELTA over obs.Registry, not an absolute absence, because
-// that registry is a process GLOBAL and registrations are permanent: under
-// `go test -count=2` the second run shares the process with the first, so
-// "nothing named this is registered" is true exactly once and the test used to
-// fail on its own second execution. What the disabled path must guarantee — it
-// registers nothing NEW — holds on every run, and on the first one it is
-// literally the absence assertion.
+// With the probe disabled the metrics must be absent, since either value would be
+// an unchecked claim. Compares before and after, because obs.Registry is global
+// and `go test -count=2` keeps the first run's registrations.
 func TestAPIServerProbeMetricsArePublishedOnlyWhenItRuns(t *testing.T) {
 	const (
 		gauge    = "kubescrape_apiserver_reachable"
@@ -299,7 +273,7 @@ func TestAPIServerProbeMetricsArePublishedOnlyWhenItRuns(t *testing.T) {
 	}
 }
 
-// added lists the names present in after but not in before (both sorted).
+// added lists the names in after but not in before.
 func added(before, after []string) []string {
 	var out []string
 	for _, name := range after {

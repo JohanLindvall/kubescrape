@@ -2,9 +2,6 @@
 
 package metrics
 
-// Compilation of Dynamic specs into metricRules: type/action/bucket
-// validation, the label-template DSL parser, and the line-field key index.
-
 import (
 	"errors"
 	"fmt"
@@ -18,7 +15,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 )
 
-// kind resolves the metric type name to a seriesKind.
 func (d *Dynamic) kind() (seriesKind, error) {
 	switch strings.ToLower(d.Type) {
 	case "", CounterType:
@@ -34,13 +30,8 @@ func (d *Dynamic) kind() (seriesKind, error) {
 	}
 }
 
-// maxAge parses and clamps the expiration duration. Zero is NOT a legal value
-// here, which config.Positive says in the error itself: every sample would go
-// idle at the first export after its observation, so a running gauge
-// (inc/dec/add/sub) would be zeroed every interval — a per-interval delta —
-// and a counter, histogram or summary would be exported only in the intervals
-// it was observed and, once idle past the 4-minute grace, deleted and
-// restarted from zero by its next observation (see series.snapshot).
+// maxAge parses and clamps the expiration duration. Zero is not legal: every sample
+// would go idle at the next export.
 func (d *Dynamic) maxAge() (time.Duration, error) {
 	age, err := config.Duration("maxAge", d.MaxAge, defaultMaxAge,
 		config.Positive("every sample would go idle at the next export: a running gauge would be zeroed every interval, "+
@@ -52,8 +43,7 @@ func (d *Dynamic) maxAge() (time.Duration, error) {
 	return min(age, maxMaxAge), nil
 }
 
-// validateBuckets checks that histogram bounds increase and that non-histograms
-// declare none.
+// validateBuckets checks that histogram bounds increase and that other types have none.
 func (d *Dynamic) validateBuckets(kind seriesKind) error {
 	if kind != kindHistogram {
 		if len(d.Buckets) > 0 {
@@ -112,22 +102,13 @@ func compileRule(d *Dynamic, cfg *setConfig, shared map[string]*series) (*metric
 		return nil, err
 	}
 
-	// The check is on d.Name, not the prefixed result: a non-empty prefix made
-	// the concatenation pass for a rule with no name at all, which compiled
-	// into a metric literally named the prefix — and two such rules silently
-	// shared one series.
+	// Checked on d.Name, because a prefix would make the concatenation non-empty.
 	if d.Name == "" {
 		return nil, errors.New("metric rule has no name")
 	}
 	name := cfg.namePrefix + d.Name
 	if kind == kindHistogram {
-		// maxCardinality counts SERIES — (resource, label-combination) pairs,
-		// which is what the store keys too since the one-sample-per-label-set
-		// layout, so no translation is needed — but a histogram's cost still
-		// scales with the PRODUCT: every live sample carries a counts slot per
-		// bucket, and every export renders all of them. Refuse a combination
-		// that could outgrow that budget. The effective bucket count is what
-		// matters (effectiveBuckets), plus the +Inf bucket every export renders.
+		// A histogram's cost scales with label sets x buckets, +Inf included.
 		streams := len(effectiveBuckets(d.Buckets)) + 1
 		if series := cardinalityCap(d.MaxCardinality); series*streams > maxStreamCap {
 			return nil, fmt.Errorf("metric %q: maxCardinality %d x %d buckets = %d bucket slots, above the %d-slot budget — lower maxCardinality or use fewer buckets",
@@ -138,14 +119,9 @@ func compileRule(d *Dynamic, cfg *setConfig, shared map[string]*series) (*metric
 		if existing.kind != kind || existing.action != action {
 			return nil, fmt.Errorf("metric %q declared with conflicting type/action", d.Name)
 		}
-		// Rules sharing a name share the FIRST one's series, so every shape
-		// field a later rule declares is unenforceable — and silently so. A
-		// second rule feeding an existing metric with a deliberately tight
-		// maxCardinality (its label set is the riskier one) started cleanly and
-		// admitted label sets up to the first rule's cap instead, which is the
-		// memory blow-up the field was set to prevent. Refuse a DIFFERING
-		// declaration; leaving a field unset still means "whatever the name
-		// already has".
+		// Rules sharing a name share the FIRST one's series, so a later rule's
+		// differing field could not take effect: refuse it. An unset field means
+		// "whatever the name already has".
 		if kind == kindHistogram && len(d.Buckets) > 0 && !slices.Equal(existing.bounds, d.Buckets) {
 			return nil, fmt.Errorf("metric %q declared with conflicting buckets", d.Name)
 		}
@@ -175,33 +151,18 @@ func compileRule(d *Dynamic, cfg *setConfig, shared map[string]*series) (*metric
 		})
 		shared[name] = rule.series
 	}
-	// A rule that must read a value but names no value source (no `value`, no
-	// `valueRegexp`) resolves the empty key to nothing on every line and records
-	// zero data — a silent misconfiguration. Reject it at compile time. Gauge
-	// inc/dec/count tally lines and legitimately need no value.
+	// Without a value source such a rule would silently record nothing.
 	if rule.needsValue() && rule.value == "" && rule.valueRe == nil {
 		return nil, fmt.Errorf("metric %q: type %q needs a value source — set `value` or `valueRegexp`", d.Name, d.Type)
 	}
 	return rule, nil
 }
 
-// rejectUnresolvableKeys refuses the two keys this engine's resolution tiers
-// cannot answer, both of which compile cleanly and then do nothing forever.
+// rejectUnresolvableKeys refuses two keys that would compile and then never match:
 //
-//   - logline.SeverityKey is the RULES tier's synthetic key: only
-//     logchain.Resolver.RuleFn has an arm for it, while the label and value
-//     lookups a metric resolves through see record attributes, resource
-//     attributes and line fields — none of which is the enriched severity. The
-//     selector language, the config file and the documented example are shared
-//     with logs.rules, which is exactly what makes writing it under a metric's
-//     match: the natural mistake, and it yields a permanently absent metric.
-//   - logline.LineKey as the observed VALUE: the label tier resolves it (through
-//     logline.ResolveKey) but the value tier does not, and buildKeyIndex skips
-//     it, so the rule records nothing. The "needs a value source" check below
-//     passes because the string is non-empty, which is what let it through.
-//
-// Both refusals name the alternative: a level FIELD for the first, valueRegexp
-// for the second.
+//   - logline.SeverityKey, which only logs.rules resolves although it shares the
+//     selector language;
+//   - logline.LineKey as the observed VALUE, which only the label tier resolves.
 func rejectUnresolvableKeys(d *Dynamic, rule *metricRule) error {
 	reject := func(where string) error {
 		return fmt.Errorf("metric %q: %s reads %s, which only logs.rules resolves — a log-metric sees record/resource attributes and line fields, so it would match nothing; select on the line's own level field instead",
@@ -230,12 +191,8 @@ func rejectUnresolvableKeys(d *Dynamic, rule *metricRule) error {
 	return nil
 }
 
-// cardinalityCap resolves the configured MaxCardinality: unset (or negative)
-// means the documented default of maxCardinalityCap — never unlimited, since
-// the cap is the defense against a high-cardinality label (request id, user
-// id) exhausting the node agent's memory. It bounds SERIES, i.e. distinct
-// (resource, label-combination) pairs: one agent-wide set serves every pod on
-// the node, so a rule matching N pods divides one pool among them.
+// cardinalityCap resolves the configured MaxCardinality. Unset means the default, never
+// unlimited: the cap keeps a high-cardinality label from exhausting the agent's memory.
 func cardinalityCap(configured int) int {
 	if configured <= 0 {
 		return maxCardinalityCap
@@ -243,7 +200,6 @@ func cardinalityCap(configured int) int {
 	return min(configured, maxCardinalityCap)
 }
 
-// parseLabelTemplates compiles a list of label specs.
 func parseLabelTemplates(specs []string, setPrefix string) ([]labelTemplate, error) {
 	if len(specs) == 0 {
 		return nil, nil
@@ -259,12 +215,11 @@ func parseLabelTemplates(specs []string, setPrefix string) ([]labelTemplate, err
 	return out, nil
 }
 
-// labelTemplateRe captures the four label forms: an optional `set=`, a `$get`
-// or literal value, and an optional `(pattern)` or `/regex/`.
+// labelTemplateRe captures an optional `set=`, a `$get` or literal value, and an
+// optional `(pattern)` or `/regex/`.
 var labelTemplateRe = regexp.MustCompile(`^((?P<set>[a-zA-Z_:][a-zA-Z0-9_:.]*)=)?(?P<get>\$?[a-zA-Z_:][a-zA-Z0-9_:.]*)(\((?P<pat>[^)]+)\)|(?P<re>/.+))?$`)
 
-// parseLabelTemplate compiles one `set=$get` label spec. setPrefix, when set,
-// is prepended to the label's name.
+// parseLabelTemplate compiles one label spec. setPrefix is prepended to its name.
 func parseLabelTemplate(spec, setPrefix string) (labelTemplate, error) {
 	match := labelTemplateRe.FindStringSubmatch(spec)
 	if match == nil {
@@ -311,15 +266,10 @@ func parseLabelTemplate(spec, setPrefix string) (labelTemplate, error) {
 	return lt, nil
 }
 
-// labelGetter builds the value-producing closure for a label template from
-// whichever of the four forms is present.
+// labelGetter builds the value-producing closure for a label template.
 func labelGetter(getKey, value, pattern, reSpec, spec string) (func(func(string) string) string, error) {
-	// A LITERAL value with a mask or a regex transform is a contradiction: the
-	// transform has nothing to read, and the constant arm below would silently
-	// win — `class=status(_xx)` compiled to the constant label class="status",
-	// one merged series, wrong forever, with no error and no counter. The
-	// legitimate spelling is a `$`-prefixed key (`class=$status(_xx)`), which is
-	// also what the bare `status(_xx)` form promotes to before it gets here.
+	// A literal has nothing for a mask or regex to read; accepting it would yield a
+	// constant label.
 	if value != "" && (pattern != "" || reSpec != "") {
 		return nil, fmt.Errorf("invalid label %q: the literal value %q cannot carry a mask or a regex transform — write $%s to read the field",
 			spec, value, value)
@@ -348,46 +298,22 @@ func labelGetter(getKey, value, pattern, reSpec, spec string) (func(func(string)
 	}
 }
 
-// maskPattern overlays value onto pattern: each '_' in pattern is replaced by
-// the corresponding CHARACTER of value, other characters are kept. So value
-// "503" with pattern "_xx" yields "5xx".
+// maskPattern overlays value onto pattern: each '_' in pattern is replaced by the
+// corresponding CHARACTER of value, so "503" with "_xx" yields "5xx".
 //
-// The step is a rune, not a byte. Byte indexing split a multi-byte rune
-// straddling a mask boundary — maskPattern("é50", "_xx") produced "\xc3xx" —
-// and that value is hashed, retained and finally written to a pcommon.Map, i.e.
-// an invalid-UTF-8 string field in the marshaled OTLP payload, which a strict
-// protobuf receiver can reject PERMANENTLY: the whole chunk, every metric
-// sharing that resource, dropped every interval the series stays live. A byte
-// of value that is ALREADY invalid re-encodes as U+FFFD rather than being
-// copied through, since the rune loop decodes it as RuneError.
-//
-// The rule this states is narrow, and deliberately so: the MASK must not
-// MANUFACTURE invalid output from a valid line. It is not a payload-level
-// guarantee, because this package does not have one — the plain passthrough
-// label returns lookup(getKey) verbatim, which on the logfmt path is an unsafe
-// view straight into the raw line, and truncLabelCut keeps invalid bytes on
-// purpose when a value has no rune boundary to back off to (dropping the label
-// would silently merge two series, which is worse). A validity check at
-// labels.set, the one door every label value comes through, would close only
-// this package's doors — a body, an enriched record attribute and a logattrs
-// resource attribute reach the same payload without passing it — and it costs
-// ~13ns per label per line (utf8.ValidString over a value already cut to
-// maxLabelValueBytes; over the UNCUT value it would be the __line__-sized scan
-// asciiOverlay exists to avoid). Inventing invalidity is what a transform can
-// be held to; passing a line's own bytes through is not.
+// It steps by rune: splitting one would put invalid UTF-8 in the OTLP payload, which a
+// strict receiver rejects permanently, whole chunk included. It only promises not to
+// CREATE invalid text; a line's own invalid bytes can still pass through other labels.
 func maskPattern(value, pattern string) string {
 	if pattern == "" {
 		return ""
 	}
 	if value == "" {
-		// A missing source field must not fabricate a label from the mask's
-		// literal characters ("_xx" buckets for lines that lack the field);
-		// an empty value drops the label, matching the plain passthrough.
+		// A missing field drops the label rather than exporting the mask's literals.
 		return ""
 	}
 	if asciiOverlay(value, pattern) {
-		// Byte and rune step are the same thing here, and this is the log-line
-		// hot path: a status code masked to its class is what the DSL is for.
+		// The hot path: a status code masked to its class.
 		out := make([]byte, len(pattern))
 		for i := 0; i < len(pattern); i++ {
 			if pattern[i] == '_' && i < len(value) {
@@ -401,8 +327,7 @@ func maskPattern(value, pattern string) string {
 	out := make([]byte, 0, len(pattern)+len(value))
 	rest := value
 	for _, pr := range pattern {
-		// Every mask position consumes one rune of value, masked or not: the
-		// two are overlaid position by position.
+		// Every mask position consumes one rune of value, masked or not.
 		vr, size := utf8.DecodeRuneInString(rest)
 		rest = rest[size:]
 		if pr == '_' && size > 0 {
@@ -414,25 +339,13 @@ func maskPattern(value, pattern string) string {
 	return string(out)
 }
 
-// asciiOverlay reports whether the byte-stepped overlay is also the rune-stepped
-// one: pattern entirely single-byte, and value single-byte as far as the overlay
-// READS it.
-//
-// The probe over value is bounded to len(pattern) bytes because that is every
-// byte the loop can touch. An unbounded probe is work proportional to the whole
-// VALUE on a per-line path where the value is routinely a whole log line — a
-// label may read the synthetic __line__ key, and any JSON or logfmt field can be
-// long — so `class=$__line__(_xx)` over a 1 MiB multiline entry cost ~300us of
-// the single sweep goroutine that serves every log file on the node, against
-// ~13ns for the overlay itself. A prefix cut inside a multi-byte rune ends on a
-// byte >= RuneSelf, which routes to the rune loop, so the bound cannot admit a
-// value the byte step would mis-slice.
+// asciiOverlay reports whether stepping by byte equals stepping by rune. The probe of
+// value is bounded to len(pattern), all the overlay reads: value may be a whole log
+// line. A rune cut by that bound ends on a non-ASCII byte, so it still fails the test.
 func asciiOverlay(value, pattern string) bool {
 	return isASCII(pattern) && isASCII(value[:min(len(value), len(pattern))])
 }
 
-// isASCII reports whether s is entirely single-byte, i.e. whether a byte index
-// into it is also a rune index.
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] >= utf8.RuneSelf {
@@ -442,8 +355,7 @@ func isASCII(s string) bool {
 	return true
 }
 
-// parseRegexpReplace splits a `/pattern/replacement/` spec, honouring
-// backslash escapes.
+// parseRegexpReplace splits a `/pattern/replacement/` spec.
 func parseRegexpReplace(in string) (pattern, replacement string, err error) {
 	if !strings.HasPrefix(in, "/") {
 		return "", "", errors.New("must start with '/'")
@@ -454,11 +366,8 @@ func parseRegexpReplace(in string) (pattern, replacement string, err error) {
 	for _, ch := range in[1:] {
 		switch {
 		case escaped:
-			// Only the DSL's own delimiters are consumed by the escape: `\/`
-			// is a literal slash, `\\` a literal backslash. Any OTHER escape
-			// keeps its backslash so regex classes reach the compiler intact —
-			// consuming it silently turned `error (\d+)` into `error (d+)`,
-			// a pattern that never matches what the user wrote.
+			// `\/` and `\\` are the DSL's own escapes. Any other keeps its backslash,
+			// so that `\d` reaches the regex compiler intact.
 			if ch != '/' && ch != '\\' {
 				buf.WriteRune('\\')
 			}
@@ -485,15 +394,12 @@ func parseRegexpReplace(in string) (pattern, replacement string, err error) {
 	return parts[0], parts[1], nil
 }
 
-// buildKeyIndex collects the distinct field keys referenced across rules:
-// label getters, the observed value, and selector labels.
+// buildKeyIndex collects the line fields referenced across rules.
 func buildKeyIndex(rules []*metricRule) logline.KeyIndex {
 	ki := logline.NewKeyIndex()
 	for _, r := range rules {
-		// "1" is the constant-one VALUE literal (readValue short-circuits it),
-		// not a field reference — the classification lives here, at the value
-		// call site, so a selector or label legitimately reading a line field
-		// named "1" still registers it.
+		// "1" as a VALUE is the constant one, not a field reference. A selector or
+		// label may still read a field named "1".
 		if r.value != "1" {
 			ki.Add(r.value)
 		}
@@ -510,47 +416,14 @@ func buildKeyIndex(rules []*metricRule) logline.KeyIndex {
 	return ki
 }
 
-// rejectHistogramLe refuses a histogram rule that sets a label named "le" —
-// through EITHER door the config has, `labels` and `resourceLabels`. The store
-// keys a histogram on ONE sample per label set carrying its whole bucket array,
-// so an "le" in the identity splits the distribution into one sample per value
-// the lines happened to carry, each of which then renders its own complete
-// bucket set — the same conceptual histogram exported several times over, none
-// of them whole.
-//
-// Both lists, because both fold into the SAME identity: observeFold XORs the
-// resourceLabels term into the series key exactly as it does the data-point
-// labels (series.go), so a resourceLabels "le" splits the distribution
-// identically — and it is the resource door that most surely meets the
-// generated label downstream, since promoting resource attributes onto data
-// points (promote_resource_attributes / resource_to_telemetry_conversion) is
-// the whole reason to lift a label onto the resource. Checking only `labels`
-// left the guard's own "every static door" claim (registry.go, dynamic.go)
-// false for a rule one keyword away from the refused one.
-//
-// "le" is also what a Prometheus consumer synthesizes per bucket from that
-// array (client_golang's const-histogram bridge does it on the Dump path), so a
-// user-set one would collide with the generated label downstream even if the
-// split did not happen.
-//
-// Refused at COMPILE time rather than coerced at observe time. The label name
-// is static — it comes from the `set=` half of the spec plus labelPrefix — so
-// nothing about it depends on the data, which makes a startup error naming the
-// rule strictly better than silently dropping the label on every line and
-// leaving the operator to wonder why their dimension never appears. The store
-// used to strip it per observation instead, which cost a probe on every
-// histogram observation and needed a matching fallback on the registry's
-// precomputed-hash path; EmitDirect keeps the only runtime check, because a
-// Starlark script's label map is the one door whose keys are not known here.
-// It takes the compiled kind and label templates rather than the rule, because
-// rule.series is not assigned until after this runs.
+// rejectHistogramLe refuses a histogram rule that sets a label named "le", in `labels`
+// or `resourceLabels`. Both are part of the series identity, so an "le" would split the
+// distribution into one full bucket set per value, and it collides with the label a
+// Prometheus consumer generates. EmitDirect checks the one door not known here.
 func rejectHistogramLe(d *Dynamic, kind seriesKind, lbls, resLbls []labelTemplate) error {
 	if kind != kindHistogram {
 		return nil
 	}
-	// The error names WHICH list carried it: the two spell the same mistake in
-	// different config fields, and "a histogram may not set le" against a rule
-	// whose `labels` are clean reads as a false positive.
 	for _, door := range [...]struct {
 		field string
 		lbls  []labelTemplate

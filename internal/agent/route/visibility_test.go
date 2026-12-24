@@ -2,11 +2,9 @@
 
 package route
 
-// What an operator can see when a tenant's destination is not working. Routing
-// is fan-out to somebody else's collector, so a failing route is the one an
-// operator is LEAST likely to be watching — and until now the only evidence was
-// the ABSENCE of kubescrape_routed_payload_parts_total, which reads exactly
-// like a route nothing matched.
+// A failing route points at somebody else's collector and must be visible: the
+// absence of kubescrape_routed_payload_parts_total also means a route that
+// nothing matched.
 
 import (
 	"bytes"
@@ -55,10 +53,9 @@ func TestAFailingDestinationIsCountedAndNamed(t *testing.T) {
 	}
 }
 
-// A route whose destination cannot take traces is a WIRING fault that repeats
-// on every export and produced no counter at all.
+// A destination that cannot take traces is a wiring fault that repeats on every
+// export.
 func TestARouteThatCannotTakeTracesIsCounted(t *testing.T) {
-	// logsOnly implements Exporter but not TracesExporter.
 	r := New(&capDest{}, []Destination{{Name: "logs-only", Namespaces: []string{"app-*"}, Exporter: logsOnlyDest{}}})
 	before := obs.RouteFailures.WithLabelValues("logs-only", "traces").Value()
 	td := ptrace.NewTraces()
@@ -73,9 +70,9 @@ func TestARouteThatCannotTakeTracesIsCounted(t *testing.T) {
 	}
 }
 
-// A script routing to a name no route defines delivers the records to the
-// DEFAULT chain — nothing is dropped, so the only symptom is silent
-// mis-tenanting. The name is script-chosen and therefore stays off the metric.
+// A script naming an unknown route sends the records to the default chain, so
+// the only symptom is mis-tenanting. The script chooses the name, so it stays
+// off the metric.
 func TestUnknownScriptRouteIsCountedWithoutPuttingTheNameInALabel(t *testing.T) {
 	r := New(&capDest{}, []Destination{{Name: "tenant-a", Namespaces: []string{"app-*"}, Exporter: &capDest{}}})
 	ld := plog.NewLogs()
@@ -92,8 +89,7 @@ func TestUnknownScriptRouteIsCountedWithoutPuttingTheNameInALabel(t *testing.T) 
 	}
 }
 
-// logsOnlyDest implements Exporter but NOT TracesExporter — the shape a route
-// built without traces support has.
+// logsOnlyDest implements Exporter but not TracesExporter.
 type logsOnlyDest struct{}
 
 func (logsOnlyDest) ExportLogs(context.Context, plog.Logs) error          { return nil }

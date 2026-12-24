@@ -12,9 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// failThenAccept fails the first send and accepts every later one — the shape a
-// collector back-pressure window has from the sampler's side: the push fails,
-// the sender re-pushes the identical payload, the second attempt lands.
+// failThenAccept fails the first send and accepts every later one, so a sender's
+// re-push of the same payload lands.
 type failThenAccept struct {
 	sends int
 	kept  int
@@ -29,11 +28,8 @@ func (f *failThenAccept) ExportTraces(_ context.Context, td ptrace.Traces) error
 	return nil
 }
 
-// The drops of a payload whose forward FAILED must not be counted: the sender
-// re-pushes the identical payload, the probability decision is deterministic, so
-// the same spans are dropped again and the counter reports one full sampling
-// loss per retry. Forward first, count on success — the rule the spanmetrics tap
-// above this sampler already follows.
+// A payload whose forward failed is re-pushed and the same spans are dropped again,
+// so counting before the forward succeeded would report the loss once per retry.
 func TestDropsAreCountedOnlyAfterASuccessfulForward(t *testing.T) {
 	next := &failThenAccept{}
 	s := New(Config{Probability: 0.5}, next)
@@ -57,14 +53,12 @@ func TestDropsAreCountedOnlyAfterASuccessfulForward(t *testing.T) {
 	}
 }
 
-// A payload sampled away ENTIRELY is acked without a send, so there is no
-// forward outcome to wait on and its drops are final — they must still be
-// counted.
+// A payload sampled away entirely is acked without a send, so its drops are final and
+// must still be counted.
 func TestDropsAreCountedWhenNothingIsLeftToSend(t *testing.T) {
 	next := &capExporter{}
 	s := New(Config{Probability: 0.5}, next)
-	// Probability 0 keeps nothing; the guard rails are off (no error status, no
-	// slow span), so every span of the payload goes.
+	// Threshold 0 keeps nothing, and no span trips a guard rail.
 	s.threshold = 0
 
 	before := obs.TraceSpansDropped.WithLabelValues("probability").Value()

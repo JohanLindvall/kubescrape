@@ -5,13 +5,11 @@
 package obs
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +17,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func scrapeBody(t *testing.T, internal bool) string {
@@ -37,9 +36,8 @@ func scrapeBody(t *testing.T, internal bool) string {
 	return string(b)
 }
 
-// RuntimeHandler(true) serves the kubescrape_* Registry metrics beside the
-// runtime collectors; RuntimeHandler(false) — the push-enabled mode — keeps
-// /metrics runtime-only so the same series never ship twice.
+// RuntimeHandler(false), used when the OTLP push is enabled, keeps /metrics
+// runtime-only so that the same series never ship twice.
 func TestRuntimeHandlerInternalToggle(t *testing.T) {
 	HTTPRequests.WithLabelValues("/bridge-test", "200").Inc()
 
@@ -56,19 +54,12 @@ func TestRuntimeHandlerInternalToggle(t *testing.T) {
 	}
 }
 
-// bridgeSeq gives each run of TestBridgeHistogramExposition its own series.
-// Registry is process-global self-telemetry and NEVER expires or resets by
-// design (internal/metrics: the 200-year registryExpiration is how it spells
-// "never"), so a fixed label value accumulates across `go test -count=N` — the
-// exact bucket counts below read 1/2/3 on the first iteration and 2/4/6 on the
-// second. Asserting exact counts against a global accumulator is only
-// meaningful on a series nothing has touched, so each run mints one.
+// bridgeSeq gives each run of TestBridgeHistogramExposition its own series. Registry is
+// process-global and never resets, so a fixed label value would accumulate across
+// `go test -count=N`.
 var bridgeSeq atomic.Int64
 
-// End-to-end shape of a bridged histogram: the exposition must carry
-// cumulative le buckets plus _sum/_count, matching what the observations
-// actually were. A regrouping slip here would ship a plausible-looking but
-// wrong distribution.
+// A regrouping slip would ship a plausible-looking but wrong distribution.
 func TestBridgeHistogramExposition(t *testing.T) {
 	pipeline := fmt.Sprintf("bridge-test-%d", bridgeSeq.Add(1))
 	for _, v := range []float64{0.003, 0.02, 2} {
@@ -100,13 +91,9 @@ func TestBridgeHistogramExposition(t *testing.T) {
 	}
 }
 
-// The scrape and export durations are bounded by -scrape-timeout and
-// -otlp-timeout, 15s by default. On the default buckets, whose top finite bound
-// is 10s, every attempt between 10s and the timeout — and every timed-out one —
-// landed in +Inf, where histogram_quantile answers with the highest finite
-// bound: the documented "p90 approaching -otlp-timeout" alert flatlined at 10
-// and could never cross a threshold near 15. A 12s attempt must land in a
-// finite bucket at or below the timeout.
+// Attempts are bounded by -scrape-timeout and -otlp-timeout, 15s by default. One
+// between 10s and the timeout must land in a finite bucket, or histogram_quantile
+// flatlines at the highest bound and an alert near the timeout never fires.
 func TestDurationHistogramsResolvePastTheDefaultTimeouts(t *testing.T) {
 	label := fmt.Sprintf("duration-test-%d", bridgeSeq.Add(1))
 	ScrapeDuration.WithLabelValues(label).Observe(12)
@@ -125,21 +112,16 @@ func TestDurationHistogramsResolvePastTheDefaultTimeouts(t *testing.T) {
 	}
 }
 
-// The bridge's refusal arm is the only thing between a point client_golang
-// will not build and a series silently ABSENT from /metrics — which with
-// -self-metrics-interval=0 is the ONLY delivery path for kubescrape_*. Both
-// refusals it can meet are driven here on a private registry: a label NAME
-// the exposition reserves, and a label VALUE that is not valid UTF-8 (the
-// reachable one — client_golang validates values, internal/metrics does not).
-// The good series must still be served, each bad one counted, and one WARN
-// must name the metric.
+// A point client_golang will not build must be counted and named, or its series is
+// silently absent from /metrics. Driven with a reserved label name and a label value
+// that is not valid UTF-8, which internal/metrics does not validate.
 func TestBridgeRefusalIsCountedAndNamed(t *testing.T) {
 	r := metrics.NewRegistry()
 	r.Counter("kubescrape_bridge_good_total", "good").Inc()
 	r.CounterVec("kubescrape_bridge_badvalue_total", "bad value", "gate").WithLabelValues("\xff").Inc()
 	r.CounterVec("kubescrape_bridge_badname_total", "bad name", "__reserved").WithLabelValues("x").Inc()
 
-	buf := &lockedBuf{}
+	buf := &testsupport.LogBuffer{}
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(buf, nil)))
 	defer slog.SetDefault(prev)
@@ -174,24 +156,4 @@ func TestBridgeRefusalIsCountedAndNamed(t *testing.T) {
 	if out := buf.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "metric=kubescrape_bridge_bad") {
 		t.Errorf("want a WARN naming the refused metric, got:\n%s", out)
 	}
-}
-
-// lockedBuf is a log sink safe to read after a handler goroutine wrote to it:
-// the write happens on the server's goroutine and nothing the race detector
-// can see orders it before the test's read.
-type lockedBuf struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (l *lockedBuf) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.Write(p)
-}
-
-func (l *lockedBuf) String() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.b.String()
 }

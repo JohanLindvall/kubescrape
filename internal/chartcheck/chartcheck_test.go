@@ -1,34 +1,17 @@
 // SPDX-License-Identifier: MIT
 
-// Package chartcheck pins the RENDERED output of the Helm chart with golden
-// files, one per value fixture. internal/manifestcheck asserts that the
-// static manifests' flags exist; this covers the half it cannot — the chart's
-// TEMPLATE LOGIC: the logsExcludeNamespaces null-vs-empty derivation and its
-// in-cluster endpoint detection, the scrape-auth token precedence, which
-// flags an enabled feature renders and where, the shared singleton for
-// events/azure. A template edit that changes any rendered manifest fails here
-// with a diff instead of shipping silently.
+// Package chartcheck renders the Helm chart and pins its template logic, with one
+// golden file per value fixture and with rules a regenerated golden cannot relax.
 //
-// Requires the PINNED helm (hack/bin/helm — `make helm-lint` bootstraps it via
-// hack/ensure-helm.sh — or a matching one on PATH); the test skips when neither
-// is present, so a bare `go test ./...` on a helm-less machine stays green while
-// `make check` always exercises it. Regenerate after an intended template change
-// with:
+// It needs the helm version pinned in hack/helm-version (`make helm-lint`
+// installs it), because rendered whitespace differs between helm versions. Without
+// it the tests skip, or fail under CI. Regenerate the goldens after an intended
+// template change with:
 //
 //	go test ./internal/chartcheck -run TestChartGolden -update-chart-golden
 //
-// Fixtures deliberately pin everything nondeterministic (the scrape-auth
-// token value; helm's lookup() returns nothing without a cluster, and the
-// fixture must not fall through to randAlphaNum).
-//
-// Golden output differs across helm MAJOR versions in whitespace details, so
-// the binary's VERSION is checked against the pin in hack/helm-version and a
-// mismatch is refused — the version is the only thing that makes "the chart
-// renders to this" a fact rather than a property of whoever ran it. This used
-// to trust any binary it could find: CI installed an unpinned helm, the runner
-// image moved to v4 (which emits one more blank line after a list), and every
-// golden failed against goldens no template change had touched. A PATH helm is
-// still accepted, but only when it IS the pinned version.
+// A fixture must pin everything nondeterministic, such as the scrape-auth token,
+// which the chart otherwise generates at random.
 package chartcheck
 
 import (
@@ -46,8 +29,7 @@ import (
 
 var updateChartGolden = flag.Bool("update-chart-golden", false, "rewrite testdata/golden from the current chart")
 
-// pinnedHelmVersion reads hack/helm-version, the one home for the version
-// hack/ensure-helm.sh downloads and this test compares under.
+// pinnedHelmVersion reads the version that hack/ensure-helm.sh installs.
 func pinnedHelmVersion() (string, error) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "hack", "helm-version"))
 	if err != nil {
@@ -60,8 +42,7 @@ func pinnedHelmVersion() (string, error) {
 	return v, nil
 }
 
-// helmVersion returns the short version of a helm binary ("v3.19.0"), dropping
-// the "+gSHA" build suffix `helm version --short` appends.
+// helmVersion returns a helm binary's version without the "+gSHA" build suffix.
 func helmVersion(bin string) (string, error) {
 	out, err := exec.Command(bin, "version", "--short").Output()
 	if err != nil {
@@ -71,7 +52,6 @@ func helmVersion(bin string) (string, error) {
 	return v, nil
 }
 
-// helmResolution is where the pinned helm was found, or why it was not.
 type helmResolution struct {
 	path   string // the pinned binary; "" when none was found
 	want   string // the pinned version
@@ -79,10 +59,8 @@ type helmResolution struct {
 	err    error  // the pin itself could not be read
 }
 
-// findHelm looks for the pinned helm ONCE per test binary. Every helm-driven
-// test asks for it, and each candidate costs a `helm version` exec; the answer
-// cannot change within one run. What each test DOES with the answer — skip, or
-// fail under CI — stays per test, in helmBin.
+// findHelm looks for the pinned helm once per test binary; helmBin decides per
+// test whether to skip or fail.
 var findHelm = sync.OnceValue(func() helmResolution {
 	want, err := pinnedHelmVersion()
 	if err != nil {
@@ -97,10 +75,7 @@ var findHelm = sync.OnceValue(func() helmResolution {
 	if p, err := exec.LookPath("helm"); err == nil {
 		candidates = append(candidates, p)
 	}
-	// The VERSION is what is pinned, not the path. Taking the first binary that
-	// existed is how CI came to render the goldens under helm v4 while they were
-	// recorded under v3: every fixture failed, on a commit that touched no
-	// template. A helm anywhere is fine as long as it is this one.
+	// A helm from anywhere is fine, but only at the pinned version.
 	var found []string
 	for _, p := range candidates {
 		got, err := helmVersion(p)
@@ -128,14 +103,8 @@ func helmBin(t *testing.T) string {
 	if r.path != "" {
 		return r.path
 	}
-	// A developer without the pinned helm gets a skip; CI does NOT. This whole
-	// guard is a no-op without a helm binary, and the CI job that runs the Go
-	// tests once installed none — so the rendered-chart goldens, the only check
-	// that can see template LOGIC (the logsExcludeNamespaces derivation that the
-	// text-reading manifestcheck cannot), silently protected nothing on every
-	// PR. A guard that quietly downgrades to "pass" in the one environment that
-	// gates merges is worse than no guard, because the green check is read as
-	// coverage. GitHub Actions sets CI=true.
+	// CI must fail and not skip: a green check there is read as coverage. GitHub
+	// Actions sets CI=true.
 	if os.Getenv("CI") != "" {
 		t.Fatal("chart golden guard needs helm " + r.want + ": " + r.detail +
 			" — bootstrap it with hack/ensure-helm.sh (see .github/workflows/ci.yml)")
@@ -145,18 +114,12 @@ func helmBin(t *testing.T) string {
 	return ""
 }
 
-// chartDir is the chart under test, relative to this package.
 const chartDir = "../../charts/kubescrape"
 
-// releaseName is the release every render in this package is named.
 const releaseName = "kubescrape"
 
-// helmTemplate renders the chart as release releaseName into namespace ns
-// with the given helm, args appended (--set, -f, --show-only, ...). The output
-// is COMBINED, so a refusal's reason is in it; a caller asserting a refusal
-// checks err itself. The namespace is a parameter because some guards render
-// on purpose into one other than the default endpoint's (logsExcludeNamespaces
-// derives an exclusion from it).
+// helmTemplate renders the chart into namespace ns. The output is combined, so a
+// refusal's reason is in it.
 func helmTemplate(helm, ns string, args ...string) ([]byte, error) {
 	full := append([]string{"template", releaseName, chartDir, "--namespace", ns}, args...)
 	return exec.Command(helm, full...).CombinedOutput()
@@ -171,8 +134,7 @@ func TestChartGolden(t *testing.T) {
 	for _, fixture := range fixtures {
 		name := strings.TrimSuffix(filepath.Base(fixture), ".yaml")
 		t.Run(name, func(t *testing.T) {
-			// Release name and namespace are part of the rendered output, so
-			// they are pinned here exactly like the fixture's values.
+			// The release name and namespace are part of the rendered output.
 			out, err := helmTemplate(helm, "monitoring", "-f", fixture)
 			if err != nil {
 				t.Fatalf("helm template failed: %v\n%s", err, out)
@@ -199,8 +161,6 @@ func TestChartGolden(t *testing.T) {
 	}
 }
 
-// unifiedDiff shells out to diff for a readable report, falling back to a
-// byte-count note when diff is unavailable.
 func unifiedDiff(t *testing.T, want, got []byte) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -220,14 +180,9 @@ func unifiedDiff(t *testing.T, want, got []byte) string {
 	return string(out)
 }
 
-// values.schema.json makes a typo'd value a helm-time error instead of a
-// silently-ignored key. Both directions matter: the default values (and every
-// fixture above) must VALIDATE — helm lint and TestChartGolden cover that,
-// which is why everything.yaml carries a NON-EMPTY nodeSelector/affinity and a
-// fractional logs rate: a schema that types a free-form map as
-// `properties: {}, additionalProperties: false` refuses every legal value, and
-// only a fixture that sets one renders it — and an unknown key must REFUSE to
-// render.
+// An unknown key must be refused, not ignored. That legal values are accepted is
+// covered by the fixtures, which is why everything.yaml sets a non-empty
+// nodeSelector and affinity and a fractional logs rate.
 func TestValuesSchemaRejectsUnknownKeys(t *testing.T) {
 	helm := helmBin(t)
 	for _, set := range []string{
@@ -244,22 +199,8 @@ func TestValuesSchemaRejectsUnknownKeys(t *testing.T) {
 	}
 }
 
-// selfMetricsInterval's own test lived here: "0 disables" is what an operator
-// copies, YAML reads a bare 0 as a NUMBER, and the string-only schema refused
-// the install before rendering anything. It has moved into duration_test.go's
-// generic tables — the field turned out to be one of FIFTEEN chart values
-// rendered into a flag.Duration, and a per-field test is exactly what let its
-// twin (agent.logsIdleClose) keep half a guard.
-
-// serviceGraph.enabled alone used to render a complete StatefulSet that the
-// binary then refused to start: the shard's internal span receiver is reachable
-// from every pod in the cluster, so the agent requires
-// -service-graph-token-file, and the template simply omitted the flag when
-// tokenSecret.name was empty. `helm install` succeeded, every shard
-// CrashLoopBackOff'd, and the reason was visible only in a pod log. The refusal
-// belongs where it can still be acted on. Both directions are asserted, because
-// a guard that also refuses the WORKING config is worse than none: without a
-// token the render must fail naming the value, and with one it must render.
+// The binary refuses to run the trace tier without a token, so the render must
+// fail and name the value.
 func TestServiceGraphWithoutTokenIsRefusedAtRender(t *testing.T) {
 	helm := helmBin(t)
 
@@ -277,16 +218,9 @@ func TestServiceGraphWithoutTokenIsRefusedAtRender(t *testing.T) {
 	}
 }
 
-// A human-format agent.logsMetrics.maxBytes ("3MiB") used to pass the
-// string-typed schema and render `-logs-metrics-max-bytes=0`: helm's int64
-// parses any non-number to 0, and the agent defines 0 as "no byte bound, one
-// payload per export" — the OPPOSITE of the requested bound, with no signal
-// anywhere. Two layers now refuse it and this exercises both: the schema's
-// digits-only pattern in the normal path, and the template's own fail()
-// (kubescrape.logsMetricsMaxBytes) under --skip-schema-validation, which is
-// what protects subchart use, where the parent's schema does not apply. Each
-// assertion is on the one thing both error texts name — the value's key —
-// so a future reshuffle of which layer fires first stays green.
+// helm's int64 parses "3MiB" to 0, which the agent reads as "no bound". The schema
+// refuses it, and so must the template, because a parent chart's schema does not
+// apply in subchart use.
 func TestLogsMetricsMaxBytesRejectsHumanSizes(t *testing.T) {
 	helm := helmBin(t)
 	for _, extra := range [][]string{

@@ -16,13 +16,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 )
 
-// nullExporter accepts everything (measures the pipeline, not the network).
+// nullExporter accepts everything, so the pipeline is measured and not the network.
 type nullExporter struct{}
 
 func (nullExporter) ExportLogs(context.Context, plog.Logs) error { return nil }
 
-// benchTailer builds a tailer + one resolved containerd file whose pipeline
-// can be fed directly, bypassing the filesystem (shared with fuzz_test.go).
+// benchTailer feeds one resolved containerd file directly, bypassing the filesystem.
 func benchTailer(b testing.TB, cfg Config) (*Tailer, *file) {
 	b.Helper()
 	cfg.Exporter = nullExporter{}
@@ -51,7 +50,6 @@ func benchTailer(b testing.TB, cfg Config) (*Tailer, *file) {
 	return tl, f
 }
 
-// benchLines is a typical mix: JSON app lines and a plain-text line.
 func benchLines(n int) []string {
 	base := time.Date(2026, 7, 11, 10, 0, 0, 0, time.UTC)
 	out := make([]string, n)
@@ -69,15 +67,13 @@ func benchLines(n int) []string {
 	return out
 }
 
-// feedAll pushes lines through feedLine, as consume does.
 func feedAll(tl *Tailer, f *file, lines []string) {
 	for _, l := range lines {
 		feedOne(tl, f, l)
 	}
 }
 
-// feedOne pushes a single line through feedLine, advancing the file's offsets
-// exactly as consume does.
+// feedOne advances the file's offsets as consume does.
 func feedOne(tl *Tailer, f *file, l string) {
 	start := f.lineStart
 	end := start + int64(len(l)) + 1
@@ -86,8 +82,8 @@ func feedOne(tl *Tailer, f *file, l string) {
 	f.readPos = end
 }
 
-// BenchmarkIngestLine measures the per-line pipeline cost (CRI parse, offset
-// ledger, multiline stages, batch append) without flushing.
+// BenchmarkIngestLine covers the CRI parse, offset ledger, multiline stages and batch
+// append.
 func BenchmarkIngestLine(b *testing.B) {
 	tl, f := benchTailer(b, Config{Multiline: true})
 	lines := benchLines(1024)
@@ -102,8 +98,7 @@ func BenchmarkIngestLine(b *testing.B) {
 	}
 }
 
-// benchChunk builds one read-sized (>= 64 KiB, the tailer's scratch buffer)
-// chunk of whole CRI lines, and reports how many lines it holds.
+// benchChunk builds one read-sized chunk of whole CRI lines and returns its line count.
 func benchChunk() ([]byte, int) {
 	var buf []byte
 	n := 0
@@ -117,11 +112,8 @@ func benchChunk() ([]byte, int) {
 	return buf, n
 }
 
-// BenchmarkIngestChunk measures the per-CHUNK cost: the carry buffer plus the
-// per-line pipeline. The only per-line allocation is consume's string(line);
-// anything above that is the pending buffer being reallocated per read. One
-// iteration is one 64 KiB read, so ns/op and B/op are per CHUNK — divide by the
-// reported ns/line's line count for the per-line figure.
+// One iteration is one 64 KiB read, so the figures are per chunk. consume's string(line)
+// should be the only allocation per line.
 func BenchmarkIngestChunk(b *testing.B) {
 	tl, f := benchTailer(b, Config{Multiline: true})
 	chunk, lines := benchChunk()
@@ -134,13 +126,9 @@ func BenchmarkIngestChunk(b *testing.B) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(lines), "ns/line")
 }
 
-// flushShape is one production flush configuration and the per-line
-// allocation ceiling it is held to. BenchmarkIngestFlush REPORTS every shape and
-// TestIngestFlushAllocationBudget ENFORCES every shape: a benchmark cannot fail
-// a build, so a shape carrying a figure but no assertion is documentation, not
-// a budget — which is what enrich+metrics+rules (the one shape through
-// logchain's rules scratch record and MoveAndAppendTo) was until both read
-// their shapes from here.
+// flushShape is a production flush configuration and its allocation ceiling per line.
+// BenchmarkIngestFlush and TestIngestFlushAllocationBudget share the shapes, so every
+// reported shape is also enforced.
 type flushShape struct {
 	name    string
 	cfg     Config
@@ -148,8 +136,8 @@ type flushShape struct {
 	ceiling float64 // allocations per line
 }
 
-// flushShapes builds the shapes afresh (a log-metrics set and a line filter are
-// per-tailer state, so two runs must not share them).
+// flushShapes builds them afresh: a log-metrics set and a line filter hold per-tailer
+// state.
 func flushShapes(tb testing.TB) []flushShape {
 	tb.Helper()
 	set, err := metrics.NewDynamicMetricSet([]metrics.Dynamic{{
@@ -170,20 +158,13 @@ func flushShapes(tb testing.TB) []flushShape {
 		{"plain", Config{Multiline: true}, benchLines(1024), 4},
 		{"enrich", Config{Multiline: true, Chain: logchain.Config{Enrich: true}}, benchLines(1024), 4},
 		{"enrich+metrics+rules", Config{Multiline: true, Chain: logchain.Config{Enrich: true, LogMetrics: set, Rules: rules}}, benchLines(1024), 5},
-		// Every line lifts a resource and a scope attribute. A record lifting a
-		// RESOURCE attribute used to build logattrs.Key up to five times —
-		// twice in scope, once more for the log-metrics bind key, and twice
-		// again when Dest re-ran scope to find the group buildRecord already
-		// had — six allocations a record that no budget covered, since no
-		// other shape configures lifting. Measured 18 allocs/line before the
-		// resource key was built once and the group reused by Dest, 12 after.
+		// Every line lifts a resource and a scope attribute.
 		{"enrich+lift", Config{Multiline: true, Chain: logchain.Config{Enrich: true, LogAttrs: liftExtractor(tb)}}, liftLines(1024), 12},
 	}
 }
 
-// BenchmarkIngestFlush measures the full ingestion path per line: pipeline +
-// record building + export (null), per flushShape — enrich is the production
-// shape.
+// BenchmarkIngestFlush measures pipeline, record building and export; enrich is the
+// production shape.
 func BenchmarkIngestFlush(b *testing.B) {
 	for _, tc := range flushShapes(b) {
 		b.Run(tc.name, func(b *testing.B) {
@@ -198,10 +179,8 @@ func BenchmarkIngestFlush(b *testing.B) {
 					tl.flush(ctx)
 				}
 			}
-			// The tail batch's lines are already counted in N, so its flush is
-			// charged too: left outside the timer (b.Loop stops it on exit),
-			// allocs/op read low by however much of the last batch was
-			// unflushed — 0 at -benchtime=1000x, the true 4/4/5 only at 1s.
+			// b.Loop stops the timer on exit, so the last batch's flush is charged here;
+			// its lines are already in N.
 			b.StartTimer()
 			tl.flush(ctx)
 			b.StopTimer()

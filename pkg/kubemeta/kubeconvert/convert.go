@@ -38,12 +38,8 @@ func podIPs(p *corev1.Pod) []string {
 // container metadata, including the previous incarnation of restarted
 // containers when the kubelet still reports it in lastState.
 //
-// The returned kubemeta.Pod shares no memory with the input object; informer
-// cache objects must not be retained or mutated. That deep-copy guarantee is
-// what the store's treat-as-immutable contract rests on, so it belongs here,
-// on the exported function — it spent a while attached to the unexported
-// podIPs below, where `go doc` and pkg.go.dev showed this function as a bare
-// signature.
+// The result shares no memory with p, so p may be an informer cache object, and
+// the pod and the index share none with each other.
 func FromPod(p *corev1.Pod) (kubemeta.Pod, map[string]kubemeta.Container) {
 	labels, annotations := kubemeta.CopyMeta(p.Labels, p.Annotations)
 	pod := kubemeta.Pod{
@@ -65,10 +61,8 @@ func FromPod(p *corev1.Pod) (kubemeta.Pod, map[string]kubemeta.Container) {
 		pod.StartedAt = &t
 	}
 	if p.DeletionTimestamp != nil {
-		// The pod is draining. Its phase stays Running for the whole grace
-		// period, so this is the only signal that it is going away; the store
-		// derives record.terminating from it and scrape.Scrapeable drops it
-		// from targets.
+		// The only sign that the pod is going away: its phase stays Running for the
+		// whole grace period.
 		t := p.DeletionTimestamp.Time
 		pod.DeletionTimestamp = &t
 	}
@@ -85,7 +79,7 @@ func FromPod(p *corev1.Pod) (kubemeta.Pod, map[string]kubemeta.Container) {
 			statuses[list[i].Name] = &list[i]
 		}
 	}
-	// kubemeta.Container names are unique across all three lists in the pod spec.
+	// Container names are unique across all three lists in the pod spec.
 	collect(p.Status.InitContainerStatuses)
 	collect(p.Status.ContainerStatuses)
 	collect(p.Status.EphemeralContainerStatuses)
@@ -115,9 +109,8 @@ func FromPod(p *corev1.Pod) (kubemeta.Pod, map[string]kubemeta.Container) {
 	return pod, byID
 }
 
-// convertContainer builds the model for one declared container, folding in
-// its runtime status (state, IDs, restart count) when the kubelet has
-// reported one.
+// convertContainer models one declared container. st is nil until the kubelet
+// has reported a status.
 func convertContainer(name, image string, ports []corev1.ContainerPort, typ string, st *corev1.ContainerStatus) kubemeta.Container {
 	c := kubemeta.Container{Name: name, Type: typ, Image: image}
 	for _, pt := range ports {
@@ -150,91 +143,31 @@ func convertContainer(name, image string, ports []corev1.ContainerPort, typ stri
 	return c
 }
 
-// previousIncarnation models the container's PREVIOUS runtime incarnation
-// when the kubelet reports one in lastState: a restarted container gets a new
-// runtime ID, and lookups by the old ID must keep resolving while the pod is
-// alive.
+// previousIncarnation models the run before the current one, from lastState. A
+// restart gives the container a new runtime ID, and lookups by the old one must
+// keep resolving while the pod is alive.
 func previousIncarnation(c kubemeta.Container, st *corev1.ContainerStatus) (kubemeta.Container, bool) {
 	if st == nil || st.LastTerminationState.Terminated == nil || st.LastTerminationState.Terminated.ContainerID == "" {
 		return kubemeta.Container{}, false
 	}
 	term := st.LastTerminationState.Terminated
 	prevID := kubemeta.NormalizeContainerID(term.ContainerID)
-	// The "new runtime ID" premise above FAILS during CrashLoopBackOff: between
-	// restarts the kubelet leaves status.containerID equal to
-	// lastState.terminated.containerID (observed live), so there is no distinct
-	// previous incarnation — the two describe one runtime container, and the
-	// caller indexes both under the same key. Indexing the historical view would
-	// clobber the live one, and GET /v1/containers/{id} would then answer
-	// "terminated" + an exitCode for an ID the pod document in the SAME response
-	// reports as waiting/CrashLoopBackOff (and would carry the CURRENT
-	// restartCount and image on a record presented as history). The current
-	// status is authoritative for its own ID; do not remove this guard.
-	//
-	// WHAT THE GUARD COSTS, said plainly because the API model cannot hold both
-	// views at once (kubemeta.Container has no last-terminated section): for the
-	// duration of the backoff window, that ID's entry carries the LIVE
-	// container's state — waiting + waitingReason=CrashLoopBackOff — and
-	// therefore serves NO exitCode, startedAt or finishedAt for the run that
-	// just crashed. Attribution is unaffected (pod, namespace, container name,
-	// image, labels, owners are the same either way); only the crashed run's
-	// exit detail is missing, and nothing in this model reports it during the
-	// window — a consumer that needs it must read the pod's
-	// status.lastState.terminated from the Kubernetes API. The answer for that
-	// one ID also CHANGES when the kubelet finally
-	// starts the next incarnation: status.containerID becomes the new
-	// container's, this ID becomes a genuine previous incarnation, and it is
-	// served terminated + exitCode from then on (until the pod's tombstone TTL).
-	// Both are deliberate. A single ID must have exactly ONE state in a response
-	// — serving the terminated view under an ID the same body reports as live
-	// makes the two halves contradict each other, and every consumer keying off
-	// the container ID (the tailer attributing the log file the container is
-	// about to write to again, the cadvisor router) would then attribute LIVE
-	// data to a record marked terminated with an exit code. Missing history is
-	// recoverable; a self-contradicting response is not.
+	// During CrashLoopBackOff the kubelet reports the crashed container's ID as the
+	// current one too. The current status must win, or one response would give one
+	// ID two states. The cost is that the crashed run's exit code and times are not
+	// served until the next incarnation starts.
 	if prevID == c.ID {
 		return kubemeta.Container{}, false
 	}
-	// A distinct incarnation: it shares nothing with the current one, so the
-	// record is BUILT from a literal rather than copied from the live container
-	// and cleared. Only the SPEC-derived fields carry over (name, type, ports —
-	// the Ports slice cloned so the two views share no array); everything else
-	// is answered from lastState or left absent. It used to be the copy-and-
-	// clear, which made every STATUS field added to kubemeta.Container inherit
-	// the LIVE container's value onto a record presented as HISTORY until
-	// somebody remembered to clear it here — which is exactly how Image, ImageID
-	// and RestartCount leaked. TestPreviousIncarnationCarriesOnlyTheSpecFields
-	// pins the literal's shape.
+	// A literal, not a cleared copy of c: a status field added to the model would
+	// otherwise carry the live container's value into the previous run.
 	//
-	// Two of the live container's fields are deliberately ABSENT because
-	// corev1.ContainerStateTerminated carries no image at all, so they cannot be
-	// answered and are omitted rather than guessed:
+	// Image and ImageID stay empty because lastState has neither. The spec's image
+	// may have changed since that run (kubectl set image restarts the container), and
+	// the crashed run's logs would then name the image that replaced it.
 	//
-	//   - Image is the SPEC's image, and spec.containers[].image is one of the
-	//     few mutable pod-spec fields. `kubectl set image` (or any controller
-	//     patching it) restarts the container, leaves the crashed incarnation's
-	//     ID in lastState, and serving the live image would answer every lookup
-	//     of that ID with the NEW image — the most misleading possible answer to
-	//     the one question the field is read for ("which image version
-	//     crashed?"), stamped by the tailer onto every record of that
-	//     incarnation's log file.
-	//   - ImageID is the digest the runtime resolved for the CURRENT container,
-	//     which is not even a value the operator wrote.
-	//
-	// Both are `omitempty` in the model and are read behind a non-empty check by
-	// the agent's resource builder, so absence reads as absence rather than as
-	// an empty attribute on every record of a restarted container's logs.
-	//
-	// RestartCount, by contrast, IS derivable: the kubelet increments it when the
-	// NEW container starts, so the incarnation that just terminated ran as N-1.
-	// Clamped, because a status can carry a lastState with restartCount 0 (a
-	// container replaced without the counter moving — an image change on a
-	// never-restarted container), and a negative count is not a thing.
-	//
-	// Only the Ports slice is cloned, never the whole container: the three
-	// time/exit pointers cloneContainer would copy are fillTerminated's to set,
-	// and cloning them allocated up to three values per restarted container per
-	// upsert, on the informer callback path, to discard them.
+	// The kubelet increments RestartCount when the new container starts, hence -1;
+	// lastState can come with a count of 0.
 	prev := kubemeta.Container{
 		Name:         c.Name,
 		Type:         c.Type,
@@ -248,13 +181,8 @@ func previousIncarnation(c kubemeta.Container, st *corev1.ContainerStatus) (kube
 	return prev, true
 }
 
-// cloneContainer returns a copy of c that shares no memory with it, so a
-// container value stored in a second place (byID, or a prior incarnation) is
-// independent of the one appended to pod.Containers. The struct copy alone
-// leaves the slice and every POINTER field aliased — convertContainer allocates
-// StartedAt/FinishedAt/ExitCode once per container and both views then point at
-// it. Nothing mutates them today; this is a public model whose two views must
-// not become a trap for the code that eventually does.
+// cloneContainer returns a copy of c that shares no memory with it. A new slice
+// or pointer field in kubemeta.Container must be cloned here too.
 func cloneContainer(c kubemeta.Container) kubemeta.Container {
 	c.Ports = clonePorts(c.Ports)
 	c.StartedAt = cloneTime(c.StartedAt)
@@ -266,8 +194,7 @@ func cloneContainer(c kubemeta.Container) kubemeta.Container {
 	return c
 }
 
-// clonePorts copies a container's declared ports into their own array (nil for
-// nil, so an absent list stays absent).
+// clonePorts keeps nil as nil, so that an absent list stays absent.
 func clonePorts(ports []kubemeta.ContainerPort) []kubemeta.ContainerPort {
 	if ports == nil {
 		return nil

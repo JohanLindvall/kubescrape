@@ -1,24 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-// Package otlpingest receives OTLP pushed by applications — logs and metrics on
-// the node agent's -ingest listeners, traces on the trace tier's application
-// ports (ServerConfig.Traces) — and enriches each resource with Kubernetes
-// metadata deduced from a container ID or pod UID already present on the data
-// (or, opt-in, from the connection's peer address), then hands the result to
-// the shared exporter. It closes the "apps push OTLP for enrichment" gap that
-// otherwise requires a separate collector with the k8sattributes processor.
+// Package otlpingest receives OTLP pushed by applications (logs and metrics on the
+// node agent's -ingest listeners, traces on the trace tier's application ports),
+// enriches each resource with Kubernetes metadata found by a container ID or pod
+// UID on the data (or, opt-in, by the connection's peer address), and hands the
+// result to the shared exporter.
 //
-// The sender is authoritative for the DESCRIPTIVE attributes it chose to
-// declare, which enrichment never overwrites. Two exceptions, both deliberate:
-// the RESOLVED-IDENTITY keys (k8s.namespace.name and its siblings), which this
-// receiver just read from the API server for that resource and which overwrite
-// the sender's claim (Enricher.resolvedWins — routing keys tenancy on them);
-// and the split path, where a resource describes an object OTHER than the
-// sender and that object's resolved identity replaces the copied sender's
-// (split.go, overwriteAttrs). On the application-facing listeners the sender's
-// Kubernetes identity CLAIM is stripped at receipt as well, before anything
-// resolves — nothing at an unauthenticated door can verify it
-// (ServerConfig.ReservedAttrs, wired from Enricher.SenderIdentityStrip).
+// The sender is authoritative for the descriptive attributes it declares. Resolved
+// identity (k8s.namespace.name and siblings) overwrites the sender's claim, and on
+// the split path a resource describing another object takes that object's identity.
+// Application-facing listeners also strip the sender's Kubernetes identity claim at
+// receipt (ServerConfig.ReservedAttrs).
 package otlpingest
 
 import (
@@ -39,8 +31,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// MetadataSource resolves pod/container metadata; implemented by
-// metaclient.Client.
+// MetadataSource is implemented by metaclient.Client.
 type MetadataSource interface {
 	Container(ctx context.Context, id string, wait time.Duration) (*kubemeta.ContainerMetadata, error)
 	PodByUID(ctx context.Context, uid string) (*kubemeta.Pod, error)
@@ -57,15 +48,15 @@ const (
 	// MetricsDatapoint reads the ID from each data point's attributes and
 	// splits the points into one resource per distinct object.
 	MetricsDatapoint MetricsMode = "datapoint"
-	// MetricsAuto enriches from the resource attributes when an ID is present
-	// there, otherwise falls back to per-data-point splitting.
+	// MetricsAuto enriches from the resource attributes when they attribute every
+	// point correctly, and otherwise splits per data point.
 	MetricsAuto MetricsMode = "auto"
 )
 
 // Config configures the enricher.
 type Config struct {
-	// ContainerIDKeys are the attribute keys inspected for a container ID
-	// (checked first — a container ID resolves the exact incarnation).
+	// ContainerIDKeys are the attribute keys inspected for a container ID, checked
+	// first because it names the exact incarnation.
 	ContainerIDKeys []string
 	// PodUIDKeys are the attribute keys inspected for a pod UID.
 	PodUIDKeys []string
@@ -74,33 +65,17 @@ type Config struct {
 	Wait time.Duration
 	// MetricsMode selects resource-level vs data-point enrichment.
 	MetricsMode MetricsMode
-	// PeerIPFallback resolves the sending pod by the connection's peer IP
-	// when the resource carries no container ID or pod UID, and merges its
-	// k8s attributes per mergeAttrs (the sender's descriptive attributes are
-	// kept; the resolved-identity keys overwrite the sender's). Opt-in: peer
-	// IPs can be rewritten by NAT, and hostNetwork senders share the node IP
-	// (those never resolve — the metadata service only indexes pod-IP-owning
-	// pods).
+	// PeerIPFallback resolves the sending pod by the connection's peer IP when the
+	// resource carries no container ID or pod UID. Opt-in: NAT can rewrite peer
+	// IPs, and hostNetwork senders never resolve.
 	//
-	// It is only ever correct at FIRST RECEIPT. The peer address names the
-	// process at the other end of THIS connection, so it means the sender
-	// exactly once: on the hop the sender itself opened. Any relay of the same
-	// payload — an internal re-shard hop, a proxy, a mesh sidecar that
-	// terminates — presents its own address, and attributing an application's
-	// telemetry to a relay's pod is silent, plausible-looking, wrong data. That
-	// is why the enricher runs on the tier's application-facing listener and on
-	// nothing else, and why PeerReject exists as the backstop.
+	// It is only correct at first receipt. Any relay of the payload presents its
+	// own address, and its pod would silently get the application's telemetry.
 	PeerIPFallback bool
-	// PeerReject vetoes a peer-IP attribution after the lookup resolves. It is
-	// the explicit failure mode for an address that was rewritten in flight: the
-	// receiver knows which pods are its OWN workload's, and a connection whose
-	// source is one of those did not come from an application. Rejecting is
-	// counted (kubescrape_ingest_resources_total{outcome="peer_ip_rejected"}) and
-	// leaves the resource unenriched, which is a visible gap rather than a
-	// confident lie.
-	//
-	// nil accepts every resolution (the node-local case, where the peer is a pod
-	// on this node by construction).
+	// PeerReject vetoes a peer-IP attribution after the lookup resolves, for an
+	// address rewritten in flight: a peer that is one of the receiver's own pods is
+	// not an application. A rejection is counted as peer_ip_rejected and leaves the
+	// resource unenriched. nil accepts every resolution.
 	PeerReject func(pod *kubemeta.Pod) bool
 	// Attrs builds the k8s resource attributes (nil = built-in defaults).
 	Attrs *attrs.Builder
@@ -111,11 +86,8 @@ type Config struct {
 	Logger *slog.Logger
 }
 
-// DefaultContainerIDKeys and DefaultPodUIDKeys are the resource-attribute
-// keys inspected when Config leaves ContainerIDKeys/PodUIDKeys unset. Exported
-// so the agent's flag defaults (-ingest-container-id-keys /
-// -ingest-pod-uid-keys) are BUILT from them rather than restating them — the
-// two spellings had nothing keeping them equal. Treat as immutable.
+// DefaultContainerIDKeys and DefaultPodUIDKeys are used when Config leaves the keys
+// unset, and are the agent's flag defaults. Treat as immutable.
 var (
 	DefaultContainerIDKeys = []string{"container.id", "k8s.container.id"}
 	DefaultPodUIDKeys      = []string{"k8s.pod.uid"}
@@ -142,7 +114,6 @@ func (c Config) metricsMode() MetricsMode {
 	return c.MetricsMode
 }
 
-// Enricher attributes pushed telemetry.
 type Enricher struct {
 	cfg             Config
 	containerIDKeys []string
@@ -150,23 +121,14 @@ type Enricher struct {
 	mode            MetricsMode
 	log             *slog.Logger
 
-	// peerWarnGate/lookupWarnGate/waitWarnGate throttle their warnings; the
-	// enricher is shared by concurrent handlers, which is the throttles'
-	// contract.
 	peerWarnGate   logdedupe.Throttle
 	lookupWarnGate logdedupe.Throttle
 	waitWarnGate   logdedupe.Throttle
-	// metaWarnGate throttles the metadata-service-is-broken warning. Keyless:
-	// there is one metadata service and one condition, and every id in every
-	// push meets it at once.
-	metaWarnGate logdedupe.Throttle
-	// splitCapWarnGate throttles the splitter's degradation line. Keyed by
-	// which bound bound (groups vs copied bytes), so the one that fires
-	// constantly cannot hide the other.
+	metaWarnGate   logdedupe.Throttle
+	// splitCapWarnGate is keyed by which bound bound, so neither hides the other.
 	splitCapWarnGate *logdedupe.Table
 }
 
-// NewEnricher creates an Enricher.
 func NewEnricher(cfg Config) *Enricher {
 	log := cfg.Logger
 	if log == nil {
@@ -183,15 +145,9 @@ func NewEnricher(cfg Config) *Enricher {
 	}
 }
 
-// EnrichLogs enriches every resource in ld in place, merging per mergeAttrs
-// (the resolved-identity keys overwrite the sender's; everything else the
-// sender set is kept). It is resource-only, like EnrichTraces: the per-record
-// half of the log path — scrub, lift, line enrichment, log-metrics, rules —
-// is the server's applyLogChain (ServerConfig.Scrub, EnrichLines and the
-// rest), which runs right after this. Resource enrichment reads no body, so
-// scrubbing there rather than here changes nothing it could see.
+// EnrichLogs enriches every resource in ld in place. The per-record half of the log
+// path is the server's applyLogChain.
 func (e *Enricher) EnrichLogs(ctx context.Context, ld plog.Logs) {
-	// One lookup + attribute build per distinct ID across the request.
 	cache := newReqCache()
 	rls := ld.ResourceLogs()
 	for i := 0; i < rls.Len(); i++ {
@@ -200,13 +156,10 @@ func (e *Enricher) EnrichLogs(ctx context.Context, ld plog.Logs) {
 }
 
 // usesPeerIP reports whether this enricher ever reads the connection's peer
-// address — its opt-in peer-IP fallback (Config.PeerIPFallback), the only
-// reader — so the transports can skip stamping it (Server.stampPeer). Safe on
-// a nil receiver.
+// address, so the transports can skip stamping it. Safe on a nil receiver.
 func (e *Enricher) usesPeerIP() bool { return e != nil && e.cfg.PeerIPFallback }
 
-// EnrichTraces enriches every resource in td in place (traces are otherwise a
-// passthrough signal).
+// EnrichTraces enriches every resource in td in place.
 func (e *Enricher) EnrichTraces(ctx context.Context, td ptrace.Traces) {
 	cache := newReqCache()
 	rss := td.ResourceSpans()
@@ -215,10 +168,8 @@ func (e *Enricher) EnrichTraces(ctx context.Context, td ptrace.Traces) {
 	}
 }
 
-// EnrichMetrics enriches md according to the configured mode, returning the
-// (possibly regrouped) metrics to export. Export the RETURNED value: when the
-// push is regrouped (datapoint mode, or auto demoted to it) md is consumed —
-// its data points are moved into the result, not copied (splitAndEnrich).
+// EnrichMetrics enriches md according to the configured mode. Export the returned
+// value: when the push is regrouped, md's data points are moved into it.
 func (e *Enricher) EnrichMetrics(ctx context.Context, md pmetric.Metrics) pmetric.Metrics {
 	switch e.mode {
 	case MetricsDatapoint:
@@ -227,10 +178,8 @@ func (e *Enricher) EnrichMetrics(ctx context.Context, md pmetric.Metrics) pmetri
 		e.enrichMetricResources(ctx, newReqCache(), md)
 		return md
 	default: // auto
-		// One cache for the decision AND the enrichment that follows — on BOTH
-		// branches, so the resolvability probes the decision makes are not paid
-		// for twice (a demoted payload's groupers reuse them) and the lookup
-		// budget spans the whole push rather than re-arming at the demotion.
+		// One cache for the decision and the enrichment, so probes are not paid for
+		// twice and the lookup budget spans the whole push.
 		cache := newReqCache()
 		if e.resourceModeSuffices(ctx, cache, md) {
 			e.enrichMetricResources(ctx, cache, md)
@@ -241,8 +190,7 @@ func (e *Enricher) EnrichMetrics(ctx context.Context, md pmetric.Metrics) pmetri
 }
 
 // enrichMetricResources enriches each ResourceMetrics from its own resource
-// attributes, against the caller's request cache (the auto-mode decision's, so
-// its lookups are reused, or a fresh one).
+// attributes.
 func (e *Enricher) enrichMetricResources(ctx context.Context, cache *reqCache, md pmetric.Metrics) {
 	rms := md.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {
@@ -251,23 +199,12 @@ func (e *Enricher) enrichMetricResources(ctx context.Context, cache *reqCache, m
 }
 
 // enrichAttrs resolves the id on a resource's attributes a and merges the k8s
-// attributes it maps to per mergeAttrs: the resolved-identity keys overwrite
-// the sender's claim, every other attribute the sender set is kept. The token
-// comes from resolvableToken, the chooser every mode shares, and a resource
-// carrying no id falls back to the connection's peer.
-//
-// The outcome is counted exactly ONCE per call, i.e. per RESOURCE:
-// kubescrape_ingest_resources_total counts resources, so a resource carrying
-// two unresolvable ids must not tally two (attrsFor, which resolvableToken
-// probes the container id through, counts nothing). enriched keys on RESOLVED,
-// not on a non-empty rendering: the operator's attribute filter can empty the
-// build for an object the lookup found, and that must not read as unresolved.
-// cache memoises the lookups per token for the duration of one request.
+// attributes it maps to; a resource without one falls back to the connection's
+// peer. The outcome is counted exactly once per call, i.e. per resource.
 func (e *Enricher) enrichAttrs(ctx context.Context, a pcommon.Map, cache *reqCache) {
 	tok := e.resolvableToken(ctx, cache, a)
 	if tok == "" {
-		// Resolved by the connection, not by an attribute: no key on a is the
-		// lookup input, so none is exempt from the overwrite.
+		// No attribute was the lookup input, so none is exempt from the overwrite.
 		if built, resolved := e.peerFallback(ctx, cache); resolved {
 			e.mergeAttrs(built, a, nil)
 		}
@@ -292,7 +229,6 @@ func valueUnder(a pcommon.Map, keys []string) (string, bool) {
 	return "", false
 }
 
-// hasID reports whether a carries a container id or pod uid.
 func (e *Enricher) hasID(a pcommon.Map) bool {
 	if _, ok := valueUnder(a, e.containerIDKeys); ok {
 		return true
@@ -308,7 +244,6 @@ func (e *Enricher) containerID(a pcommon.Map) string {
 	return kubemeta.NormalizeContainerID(v)
 }
 
-// hasBothIDs reports whether a carries an id of each kind.
 func (e *Enricher) hasBothIDs(a pcommon.Map) bool {
 	_, cOK := valueUnder(a, e.containerIDKeys)
 	if !cOK {
@@ -318,20 +253,13 @@ func (e *Enricher) hasBothIDs(a pcommon.Map) bool {
 	return uOK
 }
 
-// resolvableToken picks the id token to attribute a resource (or data point)
-// by, preferring the container id — it names the exact incarnation — but
-// falling back to the pod uid when the container id does not resolve. A stale
-// container id (the container restarted, or its tombstone expired) must not
-// veto a pod uid the sender also supplied. The lookup only runs when BOTH kinds
-// are present, so the common single-id case costs nothing extra.
+// resolvableToken picks the id token to attribute a resource or data point by, in
+// every mode. It prefers the container id, which names the exact incarnation, but
+// falls back to the pod uid when that does not resolve: a stale container id must
+// not veto it. A lookup runs only when both kinds are present.
 //
-// It is the one token chooser, for resources and points in every mode; auto mode
-// alone first exempts points repeating their sender's container id
-// (anyForeignDataPointID). It asks attrsFor, not the wait-free probe: that is the
-// lookup the chosen token is attributed with, so the choice cannot differ from
-// the attribution and costs nothing extra when the container id resolves.
-//
-// It runs per DATA POINT, so its tokens are interned (reqCache.token).
+// It asks attrsFor, not the wait-free probe, so the choice cannot differ from the
+// attribution that follows.
 func (e *Enricher) resolvableToken(ctx context.Context, cache *reqCache, a pcommon.Map) string {
 	cVal, cOK := valueUnder(a, e.containerIDKeys)
 	uVal, uOK := valueUnder(a, e.podUIDKeys)
@@ -349,15 +277,9 @@ func (e *Enricher) resolvableToken(ctx context.Context, cache *reqCache, a pcomm
 	return ""
 }
 
-// buildFor renders the configured k8s resource attributes for a resolved pod
-// (and, when the ID named one, its exact container) — the one build shared by
-// the token path (attrsFor) and the peer-IP path (peerAttrs).
-//
-// It returns the scratch resource's OWN attribute map rather than a copy of it:
-// the resource is local and never escapes any other way, and a built map is
-// READ-ONLY by contract (see emptyAttrs — every consumer Ranges over it and
-// writes to its own destination). The copy doubled the allocations of every
-// resolved attribution for nothing (TestBuildForDoesNotCopyTheMapItBuilt).
+// buildFor renders the configured k8s resource attributes for a resolved pod and,
+// when the ID named one, its container. The returned map is read-only by contract
+// (see emptyAttrs), which is why it is not a copy.
 func (e *Enricher) buildFor(pod *kubemeta.Pod, container *kubemeta.Container) pcommon.Map {
 	r := pcommon.NewResource()
 	actx := attrs.Context{Pod: pod, Container: container}
@@ -368,64 +290,29 @@ func (e *Enricher) buildFor(pod *kubemeta.Pod, container *kubemeta.Container) pc
 	return r.Attributes()
 }
 
-// emptyAttrs is the shared "nothing was built" attribute map. Every consumer of
-// a built map only READS it (mergeAttrs/overwriteAttrs Range over the source) —
-// the contract that also lets buildFor hand out the map it built — so the
-// not-applicable answers need no map of their own — and they are the
-// common ones: an unresolved token per distinct id, and the peer fallback on
-// every id-less resource of every push while the fallback is off, which is the
-// default.
+// emptyAttrs is the shared "nothing was built" map. Consumers of a built map must
+// only read it.
 var emptyAttrs = pcommon.NewMap()
 
 // mergeAttrs adds src's attributes to dst. The sender stays authoritative about
-// ITSELF — attrs.FillAbsent's rule, which the self-metadata stamping still
-// applies verbatim — with ONE class of exception this receiver cannot share:
-// the RESOLVED-IDENTITY keys (attrs.ReservedIdentity), which it just derived
-// from the API server for this very resource, overwrite whatever the sender
-// claimed.
+// itself, except that the resolved-identity keys (attrs.ReservedIdentity) overwrite
+// its claim. That is a security boundary: internal/agent/route keys tenancy on
+// k8s.namespace.name, so a kept claim would export a pod's records under another
+// tenant's headers.
 //
-// The exception is a security boundary, not tidiness, and it is the same one
-// attrs.ReservedIdentity documents for the pod-annotation surface.
-// internal/agent/route keys TENANCY on k8s.namespace.name: a plain
-// FillAbsent left a sender's own value in place, so a pod in namespace
-// `attacker` could push `k8s.namespace.name: payments` beside its real
-// container.id and have its records exported to the payments route, under that
-// route's endpoint and X-Scope-OrgID — while the SAME resource carried
-// `service.namespace: default`, this receiver's own resolution of the same
-// fact, written under a different key. One resource, two answers, and the one
-// the router read was the sender's. The sibling keys forge series identity in
-// the backend and on every log-derived metric bound to the resource.
+// Residual: this corrects only resources the lookup resolved, and only keys the
+// builder emits. Filtering k8s.namespace.name out of resourceAttributes leaves the
+// sender's copy, which is why application-facing listeners also strip these keys at
+// receipt (SenderIdentityStrip).
 //
-// The OTLP service triple is deliberately NOT in that set: service.name is
-// descriptive, and a sender renaming its own series is what the key is for,
-// while service.namespace and service.instance.id are the two dimensions
-// beside it — see senderControlledIdentity, whose exemption resolvedWins
-// applies here so the receipt strip and this overwrite agree about what a
-// sender owns.
-//
-// The residual, stated: this can only correct a resource the lookup RESOLVED,
-// and it can only correct the keys the builder actually emitted for it (an
-// operator who filters k8s.namespace.name out of the ingest pipeline's
-// resourceAttributes leaves the sender's copy as the only one there is). For an
-// UNRESOLVABLE resource the sender's declaration is the only namespace that
-// exists, which is why the application-facing listeners also strip these keys
-// at receipt — see Enricher.SenderIdentityStrip.
-//
-// by is the lookup-key set the resolution was made BY (e.containerIDKeys or
-// e.podUIDKeys, per the kind of token that resolved; nil when the attribution
-// came from the connection's peer address) — see resolvedWins for why only
-// that kind is exempt.
-//
-// attrs.Merge does the writing, linear in both sides: a per-key Put loop is
-// quadratic, and here BOTH are tenant-authored (the resolved pod's label
-// count, the sender's resource width), merged once per resource of every push.
+// by is the key set of the token kind that resolved, or nil for a peer-IP
+// attribution (see resolvedWins). Use attrs.Merge, not a Put per key, which is
+// quadratic in two tenant-chosen widths.
 func (e *Enricher) mergeAttrs(src, dst pcommon.Map, by []string) {
 	attrs.Merge(src, dst, func(k string) bool { return e.resolvedWins(k, by) })
 }
 
-// lookupKeysOf is the configured attribute-key set a kind-tagged token's value
-// is read from: the pod-uid keys for a pod-uid token, the container-id keys
-// otherwise.
+// lookupKeysOf is the configured attribute-key set a token's value is read from.
 func (e *Enricher) lookupKeysOf(token string) []string {
 	if strings.HasPrefix(token, tokPodUID) {
 		return e.podUIDKeys
@@ -433,54 +320,20 @@ func (e *Enricher) lookupKeysOf(token string) []string {
 	return e.containerIDKeys
 }
 
-// resolvedWins reports whether THIS receiver's resolution of a key outranks
-// the sender's claim about it.
+// resolvedWins reports whether the receiver's resolution of a key outranks the
+// sender's claim: yes for reserved-identity keys, with two exceptions.
+// SenderIdentityStrip derives from this predicate, so the two cannot disagree.
 //
-// Reserved-identity keys yes (see mergeAttrs) — with TWO exceptions. The
-// receipt strip is this very predicate (Enricher.SenderIdentityStrip filters
-// attrs.ReservedIdentityKeys() through it), so the strip and the merge cannot
-// disagree about what a sender owns: if they did, the exemption would hold only
-// on the path it is least needed and evaporate on the common one. The one input
-// they legitimately differ in is the lookup input's WIDTH, below: the strip
-// runs before anything resolves and passes BOTH kinds as `by` (stripping a
-// lookup key there would leave enrichment nothing to resolve by), while the
-// merge passes the kind that resolved.
+//   - by, the lookup keys of the kind that resolved. The answer is a function of
+//     that value, and rewriting it (`cafe01` to `containerd://cafe01`) would break
+//     a join key the sender uses elsewhere. The other kind is not exempt: when
+//     container.id resolved, a non-matching k8s.pod.uid would leave one resource
+//     naming two pods.
+//   - senderControlledIdentity. Taking those would rename a resolved sender's job
+//     and pin its instance to the container ID, a new series on every restart.
 //
-// The LOOKUP INPUT — `by`, the key set of the KIND the resolution was made BY
-// (container.id or k8s.pod.uid, per-Enricher configuration via
-// -ingest-container-id-keys / -ingest-pod-uid-keys — which is why this hangs
-// off the Enricher rather than being a package function): the answer is a
-// function of the value the sender wrote there, so there is no independent
-// truth to correct it with, and rewriting it into this agent's own spelling (a
-// raw `cafe01` becoming `containerd://cafe01`) would silently change a join key
-// the sender's other telemetry uses. The OTHER kind is not exempt, because that
-// premise is false for it: when container.id resolved, a sender's k8s.pod.uid
-// is a claim this receiver can check against the pod it just read, and leaving
-// a non-matching one in place shipped one resource naming two pods (the
-// resolved k8s.pod.name/namespace beside a foreign uid). An honest sender's
-// matching uid is overwritten with the same value. The reverse direction
-// changes nothing today — a pod-uid resolution builds no container.id — and a
-// peer-IP attribution (by == nil) exempts nothing, since no attribute was its
-// input.
-//
-// senderControlledIdentity (service.namespace / service.instance.id): the
-// sender names ITSELF to the backend with the OTLP service triple, and
-// service.name — the half that picks which workload's series a sample joins —
-// is sender-controlled by design. Neither of the other two steers anything in
-// kubescrape (routing keys on k8s.namespace.name), so there is nothing here to
-// "correct"; taking them costs a resolved sender its declared job+instance
-// pair, renaming its job to <k8s-namespace>/<service.name> and pinning its
-// instance to the container ID, which changes on every restart and mints a
-// fresh series each time. The k8s.*/container.* siblings are different in kind
-// and still lose: those are facts about the cluster this receiver just read
-// from the API server, and one of them is what route keys tenancy on.
-//
-// The DESCRIBING arm deliberately differs: on the datapoint/split path a
-// resource names an object OTHER than the sender, so the sender's service
-// triple is its own and not the described object's — split.go strips the whole
-// of attrs.SenderIdentityKeys() (service.name included) before overwriteAttrs
-// rather than merging. "The sender is authoritative about itself" is the same
-// rule in both places; only the question of whose resource it is changes.
+// This is for a sender's own resource. One describing another object loses the
+// whole of the sender's identity instead (split.go).
 func (e *Enricher) resolvedWins(k string, by []string) bool {
 	if !attrs.ReservedIdentity(k) {
 		return false
@@ -491,41 +344,21 @@ func (e *Enricher) resolvedWins(k string, by []string) bool {
 	return !slices.Contains(by, k)
 }
 
-// overwriteAttrs sets src's attributes on dst, replacing what the sender set.
-// Used only where the resource describes an object OTHER than the sender (the
-// datapoint-split path): there the sender's identity attributes name itself,
-// not the object, so they are not authoritative. Keys absent from src are left
-// alone. attrs.Merge for mergeAttrs' reason: linear in both sides.
+// overwriteAttrs sets src's attributes on dst, replacing what the sender set. Only
+// for a resource describing an object other than the sender.
 func overwriteAttrs(src, dst pcommon.Map) { attrs.Merge(src, dst, replaceAll) }
 
-// replaceAll is overwriteAttrs' replace predicate: a package func, so passing
-// it costs no closure.
+// replaceAll is a package func so that passing it costs no closure.
 func replaceAll(string) bool { return true }
 
-// peerRejectWarnEvery throttles the rejected-peer warning. A relay in front of
-// the listener rewrites EVERY connection, so the condition is either absent or
-// universal; one line per push would bury the diagnosis in its own symptom.
 const peerRejectWarnEvery = time.Minute
 
-// peerAttrs returns the k8s attributes of the pod owning the connection's peer
-// IP, resolved at most ONCE per request, and reports whether the lookup
-// RESOLVED and whether the resolution was REJECTED (see Config.PeerReject) as
-// opposed to simply not resolving. resolved comes from the lookup, not from
-// the rendering: the operator's attribute filter can empty the build for a pod
-// the lookup found.
-//
-// The peer is a property of the connection, so every resource in a payload has
-// the same one — yet this ran per resource, and /v1/pod-ips is deliberately
-// uncacheable (recycled IPs need immediacy), so 500 ID-less resources meant 500
-// serial round trips inside the handler. Worse, two resources of one payload
-// could be attributed differently if the index changed mid-request. The cache
-// is per request (the enricher itself is shared by concurrent handlers, so
-// nothing may be memoised on it).
+// peerAttrs returns the k8s attributes of the pod owning the connection's peer IP,
+// and whether the lookup resolved or was rejected (Config.PeerReject). It is
+// resolved at most once per request: every resource shares the peer, the endpoint
+// is uncacheable, and two resources of one payload must not be attributed
+// differently.
 func (e *Enricher) peerAttrs(ctx context.Context, cache *reqCache) (built pcommon.Map, resolved, rejected bool) {
-	// The memo covers the NOT-APPLICABLE answers too (the fallback is off, or
-	// the transport recorded no address): every id-less resource of a push asks
-	// again, and a fresh empty map per ask was two allocations each on the
-	// default configuration, where the feature is disabled.
 	if cache.peerDone {
 		return cache.peer, cache.peerResolved, cache.peerRejected
 	}
@@ -540,29 +373,15 @@ func (e *Enricher) peerAttrs(ctx context.Context, cache *reqCache) (built pcommo
 	built = emptyAttrs
 	pod, err := e.cfg.Meta.PodByIP(ctx, ip)
 	if err != nil {
-		// Reported exactly as lookupByID reports its own: every id-less sender
-		// takes this path while the fallback is on, so a metadata service that
-		// is not answering would otherwise read only as outcome=unresolved —
-		// the same thing a hostNetwork peer's ordinary 404 says, and the blind
-		// spot noteLookupFailed exists to close. It skips 404s itself and is
-		// throttled, and this runs at most once per request (the memo below).
+		// Reported like lookupByID's failures, or a metadata service that is not
+		// answering would read only as unresolved.
 		e.log.Debug("ingest: pod-ip lookup failed", "peer", ip, "error", err)
 		e.noteLookupFailed(err)
 	} else if pod != nil {
 		if e.cfg.PeerReject != nil && e.cfg.PeerReject(pod) {
-			// The address did not come from an application: something between
-			// the sender and this listener replaced it, and the pod it now names
-			// is one of ours. Attributing the sender's telemetry to that pod
-			// would be wrong in the worst way — confident, plausible, and
-			// wrong on every resource — so nothing is merged.
 			rejected = true
-			// NOT counted here: peerAttrs memoises per REQUEST, and every
-			// sibling outcome (enriched, unresolved, peer_ip) is counted per
-			// RESOURCE. Counting it here made one label of one metric mean a
-			// different denominator from the rest, so the ratios an operator
-			// builds from them were wrong on any multi-resource push. The
-			// caller tallies it; the warn stays here, where its once-per-request
-			// throttle is what is wanted.
+			// Not counted here: this runs once per request, and every outcome of the
+			// counter is per resource (peerFallback).
 			e.warnPeerRejected(ip, pod)
 		} else {
 			resolved = true
@@ -573,18 +392,8 @@ func (e *Enricher) peerAttrs(ctx context.Context, cache *reqCache) (built pcommo
 	return built, resolved, rejected
 }
 
-// peerFallback is peerAttrs plus the outcome accounting: peer_ip when the
-// attribution lands (the caller merges the returned attributes), peer_ip_rejected
-// when Config.PeerReject vetoed it, unresolved otherwise — counted per call,
-// i.e. per RESOURCE on the resource path and per ""-group on the split path,
-// like every other outcome of kubescrape_ingest_resources_total.
-//
-// ONE helper for the two sites because they had drifted: the resource path
-// (enrichAttrs) counted all three outcomes while the splitter's ""-group
-// counted peer_ip and unresolved but NOTHING for a rejected peer — behind a
-// comment claiming the rejection "has already been counted", which no site did
-// — so -ingest-metrics-mode=datapoint (and an auto push demoted to split)
-// under-reported the exact counter Config.PeerReject's doc promises.
+// peerFallback is peerAttrs plus the outcome accounting, counted per resource (per
+// ""-group on the split path). Both paths must count through it.
 func (e *Enricher) peerFallback(ctx context.Context, cache *reqCache) (pcommon.Map, bool) {
 	built, resolved, rejected := e.peerAttrs(ctx, cache)
 	switch {
@@ -606,40 +415,17 @@ func (e *Enricher) warnPeerRejected(ip string, pod *kubemeta.Pod) {
 		"peer", ip, "namespace", pod.Namespace, "pod", pod.Name)
 }
 
-// sameObject reports whether two kind-tagged ID tokens name the same
-// Kubernetes object for ATTRIBUTION. It is the one predicate behind both the
-// auto-mode foreign-point decision (foreignID) and the split path's
-// merge-vs-overwrite choice (metricGrouper.resource).
+// sameObject reports whether two ID tokens name the same Kubernetes object for
+// attribution. The auto-mode decision (foreignID) and the split path's
+// merge-vs-overwrite choice share it so the modes cannot disagree.
 //
-// Sharing it keeps the modes from disagreeing about one pod's co-containers: a
-// point naming container B under container A's resource is foreign in both.
-//
-// The rules, and why each is what it is:
-//
-//   - Both tokens must RESOLVE. An unresolved side is no evidence they match
-//     (and no evidence they differ — foreignID handles that asymmetry).
-//   - Same pod UID. Tokens are KIND-TAGGED, so container.id and k8s.pod.uid
-//     naming one pod differ as strings; comparing the RESOLVED object is the
-//     point of this predicate.
-//   - Two DIFFERENT container names are two objects. Container B's series
-//     must not carry container A's identity, however much pod they share.
-//   - A pod-level token beside a container-level one is the SAME object at
-//     pod grain: a sender that identifies its resource by container.id (every
-//     SDK container detector) and labels points with its own k8s.pod.uid is
-//     describing ITSELF, and calling that foreign demoted it to the split
-//     path, where the overwrite destroyed the service.name it chose
-//     (TestAutoModeKeepsTheSendersOwnIdentity pins it).
-//
-// The identity compared is the LOOKUP RESULT's (idResult.podUID/container),
-// never the built attribute rendering: the operator's enable/disable filter
-// (or defaults: false) can remove k8s.pod.uid from what the builder emits, and
-// reading its absence as "different objects" made a rendering config demote a
-// sender describing itself to the split path — the exact misattribution
-// TestAutoModeKeepsTheSendersOwnIdentity pins for the default config.
-//
-// Both lookups are memoised per request through the same cache the enrichment
-// uses (attrsFor), so a KSM-shaped payload costs no extra round trips — and
-// the resource branch that usually follows reuses the built attributes.
+//   - Both tokens must resolve to the same pod UID. Compare the lookup result, not
+//     the tokens (container.id and k8s.pod.uid can name one pod) and not the built
+//     attributes, which the operator's filter can empty.
+//   - Two different container names are two objects, or container B's series would
+//     carry container A's identity.
+//   - A pod-level token matches a container-level one of that pod: a sender with a
+//     container.id resource and k8s.pod.uid points is describing itself.
 func (e *Enricher) sameObject(ctx context.Context, cache *reqCache, a, b string) bool {
 	if a == "" || b == "" {
 		return false
@@ -650,11 +436,10 @@ func (e *Enricher) sameObject(ctx context.Context, cache *reqCache, a, b string)
 	return sameResolved(e.attrsFor(ctx, cache, a), e.attrsFor(ctx, cache, b))
 }
 
-// sameResolved is sameObject's rule applied to two lookup OUTCOMES, for callers
-// that already hold them (metricGrouper.canonical).
+// sameResolved is sameObject's rule on two lookup outcomes.
 func sameResolved(ra, rb idResult) bool {
 	if !ra.resolved || !rb.resolved {
-		return false // at least one did not resolve: no evidence they match
+		return false
 	}
 	if ra.podUID == "" || rb.podUID == "" || ra.podUID != rb.podUID {
 		return false

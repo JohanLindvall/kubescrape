@@ -2,11 +2,8 @@
 
 package main
 
-// The k8sSecretReader caches FAILURES so one broken monitor ref cannot turn
-// into a permanent `secrets get` stream against the API server. That cache is
-// shared by every agent in the fleet, and Get receives the inbound REQUEST's
-// context — so what it may remember is constrained: a failure that describes
-// the CLUSTER is cacheable, a failure that describes ONE CALLER is not.
+// The failure cache is shared by the whole fleet, but Get runs on one request's
+// context. Only failures that describe the cluster may be cached.
 
 import (
 	"context"
@@ -25,7 +22,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/server"
 )
 
-// countingClient counts Secret GETs and returns a scripted outcome.
 func countingClient(t *testing.T, calls *int, react func() (runtime.Object, error)) *fake.Clientset {
 	t.Helper()
 	c := fake.NewSimpleClientset()
@@ -41,9 +37,8 @@ func secret(ns, name string, data map[string][]byte) *corev1.Secret {
 	return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name}, Data: data}
 }
 
-// A cluster-caused failure IS cached: that is the whole point of the negative
-// cache — one misconfigured monitor ref must not become one API-server GET per
-// agent per scrape cycle, forever.
+// Without this, one misconfigured monitor costs an API-server GET per agent per
+// scrape cycle.
 func TestSecretReaderCachesClusterFailures(t *testing.T) {
 	var calls int
 	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "tok", errors.New("nope"))
@@ -60,12 +55,8 @@ func TestSecretReaderCachesClusterFailures(t *testing.T) {
 	}
 }
 
-// A CALLER-caused failure must NOT be cached. Get takes the inbound request's
-// context, so an agent that disconnects mid-flight — a restart, a rolling
-// update, a client timeout — yields context.Canceled. Remembering that would
-// make one agent going away break that credential for the WHOLE FLEET until
-// the entry expired: every other agent would get the cached error, which
-// handleScrapeAuth reports as a 502.
+// A disconnecting agent cancels its request. Caching that would break the
+// credential for every other agent until the entry expired.
 func TestSecretReaderDoesNotCacheCallerCancellation(t *testing.T) {
 	var calls int
 	r := &k8sSecretReader{client: countingClient(t, &calls, func() (runtime.Object, error) {
@@ -78,8 +69,6 @@ func TestSecretReaderDoesNotCacheCallerCancellation(t *testing.T) {
 		t.Fatal("want an error from the cancelled request")
 	}
 
-	// A DIFFERENT, healthy caller must still reach the API server rather than
-	// inherit the first one's cancellation.
 	r.client = countingClient(t, &calls, func() (runtime.Object, error) {
 		return secret("ns", "tok", map[string][]byte{"token": []byte("v")}), nil
 	})
@@ -92,8 +81,7 @@ func TestSecretReaderDoesNotCacheCallerCancellation(t *testing.T) {
 	}
 }
 
-// The success path still caches, and the two TTLs differ: a failure is held far
-// more briefly than a success, so a fixed RBAC grant takes effect in seconds.
+// A failure is held more briefly, so a fixed RBAC grant takes effect in seconds.
 func TestSecretReaderTTLsDiffer(t *testing.T) {
 	if secretFailureTTL >= secretCacheTTL {
 		t.Fatalf("failure TTL %v must be shorter than the success TTL %v", secretFailureTTL, secretCacheTTL)
@@ -105,10 +93,8 @@ func TestSecretReaderTTLsDiffer(t *testing.T) {
 	}
 }
 
-// Get releases the lock across the API call, so two concurrent misses for one
-// ref race on the way back. A slower FAILURE must not displace the success that
-// already landed: handleScrapeAuth serves a cached error as a 502 to every agent
-// in the fleet, for the whole failure TTL, for a credential this process holds.
+// Get releases the lock during the API call, so two misses can race. A slower
+// failure must not replace a credential that already arrived.
 func TestSecretReaderFailureDoesNotOverwriteALiveSuccess(t *testing.T) {
 	r := &k8sSecretReader{}
 	now := time.Now()
@@ -123,8 +109,6 @@ func TestSecretReaderFailureDoesNotOverwriteALiveSuccess(t *testing.T) {
 		t.Errorf("value = %q, want v", val)
 	}
 
-	// A success still replaces a cached failure — recovery must not wait out
-	// the failure TTL when the value is already in hand.
 	r = &k8sSecretReader{}
 	r.remember(secretCacheKey("ns", "tok", "token"), secretCacheEntry{err: errors.New("transient"), fetched: now})
 	r.remember(secretCacheKey("ns", "tok", "token"), secretCacheEntry{value: "v", fetched: now})
@@ -133,9 +117,8 @@ func TestSecretReaderFailureDoesNotOverwriteALiveSuccess(t *testing.T) {
 	}
 }
 
-// A missing KEY is the client's mistake and stays cacheable, but it must remain
-// matchable through the cache — handleScrapeAuth uses errors.Is to answer 404
-// rather than the retryable 502 it gives cluster failures.
+// A cached missing-key error must still match errors.Is: handleScrapeAuth answers
+// 404 for it and 502 for a cluster failure.
 func TestSecretReaderCachedKeyMissStaysMatchable(t *testing.T) {
 	var calls int
 	r := &k8sSecretReader{client: countingClient(t, &calls, func() (runtime.Object, error) {
@@ -152,11 +135,8 @@ func TestSecretReaderCachedKeyMissStaysMatchable(t *testing.T) {
 	}
 }
 
-// The reader's cache key must be unambiguous for the same reason the
-// /v1/scrape-auth allowlist key must be: a "/" join lets two distinct triples
-// render identically, and this cache is what a repeated scrape-auth lookup
-// reads INSTEAD of the API server — so a collision serves one monitor's
-// credential for another's ref.
+// If two references shared a cache key, one monitor would get another's
+// credential, so a plain "/" join is not enough.
 func TestSecretCacheKeyIsUnambiguous(t *testing.T) {
 	for _, pair := range [][2][3]string{
 		{{"a/b", "c", "d"}, {"a", "b/c", "d"}},
@@ -169,7 +149,6 @@ func TestSecretCacheKeyIsUnambiguous(t *testing.T) {
 	}
 }
 
-// A rotated credential must be picked up once the cached value expires.
 func TestSecretReaderRefetchesAnExpiredValue(t *testing.T) {
 	var calls int
 	value := "old"

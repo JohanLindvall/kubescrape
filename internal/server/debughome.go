@@ -2,14 +2,9 @@
 
 package server
 
-// GET /debug: the metadata service's debug homepage. The agent has one
-// (cmd/kubescrape-agent/debughome.go, plain links — its endpoints take no
-// parameters); this service's most useful debug surface is /v1/explain,
-// which takes a namespace and a pod name, so the homepage carries small
-// FORMS that navigate to the parameterised routes rather than bare links.
-// Served unconditionally — no readiness gate: a service that is NOT ready is
-// exactly when someone reaches for the debug page (the routes themselves
-// still gate).
+// GET /debug: the metadata service's debug homepage. It has no readiness gate,
+// because a service that is not ready is when it is needed most; the routes it
+// links to still gate.
 
 import "net/http"
 

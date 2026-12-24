@@ -11,11 +11,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 )
 
-// journaldBuilt reports that this build contains the journal reader: the
-// `journald` build tag is set. See buildtags.go for the pair.
+// journaldBuilt: see buildtags.go for the pair.
 const journaldBuilt = true
 
-// startJournald starts the systemd journal reader.
 func (p *pipelines) startJournald(ctx context.Context) error {
 	if !*journaldOn {
 		return nil

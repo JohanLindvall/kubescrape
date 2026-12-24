@@ -10,18 +10,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 )
 
-// The enricher re-derives an ARM identity from the record BODY, while the
-// converter parses it from the envelope's own resourceId field and puts it on
-// the OTLP resource. Where both fire, one payload used to ship two values under
-// `cloud.resource_id` — the resource's verbatim, enrich's lowercased — plus
-// `azure.resource_group.id` (the group's full ARM id) beside the resource's
-// `azure.resource_group.name` (the bare name). Measured against a live Event
-// Hub: 286 bytes on every record, 1 MB per 3,500-record payload, and a value a
-// flattening backend picks between on its own.
+// The enricher re-derives an ARM identity from the record body, while the converter
+// puts the envelope's on the OTLP resource. Shipping both would give one payload two
+// values under cloud.resource_id and repeat the identity on every record.
 
-// TestIdentityIsNotDuplicatedOntoEveryRecord drives the real convert path:
-// identity stays on the resource, and the per-record Azure attributes that
-// genuinely vary survive the elision.
+// Identity stays on the resource; per-record Azure attributes survive the elision.
 func TestIdentityIsNotDuplicatedOntoEveryRecord(t *testing.T) {
 	exp := &captureExporter{}
 	src := newFakeSource([][]byte{[]byte(logEnvelope)})
@@ -63,22 +56,17 @@ func TestIdentityIsNotDuplicatedOntoEveryRecord(t *testing.T) {
 				t.Errorf("record still carries %s = %q; the resource already states it", key, v.Str())
 			}
 		}
-		// Eliding identity must not become eliding the record's own metadata.
 		if _, ok := rec.Attributes().Get("azure.category"); !ok {
 			t.Error("record lost azure.category, which varies per record and is not on the resource")
 		}
 	}
 }
 
-// TestIdentityIsKeptWhenTheResourceHasNone pins the gate, which is what makes
-// the elision safe: a resource the converter could not identify (no resourceId
-// on the envelope, or one parseResourceID could not read) leaves enrich's
-// body-derived attributes as the ONLY carrier, and dropping them there would
-// lose the identity rather than de-duplicate it.
+// A resource the converter could not identify leaves enrich's body-derived attributes
+// as the only carrier, so they must be kept.
 //
-// Driven directly rather than through convertLogs: enrich reads the same
-// `resourceId` JSON key the envelope decoder does, so the two cannot be made to
-// disagree from the wire.
+// Driven directly: enrich reads the same `resourceId` key as the envelope decoder, so
+// the two cannot be made to disagree from the wire.
 func TestIdentityIsKeptWhenTheResourceHasNone(t *testing.T) {
 	ld := plog.NewLogs()
 
@@ -117,24 +105,10 @@ func addRecordWithIdentity(lr plog.LogRecord) {
 	a.PutStr("azure.category", "AppLogs")
 }
 
-// TestEnvelopeCategoryAndBodyEventCategoryStayDistinct pins a decision that
-// LOOKS like duplication and is not, so a future cleanup does not "fix" it.
-//
-// Two attributes on this path spell something category-shaped:
-//
-//	azure.category        putLogAttrs, from the envelope's own `category`
-//	azure.event_category  logenrich, from an `eventCategory` key in the BODY
-//
-// They are different SOURCE FIELDS carrying different values — a resource log's
-// `category` is the diagnostic-setting category ("SQLSecurityAuditEvents"),
-// while an activity log's `eventCategory` is "Administrative" — so both are
-// kept, and they are NOT candidates for redundantOnAzureResource the way
-// cloud.resource_id and azure.resource_group.id are.
-//
-// Unifying them under one key would also be a silent regression rather than a
-// tidy-up: the chain runs Stamp (which is where putLogAttrs sets the envelope
-// value) BEFORE enrich, and azurediag uses the OVERWRITING Apply, so enrich's
-// body-derived value would win over the envelope's authoritative one.
+// azure.category (from the envelope's `category`) and azure.event_category (from an
+// `eventCategory` key in the body) look like duplicates but carry different source
+// fields. Under one key, enrich's body-derived value would overwrite the envelope's,
+// since enrich runs after Stamp.
 func TestEnvelopeCategoryAndBodyEventCategoryStayDistinct(t *testing.T) {
 	const envelope = `{"records":[
   {"time":"2026-07-28T10:00:00.0000000Z","resourceId":"` + armID + `","category":"SQLSecurityAuditEvents","eventCategory":"Administrative","level":"Warning","operationName":"AuditEvent"}

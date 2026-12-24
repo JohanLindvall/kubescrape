@@ -10,9 +10,9 @@ import (
 	"testing"
 )
 
-// Two rename rotations inside one sweep window must not destroy the middle
-// incarnation. reopen clears the fd and identity, so until the file is opened
-// again a second rotation has nothing to drain and records no segment.
+// Two renames in one sweep window must not lose the middle incarnation: reopen clears the
+// fd and identity, so until the file is opened again a second rotation would have nothing
+// to drain or record.
 func TestProbeTwoRotationsInOneWindow(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}

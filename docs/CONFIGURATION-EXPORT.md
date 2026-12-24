@@ -1,6 +1,6 @@
 # Configuration: export, buffering, routing and transforms
 
-[Configuration index](CONFIGURATION.md) · [Transport guide](AGENTS-TRANSPORT.md)
+[Configuration index](CONFIGURATION.md) · [Transport invariants](AGENTS-INVARIANTS.md#transport)
 
 - [Agent: OTLP export](#agent-otlp-export)
 - [Disk buffer](#disk-buffer)

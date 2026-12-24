@@ -10,11 +10,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// Fields kubescrape cannot honour must be REPORTED, never silently dropped:
-// the file-path TLS arms (a target then falls back to the system trust store
-// and every scrape fails), a custom metricRelabelings separator (the agent
-// joins with ';', so honouring the rule would invert a keep into a drop), and
-// the monitor-level guard rails like sampleLimit.
+// Fields kubescrape cannot honour must be reported, never silently dropped.
 func TestIgnoredFieldsCoverUninterpreted(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "m"},
@@ -52,18 +48,15 @@ func TestIgnoredFieldsCoverUninterpreted(t *testing.T) {
 			t.Errorf("IgnoredFields missing %q; got %q", want, got)
 		}
 	}
-	// The separator rule must be SUPPRESSED, not applied against the wrong
-	// joined string.
+	// The agent joins with ';', so applying the rule could invert a keep into a
+	// drop.
 	if n := len(m.Endpoints[0].MetricRelabelings); n != 0 {
 		t.Errorf("custom-separator rule was kept (%d rules); it must be skipped", n)
 	}
 }
 
-// filterRunning lives on the ENDPOINT (PodMetricsEndpoint), not on the spec.
-// It was decoded at the spec level for a while, where it could never bind — so
-// the one field the Ignored machinery singles out as most likely to surprise
-// (its default is true, and `false` asks for the OPPOSITE of what
-// scrape.Scrapeable does) was the one silently dropped. Pin the placement.
+// filterRunning lives on the endpoint, not on the spec. Its default is true, and
+// `false` asks for the opposite of what scrape.Scrapeable does.
 func TestFilterRunningIsReportedFromTheEndpoint(t *testing.T) {
 	pm := func(ep map[string]any) *unstructured.Unstructured {
 		return &unstructured.Unstructured{Object: map[string]any{
@@ -81,8 +74,7 @@ func TestFilterRunningIsReportedFromTheEndpoint(t *testing.T) {
 	if got := IgnoredFields(m.Endpoints); !strings.Contains(strings.Join(got, ","), "filterRunning") {
 		t.Errorf("filterRunning: false must be reported as ignored; got %q", got)
 	}
-	// The default (true) matches what kubescrape already does, so it is not a
-	// partial application and must stay quiet.
+	// The default matches what kubescrape does, so it must stay quiet.
 	m, err = ParsePodMonitor(pm(map[string]any{"port": "metrics", "filterRunning": true}))
 	if err != nil {
 		t.Fatalf("ParsePodMonitor: %v", err)
@@ -90,9 +82,7 @@ func TestFilterRunningIsReportedFromTheEndpoint(t *testing.T) {
 	if got := IgnoredFields(m.Endpoints); strings.Contains(strings.Join(got, ","), "filterRunning") {
 		t.Errorf("filterRunning: true agrees with Scrapeable and must not be reported; got %q", got)
 	}
-	// Placed on the SPEC (where it does not belong) it must not be reported —
-	// that spelling is not what the CRD accepts, so claiming we ignored it
-	// would be as wrong as silently dropping the endpoint one.
+	// On the spec the CRD does not accept it, so reporting it would be false.
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "pm"},
 		"spec": map[string]any{
@@ -109,9 +99,7 @@ func TestFilterRunningIsReportedFromTheEndpoint(t *testing.T) {
 		t.Errorf("spec-level filterRunning is not a CRD field; got %q", got)
 	}
 
-	// filterRunning is an endpoint field on the ServiceMonitor CRD too, and
-	// endpointSpec is shared, so the ServiceMonitor arm must report it
-	// identically. Nothing exercised that side.
+	// The ServiceMonitor arm shares endpointSpec and must report it identically.
 	sm := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "sm"},
 		"spec": map[string]any{
@@ -128,9 +116,8 @@ func TestFilterRunningIsReportedFromTheEndpoint(t *testing.T) {
 	}
 }
 
-// portNumber is a PodMonitor endpoint field (container port as a NUMBER). It is
-// not honoured, so an endpoint naming ONLY portNumber resolves to no targets —
-// which must not be silent.
+// An endpoint naming only portNumber resolves to no targets, which must not be
+// silent.
 func TestPodMonitorPortNumberIsReported(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "pm"},
@@ -146,21 +133,15 @@ func TestPodMonitorPortNumberIsReported(t *testing.T) {
 	if got := IgnoredFields(m.Endpoints); !strings.Contains(strings.Join(got, ","), "portNumber") {
 		t.Errorf("portNumber must be reported as uninterpreted; got %q", got)
 	}
-	// And it still yields no targets — the phantom-target guard is unchanged.
+	// It still yields no targets.
 	if len(m.Endpoints) != 1 || m.Endpoints[0].Port != "" || m.Endpoints[0].TargetPort != nil {
 		t.Errorf("portNumber must not be interpreted as a port: %+v", m.Endpoints[0])
 	}
 }
 
-// The ten fields that were not parsed at all, exercised through the REAL decode
-// path (unstructured → DefaultUnstructuredConverter), not just by setting Go
-// struct fields: a quantity, a string list and a plain string each decode
-// differently, and the reflection-based pinning test cannot see that.
-//
-// scrapeProtocols is the one with visible behaviour behind it: the agent
-// negotiates its own Accept header, so an operator who pinned
-// PrometheusText0.0.4 because a target's OpenMetrics is broken gets the
-// opposite of what the CR says.
+// Exercised through the real unstructured decode, which the reflection-based
+// classification test cannot see: a quantity, a string list and a plain string
+// each decode differently.
 func TestNewlyParsedFieldsAreReportedThroughTheDecode(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "m"},
@@ -198,8 +179,8 @@ func TestNewlyParsedFieldsAreReportedThroughTheDecode(t *testing.T) {
 			t.Errorf("%s is set on the CR and not reported: %v", want, got)
 		}
 	}
-	// proxyConnectHeader carries SecretKeySelectors. It is NOT honoured, so it
-	// must not have quietly become a secret channel outside Endpoint.secretRefs.
+	// proxyConnectHeader carries SecretKeySelectors but is not honoured, so it must
+	// not reach the scrape-auth allowlist.
 	ix := NewIndex()
 	if err := ix.Upsert(u); err != nil {
 		t.Fatal(err)
@@ -209,12 +190,8 @@ func TestNewlyParsedFieldsAreReportedThroughTheDecode(t *testing.T) {
 	}
 }
 
-// An endpoint naming neither port nor targetPort resolves to NO targets — the
-// phantom-target guard, which is deliberately narrower than
-// prometheus-operator (which emits no port filter at all and scrapes every port
-// of every matching EndpointSlice). Being narrower is a choice; being silent
-// about it is the defect: the outcome is identical to portNumber's, which IS
-// reported, and whose comment gives the reason.
+// Such an endpoint resolves to no targets, deliberately narrower than
+// prometheus-operator, which scrapes every port. That must not be silent.
 func TestEndpointNamingNoPortIsReported(t *testing.T) {
 	sm := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "m"},
@@ -230,7 +207,6 @@ func TestEndpointNamingNoPortIsReported(t *testing.T) {
 	if got := IgnoredFields(m.Endpoints); !slices.Contains(got, "port(unset)") {
 		t.Errorf("an endpoint naming no port yields no targets and must say so; got %v", got)
 	}
-	// A named port is the ordinary case and must stay quiet.
 	sm.Object["spec"].(map[string]any)["endpoints"] = []any{map[string]any{"port": "http"}}
 	m, err = Parse(sm)
 	if err != nil {
@@ -239,8 +215,8 @@ func TestEndpointNamingNoPortIsReported(t *testing.T) {
 	if got := IgnoredFields(m.Endpoints); slices.Contains(got, "port(unset)") {
 		t.Errorf("an endpoint naming a port must not report port(unset); got %v", got)
 	}
-	// portNumber already names the cause; reporting an unset port beside it
-	// would be false — the endpoint DOES name a port, we just do not honour it.
+	// portNumber already names the cause, and the endpoint does name a port, so
+	// reporting an unset one too would be false.
 	pm := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "ns", "name": "pm"},
 		"spec": map[string]any{
@@ -258,16 +234,8 @@ func TestEndpointNamingNoPortIsReported(t *testing.T) {
 	}
 }
 
-// A custom separator is only ever WRITTEN between two sourceLabels values — by
-// the agent and by Prometheus alike — so a keep/drop naming zero or one of them
-// builds the identical string whatever its separator says, and is applied
-// exactly as the CR wrote it. Skipping it exported every series a
-// single-label allowlist excluded (fail-open), for a reason that was false.
-// The two-label case is still skipped and reported
-// (TestIgnoredFieldsCoverUninterpreted).
-//
-// Reverse-patch check: dropping the len(SourceLabels) > 1 condition skips both
-// rules and this fails.
+// A separator is only written between two sourceLabels values, so with zero or one
+// the rule applies exactly as the CR wrote it. Skipping it would fail open.
 func TestCustomSeparatorOnOneSourceLabelIsApplied(t *testing.T) {
 	ep := monitorWithRelabelings(t, []any{
 		map[string]any{"action": "keep", "sourceLabels": []any{"__name__"}, "separator": ",", "regex": "up|foo_.*"},

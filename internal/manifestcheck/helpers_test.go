@@ -10,12 +10,8 @@ import (
 	"testing"
 )
 
-// A flag a template takes from an included helper is passed exactly as one
-// written in place, so Flags must read it — and classify it by the document
-// that INCLUDES it, since a helper names no binary. Read as bare text, the
-// including template showed only its include line and every flag in the helper
-// went unchecked, which is what kept the chart's shared -otlp-* block
-// hand-copied into three templates (and drifting) for as long as it was.
+// A flag passed through an included helper is classified by the document that includes
+// it, since a helper names no binary.
 func TestFlagsReadArgumentsPassedThroughAnIncludedHelper(t *testing.T) {
 	dir := t.TempDir()
 	helpers := `{{/* A comment naming {{- define "not.a.helper" }} defines nothing. */}}
@@ -82,9 +78,8 @@ spec:
 	}
 }
 
-// Every expanded line says where it came from, so a guard reporting one points
-// at the text to edit: the helper's own file and line for a spliced-in line,
-// the template's for the rest — whose numbering does NOT shift past an include.
+// A guard's report must point at the text to edit: the helper's own file and line for
+// a spliced-in line, the template's unshifted numbering for the rest.
 func TestExpandIncludesKeepsEachLinesOrigin(t *testing.T) {
 	helpers := map[string]Helper{}
 	if err := readHelpers("_helpers.tpl", "{{- define \"h\" }}\n- -a\n- -b\n{{- end }}\n", helpers); err != nil {
@@ -106,8 +101,7 @@ func TestExpandIncludesKeepsEachLinesOrigin(t *testing.T) {
 	}
 }
 
-// A helper the line scanner would read WRONG is refused rather than guessed at:
-// a wrong read is a set of flags checked wrong, which a green run would hide.
+// A wrong read would mean flags checked wrongly under a green run.
 func TestHelpersRefusesWhatItCannotReadLineByLine(t *testing.T) {
 	for name, src := range map[string]string{
 		"body on the define line": "{{- define \"h\" }}- -a\n{{- end }}\n",

@@ -2,14 +2,9 @@
 
 package servicemonitors
 
-// Fixture helpers shared by this package's tests. The builders in the other
-// test files take whatever shape their test needs (a whole spec map, a secret
-// reference, a broken selector) and wrap crObject for the envelope; the one
-// thing none of them may spell for itself is the ENDPOINT-LIST key, which the
-// two kinds name differently. Three builders used to re-derive it, from three
-// different spellings of the kind, and one ignored its kind argument entirely
-// — a PodMonitor fixture built that way parses with zero endpoints and passes
-// whatever test assumed it had one.
+// Fixture helpers shared by this package's tests. The two kinds name their
+// endpoint list differently, and a fixture under the wrong key parses with zero
+// endpoints, so builders must take it from endpointsKey.
 
 import (
 	"fmt"
@@ -17,10 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// endpointsKey is the spec key the CRD kind ("ServiceMonitor" or "PodMonitor")
-// keeps its endpoint list under, read from the parser's own spec types so a
-// fixture cannot drift from what Parse and ParsePodMonitor decode. Any other
-// kind is a fixture bug, and panics rather than guessing.
+// endpointsKey is the spec key kind keeps its endpoint list under, read from the
+// parser's own spec types so a fixture cannot drift from what is decoded.
 func endpointsKey(kind string) string {
 	switch kind {
 	case "ServiceMonitor":

@@ -8,16 +8,9 @@ import (
 	"testing"
 )
 
-// The RBAC guard for AllGVRs. Main wires one metadata informer per entry, and a
-// resource the ClusterRole does not grant 403-loops its initial LIST: that
-// informer's HasSynced never flips, WaitForCacheSync never returns, and /readyz
-// answers 503 for the process' life. The list is spelled in Go here and again
-// in TWO shipped ClusterRoles, and nothing related them — manifestcheck extracts
-// FLAGS and skips RBAC documents by construction, chartcheck's goldens are
-// regenerated from the chart itself, and hack/e2e.sh applies only deploy/*.yaml,
-// so a new owner kind added by the (previously incomplete) instruction in
-// owners.go shipped a Helm chart whose Deployment never becomes Ready, with no
-// test failing.
+// Main wires one metadata informer per AllGVRs entry. One that the ClusterRole does
+// not grant never syncs, so /readyz answers 503 forever; both shipped ClusterRoles
+// must therefore grant every entry.
 var clusterRoleManifests = []string{
 	"../../deploy/kubernetes.yaml",
 	"../../charts/kubescrape/templates/service.yaml",
@@ -37,12 +30,9 @@ func TestClusterRolesGrantEveryOwnerGVR(t *testing.T) {
 	}
 }
 
-// clusterRoleResources collects every resource named by a `resources: [...]`
-// line of a ClusterRole document. Text parsing, like internal/manifestcheck:
-// the chart file is a Helm TEMPLATE and does not parse as YAML, and the point
-// is to read the source an operator edits, not a rendering of it. Commented-out
-// rules are skipped, so an optional rule left commented cannot satisfy the
-// check.
+// clusterRoleResources collects every resource named by a `resources: [...]` line of
+// a ClusterRole document. It parses text because the chart file is a Helm template,
+// and skips commented-out rules, which grant nothing.
 func clusterRoleResources(t *testing.T, path string) map[string]bool {
 	t.Helper()
 	b, err := os.ReadFile(path)
@@ -74,8 +64,7 @@ func clusterRoleResources(t *testing.T, path string) map[string]bool {
 	return out
 }
 
-// isClusterRole matches the kind LINE exactly: "kind: ClusterRoleBinding"
-// contains "kind: ClusterRole" as a prefix and grants nothing.
+// isClusterRole matches the whole line: a "kind: ClusterRoleBinding" grants nothing.
 func isClusterRole(doc string) bool {
 	for line := range strings.SplitSeq(doc, "\n") {
 		if strings.TrimSpace(line) == "kind: ClusterRole" {

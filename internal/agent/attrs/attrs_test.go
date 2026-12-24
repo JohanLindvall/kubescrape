@@ -16,13 +16,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// TestKindTableCoversOwnerResolver pins kindTable against the resolver's
-// informer list: a kind added to internal/owners (a new metadata informer /
-// owner-chain entry) without a row in kindTable would resolve owners whose
-// k8s.<kind>.name attribute is then silently dropped from every resource.
+// An owner kind with an informer but no row in kindTable would have its k8s.<kind>.name
+// silently dropped from every resource.
 func TestKindTableCoversOwnerResolver(t *testing.T) {
-	// GVR resource (plural) -> owner kind; "" marks a resolver GVR that is not
-	// an owner kind (Namespace backs namespace METADATA, not the owner chain).
+	// GVR resource (plural) -> owner kind; "" marks one that is not an owner kind
+	// (Namespace backs namespace metadata).
 	kindByResource := map[string]string{
 		"replicasets":  "ReplicaSet",
 		"deployments":  "Deployment",
@@ -48,7 +46,7 @@ func TestKindTableCoversOwnerResolver(t *testing.T) {
 			t.Errorf("owner kind %q (owners.AllGVRs %q) has no kindTable row in internal/agent/attrs/attrs.go", kind, gvr.Resource)
 		}
 	}
-	// The reverse: no dead rows describing kinds the resolver never caches.
+	// The reverse: no rows for kinds the resolver never caches.
 	for kind := range kindTable {
 		if !known[kind] {
 			t.Errorf("kindTable kind %q has no owners.AllGVRs informer backing it", kind)
@@ -57,21 +55,18 @@ func TestKindTableCoversOwnerResolver(t *testing.T) {
 }
 
 func TestPrefixInstance(t *testing.T) {
-	// Prepend to an existing instance.
 	res := pcommon.NewResource()
 	res.Attributes().PutStr("service.instance.id", "cid")
 	PrefixInstance(res, "cadvisor")
 	if v, _ := res.Attributes().Get("service.instance.id"); v.Str() != "cadvisor-cid" {
 		t.Errorf("prefix over existing = %q, want cadvisor-cid", v.Str())
 	}
-	// No instance derived: the bare prefix must NOT be stamped (a shared
-	// meaningless instance is worse than none).
+	// No instance derived: a shared bare prefix is worse than no instance.
 	res = pcommon.NewResource()
 	PrefixInstance(res, "cadvisor")
 	if v, ok := res.Attributes().Get("service.instance.id"); ok {
 		t.Errorf("bare prefix stamped = %q, want unset", v.Str())
 	}
-	// Empty prefix is a no-op.
 	res = pcommon.NewResource()
 	res.Attributes().PutStr("service.instance.id", "x")
 	PrefixInstance(res, "")
@@ -93,7 +88,6 @@ func TestPodIPAndServiceName(t *testing.T) {
 	if v, _ := a.Get("service.name"); v.Str() != "dep" {
 		t.Errorf("service.name = %q, want dep (owner)", v.Str())
 	}
-	// No PodIP -> attribute omitted.
 	res = pcommon.NewResource()
 	Pod(res, kubemeta.Pod{Name: "p", Namespace: "ns", UID: "u"})
 	if _, ok := res.Attributes().Get("k8s.pod.ip"); ok {
@@ -101,11 +95,9 @@ func TestPodIPAndServiceName(t *testing.T) {
 	}
 }
 
-// A pod with many labels takes the bulk path (putLabelsBulk), and it must stamp
-// exactly what the per-label PutStr loop stamps: every label, prefixed; a label
-// OVERWRITING a same-named attribute already on the resource; and every other
-// pre-existing attribute keeping its type and value (the bulk path round-trips
-// the whole map through AsRaw/FromRaw).
+// A pod with many labels takes the bulk path (putLabelsBulk), which must stamp what the
+// per-label loop stamps: a label overwrites a same-named attribute, and every other
+// attribute keeps its type and value through the AsRaw/FromRaw round trip.
 func TestPodBulkLabelPathMatchesThePerLabelPath(t *testing.T) {
 	labels := func(prefix string, n int) map[string]string {
 		m := make(map[string]string, n)
@@ -125,8 +117,8 @@ func TestPodBulkLabelPathMatchesThePerLabelPath(t *testing.T) {
 	build := func(p kubemeta.Pod) pcommon.Map {
 		res := pcommon.NewResource()
 		a := res.Attributes()
-		// Pre-existing attributes, as a splitter pre-puts them: a non-string
-		// one, a nested one, and one a label is about to overwrite.
+		// Existing attributes: a non-string one, a nested one, and one a label
+		// overwrites.
 		a.PutInt("preint", 7)
 		a.PutEmptyMap("premap").PutStr("inner", "x")
 		a.PutEmptyBytes("prebytes").FromRaw([]byte{1, 2, 3})
@@ -136,8 +128,8 @@ func TestPodBulkLabelPathMatchesThePerLabelPath(t *testing.T) {
 	}
 	got := build(pod)
 
-	// The oracle: the per-label loop, reached by splitting the same labels
-	// into calls that each stay under the threshold.
+	// The oracle: the per-label loop, with the labels split into calls that each
+	// stay under the threshold.
 	want := pcommon.NewMap()
 	build(kubemeta.Pod{Name: "p", Namespace: "ns", UID: "u"}).CopyTo(want)
 	for k, v := range pod.Labels {
@@ -166,13 +158,9 @@ func TestPodBulkLabelPathMatchesThePerLabelPath(t *testing.T) {
 	}
 }
 
-// The bulk path exists because the per-label PutStr loop is QUADRATIC in a
-// tenant-controlled label count (each PutStr scans the map), and Build runs per
-// resource per scrape cycle: 40k labels took ~7s a cycle. Coarse on purpose — a
-// linear path does 40k labels in tens of milliseconds, the quadratic one in
-// seconds. The ceiling sits well below the quadratic figure and ~50x above the
-// linear one, because this runs beside the rest of the suite on a loaded
-// machine and a load factor inflates both paths alike.
+// The per-label loop is quadratic in a tenant-controlled label count, since each PutStr
+// scans the map. The ceiling is coarse: a linear path takes tens of milliseconds and a
+// quadratic one seconds, and this may run on a loaded machine.
 func TestPodWithManyLabelsIsLinear(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector multiplies every map operation's cost")
@@ -193,8 +181,7 @@ func TestPodWithManyLabelsIsLinear(t *testing.T) {
 	}
 }
 
-// A partially-filled Pod must not mint empty-string resource attributes:
-// every field is guarded, not just NodeName/PodIP.
+// A partially filled Pod must not mint empty-string attributes.
 func TestPodEmptyFieldsOmitted(t *testing.T) {
 	res := pcommon.NewResource()
 	Pod(res, kubemeta.Pod{UID: "u"})
@@ -207,7 +194,6 @@ func TestPodEmptyFieldsOmitted(t *testing.T) {
 			t.Errorf("%s = %q set from an empty field; must be omitted", absent, v)
 		}
 	}
-	// The zero Pod yields no attributes at all.
 	res = pcommon.NewResource()
 	Pod(res, kubemeta.Pod{})
 	if n := res.Attributes().Len(); n != 0 {
@@ -215,10 +201,8 @@ func TestPodEmptyFieldsOmitted(t *testing.T) {
 	}
 }
 
-// The same rule as TestPodEmptyFieldsOmitted, for the two functions that
-// stamp on top of Pod's attributes, and for Pod's reason: an empty
-// k8s.container.name or k8s.service.uid participates in series identity and
-// log-metric label sets as if it were a value.
+// An empty k8s.container.name or k8s.service.uid would take part in series identity as
+// if it were a value.
 func TestContainerAndServiceEmptyFieldsOmitted(t *testing.T) {
 	res := pcommon.NewResource()
 	Container(res, kubemeta.Container{ID: "cid"})
@@ -253,9 +237,7 @@ func TestContainerAndServiceEmptyFieldsOmitted(t *testing.T) {
 	}
 }
 
-// ReservedIdentity is the boundary the tailer's pod-annotation filter (and any
-// other workload/line-supplied attribute path) consults; the exact key set is
-// load-bearing for those consumers, so pin it.
+// Consumers such as the tailer's pod-annotation filter depend on the exact key set.
 func TestReservedIdentity(t *testing.T) {
 	want := []string{
 		"container.id",
@@ -277,8 +259,8 @@ func TestReservedIdentity(t *testing.T) {
 			t.Errorf("ReservedIdentity(%q) = false, want true", k)
 		}
 	}
-	// service.name is deliberately NOT reserved: descriptive, and overriding
-	// it is the pod annotation's documented purpose.
+	// service.name is deliberately not reserved: overriding it is the pod
+	// annotation's documented purpose.
 	for _, k := range []string{"service.name", "k8s.cluster.name", ""} {
 		if ReservedIdentity(k) {
 			t.Errorf("ReservedIdentity(%q) = true, want false", k)
@@ -314,14 +296,12 @@ func TestIdentity(t *testing.T) {
 		}
 	}
 
-	// service.namespace derived from the k8s namespace.
 	res := pcommon.NewResource()
 	res.Attributes().PutStr("k8s.namespace.name", "ns")
 	Identity(res)
 	if v, _ := res.Attributes().Get("service.namespace"); v.Str() != "ns" {
 		t.Errorf("service.namespace = %q, want ns", v.Str())
 	}
-	// An explicit service.instance.id is not overwritten.
 	res2 := pcommon.NewResource()
 	res2.Attributes().PutStr("k8s.pod.uid", "u")
 	res2.Attributes().PutStr("service.instance.id", "preset")
@@ -341,7 +321,6 @@ func TestServiceAttrs(t *testing.T) {
 	if v, _ := a.Get("k8s.service.uid"); v.Str() != "svc-uid" {
 		t.Errorf("k8s.service.uid = %q", v.Str())
 	}
-	// nil Service is a no-op.
 	res2 := pcommon.NewResource()
 	Service(res2, nil)
 	if res2.Attributes().Len() != 0 {
@@ -349,9 +328,7 @@ func TestServiceAttrs(t *testing.T) {
 	}
 }
 
-// FillAbsent is the shared "someone else knows more about this resource" merge
-// (ingest enrichment, self-metadata stamping): it adds, never overwrites, and
-// carries non-string values across intact.
+// FillAbsent adds, never overwrites, and carries non-string values across intact.
 func TestFillAbsent(t *testing.T) {
 	src, dst := pcommon.NewMap(), pcommon.NewMap()
 	src.PutStr("a", "from-src")
@@ -371,8 +348,7 @@ func TestFillAbsent(t *testing.T) {
 	}
 }
 
-// mergeLoop is Merge's per-key path, the definition the bulk path must agree
-// with: add what dst lacks, replace what replace names.
+// mergeLoop is Merge's per-key path, the definition the bulk path must agree with.
 func mergeLoop(src, dst pcommon.Map, replace func(string) bool) {
 	src.Range(func(k string, v pcommon.Value) bool {
 		if _, exists := dst.Get(k); !exists || (replace != nil && replace(k)) {
@@ -382,11 +358,9 @@ func mergeLoop(src, dst pcommon.Map, replace func(string) bool) {
 	})
 }
 
-// A source past bulkLabelThreshold takes the one-pass rebuild, and it must
-// write exactly what the per-key loop writes: every absent key added, a
-// present key replaced only when replace says so, and every untouched dst
-// attribute keeping its type and value — structured ones included, since the
-// bulk path MOVES them rather than round-tripping them through AsRaw.
+// A source past bulkLabelThreshold takes the one-pass rebuild, which must write what the
+// per-key loop writes. It moves untouched dst attributes, so structured ones must keep
+// their type and value.
 func TestMergeBulkPathMatchesTheLoop(t *testing.T) {
 	for _, replace := range []func(string) bool{
 		nil,
@@ -432,10 +406,9 @@ func TestMergeBulkPathMatchesTheLoop(t *testing.T) {
 	}
 }
 
-// The bulk path rebuilds dst, so it must leave it untouched — order included —
-// when there is nothing to write, and it collapses a key the sender repeated to
-// ONE entry carrying the value Get reads (the first), where the loop would have
-// left the later copy on the wire.
+// The bulk path must leave dst untouched, order included, when there is nothing to
+// write. A key the sender repeated collapses to one entry with the value Get reads (the
+// first).
 func TestMergeBulkPathEdges(t *testing.T) {
 	src := pcommon.NewMap()
 	for i := range bulkLabelThreshold + 1 {
@@ -458,8 +431,7 @@ func TestMergeBulkPathEdges(t *testing.T) {
 		t.Fatalf("a merge with nothing to write changed dst: %v, want %v", gotKeys, wantKeys)
 	}
 
-	// A key the sender repeated (legal on the wire: pdata does not dedupe on
-	// decode) collapses to one entry, and it is the one Get reads.
+	// Legal on the wire: pdata does not dedupe on decode.
 	var um plog.JSONUnmarshaler
 	ld, err := um.UnmarshalLogs([]byte(`{"resourceLogs":[{"resource":{"attributes":[
 		{"key":"dup","value":{"stringValue":"first"}},
@@ -487,12 +459,9 @@ func TestMergeBulkPathEdges(t *testing.T) {
 	}
 }
 
-// Merge exists so a merge is LINEAR in both sides: the per-key loop is
-// O(|src| x (|dst|+|src|)), and on the ingest path the source is a resolved
-// pod's labels — tenant-authored, bounded only by the API server's object size
-// — merged once per resource of every push. Coarse on purpose, like
-// TestPodWithManyLabelsIsLinear: a linear merge does 40k attributes in tens of
-// milliseconds, the quadratic loop in seconds.
+// On the ingest path the source is a pod's labels, tenant-authored and merged per
+// resource of every push, so Merge must be linear in both sides. The ceiling is coarse,
+// as in TestPodWithManyLabelsIsLinear.
 func TestMergeIsLinear(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector multiplies every map operation's cost")

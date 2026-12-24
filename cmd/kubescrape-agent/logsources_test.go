@@ -9,17 +9,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/tailer"
 )
 
-// `namespaces`, `excludeNamespaces` and `selector` select by POD identity, and a
-// plain source has no pods: the namespace filters read the CRI FILENAME at
-// discovery and the selector reads pod labels at resolve time, neither of which
-// a plain file has. So on a plain source all three do NOTHING — every matched
-// file collected, -check-config green, and the operator's only evidence that the
-// filter worked is the absence of an error.
-//
-// Named rather than refused, and the second half of this test is the load-bearing
-// half: ONE -config is shared by the DaemonSet, the events/Azure singleton and
-// the trace tier, and refusing here aborted the two workloads that never tail a
-// file at all — over a key that is inert in their config by construction.
+// namespaces, excludeNamespaces and selector select by pod, so on a plain source
+// they do nothing. They warn and are not refused: one -config is shared with
+// workloads that never tail a file, which a refusal would stop.
 func TestPlainSourcePodSelectionKeysWarn(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -43,9 +35,7 @@ func TestPlainSourcePodSelectionKeysWarn(t *testing.T) {
 				t.Fatalf("the warning must name the source it is about: %q", got)
 			}
 
-			// The load-bearing half. A shared ConfigMap must stay startable by
-			// every workload, including the two that never tail a file, so an
-			// inert key may not fail validation on any of them.
+			// An inert key must not stop any workload sharing the ConfigMap.
 			if err := validateConfig(cfg, ""); err != nil {
 				t.Fatalf("an inert key refused startup for every workload sharing this ConfigMap: %v", err)
 			}
@@ -53,8 +43,7 @@ func TestPlainSourcePodSelectionKeysWarn(t *testing.T) {
 				t.Fatalf("a real start refused an inert key: %v", err)
 			}
 
-			// The same keys ON a containerd source are the whole point of them,
-			// and must not warn either.
+			// On a containerd source the keys are honoured, so there is no warning.
 			ok := tc.src
 			ok.Containerd = true
 			okCfg := agentConfig{Logs: &tailer.SourcesConfig{Sources: []tailer.Source{ok}}}
@@ -67,8 +56,6 @@ func TestPlainSourcePodSelectionKeysWarn(t *testing.T) {
 		})
 	}
 
-	// A plain source that asks for nothing pod-shaped is silent — this must not
-	// become "plain sources are second class".
 	plain := agentConfig{Logs: &tailer.SourcesConfig{Sources: []tailer.Source{{
 		Name: "apps", Include: []string{"/var/log/apps/**/*.log"},
 		Exclude:    []string{"/var/log/apps/debug/*.log"},

@@ -23,17 +23,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// The per-pod ceiling binds where targets ACCUMULATE (targetDedup.add), so no
-// door can report its own refusals: with a pod annotation and a Service each
-// individually under the ceiling, the accumulator still refuses what they want
-// together. /v1/explain reported those refused targets as resolving — on the
-// Service door with the note "the target is still served", an affirmative false
-// statement — which is verbatim the answer ("why is my 17th port not scraped?"
-// / "it is") the mirror exists to prevent, and the answer the capped counter's
-// own help text sends the operator here to get.
-//
-// One helper per door below, because the doors reach the accumulator through
-// different code and the ceiling was reported on none of them.
+// The per-pod ceiling binds where targets accumulate (targetDedup.add), so no
+// single door can report its refusals: two doors under the ceiling may exceed
+// it together. Explain must not claim such a refused target is served. Each
+// door reaches the accumulator through different code, so each has a test.
 
 // capFixture is a pod on node1 whose doors the individual tests open.
 func capFixture(t *testing.T, podAnnotations map[string]string, svc *corev1.Service, monitors *servicemonitors.Index) (*Server, *httptest.Server) {
@@ -68,9 +61,8 @@ func capFixture(t *testing.T, podAnnotations map[string]string, svc *corev1.Serv
 	return s, srv
 }
 
-// assertCappedDocument is the shared shape of the promise: the document names
-// as many refusals as the node response actually refused, and never claims a
-// refused port resolves.
+// assertCappedDocument checks that the document names as many refusals as the
+// node response made, and never claims a refused port resolves.
 func assertCappedDocument(t *testing.T, s *Server, doc explainDoc, wantCapped int) {
 	t.Helper()
 	served, _ := s.nodeTargets("node1")
@@ -86,9 +78,8 @@ func assertCappedDocument(t *testing.T, s *Server, doc explainDoc, wantCapped in
 	}
 }
 
-// Door 1+2 together: this is the case a per-door counter cannot fix. Ten pod
-// annotation entries and ten Service ports are each far under the ceiling; the
-// accumulator refuses four of the Service's.
+// Ten pod annotation entries and ten Service ports are each under the ceiling;
+// together they exceed it by four.
 func TestExplainNamesTheServicePortsTheCeilingRefused(t *testing.T) {
 	var podPorts, svcPorts []string
 	for i := range 10 {
@@ -124,10 +115,8 @@ func TestExplainNamesTheServicePortsTheCeilingRefused(t *testing.T) {
 	if len(entries) != 10 {
 		t.Fatalf("service portEntries = %+v", entries)
 	}
-	// The doors are consumed in nodeTargets' order — pod annotation first, then
-	// this Service — so the accumulator fills after six of these ten and the
-	// last four are exactly the refused ones. Asserting the SPLIT, not just a
-	// count, is what pins the verdict to the right entry.
+	// The pod annotation is consumed first, so the last four Service ports are
+	// the refused ones.
 	for i, v := range entries {
 		refused := i >= 6
 		if got := strings.Contains(v.Note, "over the per-pod ceiling"); got != refused {
@@ -137,9 +126,8 @@ func TestExplainNamesTheServicePortsTheCeilingRefused(t *testing.T) {
 			if len(v.Ports) != 0 {
 				t.Errorf("entry %d was refused but still claims resolving ports: %+v", i, v)
 			}
-			// The affirmative lie: "the target is still served" on a target the
-			// server refused, pointing the operator at a listener problem their
-			// app does not have.
+			// "Still served" on a refused target would send the operator after
+			// a listener problem the app does not have.
 			if strings.Contains(v.Note, "still served") {
 				t.Errorf("entry %d claims a refused target is still served: %+v", i, v)
 			}
@@ -147,7 +135,6 @@ func TestExplainNamesTheServicePortsTheCeilingRefused(t *testing.T) {
 			t.Errorf("entry %d should resolve one port, got %+v", i, v)
 		}
 	}
-	// And the same on the wire, not only through the in-package struct.
 	resp, err := http.Get(srv.URL + "/v1/explain/default/web-1")
 	if err != nil {
 		t.Fatal(err)
@@ -162,9 +149,8 @@ func TestExplainNamesTheServicePortsTheCeilingRefused(t *testing.T) {
 	}
 }
 
-// monitorSelectedService is the Service a ServiceMonitor door needs between the
-// monitor and the pod: selected by the monitor's label selector, selecting the
-// pod, and NOT scrape-annotated — the monitor is the only opt-in.
+// monitorSelectedService links a monitor to the pod and is not annotated, so
+// the monitor is the only opt-in.
 func monitorSelectedService() *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -178,9 +164,8 @@ func monitorSelectedService() *corev1.Service {
 	}
 }
 
-// newMonitorIndex holds one ServiceMonitor with the given endpoints. Distinct
-// paths mean distinct URLs, so the URL dedup collapses none of them and each
-// one reaches the accumulator on its own.
+// newMonitorIndex holds one ServiceMonitor with the given endpoints. Give them
+// distinct paths, or the URL dedup collapses them before the accumulator.
 func newMonitorIndex(t *testing.T, name string, eps []any) *servicemonitors.Index {
 	t.Helper()
 	monitors := servicemonitors.NewIndex()
@@ -196,9 +181,6 @@ func newMonitorIndex(t *testing.T, name string, eps []any) *servicemonitors.Inde
 	return monitors
 }
 
-// Door 3: a ServiceMonitor endpoint list needs no annotation on the pod at all,
-// and every refused endpoint rendered `resolved: true` with a URL and an EMPTY
-// note — byte-identical to a served one.
 func TestExplainNamesTheMonitorEndpointsTheCeilingRefused(t *testing.T) {
 	const endpoints = 20
 	eps := make([]any, 0, endpoints)
@@ -219,16 +201,15 @@ func TestExplainNamesTheMonitorEndpointsTheCeilingRefused(t *testing.T) {
 		if want := i >= scrape.MaxPortsPerPod; capped != want {
 			t.Errorf("endpoint %d verdict = %+v, capped=%v want %v", i, em, capped, want)
 		}
-		// The endpoint still RESOLVES — the refusal is downstream of that, and
-		// blanking the resolution would hide which URL went unscraped.
+		// The endpoint still resolves; hiding that would hide which URL went
+		// unscraped.
 		if !em.Resolved || em.URL == "" {
 			t.Errorf("endpoint %d lost its resolution: %+v", i, em)
 		}
 	}
 }
 
-// Door 4: PodMonitors reach the accumulator through their own loop, which had
-// the same silent refusal.
+// PodMonitors reach the accumulator through their own loop.
 func TestExplainNamesThePodMonitorEndpointsTheCeilingRefused(t *testing.T) {
 	const endpoints = 20
 	eps := make([]any, 0, endpoints)

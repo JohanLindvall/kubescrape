@@ -4,10 +4,8 @@ package kubemeta
 
 import "testing"
 
-// The metadata routes are unauthenticated and README states they carry no
-// secret material. kubectl's last-applied-configuration is a verbatim copy of
-// the whole applied object, so anything inlined into a spec would be served to
-// any caller that can reach the port — and stamped onto downstream telemetry.
+// The metadata routes are unauthenticated, and last-applied-configuration is a verbatim
+// copy of the applied object, including anything inlined into a spec.
 func TestFilterAnnotationsDropsLastApplied(t *testing.T) {
 	in := map[string]string{
 		"kubectl.kubernetes.io/last-applied-configuration": `{"spec":{"env":[{"name":"TOKEN","value":"s3cret"}]}}`,
@@ -23,7 +21,7 @@ func TestFilterAnnotationsDropsLastApplied(t *testing.T) {
 	if in["kubectl.kubernetes.io/last-applied-configuration"] == "" {
 		t.Error("input must not be mutated")
 	}
-	// An all-dropped map collapses to nil so the field stays omitempty.
+	// An all-dropped map collapses to nil so that the field stays omitempty.
 	if got := FilterAnnotations(map[string]string{
 		"kubectl.kubernetes.io/last-applied-configuration": "x",
 	}); got != nil {
@@ -34,10 +32,8 @@ func TestFilterAnnotationsDropsLastApplied(t *testing.T) {
 	}
 }
 
-// kubectl is not the only tool that stamps the applied object onto the object:
-// kapp (Carvel) writes the same verbatim payload under its own key on every
-// object it deploys, so on a kapp-managed cluster the leak was open with the
-// filter in place.
+// kubectl is not the only tool that stamps the applied object onto itself; kapp does so
+// under its own key.
 func TestFilterAnnotationsDropsEveryAppliedObjectCopy(t *testing.T) {
 	for _, key := range []string{
 		"kubectl.kubernetes.io/last-applied-configuration",
@@ -55,19 +51,14 @@ func TestFilterAnnotationsDropsEveryAppliedObjectCopy(t *testing.T) {
 		}
 	}
 
-	// A key that merely FINGERPRINTS the applied object carries no spec content
-	// and is left alone — the denylist is for payloads, not for a vendor prefix.
+	// A key that only fingerprints the applied object carries no spec content.
 	if got := FilterAnnotations(map[string]string{"kapp.k14s.io/original-diff-md5": "abc"}); got == nil {
 		t.Error("a checksum annotation must survive the filter")
 	}
 }
 
-// Both doors refuse the SAME keys: the read filter (FilterAnnotations, on the
-// fast path and on the budgeted slow path alike) and the informer transform
-// (StripDroppedAnnotations) each read refusedAnnotations. A key refused at one
-// door and not the other is either refused on read while resident in every
-// cached object, or stripped from the cache while a hand-built object still
-// serves it — which is the drift one list exists to make impossible.
+// The read filter and the informer transform must refuse the same keys, or a key stays
+// resident in every cached object or is still served from a hand-built one.
 func TestEveryRefusedAnnotationIsRefusedAtBothDoors(t *testing.T) {
 	blob := string(make([]byte, MaxAnnotationValueBytes+1)) // forces the slow path
 	for key := range refusedAnnotations {

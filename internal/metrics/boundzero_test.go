@@ -2,16 +2,10 @@
 
 package metrics
 
-// Binding a label set CREATES its series, at zero.
-//
-// Every caller that resolves its label values at startup — tailbuffer, one
-// counter pair per configured tail-sampling policy plus one per early-decision
-// reason; logenrich, one per enrich format — does it to make the absent form
-// impossible: a series that appears only when the outcome first occurs cannot
-// be told apart from a policy that is not configured or a code path this build
-// does not have, and an alert written over the absent form matches nothing at
-// all. The binding used to be a pure caching step, so that intent never reached
-// the wire.
+// Binding a label set CREATES its series, at zero. Callers resolve their label
+// values at startup for that reason: a series that appears only when the outcome
+// first occurs cannot be told from one that is not configured, and an alert over
+// the absent form matches nothing.
 
 import (
 	"context"
@@ -70,15 +64,14 @@ func TestBoundLabelValuesExportAsZero(t *testing.T) {
 	}
 }
 
-// Materializing is idempotent and is never an observation: re-binding the same
-// label values (a cache miss cannot happen twice, but a second vec over the
-// same series can) must not reset or double-count what is already there.
+// Materializing is idempotent and is never an observation: re-binding the same label
+// values must not reset or double-count what is already there.
 func TestMaterializeIsNotAnObservation(t *testing.T) {
 	r := NewRegistry()
 	c := r.CounterVec("kubescrape_test_repeat_total", "help", "outcome")
 	c.WithLabelValues("ok").Add(3)
-	// A second registration of the same name reuses the series (Registry.add),
-	// and its own vec cache is empty — so this binds the same label set again.
+	// A second registration of the same name reuses the series but has its own vec
+	// cache, so this binds the same label set again.
 	same := r.CounterVec("kubescrape_test_repeat_total", "help", "outcome")
 	if got := same.WithLabelValues("ok").Value(); got != 3 {
 		t.Fatalf("value after re-binding = %v, want 3 (materialize must not zero a live sample)", got)
@@ -89,10 +82,7 @@ func TestMaterializeIsNotAnObservation(t *testing.T) {
 	}
 }
 
-// A histogram's bound label set gets a zero-count point for the same reason,
-// and a caller-supplied "le" is refused rather than minting a second,
-// never-observed series under a hash observations never land on (see
-// series.materialize and observePreHashed).
+// A histogram's bound label set gets a zero-count point for the same reason.
 func TestBoundHistogramExportsZeroPoint(t *testing.T) {
 	r := NewRegistry()
 	h := r.HistogramVec("kubescrape_test_latency_seconds", "help", []float64{1, 10}, "kind")
@@ -115,10 +105,8 @@ func TestBoundHistogramExportsZeroPoint(t *testing.T) {
 	}
 }
 
-// TestRegistryHistogramLeLabelPanics pins the registry's half of the "le" rule.
-// Label names here are compile-time literals, so the refusal is a construction
-// -time assertion: it fires while a binary builds its metrics, which every test
-// binary does, so a mistake cannot reach production without failing the build.
+// Registry label names are compile-time literals, so refusing "le" is a panic at
+// construction, which every test binary reaches.
 func TestRegistryHistogramLeLabelPanics(t *testing.T) {
 	r := NewRegistry()
 	defer func() {

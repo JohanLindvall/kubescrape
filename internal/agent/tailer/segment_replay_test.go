@@ -2,7 +2,7 @@
 
 package tailer
 
-// Regression tests for incomplete-segment replay after a restart.
+// Tests for replaying incomplete segments after a restart.
 
 import (
 	"context"
@@ -17,13 +17,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// feedSegments must not range over the LIVE f.segments slice: replaySegment
-// retires the segment it is replaying when the source is unrecoverable, and
-// retire compacts the slice with slices.DeleteFunc, which nils the vacated tail
-// of the backing array. The loop then read a nil *segment and panicked on
-// sg.id — in the tailer's single sweep goroutine, taking log collection down
-// for the whole node. A second, still-recoverable segment must also survive the
-// first one's retirement and be replayed.
+// replaySegment can retire the segment it is replaying, which compacts f.segments and nils
+// the vacated tail. feedSegments must not range over the live slice, and the second
+// segment must still be replayed.
 func TestFeedSegmentsSurvivesRetireDuringReplay(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -33,7 +29,6 @@ func TestFeedSegmentsSurvivesRetireDuringReplay(t *testing.T) {
 	writeLog(t, dir, timeNowCRI()+" stdout F live")
 	ino := inodeOfPath(t, path)
 
-	// A rotated-away file that still exists and must be replayed.
 	rot := path + ".1"
 	writeLines(t, rot, timeNowCRI()+" stdout F rotated-line")
 	rotIno := inodeOfPath(t, rot)
@@ -42,8 +37,7 @@ func TestFeedSegmentsSurvivesRetireDuringReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Pending[0] names an inode nothing on disk has (the runtime pruned that
-	// rotation) so it is retired mid-loop; Pending[1] is the recoverable one.
+	// Pending[0] names a pruned inode and is retired mid-loop; Pending[1] is recoverable.
 	if err := pos.SetLogs(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: ino,
 		Pending: []positions.Prefix{
@@ -74,11 +68,8 @@ func TestFeedSegmentsSurvivesRetireDuringReplay(t *testing.T) {
 	}
 }
 
-// A rotation that happened while the agent was DOWN is recovered from the
-// checkpointed identity. This must not be conditional on a NON-ZERO committed
-// offset: a checkpoint is persisted as soon as a file is discovered, so an
-// export failing since startup leaves identity known and offset 0 — the case
-// where the ENTIRE rotated inode is unshipped, i.e. maximum loss, not a no-op.
+// Recovery must not depend on a non-zero offset: a checkpoint is stored at discovery, so
+// with exports failing since startup the whole rotated inode is unshipped at offset 0.
 func TestRotationWhileDownRecoveredAtZeroOffset(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -86,7 +77,7 @@ func TestRotationWhileDownRecoveredAtZeroOffset(t *testing.T) {
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
 	path := filepath.Join(dir, logName)
 
-	// The previous incarnation: read but never committed (export was failing).
+	// The previous incarnation was read but never committed.
 	writeLog(t, dir, timeNowCRI()+" stdout F unshipped-old")
 	oldIno := inodeOfPath(t, path)
 	fh, err := os.Open(path)
@@ -106,7 +97,7 @@ func TestRotationWhileDownRecoveredAtZeroOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Agent is down: rename rotation, then a fresh log at the same path.
+	// The agent is down: a rename rotation, then a fresh log at the path.
 	if err := os.Rename(path, path+".1"); err != nil {
 		t.Fatal(err)
 	}
@@ -130,14 +121,9 @@ func TestRotationWhileDownRecoveredAtZeroOffset(t *testing.T) {
 	}
 }
 
-// A replay stopped by the per-sweep byte budget leaves the segment's
-// remainder owed: the tail must not be read until the replay finishes, and a
-// resumed pass must continue from the FEED frontier, not the commit frontier.
-// Reading the tail early fed newer lines into the same pipeline key — an F
-// line closed the old segment's still-open P-run and the joiner fused
-// fragments across the gap into a record no file ever contained — and a
-// committed-offset resume re-fed the buffered fragment into its own run,
-// duplicating it inside one joined record.
+// While the byte budget leaves part of a segment owed, the tail must not be read: the
+// joiner would fuse fragments across the gap. A resumed pass continues from the fed
+// frontier, not the committed one, or the buffered fragment would be fed twice.
 func TestBudgetCutReplayDefersTailRead(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -165,8 +151,7 @@ func TestBudgetCutReplayDefersTailRead(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	// The budget lands exactly on the P fragment's line boundary: the replay
-	// pass ends mid-segment with the fragment's run open in the pipeline.
+	// The budget ends the pass right after the P fragment, with its run open.
 	tl.cfg.MaxBytesPerSweep = len(l1) + len(l2) + 2
 	tl.scanDir(tl.loadCheckpoints(), true)
 
@@ -189,17 +174,9 @@ func TestBudgetCutReplayDefersTailRead(t *testing.T) {
 	}
 }
 
-// A checkpointed segment containing an oversized line whose newline is out of
-// one pass's reach (longer than the pass budget plus the discard escape's cap)
-// must still make progress. The discard progress used to be pass-local
-// (`cur`/`carry`/`discarding` locals) while the resume point was
-// max(committed, fedTo), which only FED lines advance: every pass re-read the
-// same prefix, discarded it, and returned with the frontier unmoved — the
-// segment sat pinned at one offset until the stall limit retired it
-// (obs.LogPrefixLost) and the readable remainder (the trailing line here) was
-// lost. skipTo/discarding now persist the frontier on the segment, so each
-// pass advances past what it discarded and the segment finishes and retires
-// normally.
+// A segment line too long for one pass must not wedge the replay. The discard frontier
+// (skipTo, discarding) is kept on the segment, so each pass moves past what it discarded
+// and the rest is delivered.
 func TestReplayOversizedLineDoesNotWedgeSegment(t *testing.T) {
 	_, exp := replayOversizedSegment(t)
 	for _, r := range exp.get() {
@@ -209,13 +186,8 @@ func TestReplayOversizedLineDoesNotWedgeSegment(t *testing.T) {
 	}
 }
 
-// TestReplayedOversizedLineIsNamedPerFile: a line the segment REPLAY discards
-// for size is the same loss the live path discards, and the file's own
-// Oversized tally (/debug/tailer, the status summary's sum) is the only report
-// that names WHICH file — kubescrape_log_oversized_dropped_total cannot. The
-// replay's copy of the discard used to bump the aggregate alone, so the counter
-// moved while the file reported Oversized 0; both paths now go through
-// noteOversized.
+// An oversized line discarded in a replay must show in the file's own Oversized tally:
+// kubescrape_log_oversized_dropped_total does not name the file.
 func TestReplayedOversizedLineIsNamedPerFile(t *testing.T) {
 	before := obs.LogOversizedDropped.Value()
 	f, _ := replayOversizedSegment(t)
@@ -227,11 +199,9 @@ func TestReplayedOversizedLineIsNamedPerFile(t *testing.T) {
 	}
 }
 
-// replayOversizedSegment is the shared setup of the two tests above: a
-// checkpointed segment holding one line far past the discard escape's cap,
-// replayed under caps small enough that no single pass reaches its newline. It
-// drives the tailer until the segment has replayed past the discard, the
-// remainder and the live tail are delivered and the segment has retired.
+// replayOversizedSegment checkpoints a segment with one line no single pass can finish,
+// and drives the tailer until the rest and the live tail are delivered and the segment has
+// retired.
 func replayOversizedSegment(t *testing.T) (*file, *fakeExporter) {
 	t.Helper()
 	dir := t.TempDir()
@@ -260,9 +230,8 @@ func replayOversizedSegment(t *testing.T) (*file, *fakeExporter) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	// Small caps: the discard escape fires at MaxEntryBytes+oversizeSlack
-	// (4160 here) and the budget is far below the oversized line, so no
-	// single pass can reach its newline — the shape that used to wedge.
+	// The discard escape fires at MaxEntryBytes+oversizeSlack (4160), and the budget is
+	// far below the oversized line.
 	tl.cfg.MaxEntryBytes = 64
 	tl.cfg.MaxBytesPerSweep = 512
 	tl.scanDir(tl.loadCheckpoints(), true)
@@ -279,28 +248,17 @@ func replayOversizedSegment(t *testing.T) (*file, *fakeExporter) {
 	return f, exp
 }
 
-// A file that VANISHES while a rotated segment's replay is unfinished must not
-// have its last bytes drained yet: the gone inode's lines are NEWER than the
-// segment's still-owed remainder, and feeding them into the same pipeline keys
-// makes the joiner fuse fragments across the gap into a record that existed in
-// no file. drainGone waits — its own feedSegments keeps the replay advancing
-// every sweep, and the drain takes its turn once the segments are done. Same
-// rule as readFile's gate on the live tail, one path over.
+// A vanished file must not be drained while a segment replay is unfinished: its lines are
+// newer than the segment's remainder, and the joiner would fuse fragments across the gap.
 func TestGoneDrainWaitsForAnUnfinishedSegmentReplay(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
 	path := filepath.Join(dir, logName)
 
-	// Equal-length lines with a near-now, FIXED-WIDTH timestamp. Both halves
-	// are load-bearing. Fixed width because timeNowCRI() is RFC3339Nano, which
-	// trims trailing zeros: a per-line budget derived from one line then
-	// overshoots a shorter next line, and replaySegment's overrun rule ("spend
-	// the budget mid-line, keep reading until that line progresses") pulls the
-	// FOLLOWING line in too — which finished this whole replay inside the
-	// first drainGone and left the guard below unexercised. Near-now because
-	// the fragment run has to survive from one sweep to the next, and the
-	// CRI stage ages groups out against the line's own clock.
+	// Fixed width, because a budget taken from one line would overshoot a shorter one and
+	// the overrun rule would finish the replay too early. Near now, because the CRI stage
+	// ages the fragment run by the lines' own clock.
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z")
 	l1 := ts + " stdout F old-line"
 	l2 := ts + " stdout P frag-one"
@@ -327,17 +285,15 @@ func TestGoneDrainWaitsForAnUnfinishedSegmentReplay(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	// Exactly one replayed line per pass, landing on a line boundary so the
-	// overrun rule never fires: pass 1 takes old-line, pass 2 opens the P
-	// fragment run, pass 3 closes it.
+	// One line per pass, on a line boundary: old-line, then the P fragment that opens the
+	// run, then the one that closes it.
 	tl.cfg.MaxBytesPerSweep = len(l1) + 1
-	// The fragment run has to stay open across three sweeps; the default 1s
-	// age-out is close enough to the wall time of a loaded machine to tear it,
-	// which would show up as a flake rather than as the property failing.
+	// The run stays open across three sweeps, which the default age-out could tear on a
+	// loaded machine.
 	tl.cfg.MultilineTimeout = time.Minute
 	tl.scanDir(tl.loadCheckpoints(), true)
 
-	tl.sweep(ctx, true) // pass 1: old-line; the tail is not read (replay gate)
+	tl.sweep(ctx, true) // pass 1: old-line; the tail is not read
 	tl.flush(ctx)
 	f := tl.files[path]
 	if f == nil {
@@ -347,15 +303,13 @@ func TestGoneDrainWaitsForAnUnfinishedSegmentReplay(t *testing.T) {
 		t.Fatalf("setup: want an unfinished replay (segments=%d fed=%v)", len(f.segments), f.segmentsFed)
 	}
 
-	// The live file is deleted with its single line still unread: from here
-	// its only copy is behind our fd, and the gone drain owns it.
+	// Deleted with its line unread: only our fd reaches it.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	tl.scanDir(nil, false)
 
-	// The sweep that reaches drainGone with the replay STILL unfinished: its
-	// feedSegments opens the fragment run, and the drain must wait.
+	// The replay is still unfinished here, so the drain must wait.
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 	if f.segmentsFed {
@@ -388,13 +342,9 @@ func TestGoneDrainWaitsForAnUnfinishedSegmentReplay(t *testing.T) {
 	}
 }
 
-// A replay pass whose pipeline a REWIND purged under it made no progress by
-// construction (the purge resets the segment's fed frontier) — but the thing
-// that is stuck is the collector, not the segment's source, and the stall
-// budget exists only for a source that cannot be read. Charged anyway, a
-// collector outage spanning two passes retires a perfectly readable segment,
-// counting obs.LogPrefixLost for lines that were about to ship: the one case
-// that must NOT spend the budget.
+// The stall budget is for a source that cannot be read. A pass purged by a rewind makes no
+// progress either, but there the collector is stuck: charging it would retire a readable
+// segment and count its lines lost.
 func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -421,12 +371,11 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 	exp := &fakeExporter{}
 	tl := driveTailer(dir, exp)
 	tl.cfg.Positions = pos
-	tl.cfg.BatchSize = 1                  // flush (and so rewind) inside the replay pass
+	tl.cfg.BatchSize = 1                  // flushes, and so rewinds, inside the replay pass
 	tl.stallLimit = 10 * time.Millisecond // any two charged passes would give up
 	tl.scanDir(tl.loadCheckpoints(), true)
 
-	// The collector is down for several passes; each one is purged by the
-	// rewind its own flush triggers.
+	// Each pass is purged by the rewind its own flush triggers.
 	prefixBefore := obs.LogPrefixLost.Value()
 	exp.mu.Lock()
 	exp.fail = 1 << 20
@@ -454,11 +403,9 @@ func TestFailedExportsDoNotSpendTheSegmentStallBudget(t *testing.T) {
 	}
 }
 
-// TestStallClockIsOneStateMachine pins stallSpent, the clock both stall budgets
-// run on — a segment replay's (chargeStall) and a gone file's drain
-// (chargeGoneStall), whose doc promises "the same budget applies". A resetting
-// pass zeroes it, the first charging pass only arms it, and a charging pass
-// finding it at least stallLimit old reports it spent.
+// stallSpent runs both stall budgets, chargeStall and chargeGoneStall. A resetting pass
+// zeroes the clock, the first charging pass arms it, and one that finds it stallLimit old
+// reports it spent.
 func TestStallClockIsOneStateMachine(t *testing.T) {
 	tl := &Tailer{stallLimit: time.Minute}
 	var since time.Time
@@ -509,7 +456,7 @@ func rotatedLookup(t *testing.T) (tl *Tailer, exp *fakeExporter, targetDir, rota
 	return tl, exp, targetDir, rotated
 }
 
-// chmod skips the test as root, whom permissions do not bind.
+// chmod skips the test as root, which permissions do not bind.
 func chmod(t *testing.T, path string, mode os.FileMode) {
 	t.Helper()
 	if os.Geteuid() == 0 {

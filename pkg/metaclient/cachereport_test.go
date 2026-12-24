@@ -2,14 +2,9 @@
 
 package metaclient
 
-// reportCache runs once per lookup on the concurrent ingest and cadvisor paths,
-// so WHICH of its two gates is consulted first is a hot-path decision. It used
-// to consult the throttle first, on the stated grounds that the throttle is one
-// atomic while Logger.Enabled is an interface call — but throttle.allow reads
-// the CLOCK before it touches the atomic, and a clock read is ~7x an Enabled
-// call. The order is now Enabled-first, and these pin both halves of that: the
-// summary still appears at most once per interval, and no throttle slot is
-// spent while Debug is off.
+// reportCache runs once per lookup and checks Logger.Enabled before the throttle, whose
+// clock read costs more. The summary still appears at most once per interval, and no slot
+// is spent while Debug is off.
 
 import (
 	"context"
@@ -19,13 +14,8 @@ import (
 	"time"
 )
 
-// Raising the level mid-incident must produce a summary on the NEXT lookup.
-//
-// With the throttle consulted first, every lookup taken while Debug was off
-// claimed the slot, so a level raised inside the first minute of a process was
-// answered with silence for up to a full interval — exactly when an operator is
-// looking. This is the behaviour the old ordering apologised for in a comment,
-// and it is now a test rather than an accepted cost.
+// With the throttle first, lookups taken while Debug was off would claim the slot, and
+// raising the level would be answered with silence for up to an interval.
 func TestCacheSummaryAppearsAsSoonAsDebugIsRaised(t *testing.T) {
 	srv, _ := cachingServer(t, `"v1"`, `{"name":"pod1","namespace":"ns1"}`)
 
@@ -35,8 +25,7 @@ func TestCacheSummaryAppearsAsSoonAsDebugIsRaised(t *testing.T) {
 	c := New(Config{Base: srv.URL, Timeout: time.Second,
 		Log: slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level}))})
 
-	// A burst of lookups while Debug is off. Every one of these used to spend
-	// the throttle slot for a line nobody could see.
+	// These must not spend the throttle slot.
 	for range 50 {
 		if _, err := c.PodByName(context.Background(), "ns1", "pod1"); err != nil {
 			t.Fatal(err)
@@ -57,10 +46,7 @@ func TestCacheSummaryAppearsAsSoonAsDebugIsRaised(t *testing.T) {
 	}
 }
 
-// The tallies are CUMULATIVE, as the summary's own comment says: they count
-// every lookup, including the ones taken before anyone was listening. Skipping
-// the counters when Debug is off would be a cheaper hot path and a different,
-// undocumented statistic.
+// The tallies count every lookup, including those taken before Debug was on.
 func TestCacheSummaryTalliesAreCumulativeAcrossTheLevelChange(t *testing.T) {
 	srv, _ := cachingServer(t, `"v1"`, `{"name":"pod1","namespace":"ns1"}`)
 
@@ -70,7 +56,6 @@ func TestCacheSummaryTalliesAreCumulativeAcrossTheLevelChange(t *testing.T) {
 	c := New(Config{Base: srv.URL, Timeout: time.Second,
 		Log: slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: level}))})
 
-	// One fetch plus nine cache hits, all invisible.
 	for range 10 {
 		if _, err := c.PodByName(context.Background(), "ns1", "pod1"); err != nil {
 			t.Fatal(err)
@@ -80,7 +65,6 @@ func TestCacheSummaryTalliesAreCumulativeAcrossTheLevelChange(t *testing.T) {
 	if _, err := c.PodByName(context.Background(), "ns1", "pod1"); err != nil {
 		t.Fatal(err)
 	}
-	// 11 lookups: 1 fetch and 10 cache hits.
 	if got := c.hits.Load(); got != 10 {
 		t.Errorf("hits = %d, want 10 (every lookup counts, not only the observed ones)", got)
 	}

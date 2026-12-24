@@ -5,11 +5,12 @@ package otlpexport
 import (
 	"context"
 	"testing"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// A filling buffer must be observable BEFORE it starts refusing writes: the
-// other buffer metrics are counters that only move once data is already being
-// dropped or refused, by which point the tailer is back-pressured.
+// A filling buffer must be observable before it refuses writes: the other
+// buffer metrics only move once data is already refused or dropped.
 func TestBufferStatsTrackBacklog(t *testing.T) {
 	send := &fakeSender{}
 	b, ls, ms := openBuffer(t, t.TempDir(), send, 4096)
@@ -30,7 +31,6 @@ func TestBufferStatsTrackBacklog(t *testing.T) {
 		}
 	}
 
-	// Enqueue without draining: the backlog must grow.
 	for range 5 {
 		if err := b.ExportLogs(context.Background(), logsWith("x")); err != nil {
 			t.Fatal(err)
@@ -44,11 +44,10 @@ func TestBufferStatsTrackBacklog(t *testing.T) {
 		t.Errorf("logs segments = %d, want at least 1", got.Segments)
 	}
 
-	// Draining must bring it back down.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { b.Run(ctx); close(done) }()
-	waitFor(t, func() bool { return b.Stats()["logs"].Backlog == 0 }, "the backlog to drain to zero")
+	testsupport.WaitFor(t, "the backlog to drain to zero", func() bool { return b.Stats()["logs"].Backlog == 0 })
 	cancel()
 	<-done
 }

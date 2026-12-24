@@ -8,15 +8,17 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
 	"sigs.k8s.io/yaml"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// LoadSourcesConfig loads a standalone config file. Production config arrives solely
-// through the unified agent config (cmd/kubescrape-agent -config); this
-// loader survives only for the strict-YAML parse/validate tests here.
+// LoadSourcesConfig is for the strict-YAML tests here; production sources come from the
+// agent config.
 func LoadSourcesConfig(path string) ([]Source, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -29,10 +31,8 @@ func LoadSourcesConfig(path string) ([]Source, error) {
 	return ValidateSources(cfg.Sources)
 }
 
-// matches reports whether the source would claim path (include minus
-// exclude). Production scans use glob() + excluded() — glob output satisfies
-// the includes by construction — so the combined check lives here, next to
-// the test that pins the include/exclude semantics.
+// matches reports whether the source would claim path. Production uses glob() and
+// excluded(); this combines them to test the include and exclude semantics.
 func (s *compiledSource) matches(path string) bool {
 	included := false
 	for _, g := range s.include {
@@ -91,7 +91,6 @@ func TestLoadSourcesConfig(t *testing.T) {
 		t.Errorf("host multiline = %v", srcs[1].Multiline)
 	}
 
-	// A source without include patterns is rejected.
 	_ = os.WriteFile(path, []byte("sources:\n  - name: bad\n"), 0o644)
 	if _, err := LoadSourcesConfig(path); err == nil {
 		t.Error("missing include: want error")
@@ -109,9 +108,9 @@ func TestPlainSourceTailing(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// A non-CRI file: lines are exported verbatim (no CRI parsing).
+	// Not CRI: lines are exported verbatim.
 	writeLines(t, filepath.Join(dir, "app.log"), "plain line one", "not a CRI line 2")
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "2 plain records")
+	testsupport.WaitFor(t, "2 plain records", func() bool { return len(exp.get()) == 2 })
 	if got := exp.get(); got[0] != "plain line one" || got[1] != "not a CRI line 2" {
 		t.Fatalf("records = %v", got)
 	}
@@ -142,18 +141,17 @@ func TestPathAttributes(t *testing.T) {
 		Include:    []string{filepath.Join(dir, "**", "*.log")},
 		Attributes: map[string]string{"azdo.agent": "static-loses"},
 		PathAttributes: []PathAttribute{
-			// Named groups map verbatim.
 			{Regexp: `/azdo-diag/(?P<agent>[^/]+)/`, Attributes: map[string]string{"azdo.agent": "agent"}},
-			// Explicit mapping: dotted keys, plus a numeric group reference.
+			// An explicit mapping: dotted keys and a numeric group reference.
 			{
 				Regexp: `/buildlogs/(?P<timeline>[^/]+)/(.+)\.log$`,
 				Attributes: map[string]string{
 					"azdo.timeline.id":   "timeline",
 					"azdo.display.name":  "2",
-					"azdo.never.matches": "timeline", // same group, second key: both set
+					"azdo.never.matches": "timeline", // a second key for the same group
 				},
 			},
-			// A non-matching rule contributes nothing (and must not error).
+			// A non-matching rule contributes nothing and is no error.
 			{Regexp: `/gh-diag/(?P<gh>[^/]+)/`},
 		},
 	}}, false)
@@ -161,13 +159,13 @@ func TestPathAttributes(t *testing.T) {
 	defer stop()
 
 	writeLines(t, filepath.Join(sub, "Compile-Job.log"), "hello")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "1 record")
+	testsupport.WaitFor(t, "1 record", func() bool { return len(exp.get()) == 1 })
 
 	exp.mu.Lock()
 	ra := exp.resAttrs
 	exp.mu.Unlock()
 	want := map[string]string{
-		"azdo.agent":        "agent-7", // the path capture beats the static
+		"azdo.agent":        "agent-7", // the path capture beats the static value
 		"azdo.timeline.id":  "tl-42",
 		"azdo.display.name": "Compile-Job",
 	}
@@ -209,7 +207,7 @@ func TestPathAttributesValidation(t *testing.T) {
 		}
 	}
 
-	// Refused (not ignored) on containerd sources.
+	// Refused, not ignored, on containerd sources.
 	cd := []Source{{
 		Include:        []string{"/var/log/containers/*.log"},
 		Containerd:     true,
@@ -221,29 +219,31 @@ func TestPathAttributesValidation(t *testing.T) {
 }
 
 func TestSourceIncludeExclude(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(dir, "skip"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exp := &fakeExporter{}
-	tl := newSourceTailer(exp, []Source{{
-		Include: []string{filepath.Join(dir, "**", "*.log")},
-		Exclude: []string{filepath.Join(dir, "skip", "*.log")},
-	}}, false)
-	stop := startTailer(t, tl)
-	defer stop()
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "skip"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		exp := &fakeExporter{}
+		tl := newSourceTailer(exp, []Source{{
+			Include: []string{filepath.Join(dir, "**", "*.log")},
+			Exclude: []string{filepath.Join(dir, "skip", "*.log")},
+		}}, false)
+		stop := startTailer(t, tl)
+		defer stop()
 
-	writeLines(t, filepath.Join(dir, "keep.log"), "kept")
-	writeLines(t, filepath.Join(dir, "skip", "dropped.log"), "dropped")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "the kept record")
-	time.Sleep(150 * time.Millisecond) // give the excluded file a chance to (wrongly) appear
-	if got := exp.get(); len(got) != 1 || got[0] != "kept" {
-		t.Fatalf("records = %v (excluded file leaked?)", got)
-	}
+		writeLines(t, filepath.Join(dir, "keep.log"), "kept")
+		writeLines(t, filepath.Join(dir, "skip", "dropped.log"), "dropped")
+		testsupport.WaitFor(t, "the kept record", func() bool { return len(exp.get()) > 0 })
+		time.Sleep(150 * time.Millisecond) // several discovery passes and flushes
+		if got := exp.get(); len(got) != 1 || got[0] != "kept" {
+			t.Fatalf("records = %v (excluded file leaked?)", got)
+		}
+	})
 }
 
-// plainTrace reports how many exported records contain a Python traceback
-// header, and how many of those also contain the final frame (i.e. joined).
+// plainTrace counts records with a Python traceback header, and those that also hold the
+// final frame.
 func plainTrace(exp *fakeExporter) (joined, count int) {
 	for _, r := range exp.get() {
 		if strings.Contains(r, "Traceback (most recent call last):") {
@@ -269,10 +269,9 @@ func TestPlainMultilineJoinsAcrossRotation(t *testing.T) {
 
 	path := filepath.Join(dir, "app.log")
 	writeLines(t, path, "first plain line")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "warmup record")
+	testsupport.WaitFor(t, "warmup record", func() bool { return len(exp.get()) == 1 })
 
-	// A Python traceback (no CRI prefix) straddling a rename rotation must
-	// still join into one record — plain files use the same rotation machinery.
+	// Plain files join across a rename rotation too.
 	writeLines(t, path,
 		"Traceback (most recent call last):",
 		`  File "app.py", line 10, in <module>`)
@@ -284,13 +283,12 @@ func TestPlainMultilineJoinsAcrossRotation(t *testing.T) {
 		"    raise RuntimeError('boom')",
 		"trailing normal line")
 
-	waitFor(t, func() bool { return hasRecord(exp.get(), "trailing normal line") }, "the line after the traceback")
+	testsupport.WaitFor(t, "the line after the traceback", func() bool { return hasRecord(exp.get(), "trailing normal line") })
 	if j, n := plainTrace(exp); j != 1 || n != 1 {
 		t.Fatalf("plain traceback joined=%d count=%d (want 1/1): %q", j, n, exp.get())
 	}
 }
 
-// Per-source Multiline overrides the global default in both directions.
 func TestPerSourceMultilineOverride(t *testing.T) {
 	on, off := true, false
 	for _, tc := range []struct {
@@ -325,12 +323,9 @@ func ptrStr(b *bool) string {
 	return "false"
 }
 
-// The listing-OK bool exists so an unreadable include base is never mistaken
-// for "every file was removed" — gone-detection and checkpoint pruning both
-// gate on it. doublestar's FilepathGlob IGNORES filesystem errors by default,
-// so without WithFailOnIOErrors it reported success on a directory it could
-// not read, the listing came back empty, and saveCheckpoints pruned the
-// offsets of files it merely could not see.
+// Gone-detection and checkpoint pruning trust a listing only when it reports ok.
+// doublestar ignores filesystem errors unless told otherwise, and an unreadable base would
+// then look like every file was removed.
 func TestGlobReportsUnreadableBaseDirectories(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root ignores directory permissions")

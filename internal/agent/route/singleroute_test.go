@@ -2,12 +2,8 @@
 
 package route
 
-// A payload whose every resource goes to ONE route is the usual shape of a
-// routed tenant's push, and it used to be copied resource by resource into a
-// fresh per-destination payload — 2,915 allocations and 158 KB for 100 KSM
-// resources — although nothing needed splitting and the destination only reads
-// what it is handed, exactly as the default chain's uncopied fast path already
-// relies on.
+// A payload whose every resource goes to one route needs no split, so it is
+// forwarded uncopied, like the default chain's.
 
 import (
 	"context"
@@ -72,14 +68,14 @@ func TestSingleRoutePayloadIsForwardedUncopied(t *testing.T) {
 		t.Errorf("the default chain received a part of a payload routed whole: logs=%d traces=%d", len(def.logs), len(def.traces))
 	}
 
-	// Not mutated: the producer re-sends this same object on retry.
+	// Not mutated: the producer sends this same object again on retry.
 	if got := bodies([]plog.Logs{ld}); len(got) != 3 || got[1] != "from team-a-two" {
 		t.Errorf("the caller's payload changed: %v", got)
 	}
 }
 
-// A marker still forces the copy even when every resource names the same route:
-// the marker must be stripped before anything is sent, and only a COPY may be.
+// A marker forces the copy even for a single route: it must be stripped before
+// sending, and only a copy may be.
 func TestMarkedSingleRoutePayloadIsStillCopiedAndStripped(t *testing.T) {
 	dest := &capDest{}
 	r := New(&capDest{}, []Destination{{Name: "tenant-a", Namespaces: []string{"nothing-*"}, Exporter: dest}})
@@ -102,7 +98,7 @@ func TestMarkedSingleRoutePayloadIsStillCopiedAndStripped(t *testing.T) {
 	}
 }
 
-// The uncopied forward must cost the router nothing, like the default one.
+// The uncopied forward must not allocate.
 func TestSingleRouteExportIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")

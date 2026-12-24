@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -19,17 +20,15 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/otlpexport"
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
-// captureExporter records exported batches; failures makes the next n exports
-// error.
 type captureExporter struct {
 	mu       sync.Mutex
 	batches  []plog.Logs
 	failures int
-	// tries counts EVERY call, delivered or refused — what a test asserting on
-	// how many times the reader went to the collector reads.
+	// tries counts every call, delivered or refused.
 	tries int
 }
 
@@ -69,8 +68,8 @@ func (c *captureExporter) records() []string {
 	return out
 }
 
-// fakeSource replays a fixed list of entries, then either ends (ended=true, to
-// exercise the restart path) or blocks like a live follower until ctx is done.
+// fakeSource replays a fixed list of entries, then either ends (ended=true, to exercise
+// the restart path) or blocks like a live follower until ctx is done.
 type fakeSource struct {
 	mu      sync.Mutex
 	entries []rawEntry
@@ -95,8 +94,8 @@ func (f *fakeSource) next(ctx context.Context) (rawEntry, bool, error) {
 
 func (f *fakeSource) close() error { return nil }
 
-// fakeOpener builds an opener that, on each (re)open, replays the entries whose
-// cursor sorts after afterCursor — mirroring cursor-based resume.
+// fakeOpener replays, on each open, the entries whose cursor sorts after the resume
+// cursor.
 func fakeOpener(all []rawEntry, ended bool) openFunc {
 	return func(_ Config, from position) (source, position, error) {
 		var kept []rawEntry
@@ -109,7 +108,6 @@ func fakeOpener(all []rawEntry, ended bool) openFunc {
 	}
 }
 
-// entry builds a rawEntry with the common journal fields.
 func mkEntry(cursor, unit, msg, priority string) rawEntry {
 	return rawEntry{
 		message:   msg,
@@ -123,24 +121,11 @@ func mkEntry(cursor, unit, msg, priority string) rawEntry {
 	}
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
 func startReader(t *testing.T, cfg Config, entries []rawEntry, ended bool, failures int) (*captureExporter, context.CancelFunc) {
 	t.Helper()
 	return startReaderWith(t, cfg, fakeOpener(entries, ended), failures)
 }
 
-// startReaderWith is startReader over a caller-supplied opener.
 func startReaderWith(t *testing.T, cfg Config, open openFunc, failures int) (*captureExporter, context.CancelFunc) {
 	t.Helper()
 	exp := &captureExporter{failures: failures}
@@ -149,9 +134,8 @@ func startReaderWith(t *testing.T, cfg Config, open openFunc, failures int) (*ca
 	cfg.RestartBackoff = 10 * time.Millisecond
 	r := New(cfg)
 	r.open = open
-	// Every commit durable at once, so a test waiting on the positions file
-	// does not depend on how the entries happened to split into batches
-	// (TestCursorPersistIsRateLimited pins the production cadence).
+	// Every commit is durable at once, so a test waiting on the positions file does
+	// not depend on how the entries split into batches.
 	r.positionPersistEvery = 0
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -167,7 +151,7 @@ func TestJournalExport(t *testing.T) {
 		mkEntry("c02", "sshd.service", "three", "6"),
 	}
 	exp, _ := startReader(t, Config{}, entries, false, 0)
-	waitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
 
 	// Per-unit resources: kubelet entries share one, sshd gets its own.
 	exp.mu.Lock()
@@ -210,15 +194,13 @@ func TestJournalCursorResume(t *testing.T) {
 	pos, _ := positions.Open(posPath)
 
 	exp, cancel := startReader(t, Config{Positions: pos}, entries, false, 0)
-	waitFor(t, "first run's 3 records", func() bool { return len(exp.records()) == 3 })
-	waitFor(t, "cursor committed", func() bool { return pos.JournalCursor() == "c02" })
+	testsupport.WaitFor(t, "first run's 3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "cursor committed", func() bool { return pos.JournalCursor() == "c02" })
 	cancel()
 
-	// A fresh reader resumes past the committed cursor: nothing re-emitted.
-	// Asserted on the cursor the reader OPENS with — resuming is the source's
-	// job (SeekCursor and skip), handing it the committed cursor is the
-	// reader's — rather than by sleeping and seeing nothing exported, which
-	// proves only that the wait was short.
+	// Asserted on the cursor the reader opens with, since resuming from it is the
+	// source's job. Sleeping and seeing nothing exported would only prove that the
+	// wait was short.
 	opened := make(chan string, 1)
 	replay := fakeOpener(entries, false)
 	startReaderWith(t, Config{Positions: mustOpenPositions(t, posPath)}, func(cfg Config, from position) (source, position, error) {
@@ -238,13 +220,9 @@ func TestJournalCursorResume(t *testing.T) {
 	}
 }
 
-// The committed cursor is written to the positions file at the tailer's
-// cadence, not once per batch: every write rewrites the WHOLE shared document
-// (every tailed file's offset too) with two fsyncs under the mutex the tailer
-// takes, ~11 ms, and at the default 2s flush a per-batch write was 5x the
-// tailer's own rate. The commit itself stays per batch — only its durability
-// is paced — and the FIRST commit is written at once, because a store holding
-// no cursor reopens at the journal TAIL: that window must not widen.
+// Every write rewrites the whole shared positions document with fsyncs, under a mutex the
+// tailer takes, so durability is paced. The first commit is written at once: a store
+// with no cursor reopens at the journal tail.
 func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json"))
 	r := New(Config{Positions: pos, Exporter: &captureExporter{}})
@@ -286,8 +264,7 @@ func TestCursorPersistIsRateLimitedExceptTheFirst(t *testing.T) {
 	}
 }
 
-// Stopping writes the newest committed cursor whatever the cadence owed, so a
-// graceful restart (every rolling update) re-reads nothing it already shipped.
+// A graceful restart must re-read nothing already shipped, whatever the cadence owed.
 func TestStopPersistsTheNewestCursor(t *testing.T) {
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", "one", "6"),
@@ -306,7 +283,7 @@ func TestStopPersistsTheNewestCursor(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
 
-	waitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
 	if got := pos.JournalCursor(); got != "c00" {
 		t.Fatalf("stored cursor = %q while running, want only the first commit (c00)", got)
 	}
@@ -322,41 +299,39 @@ func TestJournalExportFailureRetriesInPlace(t *testing.T) {
 		mkEntry("c00", "a.service", "one", "6"),
 		mkEntry("c01", "a.service", "two", "6"),
 	}
-	// One injected export failure: the reader keeps the batch and retries the
-	// SAME payload in place (flushRetry) rather than reopening the source and
-	// re-reading it, so both entries arrive, in order.
+	// The reader retries the same payload in place, so both entries arrive in order.
 	exp, _ := startReader(t, Config{
 		Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
 	}, entries, false, 1)
 
-	waitFor(t, "re-read records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "re-read records", func() bool { return len(exp.records()) == 2 })
 	if got := exp.records(); got[0] != "one" || got[1] != "two" {
 		t.Fatalf("records = %v", got)
 	}
 }
 
 func TestJournalRestartAfterExit(t *testing.T) {
-	// A source that ends after one entry: the reader restarts it and (thanks to
-	// the committed cursor) does not duplicate.
-	entries := []rawEntry{mkEntry("c0", "a.service", "only", "4")}
-	exp, _ := startReader(t, Config{
-		Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
-	}, entries, true, 0)
+	synctest.Test(t, func(t *testing.T) {
+		// The source ends after one entry; the restart must not duplicate it.
+		entries := []rawEntry{mkEntry("c0", "a.service", "only", "4")}
+		exp, _ := startReader(t, Config{
+			Positions: mustOpenPositions(t, filepath.Join(t.TempDir(), "positions.json")),
+		}, entries, true, 0)
 
-	waitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
-	time.Sleep(200 * time.Millisecond) // several restart cycles
-	if got := exp.records(); len(got) != 1 {
-		t.Fatalf("records after restarts = %v", got)
-	}
+		testsupport.WaitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
+		time.Sleep(200 * time.Millisecond) // several restart cycles
+		if got := exp.records(); len(got) != 1 {
+			t.Fatalf("records after restarts = %v", got)
+		}
+	})
 }
 
 func TestJournalEnrich(t *testing.T) {
-	// The JSON message carries its own level, which must win over the journal's
-	// PRIORITY (6 = info) when enrichment is on.
+	// The message's own level must win over the journal's PRIORITY (6 = info).
 	msg := `{"@t":"2026-01-02T03:04:05Z","level":"error","msg":"boom"}`
 	entries := []rawEntry{mkEntry("c0", "a.service", msg, "6")}
 	exp, _ := startReader(t, Config{Chain: logchain.Config{Enrich: true}}, entries, false, 0)
-	waitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
+	testsupport.WaitFor(t, "one record", func() bool { return len(exp.records()) == 1 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -370,8 +345,8 @@ func TestJournalEnrich(t *testing.T) {
 }
 
 func TestJournalLogAttrs(t *testing.T) {
-	// Structured JSON messages carry a tenant; as a resource attribute it splits
-	// records into separate resources even within one unit.
+	// The tenant becomes a resource attribute, so it splits records into separate
+	// resources even within one unit.
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", `{"tenant":"x","req":"r1"}`, "6"),
 		mkEntry("c01", "a.service", `{"tenant":"y","req":"r2"}`, "6"),
@@ -384,7 +359,7 @@ func TestJournalLogAttrs(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp, _ := startReader(t, Config{Chain: logchain.Config{LogAttrs: ex}}, entries, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -405,8 +380,7 @@ func TestJournalLogAttrs(t *testing.T) {
 	}
 }
 
-// permanentExporter rejects the first n batches with a permanent (4xx)
-// collector error, delivering afterwards.
+// permanentExporter rejects the first n batches with a permanent (4xx) error.
 type permanentExporter struct {
 	captureExporter
 	rejections int
@@ -423,40 +397,36 @@ func (p *permanentExporter) ExportLogs(ctx context.Context, ld plog.Logs) error 
 	return p.captureExporter.ExportLogs(ctx, ld)
 }
 
-// A permanently rejected batch is dropped and the cursor committed past it —
-// no infinite reopen-and-reread loop on a poison batch.
+// A permanently rejected batch is dropped and committed past, or it would be reread
+// forever.
 func TestJournalPermanentRejectionSkips(t *testing.T) {
-	entries := []rawEntry{
-		mkEntry("c00", "a.service", "poison", "6"),
-	}
-	posPath := filepath.Join(t.TempDir(), "positions.json")
-	pos, _ := positions.Open(posPath)
+	synctest.Test(t, func(t *testing.T) {
+		entries := []rawEntry{
+			mkEntry("c00", "a.service", "poison", "6"),
+		}
+		posPath := filepath.Join(t.TempDir(), "positions.json")
+		pos, _ := positions.Open(posPath)
 
-	exp := &permanentExporter{rejections: 1}
-	cfg := Config{Positions: pos, Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 10 * time.Millisecond}
-	r := New(cfg)
-	r.open = fakeOpener(entries, false)
-	r.positionPersistEvery = 0 // see startReader
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() { defer close(done); r.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+		exp := &permanentExporter{rejections: 1}
+		cfg := Config{Positions: pos, Exporter: exp, FlushInterval: 20 * time.Millisecond, RestartBackoff: 10 * time.Millisecond}
+		r := New(cfg)
+		r.open = fakeOpener(entries, false)
+		r.positionPersistEvery = 0 // see startReader
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); r.Run(ctx) }()
+		t.Cleanup(func() { cancel(); <-done })
 
-	// The cursor advances past the dropped batch and nothing is re-emitted.
-	waitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c00" })
-	time.Sleep(100 * time.Millisecond)
-	if got := exp.records(); len(got) != 0 {
-		t.Fatalf("dropped batch re-emitted: %v", got)
-	}
+		// The cursor advances past the dropped batch and nothing is re-emitted.
+		testsupport.WaitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c00" })
+		time.Sleep(100 * time.Millisecond) // several flush intervals
+		if got := exp.records(); len(got) != 0 {
+			t.Fatalf("dropped batch re-emitted: %v", got)
+		}
+	})
 }
 
-// The drop counts RECORDS, not just the batch it was in.
-//
-// A journal batch is up to Config.BatchSize (1024) entries, so
-// kubescrape_journal_dropped_batches_total answers "did a permanent rejection
-// happen" and cannot answer "how much was lost" — which is the question an
-// operator has when a poison batch is skipped past. The reader holds the
-// decoded payload at that point, so the count is free.
+// The dropped batch counter cannot say how much was lost, so records are counted too.
 func TestJournalPermanentRejectionCountsRecords(t *testing.T) {
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", "poison one", "6"),
@@ -483,7 +453,7 @@ func TestJournalPermanentRejectionCountsRecords(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c02" })
+	testsupport.WaitFor(t, "cursor committed past the poison batch", func() bool { return pos.JournalCursor() == "c02" })
 
 	if got := obs.JournalDropped.Value() - beforeBatches; got != 1 {
 		t.Fatalf("dropped batches = %v, want 1", got)
@@ -494,8 +464,7 @@ func TestJournalPermanentRejectionCountsRecords(t *testing.T) {
 	}
 }
 
-// Batches flush before their summed bodies exceed MaxBatchBytes, so one
-// exported payload never blows the collector's request cap.
+// Batches flush before their summed bodies exceed MaxBatchBytes.
 func TestJournalBatchByteCap(t *testing.T) {
 	big := strings.Repeat("x", 400)
 	entries := []rawEntry{
@@ -504,7 +473,7 @@ func TestJournalBatchByteCap(t *testing.T) {
 		mkEntry("c02", "a.service", big, "6"),
 	}
 	exp, _ := startReader(t, Config{MaxBatchBytes: 1000, BatchSize: 100}, entries, false, 0)
-	waitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.records()) == 3 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -528,14 +497,13 @@ func TestJournalBatchByteCap(t *testing.T) {
 	}
 }
 
-// Bodies are exported as valid UTF-8 and the entry cap never splits a rune.
 func TestJournalSanitizesBodies(t *testing.T) {
 	entries := []rawEntry{
 		mkEntry("c00", "a.service", "bad \xff bytes", "6"),
 		mkEntry("c01", "a.service", "smiles ☺☺☺☺", "6"), // truncation lands mid-rune
 	}
 	exp, _ := startReader(t, Config{MaxEntryBytes: 12}, entries, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	got := exp.records()
 	if got[0] != "bad � byte" { // sanitized, then capped at 12 bytes
@@ -549,7 +517,7 @@ func TestJournalSanitizesBodies(t *testing.T) {
 			t.Errorf("body %d = %q exceeds MaxEntryBytes", i, body)
 		}
 	}
-	// "smiles " is 7 bytes; each ☺ is 3 — the 12-byte cap falls mid-rune and
+	// "smiles " is 7 bytes and each ☺ is 3, so the 12-byte cap falls mid-rune and
 	// must back off to 10 bytes.
 	if got[1] != "smiles ☺" {
 		t.Errorf("body = %q, want rune-safe truncation", got[1])
@@ -562,11 +530,7 @@ func TestSeverityMapping(t *testing.T) {
 		num      plog.SeverityNumber
 		text     string
 	}{
-		// The top three syslog severities are FATAL in the OTel logs data
-		// model, not ERROR. These read Fatal/Error3/Error2 — one grade low
-		// across the board, and one grade off the enrich package's own
-		// syslogSeverity table, which logenrich.Apply overwrites this number
-		// with whenever it parses the body.
+		// The top three syslog severities are FATAL in the OTel logs data model.
 		{"0", plog.SeverityNumberFatal3, "emerg"},
 		{"1", plog.SeverityNumberFatal2, "alert"},
 		{"2", plog.SeverityNumberFatal, "crit"},
@@ -587,20 +551,11 @@ func TestSeverityMapping(t *testing.T) {
 	}
 }
 
-// TestSeverityAgreesWithEnrich pins the journal's syslog mapping against the
-// enrich package's, which implements the same OTel table and which this reader
-// runs over every message.
-//
-// The two disagreeing is not a cosmetic inconsistency: convert calls
-// logenrich.Apply with overwrite semantics, so whenever enrich manages to parse
-// a level out of the body, ITS number replaces the one severity() derived from
-// the journal priority. With the two tables apart, one journal entry's exported
-// severity depended on whether its text happened to look like a log line to a
-// parser — the same crit entry landing on 18 or on 21 for no reason a consumer
-// could see.
+// enrich maps the same severities, and its number replaces the journal's whenever it
+// parses a level out of the body. If the tables differed, an entry's severity would
+// depend on whether its text parsed.
 func TestSeverityAgreesWithEnrich(t *testing.T) {
-	// enrich's syslogSeverity is unexported, so go through its public parse of
-	// a syslog-shaped priority; the numbers are the exported constants.
+	// enrich's own table is unexported, so compare against its exported constants.
 	want := map[string]int{
 		"0": enrich.Fatal3LevelNo,
 		"1": enrich.Fatal2LevelNo,
@@ -619,10 +574,8 @@ func TestSeverityAgreesWithEnrich(t *testing.T) {
 	}
 }
 
-// TestSeverityTextIsLowercase pins the casing every log producer in the repo
-// now shares. enrich writes lowercase level names and Apply overwrites the
-// text along with the number, so anything else is contradicted one line later
-// on whichever subset of records happens to parse.
+// enrich writes lowercase level names over this text whenever the body parses, so any
+// other casing would give one stream two spellings.
 func TestSeverityTextIsLowercase(t *testing.T) {
 	for _, prio := range []string{"0", "1", "2", "3", "4", "5", "6", "7"} {
 		_, text := severity(prio)
@@ -641,13 +594,11 @@ func mustOpenPositions(t *testing.T, path string) *positions.Store {
 	return s
 }
 
-// --- tail-seek semantics (audit regression guards) ---
+// --- tail-seek semantics ---
 
-// tailJournal models the REAL sdjournal seek semantics, which fakeOpener does
-// not: opening with an empty cursor starts at the TAIL (SeekTail+Previous), so
-// entries already read but not yet committed cannot be recovered by reopening.
-// fakeOpener behaves like SeekHead and therefore hides that whole class of
-// loss.
+// tailJournal opens at the tail for an empty cursor, as sdjournal does, so entries read
+// but not committed cannot be recovered by reopening. fakeOpener starts at the head and
+// hides that loss.
 type tailJournal struct {
 	mu      sync.Mutex
 	entries []rawEntry
@@ -675,7 +626,6 @@ func (j *tailJournal) at(i int) (rawEntry, bool) {
 	return rawEntry{}, false
 }
 
-// open positions just after from.cursor, or at the tail when it is empty.
 func (j *tailJournal) open(_ Config, from position) (source, position, error) {
 	j.mu.Lock()
 	j.opens++
@@ -714,11 +664,8 @@ func (s *tailSource) next(ctx context.Context) (rawEntry, bool, error) {
 
 func (s *tailSource) close() error { return nil }
 
-// TestJournalNoLossBeforeFirstCommit guards the at-least-once bar in the window
-// where NO cursor has been committed yet (the first run, or no positions store
-// at all). A transient export failure used to restart the reader, whose reopen
-// seeked to the journal tail — silently dropping every buffered entry. The
-// reader must instead keep retrying the pending batch until it lands.
+// With no cursor committed, reopening would seek to the journal tail and drop every
+// buffered entry, so the reader must keep retrying the pending batch.
 func TestJournalNoLossBeforeFirstCommit(t *testing.T) {
 	j := &tailJournal{entries: []rawEntry{mkEntry("c00", "a.service", "history", "6")}}
 	exp := &captureExporter{failures: 2}
@@ -733,12 +680,12 @@ func TestJournalNoLossBeforeFirstCommit(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	defer func() { cancel(); <-done }()
 
-	// Only entries appended after the reader opened the journal are in scope.
-	waitFor(t, "journal opened", func() bool { return j.opened() > 0 })
+	// Entries appended before the reader opens the journal would be history.
+	testsupport.WaitFor(t, "journal opened", func() bool { return j.opened() > 0 })
 	j.append(mkEntry("c01", "a.service", "one", "6"))
 	j.append(mkEntry("c02", "a.service", "two", "6"))
 
-	waitFor(t, "both entries despite the failed exports", func() bool {
+	testsupport.WaitFor(t, "both entries despite the failed exports", func() bool {
 		return len(exp.records()) == 2
 	})
 	if got := exp.records(); got[0] != "one" || got[1] != "two" {
@@ -746,17 +693,15 @@ func TestJournalNoLossBeforeFirstCommit(t *testing.T) {
 	}
 }
 
-// An entry with only a syslog identifier must not share a resource group
-// with an entry whose UNIT has the same name: the group's resource carries
-// systemd.unit only for real units, so sharing mis-attributed whichever
-// entry arrived second.
+// A group's resource carries systemd.unit only for real units, so an entry with only a
+// syslog identifier must not share a group with a unit of the same name.
 func TestIdentDoesNotConflateWithUnit(t *testing.T) {
 	entries := []rawEntry{
 		{cursor: "c00", ident: "foo.service", message: "ident-only", priority: "6", realtime: time.Unix(10, 0)},
 		{cursor: "c01", unit: "foo.service", message: "real-unit", priority: "6", realtime: time.Unix(11, 0)},
 	}
 	exp, _ := startReader(t, Config{}, entries, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()
@@ -783,18 +728,9 @@ func TestIdentDoesNotConflateWithUnit(t *testing.T) {
 	}
 }
 
-// A failed export leaves the CONVERTED payload cached (flush converts once per
-// batch, deliberately, so retries do not re-observe log metrics). stream()
-// discards the batch on every reopen; if it does not discard the cache with it,
-// the first flush after a restart exports the PREVIOUS batch and then commits
-// the NEW batch's cursor — every entry the new batch held beyond the stale
-// payload is skipped, permanently and silently.
-//
-// Since flushRetry, an export failure no longer ends the stream at all (it
-// retries the same batch in place), so what this drives is a reopen over a
-// journal that GREW: the first stream delivers its batch on the retry and the
-// second must pick up from that batch's cursor, exporting the new entry and
-// nothing else twice.
+// A converted payload that outlived a reopen would be exported in place of the new batch,
+// and the new batch's cursor committed over it. The second stream must resume from the
+// first batch's cursor and export only the new entry.
 func TestStalePayloadIsNotReusedAfterRestart(t *testing.T) {
 	first := []rawEntry{
 		mkEntry("c01", "a.service", "one", "6"),
@@ -804,8 +740,7 @@ func TestStalePayloadIsNotReusedAfterRestart(t *testing.T) {
 
 	exp := &captureExporter{failures: 1} // one transient failure, then success
 	r := New(Config{Exporter: exp, FlushInterval: time.Hour, RestartBackoff: time.Millisecond})
-	// A cursor HAS been committed before, so Run's restart path applies (with
-	// none it deliberately retries the pending batch instead of reopening).
+	// With a committed cursor Run reopens; with none it retries the pending batch.
 	r.pos = position{cursor: "c00"}
 	ctx := context.Background()
 

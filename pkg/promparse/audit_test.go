@@ -29,10 +29,8 @@ func collect(t *testing.T, p *Parser, input string) ([]Sample, int, error) {
 	return out, malformed, err
 }
 
-// ---------------------------------------------------------------------------
-// P1. MaxLineBytes boundary: exactly at the limit, one over. The parser must
-// never DESYNC (a skipped over-long line must not eat the following line).
-// ---------------------------------------------------------------------------
+// MaxLineBytes boundary: exactly at the limit, one over. A skipped over-long line
+// must not eat the following line.
 
 func TestAudit_MaxLineBytesBoundary(t *testing.T) {
 	const limit = 32
@@ -66,11 +64,8 @@ func TestAudit_MaxLineBytesBoundary(t *testing.T) {
 	}
 }
 
-// TestAudit_MaxLineBytesOffByOne pins the actual boundary: MaxLineBytes bounds
-// the LINE, terminator excluded, so a line of exactly MaxLineBytes bytes parses
-// — and parses the same way whether or not it is terminated. The check used to
-// measure the ReadSlice chunk, which carries the '\n', so the two disagreed;
-// this test SAW that and only logged it, so it could never fail. It asserts now.
+// MaxLineBytes bounds the LINE, terminator excluded, so a line of exactly
+// MaxLineBytes bytes parses the same way whether or not it is terminated.
 func TestAudit_MaxLineBytesOffByOne(t *testing.T) {
 	const limit = 16
 	line := "m" + strings.Repeat("x", limit-3) + " 1" // exactly 'limit' bytes
@@ -96,7 +91,7 @@ func TestAudit_MaxLineBytesOffByOne(t *testing.T) {
 	}
 }
 
-// TestAudit_HugeLineNoDesync: an over-long line spanning many bufio refills.
+// An over-long line spanning many bufio refills.
 func TestAudit_HugeLineNoDesync(t *testing.T) {
 	huge := "junk" + strings.Repeat("y", 300_000)
 	p := New(Options{MaxLineBytes: 1024})
@@ -112,9 +107,7 @@ func TestAudit_HugeLineNoDesync(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// P2. Pooled reuse: no state may leak between two different expositions.
-// ---------------------------------------------------------------------------
+// Pooled reuse: no state may leak between two different expositions.
 
 func TestAudit_PooledReuseNoCrossContamination(t *testing.T) {
 	first := `# TYPE http_requests counter
@@ -124,9 +117,9 @@ lat_bucket{le="1",pod="a"} 3
 lat_sum{pod="a"} 1.5
 lat_count{pod="a"} 3
 `
-	// Second exposition REUSES the names but with DIFFERENT types, and reuses
-	// label positions with different names/values — exactly what the lastMetric /
-	// lastKV / types caches could leak across.
+	// The second exposition reuses the names with DIFFERENT types and the label
+	// positions with different names/values, which the lastMetric / lastKV / types
+	// caches could leak across.
 	second := `# TYPE http_requests gauge
 # TYPE lat summary
 http_requests{code="500",zone="b"} 9
@@ -134,9 +127,9 @@ lat{quantile="0.5",zone="b"} 7
 lat_sum{zone="b"} 70
 lat_count{zone="b"} 10
 `
-	// ONE parser through the pool's own round trip (release, then reset): a
-	// Put followed by a Get may hand back a fresh parser, and under -race the
-	// pool drops one Put in four on purpose, so the test would pass vacuously.
+	// ONE parser through the pool's own round trip (release, then reset): a Put
+	// followed by a Get may hand back a fresh parser, and under -race the pool drops
+	// one Put in four on purpose, so the test would pass vacuously.
 	pp := Get(Options{})
 	defer Put(pp)
 	run := func(body string) []Sample {
@@ -153,8 +146,6 @@ lat_count{zone="b"} 10
 		return out
 	}
 
-	// Warm the pooled parser with the first exposition, recycle it, and parse
-	// the second on the same parser.
 	_ = run(first)
 	pp.release()
 	pp.reset(Options{})
@@ -192,10 +183,9 @@ lat_count{zone="b"} 10
 	}
 }
 
-// TestAudit_PooledEOFNotSticky: a parser that saw "# EOF" must not refuse to
-// parse the next (classic) exposition.
-// The recycling runs on ONE parser (release, then reset — the pool's own round
-// trip), since a Put followed by a Get need not hand the same parser back.
+// A parser that saw "# EOF" must not refuse to parse the next (classic) exposition.
+// The recycling runs on ONE parser, since a Put followed by a Get need not hand the
+// same one back.
 func TestAudit_PooledEOFNotSticky(t *testing.T) {
 	pp := Get(Options{OpenMetrics: true})
 	defer Put(pp)
@@ -217,11 +207,8 @@ func TestAudit_PooledEOFNotSticky(t *testing.T) {
 	}
 }
 
-// Pooled.Parse is one exposition per CALL, like Parser.Parse: the
-// per-exposition reset used to live in Parse and in Get, so a second
-// Pooled.Parse on one parser (no Get in between) skipped it — a previous
-// OpenMetrics "# EOF" silently ended the new exposition after one sample, and
-// the previous exposition's TYPE and HELP classified the new one's samples.
+// Pooled.Parse is one exposition per CALL, like Parser.Parse: without a reset in it,
+// a second call would inherit the previous "# EOF", TYPE and HELP.
 func TestPooledParseIsOneExpositionPerCall(t *testing.T) {
 	pp := Get(Options{OpenMetrics: true})
 	defer Put(pp)
@@ -244,9 +231,7 @@ func TestPooledParseIsOneExpositionPerCall(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// P3. Malformed input.
-// ---------------------------------------------------------------------------
+// Malformed input.
 
 func TestAudit_MalformedInputs(t *testing.T) {
 	cases := []struct {
@@ -292,8 +277,8 @@ func TestAudit_MalformedInputs(t *testing.T) {
 			if len(got) != tc.wantSamples {
 				t.Errorf("emitted %d samples %v, want %d", len(got), names, tc.wantSamples)
 			}
-			// Whatever happens, the parser must not desync: "good 2" must survive
-			// wherever it appears after the malformed construct.
+			// The parser must not desync: "good 2" must survive after the malformed
+			// construct.
 			if tc.wantSamples > 0 && strings.Contains(tc.input, "good 2") {
 				last := got[len(got)-1]
 				if last.Name != "good" || last.Value != 2 {
@@ -304,8 +289,8 @@ func TestAudit_MalformedInputs(t *testing.T) {
 	}
 }
 
-// TestAudit_HugeExponentDropped pins the divergence from Prometheus, which
-// clamps an out-of-range float to ±Inf rather than rejecting the line.
+// Pins the divergence from Prometheus, which clamps an out-of-range float to ±Inf
+// rather than rejecting the line.
 func TestAudit_HugeExponentDropped(t *testing.T) {
 	p := New(Options{})
 	got, malformed, _ := collect(t, p, "a 1e400\n")
@@ -318,9 +303,7 @@ func TestAudit_HugeExponentDropped(t *testing.T) {
 		malformed, len(got))
 }
 
-// ---------------------------------------------------------------------------
-// P4. Exemplars.
-// ---------------------------------------------------------------------------
+// Exemplars.
 
 func TestAudit_Exemplars(t *testing.T) {
 	input := `# TYPE lat histogram
@@ -346,16 +329,15 @@ lat_bucket{le="+Inf"} 6
 	if got[2].Exemplar != nil {
 		t.Fatalf("exemplar 2 = %+v, want nil", got[2].Exemplar)
 	}
-	// The parser reuses one Exemplar struct: without CopyExemplar the caller
-	// would see the last line's exemplar everywhere. Pin that CopyExemplar
-	// actually deep-copies the labels.
+	// The parser reuses one Exemplar struct, so CopyExemplar must deep-copy the
+	// labels.
 	if got[0].Exemplar.Labels[0].Value != "abc" || got[1].Exemplar.Labels[0].Value != "def" {
 		t.Fatalf("CopyExemplar did not deep-copy: %v / %v", got[0].Exemplar.Labels, got[1].Exemplar.Labels)
 	}
 }
 
-// TestAudit_ExemplarsDisabledStillValid: with Exemplars off, an exemplar-bearing
-// OpenMetrics line must still yield its sample (not be counted malformed).
+// With Exemplars off, an exemplar-bearing OpenMetrics line must still yield its
+// sample.
 func TestAudit_ExemplarsDisabledStillValid(t *testing.T) {
 	p := New(Options{OpenMetrics: true, Exemplars: false})
 	got, malformed, err := collect(t, p, `a 1 # {t="x"} 2`+"\n# EOF\n")
@@ -364,9 +346,7 @@ func TestAudit_ExemplarsDisabledStillValid(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// P5. The "aborted parse still exports what was converted" contract.
-// ---------------------------------------------------------------------------
+// An aborted parse still exports what was converted.
 
 func TestAudit_AbortedParseKeepsEmitted(t *testing.T) {
 	var body strings.Builder
@@ -392,8 +372,7 @@ func TestAudit_AbortedParseKeepsEmitted(t *testing.T) {
 	t.Logf("aborted after %d samples (malformed=%d) — the caller keeps everything already emitted", n, malformed)
 }
 
-// TestAudit_TruncatedBodyMidLine: a read error mid-body must surface but keep
-// the samples parsed before it.
+// A read error mid-body must surface but keep the samples parsed before it.
 func TestAudit_TruncatedBodyMidLine(t *testing.T) {
 	r := io.MultiReader(strings.NewReader("a 1\nb 2\nc "), errReader{})
 	p := New(Options{})
@@ -411,9 +390,7 @@ type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, errors.New("boom") }
 
-// ---------------------------------------------------------------------------
-// P6. Timestamps.
-// ---------------------------------------------------------------------------
+// Timestamps.
 
 func TestAudit_Timestamps(t *testing.T) {
 	pc := New(Options{})
@@ -426,9 +403,9 @@ func TestAudit_Timestamps(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].TimestampMs != 1520879607789 {
 		t.Fatalf("openmetrics ts: %+v err=%v", got, err)
 	}
-	// A classic-format timestamp fed to an OpenMetrics parser is seconds, so it
-	// is scaled by 1000 — 48000 years into the future. That is the caller's
-	// problem (parse mode comes from Content-Type), but pin the behavior.
+	// A classic-format timestamp fed to an OpenMetrics parser is read as seconds and
+	// scaled by 1000. The parse mode comes from Content-Type, so that is the
+	// caller's problem.
 	got, _, _ = collect(t, po, "a 1 1520879607789\n# EOF\n")
 	t.Logf("classic ms timestamp parsed in OpenMetrics mode -> %d ms", got[0].TimestampMs)
 }

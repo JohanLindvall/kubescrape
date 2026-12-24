@@ -14,19 +14,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// fatPod is the shape MaxTargetBytesPerPod exists for: a pod carrying a
-// large-but-legal annotation. The API server permits 256 KiB of annotations per
-// object, and kubemeta.FilterAnnotations only drops the deploy-tool copies of
-// the applied object — everything else is served verbatim and embedded in every
-// target.
+// fatPod carries a large but legal annotation (the API server permits 256 KiB
+// per object), which is embedded in every target of the pod.
 func fatPod(annotationBytes int) kubemeta.Pod {
 	p := basePod()
 	p.Annotations["team.example.com/inventory"] = strings.Repeat("x", annotationBytes)
 	return p
 }
 
-// sizedPods is the corpus both size assertions run over: empty, ordinary, and
-// every shape whose size is driven by input a tenant supplies.
+// sizedPods covers empty and ordinary pods and every shape whose size a tenant
+// controls.
 func sizedPods(t *testing.T) map[string]kubemeta.Pod {
 	t.Helper()
 	now := time.Now().UTC()
@@ -80,14 +77,8 @@ func sizedPods(t *testing.T) map[string]kubemeta.Pod {
 	}
 }
 
-// THE CONTRACT: the estimate is never LESS than what the encoder produces, for
-// any document whose strings need no JSON escaping. The byte ceiling is a bound
-// on the response, and a bound computed from an estimate is only a bound while
-// the estimate does not undercount.
-//
-// It is an estimate rather than a json.Marshal because it runs once per pod per
-// agent poll per node, and marshalling to measure would allocate the whole
-// 200 KiB document this ceiling exists for (see PodDocBytes).
+// The estimate must never undercount a document whose strings need no JSON
+// escaping: the byte ceiling is only a bound while that holds.
 func TestDocBytesIsNeverUnderTheMarshalledSize(t *testing.T) {
 	for name, pod := range sizedPods(t) {
 		want, err := json.Marshal(pod)
@@ -130,9 +121,7 @@ func TestDocBytesIsNeverUnderTheMarshalledSize(t *testing.T) {
 	}
 }
 
-// The estimate must stay CLOSE, or the ceiling stops meaning what its comment
-// says: a bound that over-charges by an order of magnitude would refuse the
-// second target of an ordinary pod.
+// Overcharging by much would refuse the second target of an ordinary pod.
 func TestDocBytesIsNotWildlyOverTheMarshalledSize(t *testing.T) {
 	for name, pod := range sizedPods(t) {
 		want, err := json.Marshal(pod)
@@ -140,8 +129,7 @@ func TestDocBytesIsNotWildlyOverTheMarshalledSize(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := PodDocBytes(&pod)
-		// The fixed floors dominate a tiny document, so the ratio is only
-		// meaningful once there is something to measure.
+		// Fixed floors dominate a tiny document, so its ratio means nothing.
 		if len(want) > 1024 && got > 2*len(want) {
 			t.Errorf("%s: PodDocBytes estimates %d bytes for a %d-byte document; the charge must track the "+
 				"real cost, not double it", name, got, len(want))
@@ -149,13 +137,9 @@ func TestDocBytesIsNotWildlyOverTheMarshalledSize(t *testing.T) {
 	}
 }
 
-// The estimate is a hand-written walk, so a field added to the model must not
-// silently escape it: a new unbounded string on kubemeta.Pod would be charged
-// nothing and reopen exactly the multiplier MaxTargetBytesPerPod closes.
-//
-// The list below is what PodDocBytes/TargetOwnBytes account for. If this test
-// fails, the model gained a field — charge it in internal/scrape/docsize.go and
-// then add it here.
+// An uncharged string field on the model would escape MaxTargetBytesPerPod. If
+// this fails, charge the new field in internal/scrape/docsize.go and then list
+// it here.
 func TestDocSizeChargesEveryField(t *testing.T) {
 	charged := map[reflect.Type][]string{
 		reflect.TypeFor[kubemeta.Pod](): {
@@ -196,10 +180,8 @@ func TestDocSizeChargesEveryField(t *testing.T) {
 	}
 }
 
-// The measurement runs once per pod on the node-targets derivation, which is
-// re-run for every agent poll. It walks the map ENTRIES, never their bytes, and
-// allocates nothing — a json.Marshal to measure would allocate the whole
-// document it is measuring.
+// Runs once per pod on every agent poll: it must walk map entries without
+// allocating.
 func TestPodDocBytesIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector adds bookkeeping allocations")

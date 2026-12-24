@@ -10,21 +10,11 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// The existing DynamicAdd* benchmarks all observe into a series map holding a
-// SINGLE label combination: one resource, one status, one method. That measures
-// the fold and the rule machinery honestly and the MAP not at all — a one-entry
-// map lives in L1 and its probe is a best case that no node ever sees.
-//
-// A node agent runs ONE DynamicMetricSet for every pod on it (see series.db's
-// note on the cap being one shared pool), so the real db holds
-// pods x label-combinations entries: 40 pods x 20 (status, method) pairs is
-// 800, and a dense node with a chattier rule reaches thousands against the
-// 10000 default cap. The access pattern is a flush: bind one pod's resource,
-// push that file's lines through it, move to the next pod — so there is real
-// locality within a file and none across the node.
-//
-// These benchmarks exist so a change to the series map's shape is measured
-// where its cost actually lives.
+// The DynamicAdd* benchmarks observe into a series map holding a SINGLE label
+// combination, which lives in L1. A node agent runs ONE set for every pod, so the
+// real map holds pods x label combinations. The access pattern is a flush: bind one
+// pod's resource, push that file's lines, move to the next pod. These benchmarks
+// measure the map where its cost actually lives.
 
 // fleetPods builds n distinct pod resources of the width the agent stamps.
 func fleetPods(n int) []pcommon.Map {
@@ -56,8 +46,7 @@ func benchFleet(b *testing.B, pods int) {
 	defer testEpoch.Store(0)
 	set := benchRules(b)
 	res := fleetPods(pods)
-	// Pre-resolved attribute lookups: the tailer's common case (record and
-	// resource attributes answer the keys, no line parsing).
+	// Pre-resolved attribute lookups: the tailer's common case, no line parsing.
 	attrs := map[string]string{"level": "info", "http_status": "200", "method": "GET", "latency_ms": "42.5"}
 	lookup := func(k string) string { return attrs[k] }
 	values := func(k string) (float64, bool, bool) {
@@ -79,8 +68,8 @@ func benchFleet(b *testing.B, pods int) {
 		}
 	}
 
-	// linesPerFile is a flush's worth of one file's lines: the resource is
-	// bound once and reused, which is what tailer.flush does.
+	// A flush's worth of one file's lines: the resource is bound once and reused, as
+	// tailer.flush does.
 	const linesPerFile = 32
 	pod, i := 0, 0
 	bound := set.Bind(res[0])
@@ -107,9 +96,7 @@ func BenchmarkDynamicAddFleet(b *testing.B) {
 	}
 }
 
-// benchFleetHistogram is the same shape against a histogram metric, whose
-// sample carries the whole bucket distribution: one map probe, then the counts
-// fold.
+// benchFleetHistogram is the same shape against a histogram metric.
 func benchFleetHistogram(b *testing.B, pods int) {
 	b.Helper()
 	setTimeForTest(time.Unix(1_700_400_400, 0))

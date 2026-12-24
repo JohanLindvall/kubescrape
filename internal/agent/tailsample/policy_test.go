@@ -17,12 +17,9 @@ import (
 
 // --- helpers ----------------------------------------------------------------
 
-// tsBase is a fixed wall clock for span timestamps; every offset below is
-// milliseconds from it. Nothing here reads the real clock (the evaluator's is
-// injectable, see fixedClock), so the tests are not timing-based.
+// tsBase is the wall clock all span timestamps are millisecond offsets from.
 const tsBase int64 = 1_760_000_000_000
 
-// unset marks a timestamp the span does not carry.
 const unset int64 = -1
 
 func ts(ms int64) pcommon.Timestamp {
@@ -38,10 +35,8 @@ type spanDef struct {
 	attrs      map[string]any
 }
 
-// mkTrace assembles a trace the way the buffering layer is expected to: pdata
-// handles into a payload it already holds, no copies. All spans share one
-// resource, which is the common case and the one where span-vs-resource
-// attribute precedence is decided.
+// mkTrace assembles a trace as the buffering layer does: pdata handles into one
+// payload, no copies. All spans share one resource.
 func mkTrace(id byte, res map[string]any, defs ...spanDef) Trace {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -81,7 +76,6 @@ func putAttrs(m pcommon.Map, kv map[string]any) {
 	}
 }
 
-// traceID spreads n over the whole id so the hash sees varied input.
 func traceID(n uint64) pcommon.TraceID {
 	var id pcommon.TraceID
 	binary.BigEndian.PutUint64(id[0:8], n*0x9E3779B97F4A7C15)
@@ -98,16 +92,14 @@ func mustNew(t testing.TB, policies ...PolicyConfig) *Evaluator {
 	return e
 }
 
-// fixedClock pins the evaluator's clock; the caller advances it by assignment.
 func fixedClock(e *Evaluator, now *time.Time) { e.now = func() time.Time { return *now } }
 
 func pol(name, typ string) PolicyConfig {
 	return PolicyConfig{Name: name, Type: typ}
 }
 
-// latCfg builds a latency policy from the two duration STRINGS the config
-// carries (empty = omitted), so the compile-time parse is exercised by every
-// latency test rather than by the decode test alone.
+// latCfg takes the duration strings the config carries (empty = omitted), so every
+// latency test exercises the compile-time parse.
 func latCfg(threshold, upper string) PolicyConfig {
 	p := pol("slow", TypeLatency)
 	p.Latency = &LatencyConfig{Threshold: threshold, Upper: upper}
@@ -119,8 +111,7 @@ func latCfg(threshold, upper string) PolicyConfig {
 func TestAlwaysSample(t *testing.T) {
 	t.Parallel()
 	e := mustNew(t, pol("all", TypeAlwaysSample))
-	// Including a trace with no spans at all: alwaysSample and probabilistic
-	// are the two policies that do not depend on the assembled span set.
+	// Including a trace with no spans: alwaysSample does not depend on the span set.
 	for _, tr := range []Trace{mkTrace(1, nil, spanDef{start: 0, end: 1}), {TraceID: traceID(7)}} {
 		if got := e.Decide(tr); !got.Sampled || got.Policy != "all" {
 			t.Fatalf("Decide = %+v, want sampled by \"all\"", got)
@@ -144,20 +135,15 @@ func TestLatencyPolicy(t *testing.T) {
 		{"above threshold", lat("500ms", ""), mkTrace(1, nil, spanDef{start: 0, end: 5000}), true},
 		{"exactly at upper is kept", lat("500ms", "1s"), mkTrace(1, nil, spanDef{start: 0, end: 1000}), true},
 		{"above upper is left to a later policy", lat("500ms", "1s"), mkTrace(1, nil, spanDef{start: 0, end: 1001}), false},
-		// Any spelling time.ParseDuration accepts is the same window: the
-		// duration is parsed, not read as a number in a fixed unit.
 		{"a compound duration reads the same", lat("1s500ms", ""), mkTrace(1, nil, spanDef{start: 0, end: 1500}), true},
 		{"sub-millisecond precision survives", lat("500us", ""), mkTrace(1, nil, spanDef{start: 0, end: 1}), true},
-		// The trace's duration is earliest start to latest end ACROSS SPANS:
-		// no single span here is slow, the trace is.
+		// Earliest start to latest end across spans: no single span is slow.
 		{"spans the whole trace, not one span", lat("500ms", ""),
 			mkTrace(1, nil,
 				spanDef{start: 0, end: 10},
 				spanDef{start: 300, end: 310},
 				spanDef{start: 590, end: 600}), true},
-		// A child that outlives its parent still widens the interval — the
-		// definition is deliberately not "the root span's duration", which an
-		// incomplete assembly may not even contain.
+		// Not the root span's duration, which an incomplete assembly may lack.
 		{"latest end wins even without a root", lat("500ms", ""),
 			mkTrace(1, nil, spanDef{start: 100, end: 700}), true},
 		{"no timestamps abstains rather than counting as zero", lat("", ""),
@@ -166,8 +152,8 @@ func TestLatencyPolicy(t *testing.T) {
 			mkTrace(1, nil, spanDef{start: 100, end: unset}), false},
 		{"an end before its start never lengthens the trace", lat("50ms", ""),
 			mkTrace(1, nil, spanDef{start: 100, end: 40}, spanDef{start: 100, end: 120}), false},
-		// An omitted threshold is no lower bound, and an omitted (or explicitly
-		// zero) upper is unbounded — the reading the old integer 0 carried.
+		// An omitted threshold is no lower bound; an omitted or zero upper is
+		// unbounded.
 		{"an omitted threshold keeps anything with a timestamp", lat("", ""),
 			mkTrace(1, nil, spanDef{start: 100, end: 100}), true},
 		{"an explicit zero upper is unbounded, not an empty window", lat("500ms", "0s"),
@@ -185,16 +171,13 @@ func TestLatencyPolicy(t *testing.T) {
 	}
 }
 
-// A span whose end timestamp is garbage — more than a time.Duration can hold
-// past its start — is malformed the way a span with no start is, and must not
-// flip a genuinely slow trace's duration NEGATIVE. The uint64 difference used
-// to be converted unchecked, so one such span made every latency window fail,
-// threshold 0 included ("every trace carrying a usable timestamp qualifies").
+// An end more than a time.Duration past its start is garbage. Converted unchecked
+// it would turn the trace's duration negative and fail every latency window.
 func TestLatencyIgnoresASpanLongerThanADurationCanHold(t *testing.T) {
 	t.Parallel()
 	slowWithGarbage := func() Trace {
 		tr := mkTrace(1, nil, spanDef{start: 0, end: 10_000}) // a genuinely slow 10s trace
-		// The bogus span: a real start, an end at the top of the uint64 range.
+		// A real start, an end at the top of the uint64 range.
 		sp := ptrace.NewSpan()
 		sp.SetStartTimestamp(ts(5))
 		sp.SetEndTimestamp(pcommon.Timestamp(math.MaxUint64))
@@ -214,7 +197,7 @@ func TestLatencyIgnoresASpanLongerThanADurationCanHold(t *testing.T) {
 			}
 		})
 	}
-	// The garbage span on its own is the only span, so there is nothing usable.
+	// On its own, the garbage span leaves nothing usable.
 	tr := mkTrace(1, nil)
 	sp := ptrace.NewSpan()
 	sp.SetStartTimestamp(ts(5))
@@ -225,9 +208,8 @@ func TestLatencyIgnoresASpanLongerThanADurationCanHold(t *testing.T) {
 	}
 }
 
-// Two individually-sane spans whose interval between them exceeds what a
-// Duration can hold (a wrong-but-nonzero start is indistinguishable from a
-// real one) saturate — the trace reads as very slow, never as negative.
+// Two sane spans further apart than a Duration can hold saturate: the trace reads
+// as very slow, never as negative.
 func TestTraceDurationSaturatesInsteadOfWrapping(t *testing.T) {
 	t.Parallel()
 	a, b := ptrace.NewSpan(), ptrace.NewSpan()
@@ -299,8 +281,7 @@ func TestStringAttributePolicy(t *testing.T) {
 			sa(StringAttributeConfig{Key: "service.name", Values: []string{"checkout"}}),
 			mkTrace(1, map[string]any{"service.name": "checkout"}, spanDef{}),
 			Decision{Sampled: true, Policy: "attr"}},
-		// Precedence: the span is the more specific statement, so when both
-		// carry the key the resource's value is NOT consulted.
+		// When both carry the key, the resource's value is not consulted.
 		{"span overrides resource",
 			sa(StringAttributeConfig{Key: "tenant", Values: []string{"acme"}}),
 			mkTrace(1, map[string]any{"tenant": "acme"}, spanDef{attrs: map[string]any{"tenant": "globex"}}),
@@ -334,15 +315,13 @@ func TestStringAttributePolicy(t *testing.T) {
 			sa(StringAttributeConfig{Key: "k", Values: []string{"^/healthz$", "^/metrics$"}, EnabledRegexMatching: true}),
 			mkTrace(1, nil, spanDef{attrs: map[string]any{"k": "/metrics"}}),
 			Decision{Sampled: true, Policy: "attr"}},
-		// Inverted: a match is a VETO (dropped, and the policy is named), which
-		// is what makes it usable as an exclusion ahead of the sampling rules.
+		// Inverted: a match is a veto, and the policy is named.
 		{"invertMatch vetoes on a match",
 			sa(StringAttributeConfig{Key: "http.route", Values: []string{"/healthz"}, InvertMatch: true}),
 			mkTrace(1, nil, spanDef{attrs: map[string]any{"http.route": "/healthz"}}),
 			Decision{Sampled: false, Policy: "attr"}},
-		// ... and no match ABSTAINS rather than sampling everything else (the
-		// Collector's reading); the fall-through is pinned in
-		// TestInvertedPolicyAbstainsAndLetsLaterPoliciesDecide.
+		// No match abstains rather than sampling everything else, unlike the
+		// Collector.
 		{"invertMatch abstains when nothing matches",
 			sa(StringAttributeConfig{Key: "http.route", Values: []string{"/healthz"}, InvertMatch: true}),
 			mkTrace(1, nil, spanDef{attrs: map[string]any{"http.route": "/checkout"}}),
@@ -359,9 +338,8 @@ func TestStringAttributePolicy(t *testing.T) {
 	}
 }
 
-// The regex cache is keyed by attribute VALUES, i.e. by the wire. It must be
-// bounded, and it must keep answering correctly while it is being bounded —
-// this repo has fixed two unbounded-map bugs this week.
+// The regex cache is keyed by attribute values from the wire, so it must be bounded
+// and keep answering correctly at the bound.
 func TestStringAttributeRegexCacheIsBounded(t *testing.T) {
 	t.Parallel()
 	p := pol("attr", TypeStringAttribute)
@@ -386,8 +364,8 @@ func TestStringAttributeRegexCacheIsBounded(t *testing.T) {
 			t.Fatalf("cache holds %d entries, cap is 16", n)
 		}
 	}
-	// A value longer than the per-key budget is matched but never stored: the
-	// count bound alone does not bound bytes.
+	// A long value is matched but never stored: the count bound alone does not
+	// bound bytes.
 	long := "/api/" + strings.Repeat("y", maxRegexCacheKeyBytes+1)
 	if !sp.match(long) {
 		t.Fatal("a long value must still match")
@@ -439,8 +417,7 @@ func TestNumericAttributePolicy(t *testing.T) {
 			mkTrace(1, map[string]any{"k": 7}, spanDef{}), true},
 		{"missing key", na(NumericAttributeConfig{Key: "k", MinValue: new(int64(1))}),
 			mkTrace(1, nil, spanDef{}), false},
-		// An OMITTED side is open for doubles too, all the way to infinity: it
-		// used to be float64 of the int64 extreme, i.e. closed at ±2^63.
+		// An omitted side is open to infinity for doubles, not closed at ±2^63.
 		{"min only: a double past 2^63 matches", na(NumericAttributeConfig{Key: "k", MinValue: new(int64(1000))}),
 			mkTrace(1, nil, spanDef{attrs: map[string]any{"k": 1e19}}), true},
 		{"min only: +Inf matches", na(NumericAttributeConfig{Key: "k", MinValue: new(int64(1000))}),
@@ -505,10 +482,8 @@ func probPol(pct float64) PolicyConfig {
 	return p
 }
 
-// The keep rate must track the configured percentage, and — the property the
-// whole design rests on — the SAME trace id must decide identically in a
-// different evaluator, which is what makes a decision taken on one node (or
-// after a restart, or on a re-assembled trace) agree with every other.
+// The keep rate tracks the percentage, and the same trace id decides identically in
+// another evaluator, so nodes, restarts and re-assembled traces agree.
 func TestProbabilisticIsProportionalAndConsistent(t *testing.T) {
 	t.Parallel()
 	const n = 100_000
@@ -527,7 +502,7 @@ func TestProbabilisticIsProportionalAndConsistent(t *testing.T) {
 			}
 		}
 		want := pct / 100 * n
-		// A three-sigma binomial band, floored so the 0%/100% ends are exact.
+		// A three-sigma binomial band; the 0% and 100% ends are exact.
 		sigma := 3 * (0.5 * float64(n) / 100) // ~1.5% of n, comfortably wide
 		if pct == 0 || pct == 100 {
 			sigma = 0
@@ -538,9 +513,8 @@ func TestProbabilisticIsProportionalAndConsistent(t *testing.T) {
 	}
 }
 
-// Sampling is a function of the trace ID ONLY: the spans present, their count
-// and their contents cannot change the answer. That is what lets a partially
-// assembled trace be judged the same as a complete one.
+// Sampling depends on the trace id only, so a partially assembled trace is judged
+// the same as a complete one.
 func TestProbabilisticIgnoresTheSpanSet(t *testing.T) {
 	t.Parallel()
 	e := mustNew(t, probPol(50))
@@ -593,9 +567,8 @@ func TestRateLimitingBoundsAndRefills(t *testing.T) {
 	}
 }
 
-// A trace with more spans than the whole budget must not shut the policy
-// forever: it is admitted from a full bucket and the overspend is carried as
-// debt, so the long-run rate is still what was configured.
+// A trace larger than the whole budget must not be refused forever: it is admitted
+// from a full bucket and the overspend is carried as debt.
 func TestRateLimitingAdmitsOversizedTracesAndCarriesTheDebt(t *testing.T) {
 	t.Parallel()
 	e := mustNew(t, ratePol(10))
@@ -655,9 +628,8 @@ func TestAndPolicy(t *testing.T) {
 			Decision{Sampled: true, Policy: "and"}},
 		{"one fails", and(errStatus("errors"), tenant("acme", "acme", false)), okAcme, Decision{}},
 		{"the other fails", and(errStatus("errors"), tenant("acme", "acme", false)), errGlobex, Decision{}},
-		// A veto inside an AND is still a veto: it ends the evaluation rather
-		// than merely failing the conjunction and letting a later policy in the
-		// outer list resurrect the trace (pinned by the ordering test below).
+		// A veto inside an AND ends the evaluation rather than merely failing the
+		// conjunction, which would let a later policy sample the trace.
 		{"a nested veto propagates", and(errStatus("errors"), tenant("not-globex", "globex", true)), errGlobex,
 			Decision{Sampled: false, Policy: "and"}},
 	} {
@@ -669,7 +641,7 @@ func TestAndPolicy(t *testing.T) {
 	}
 }
 
-// A veto from inside an AND must stop the whole list, not just the AND.
+// A veto from inside an AND must stop the whole list.
 func TestAndVetoStopsTheOuterList(t *testing.T) {
 	t.Parallel()
 	nested := pol("exclude-globex", TypeStringAttribute)
@@ -697,9 +669,8 @@ func compositeCfg(total float64, order []string, alloc []RateAllocationConfig, s
 	return p
 }
 
-// The composite's contract: ordered sub-policies, each with its own slice of
-// the budget, and a sub-policy that is over budget yields to the next one
-// instead of blocking it.
+// Each sub-policy has its own slice of the budget, and one that is over budget
+// yields to the next instead of blocking it.
 func TestCompositeAllocatesPerSubPolicyBudgets(t *testing.T) {
 	t.Parallel()
 	errs := pol("errors", TypeStatusCode)
@@ -723,12 +694,11 @@ func TestCompositeAllocatesPerSubPolicyBudgets(t *testing.T) {
 	if byPolicy["composite/errors"] != 5 {
 		t.Fatalf("errors sub-policy admitted %d, want its 5-span allocation (%v)", byPolicy["composite/errors"], byPolicy)
 	}
-	// The error budget is spent, but the error traces still MATCH the first
-	// sub-policy — they must fall through to "rest", which has its own budget.
+	// Over-budget error traces still match the first sub-policy, and must fall
+	// through to "rest".
 	if byPolicy["composite/rest"] != 5 {
 		t.Fatalf("over-budget error traces did not fall through to \"rest\" (%v)", byPolicy)
 	}
-	// Both budgets are now spent; nothing else fits until a refill.
 	if d := e.Decide(okTrace); d.Sampled {
 		t.Fatalf("admitted %+v with both allocations exhausted", d)
 	}
@@ -738,9 +708,8 @@ func TestCompositeAllocatesPerSubPolicyBudgets(t *testing.T) {
 	}
 }
 
-// policyOrder decides which sub-policy gets first refusal, and the Decision
-// names the sub-policy rather than the composite — "why was this kept" has to
-// resolve to a rule, and a composite is a container.
+// policyOrder decides which sub-policy gets first refusal, and the Decision names
+// the sub-policy, since "why was this kept" must resolve to a rule.
 func TestCompositeOrderAndAttribution(t *testing.T) {
 	t.Parallel()
 	a := pol("a", TypeAlwaysSample)
@@ -779,15 +748,7 @@ func TestCompositeVetoPropagates(t *testing.T) {
 	}
 }
 
-// errPolicy used to render its args with an inner Sprintf before the outer
-// Errorf saw them, which made %w structurally impossible: every call site that
-// carried a real error had to spell it %v, and the leaf — a regexp syntax
-// error, a duration parse error — was flattened to text at the package
-// boundary. Nothing outside could inspect it, and no linter could see the
-// problem because the %v was on a local helper.
-//
-// These assert the chain, not the message: a caller must be able to reach the
-// wrapped error with errors.As/errors.Unwrap while the rendered text still
+// A caller must be able to reach the wrapped error with errors.As, while the text
 // names the offending policy.
 func TestCompileErrorsWrapTheirCause(t *testing.T) {
 	t.Parallel()
@@ -815,10 +776,8 @@ func TestCompileErrorsWrapTheirCause(t *testing.T) {
 		if err == nil {
 			t.Fatal("an unparseable duration compiled")
 		}
-		// errPolicy -> config.Duration -> time.ParseDuration. Unwrap to the
-		// LEAF rather than counting hops: how many wrappers the helper adds is
-		// its own business (it formats in two steps so go vet keeps checking
-		// the call sites), while reaching the cause is the guarantee.
+		// Unwrap to the leaf rather than counting hops: how many wrappers
+		// errPolicy adds is its own business.
 		if errors.Unwrap(err) == nil {
 			t.Fatalf("errPolicy did not wrap its cause: %v", err)
 		}
@@ -850,15 +809,13 @@ func TestCompileErrorsWrapTheirCause(t *testing.T) {
 
 // --- span-then-resource resolution across resources ------------------------
 
-// resGroup is one ResourceSpans of a multi-resource trace: its attributes and
-// its spans.
 type resGroup struct {
 	res  map[string]any
 	defs []spanDef
 }
 
-// mkMultiResTrace assembles a trace from several resources the way the buffer
-// does: every span of a group shares its resource's ONE attributes handle.
+// mkMultiResTrace assembles a trace as the buffer does: a group's spans share one
+// attributes handle.
 func mkMultiResTrace(id byte, groups ...resGroup) Trace {
 	td := ptrace.NewTraces()
 	var tid pcommon.TraceID
@@ -880,8 +837,7 @@ func mkMultiResTrace(id byte, groups ...resGroup) Trace {
 	return t
 }
 
-// reorder permutes a trace's spans (an assembler may hand them over in any
-// order, resources interleaved).
+// reorder permutes a trace's spans: an assembler may interleave resources.
 func reorder(tr Trace, order ...int) Trace {
 	spans := make([]Span, 0, len(order))
 	for _, i := range order {
@@ -891,11 +847,9 @@ func reorder(tr Trace, order ...int) Trace {
 	return tr
 }
 
-// The attribute policies evaluate a resource once per distinct resource
-// HANDLE, not once per span. That memo must never carry one resource's answer
-// to another, nor let a span's resource answer for a span that carries the key
-// itself — so each case below separates a correct resolution from a wrong one.
-// All three attribute policy types share the resolution, and each is run.
+// The attribute policies evaluate a resource once per distinct handle. That memo
+// must not carry one resource's answer to another, nor answer for a span that
+// carries the key itself.
 func TestAttributePoliciesResolvePerSpanAcrossResources(t *testing.T) {
 	t.Parallel()
 	str := pol("p", TypeStringAttribute)
@@ -948,8 +902,7 @@ func TestAttributePoliciesResolvePerSpanAcrossResources(t *testing.T) {
 		}
 	}
 
-	// A zero resource map beside a real one: tolerated, and never mistaken for
-	// the resource memoized before it.
+	// Tolerated, and never mistaken for the resource memoized before it.
 	t.Run("zero resource after a non-matching one", func(t *testing.T) {
 		tr := mkMultiResTrace(7, resGroup{res: map[string]any{"k": "no"}, defs: []spanDef{{start: 0, end: 1}}})
 		td := ptrace.NewTraces()
@@ -973,11 +926,9 @@ func scriptEvaluator(t *testing.T, script func(Trace) (bool, bool), policies ...
 	return e
 }
 
-// A script's three answers map onto the three verdicts: True samples, None
-// (abstain, which is also what a script ERROR reports) falls to the next
-// policy, and False VETOES — the trace is dropped and nothing after the script
-// is consulted, exactly like an inverted policy's match. Nested inside `and`
-// or `composite` the veto propagates as theirs does.
+// True samples, None (also what a script error reports) falls to the next policy,
+// and False vetoes: nothing after the script is consulted, nor outside the `and` or
+// `composite` it is nested in.
 func TestScriptPolicyVerdicts(t *testing.T) {
 	t.Parallel()
 	tr := mkTrace(1, nil, spanDef{start: 0, end: 1})
@@ -997,8 +948,7 @@ func TestScriptPolicyVerdicts(t *testing.T) {
 	for _, shape := range []struct {
 		name     string
 		policies []PolicyConfig
-		// want per answer, in answers' order
-		want [3]Decision
+		want     [3]Decision
 	}{
 		{"top level",
 			[]PolicyConfig{pol("s", TypeScript), pol("catch-all", TypeAlwaysSample)},

@@ -10,15 +10,13 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/logchain"
 	"github.com/JohanLindvall/kubescrape/internal/logline"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// An all-dropped batch must commit WITHOUT exporting: a record-less payload
-// still costs a wire RPC every flush interval (and an fsync'd spool frame under
-// -buffer-dir) on exactly the heavily-sampled journal the rules exist for.
+// An all-dropped batch must commit without exporting: a record-less payload still costs
+// an RPC, and a spool frame under -buffer-dir, every flush interval.
 //
-// It waits for the COMMIT rather than sleeping: a fixed sleep followed by "no
-// export happened" also passed for a reader that never ingested or flushed at
-// all.
+// Waiting for the commit proves that the reader ingested and flushed at all.
 func TestAllDroppedBatchCommitsWithoutExporting(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{{Action: "drop", MatchRegexp: []string{"__line__=noise"}}})
 	if err != nil {
@@ -38,9 +36,8 @@ func TestAllDroppedBatchCommitsWithoutExporting(t *testing.T) {
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
-	waitFor(t, "the all-dropped batch committed", func() bool { return pos.JournalCursor() == "c2" })
-	// attempts counts every call, refused ones included: stricter than the
-	// delivered batches.
+	testsupport.WaitFor(t, "the all-dropped batch committed", func() bool { return pos.JournalCursor() == "c2" })
+	// attempts counts refused calls too.
 	if n := exp.attempts(); n != 0 {
 		t.Fatalf("%d export calls for an all-dropped batch; want none", n)
 	}

@@ -11,19 +11,15 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// Scrapeable (the derivation's yes/no) and ScrapeableReasons (/v1/explain's
-// notScrapeableWhy) must be two readings of ONE check: a pod explain calls
-// scrapeable while nodeTargets serves it nothing — or the reverse — inverts the
-// question explain exists to answer. They were two independent if-chains held
-// equal by nothing; now both read unscrapeableReasons, and this pins it over
-// every combination of the four conditions, including that each failed
-// condition yields exactly one reason naming it.
+// Scrapeable and ScrapeableReasons must agree for every combination of the
+// conditions, with one reason per failed condition: explain must not call a pod
+// scrapeable that the derivation serves nothing for.
 func TestScrapeableAndItsReasonsAreOneCheck(t *testing.T) {
 	now := time.Now()
 	conds := []struct {
 		name  string
 		apply func(*kubemeta.Pod)
-		// word is a fragment of the one reason this condition must produce.
+		// word is a fragment of the reason this condition must produce.
 		word string
 	}{
 		{"no IP", func(p *kubemeta.Pod) { p.PodIP = "" }, "no IP"},
@@ -56,7 +52,6 @@ func TestScrapeableAndItsReasonsAreOneCheck(t *testing.T) {
 			}
 		}
 	}
-	// Failed is the other finished phase; it must read the same way.
 	pod := basePod()
 	pod.Phase = "Failed"
 	if Scrapeable(pod) || len(ScrapeableReasons(pod)) != 1 {
@@ -64,8 +59,6 @@ func TestScrapeableAndItsReasonsAreOneCheck(t *testing.T) {
 	}
 }
 
-// Scrapeable runs once per pod per target derivation; reading the shared set
-// must stay allocation-free.
 func TestScrapeableIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis; allocation budgets are pinned without it")

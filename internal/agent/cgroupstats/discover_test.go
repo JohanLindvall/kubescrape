@@ -28,8 +28,7 @@ func discoveredIDs(t *testing.T, root string) []string {
 	return ids
 }
 
-// The kind layout is the one verified on a live node, and the one a hardcoded
-// /sys/fs/cgroup/kubepods.slice would miss entirely.
+// The kind layout, which a hardcoded /sys/fs/cgroup/kubepods.slice would miss.
 func TestDiscoverKindNestedLayout(t *testing.T) {
 	root := newRoot(t)
 	a, b := hexID(1), hexID(2)
@@ -83,8 +82,7 @@ func TestDiscoverEveryLayout(t *testing.T) {
 	}
 }
 
-// Two layouts side by side, which is not a real node but proves the walk does
-// not stop at the first kubepods root it finds.
+// Two layouts side by side: the walk must not stop at the first kubepods root.
 func TestDiscoverBothRootsAtOnce(t *testing.T) {
 	root := newRoot(t)
 	makeContainer(t, kindContainerDir(root, 1, hexID(1)), 1000, 1<<20, 1<<18)
@@ -96,9 +94,8 @@ func TestDiscoverBothRootsAtOnce(t *testing.T) {
 	}
 }
 
-// The walk must not wander into the rest of the machine's cgroups. system.slice
-// on a real node holds a hundred-odd units, several of which have children of
-// their own, and reading all of that every discovery cycle is pure waste.
+// The walk must not wander into the rest of the machine's cgroups: system.slice
+// holds a hundred-odd units, some with children of their own.
 func TestDiscoverSkipsUnrelatedSlices(t *testing.T) {
 	root := newRoot(t)
 	makeContainer(t, systemdContainerDir(root, 1, hexID(1)), 1000, 1<<20, 1<<18)
@@ -119,10 +116,9 @@ func TestDiscoverSkipsUnrelatedSlices(t *testing.T) {
 	}
 }
 
-// CRI-O parks crio-conmon-<id>.scope as a sibling of the container's own scope,
-// with the SAME container id in its name. Both satisfy cgroupid.Parse's shape
-// verdict, so without the dedupe one container would produce two entries — two
-// OTLP resources with identical identity in one payload.
+// CRI-O parks crio-conmon-<id>.scope beside the container's own scope, with the
+// SAME id in its name. Without the dedupe one container would produce two OTLP
+// resources with identical identity in one payload.
 func TestDiscoverDedupesTheConmonSiblingScope(t *testing.T) {
 	root := newRoot(t)
 	cid := hexID(4)
@@ -149,8 +145,8 @@ func TestDiscoverConmonDedupeIsOrderIndependent(t *testing.T) {
 	cid := hexID(4)
 	pod := filepath.Join(root, "kubepods.slice", "kubepods-burstable.slice",
 		"kubepods-burstable-pod"+systemdUID(5)+".slice")
-	// "crio-conmon-..." sorts BEFORE "crio-<hex>..." whenever the id starts
-	// with a digit, so this ordering is the one a real readdir produces.
+	// Created in the opposite order to the test above. By name the conmon scope
+	// sorts after an id starting 0-c and before one starting d-f.
 	makeContainer(t, filepath.Join(pod, "crio-conmon-"+cid+".scope"), 5, 1<<10, 0)
 	makeContainer(t, filepath.Join(pod, "crio-"+cid+".scope"), 1000, 1<<20, 1<<18)
 
@@ -163,9 +159,7 @@ func TestDiscoverConmonDedupeIsOrderIndependent(t *testing.T) {
 	}
 }
 
-// Pointing the flag straight at the kubepods slice must work: it is the obvious
-// thing to try when autodetection is in doubt, and the search phase has to
-// notice that the root IS the root.
+// Pointing the flag straight at the kubepods slice must work.
 func TestDiscoverWhenRootIsTheKubepodsSlice(t *testing.T) {
 	base := newRoot(t)
 	makeContainer(t, systemdContainerDir(base, 1, hexID(1)), 1000, 1<<20, 1<<18)
@@ -190,26 +184,17 @@ func TestDiscoverUnreadableRootIsAnError(t *testing.T) {
 	}
 }
 
-// The other side of that rule, in the ROOT SEARCH specifically: a directory
-// BELOW the root that cannot be listed is an incomplete pass, never an error —
-// so whatever the search did find is still returned and still sampled.
-//
-// It is pinned because kubepodsRoots used to say otherwise in its shape: one
-// recursive func returning error, with a `depth == 0` arm that only the
-// outermost call could reach, and error plumbing threaded through the loop that
-// could not fire. A future edit that made a subtree failure escape would have
-// looked like tightening the existing code, and it would have made an
-// unreadable neighbour directory retire every container on the node
-// (Sampler.walk drops the whole pass on an error).
+// A directory BELOW the root that cannot be listed is an incomplete pass, never an
+// error: Sampler.walk drops the whole pass on an error, so one unreadable
+// neighbour would stop every container on the node from being discovered.
 func TestDiscoverUnreadableDirectoryBesideTheRootIsIncompleteNotAnError(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a 0000 directory")
 	}
 	root := newRoot(t)
 	makeContainer(t, systemdContainerDir(root, 1, hexID(1)), 1000, 1<<20, 1<<18)
-	// A sibling of kubepods.slice that the depth-0 pass descends into (every
-	// child of the root is walked, since a custom --cgroup-root can be named
-	// anything) and cannot list.
+	// A sibling of kubepods.slice that the depth-0 pass descends into (a custom
+	// --cgroup-root can be named anything) and cannot list.
 	locked := filepath.Join(root, "kubelet.slice")
 	if err := os.Mkdir(locked, 0o000); err != nil {
 		t.Fatal(err)
@@ -228,11 +213,9 @@ func TestDiscoverUnreadableDirectoryBesideTheRootIsIncompleteNotAnError(t *testi
 	}
 }
 
-// CRI-O creates the conmon scope BEFORE the container's own, so a discovery
-// pass can legitimately see only the supervisor. Latching it for the
-// container's life reported the supervisor's few MiB under the workload's
-// identity (measured: 4 MiB where the container held 512), with nothing to say
-// so — a tracked container therefore follows a BETTER path when one appears.
+// CRI-O creates the conmon scope BEFORE the container's own, so a pass can see only
+// the supervisor. A tracked container must follow a BETTER path when one appears,
+// or the supervisor's few MiB are reported under the workload's identity.
 func TestTrackedContainerIsRepointedAtItsOwnScope(t *testing.T) {
 	h := newHarness(t)
 	cid := hexID(4)
@@ -257,9 +240,8 @@ func TestTrackedContainerIsRepointedAtItsOwnScope(t *testing.T) {
 		t.Fatalf("still sampling %v; the supervisor's cgroup is reported under the container's identity for its whole life", c.dir)
 	}
 
-	// And the supervisor's readings are gone with it: folding two unrelated
-	// cgroups into one distribution would be worse than either alone, and the
-	// CPU baseline would derive one enormous rate across the switch.
+	// The supervisor's readings are gone with it: they belong to another cgroup, and
+	// the CPU baseline would derive one enormous rate across the switch.
 	if c.mem.n != 0 || c.cpu.n != 0 || c.havePrev {
 		t.Errorf("the supervisor's window survived the re-point (mem n=%d cpu n=%d havePrev=%v)", c.mem.n, c.cpu.n, c.havePrev)
 	}
@@ -274,11 +256,8 @@ func TestTrackedContainerIsRepointedAtItsOwnScope(t *testing.T) {
 	}
 }
 
-// A re-point is announced only once it has HAPPENED. The line used to precede
-// the open, so a better path that could not be opened was reported as adopted
-// while the container kept sampling the supervisor — and since the better path
-// stays listed, every discovery pass re-entered the re-point and repeated the
-// false line.
+// A re-point is announced only once it has HAPPENED. A better path that cannot be
+// opened stays listed, so every pass retries it and would repeat a false line.
 func TestARepointThatCannotOpenIsNotAnnounced(t *testing.T) {
 	h := newHarness(t)
 	cid := hexID(4)
@@ -292,8 +271,7 @@ func TestARepointThatCannotOpenIsNotAnnounced(t *testing.T) {
 		t.Fatalf("the first pass tracked %v, want the only path there was", got)
 	}
 
-	// The container's own scope appears without memory.stat: listed, shorter,
-	// and not openable.
+	// The container's own scope appears without memory.stat, so it cannot open.
 	writeFile(t, filepath.Join(own, fileCPUStat), cpuStat(1000))
 	writeFile(t, filepath.Join(own, fileMemCurrent), "536870912\n")
 	h.log.Reset()
@@ -313,8 +291,7 @@ func TestARepointThatCannotOpenIsNotAnnounced(t *testing.T) {
 		t.Errorf("open errors moved by %v in %d passes, want %d: the failure arm's counter is its only signal", got, passes, passes)
 	}
 
-	// Once the scope opens, the re-point happens and says so exactly once,
-	// naming where it came from.
+	// Once the scope opens, the re-point happens and says so exactly once.
 	writeFile(t, filepath.Join(own, fileMemStat), memStat(0))
 	h.discover()
 	if got := h.tracked[cid]; got == nil || got.dir != own {
@@ -329,10 +306,8 @@ func TestARepointThatCannotOpenIsNotAnnounced(t *testing.T) {
 	}
 }
 
-// The reverse ordering happens at the END of a container's life: its own scope
-// is removed while conmon lingers. Following the listing DOWN to the supervisor
-// there would reproduce the same defect at the other end, so a re-point only
-// ever goes to a better path.
+// At the END of a container's life its own scope is removed while conmon lingers.
+// A re-point only ever goes to a better path, never down to the supervisor.
 func TestTrackedContainerIsNotRepointedAtASupervisorScope(t *testing.T) {
 	h := newHarness(t)
 	cid := hexID(4)
@@ -355,12 +330,9 @@ func TestTrackedContainerIsNotRepointedAtASupervisorScope(t *testing.T) {
 	}
 }
 
-// A GONE container is never re-pointed. It holds no descriptors and one thing
-// only: the window markGone preserved, which is the OOM-killed container's last
-// seconds. repointLocked would spend three descriptors on it and reset exactly
-// that window, so the next export would emit nothing for it and — for a
-// container no export has described yet — charge the too_short counter that is
-// supposed to be evidence about short-lived containers.
+// A GONE container is never re-pointed: it holds only the window markGone
+// preserved, an OOM-killed container's last seconds. A re-point would reset that
+// window and could charge the too_short counter for it.
 func TestAGoneContainerIsNotRepointedAndKeepsItsFinalWindow(t *testing.T) {
 	h := newHarness(t)
 	cid := hexID(4)
@@ -391,8 +363,8 @@ func TestAGoneContainerIsNotRepointedAndKeepsItsFinalWindow(t *testing.T) {
 		t.Fatalf("tracked[%s] = %v, want a gone entry awaiting its final flush", cid, c)
 	}
 
-	// The id is listed again under a STRICTLY SHORTER basename before that
-	// flush happens — the shape the re-point arm matches on.
+	// The id is listed again under a STRICTLY SHORTER basename before that flush,
+	// which is the shape the re-point arm matches on.
 	makeContainer(t, own, 9_000_000, 512<<20, 0)
 	beforeShort := obs.CgroupWindowsDropped.WithLabelValues("too_short").Value()
 	h.discover()
@@ -412,11 +384,9 @@ func TestAGoneContainerIsNotRepointedAndKeepsItsFinalWindow(t *testing.T) {
 		t.Errorf("windows_dropped{too_short} moved to %v from %v: a container that WAS measured must not be reported as too short-lived to describe", got, beforeShort)
 	}
 
-	// Declining the re-point defers it, it does not forfeit it: once the final
-	// flush has retired the gone entry, the next pass tracks the id afresh at
-	// the path that is there now — its own scope, open and sampling. A gone
-	// entry that lingered past its flush (or an id stuck in the seen or pending
-	// sets) would leave the live container unmeasured for its whole life.
+	// Declining the re-point only defers it: once the final flush has retired the
+	// gone entry, the next pass must track the id afresh at the path there now, or
+	// the live container goes unmeasured for its whole life.
 	h.discover()
 	if c := h.tracked[cid]; c == nil || c.dir != own || !c.open || c.gone {
 		if c == nil {
@@ -426,11 +396,8 @@ func TestAGoneContainerIsNotRepointedAndKeepsItsFinalWindow(t *testing.T) {
 	}
 }
 
-// A root that becomes unlistable after startup is a persisting STATE — the
-// bind mount lost, remounted or relabelled — so its complaint is throttled like
-// every other complaint in this package. Unthrottled it is one identical line
-// per discovery pass, four a minute per node at the default cadence and sixty
-// at the floor, multiplied by the fleet, for information that fits on one line.
+// A root that becomes unlistable after startup is a persisting STATE, so its
+// complaint is throttled rather than logged on every discovery pass.
 func TestAnUnlistableRootWarnsOnceNotEveryPass(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a 0000 directory")
@@ -442,8 +409,7 @@ func TestAnUnlistableRootWarnsOnceNotEveryPass(t *testing.T) {
 		t.Fatalf("Containers() = %d, want 1 before the mount goes away", h.Containers())
 	}
 
-	// The mount is pulled out from under a running sampler; New's checkCgroup2
-	// already passed, so the process keeps going.
+	// The mount is pulled out from under a running sampler.
 	if err := os.Chmod(h.root, 0o000); err != nil {
 		t.Fatal(err)
 	}
@@ -451,11 +417,8 @@ func TestAnUnlistableRootWarnsOnceNotEveryPass(t *testing.T) {
 
 	h.log.Reset()
 	before := obs.CgroupDiscoveryErrors.WithLabelValues("root").Value()
-	// h.t advances because discover takes it, so the passes model the loop
-	// honestly — but the LOG throttle does not read h.t: logdedupe.Throttle
-	// reads the wall clock, and five passes run in well under readWarnEvery of
-	// it. What this asserts is therefore "not once per pass", not the
-	// per-minute cadence; a throttle that latched forever would pass it too.
+	// The log throttle reads the wall clock, not h.t, so this asserts "not once per
+	// pass" and not the throttle's cadence.
 	for range 5 {
 		h.t = h.t.Add(DefaultDiscoverInterval)
 		h.discover()
@@ -468,14 +431,10 @@ func TestAnUnlistableRootWarnsOnceNotEveryPass(t *testing.T) {
 	}
 }
 
-// The two listing complaints hold SEPARATE throttles because they are two
-// different failures with two different fixes — an unreadable root is a
-// missing mount and a silent pipeline, an unreadable subtree is one directory
-// inside a working hierarchy — and a mount that flaps between the two must not
-// have whichever fired first silence the other for the throttle window. Both
-// ORDERS are driven: a shared throttle fails either one, but a mis-wiring that
-// makes one arm also claim the other's slot shows only in the order where
-// that arm fires first.
+// The two listing complaints hold SEPARATE throttles: an unreadable root (missing
+// mount) and an unreadable subtree have different fixes, and neither may silence
+// the other. Both ORDERS are driven, because one arm wrongly claiming the other's
+// slot shows only when that arm fires first.
 func TestRootAndPartialListingWarnIndependently(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a 0000 directory")
@@ -503,8 +462,8 @@ func TestRootAndPartialListingWarnIndependently(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// A directory beside kubepods.slice that cannot be listed, inside
-			// a root that can — discovered once, then made readable again.
+			// A directory beside kubepods.slice that cannot be listed, discovered
+			// once, then made readable again.
 			unreadableSubtree := func() {
 				locked := filepath.Join(h.root, "kubelet.slice")
 				if err := os.Mkdir(locked, 0o000); err != nil {
@@ -535,11 +494,9 @@ func TestRootAndPartialListingWarnIndependently(t *testing.T) {
 	}
 }
 
-// A directory that cannot be listed is NOT evidence that the containers under
-// it are gone. Pruning on it retired live containers, discarding their window
-// and their CPU baseline, and counted nothing — the pipeline just quietly lost
-// data. Same rule as the tailer's checkpoint pruning: prune on a SUCCEEDED
-// listing only.
+// A directory that cannot be listed is NOT evidence that the containers under it
+// are gone: retiring them would discard their window and CPU baseline. Prune on a
+// SUCCEEDED listing only.
 func TestIncompleteListingRetiresNothingAndIsCounted(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can read a 0000 directory")
@@ -565,10 +522,7 @@ func TestIncompleteListingRetiresNothingAndIsCounted(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(pod, 0o755) })
 
-	// Counted as `subtree`, not `root`: the two are different failures with
-	// different remedies (a directory inside a working hierarchy, versus a
-	// hierarchy that is not mounted and a pipeline that is silent), and the
-	// counter that conflated them diagnosed only the second.
+	// Counted as `subtree`, not `root`: the two have different remedies.
 	beforeSub := obs.CgroupDiscoveryErrors.WithLabelValues("subtree").Value()
 	beforeRoot := obs.CgroupDiscoveryErrors.WithLabelValues("root").Value()
 	h.discover()

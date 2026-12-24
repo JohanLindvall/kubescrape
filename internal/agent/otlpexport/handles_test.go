@@ -2,9 +2,8 @@
 
 package otlpexport
 
-// A rule the disk-buffer drain states in comments and has to keep whole: a
-// nack/commit applies to the queue handle the CALLER observed, never to
-// whatever handle is installed at the moment of the call.
+// A nack or commit applies to the queue handle the caller observed, never to
+// whichever handle is installed at the moment of the call.
 
 import (
 	"bytes"
@@ -15,10 +14,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// rewindQ must roll back the reservation held on the handle it is GIVEN. With
-// the handle re-read from the buffer instead, a rewind meant for a retired
-// queue landed on its replacement and returned a record another reader had
-// already reserved — redelivering it while the first reader still held it.
+// A rewind meant for a retired queue must not land on its replacement: that
+// would return a record another reader has reserved, and deliver it twice.
 func TestRewindUsesTheCallersHandle(t *testing.T) {
 	buf, err := OpenBuffer(t.TempDir(), 0)
 	if err != nil {
@@ -32,7 +29,7 @@ func TestRewindUsesTheCallersHandle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Swap the handle out from under the caller, as a latched-I/O recovery does.
+	// Swap the handle, as recovery from a latched I/O error does.
 	buf.recover(stale)
 	q, rd := buf.handles()
 	if q == stale {

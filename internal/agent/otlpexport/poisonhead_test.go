@@ -2,26 +2,10 @@
 
 package otlpexport
 
-// One payload the collector will never accept must not hold the QUEUE HEAD —
-// and the fix for that must not cost a GOOD payload its retry depth.
-//
-// The disk buffer is a node-shared resource and its commits are a cursor:
-// nothing behind the head can retire while the head is being retried. Before
-// this, a stuck head spent a whole five-attempt cycle at the head — with the
-// backoff persisting across cycles and capped at 30s, up to ~2 minutes — before
-// rotating to the back, and the accountable-failure evidence the drop rule
-// needs accrued at most once per rotation. Four rotations to a drop meant one
-// unauthenticated sender pushing records no collector will accept (a single
-// over-4-MiB log record does it) stalled the logs of every other pod on that
-// node for minutes at a time, repeatedly.
-//
-// The short lap that fixes it is gated on the PAYLOAD's own poison evidence
-// (sink.accountableLap), never on the sink merely being warm: respondedError is
-// true for the classes IsPermanent deliberately treats as transient — a
-// rotating bearer token's 401, a collector rollout's 404 — so a warm-sink gate
-// cut every good batch's cycle to one attempt during exactly the two events the
-// depth exists for. TestGoodPayloadKeepsItsFullRetryDepthOnAWarmSink is that
-// half, and it is the one that fails loudest if the gate ever drifts back.
+// A payload the collector will never accept must not hold the head of the
+// queue: nothing behind it can retire meanwhile, so one sender could stall the
+// logs of every other pod on the node. A payload with poison evidence therefore
+// gets one attempt per lap.
 
 import (
 	"context"
@@ -39,16 +23,15 @@ import (
 )
 
 // poisonSender accepts everything except log batches whose body starts with
-// "poison", which it refuses the way a collector refuses an over-limit message:
-// ResourceExhausted, which OTLP classifies retryable and IsPermanent therefore
-// does not catch — the exact class that used to circle the queue forever.
+// "poison", which it refuses with ResourceExhausted, a retryable code that
+// IsPermanent does not catch.
 type poisonSender struct {
 	mu       sync.Mutex
 	poison   int // attempts spent on the poison payload
 	good     int // batches accepted
 	bodies   []string
 	refuseAl bool // refuse EVERYTHING (the outage case)
-	// onAccept is the backlog keeper's replacement handshake; see backlogKeeper.
+	// onAccept is the replace hook from keepBacklogDeep.
 	onAccept func()
 }
 
@@ -79,41 +62,17 @@ func (p *poisonSender) counts() (poison, good int) {
 	return p.poison, p.good
 }
 
-// acceptDelay is what a delivery to a real collector costs. keepBacklogDeep no
-// longer depends on it to keep the queue non-empty — the depth is conserved by
-// handshake now, not by outrunning the drain — but a sender that returns
-// instantly still makes these tests spin the whole drain loop at wire speed for
-// nothing, so the pacing stays.
+// acceptDelay is what a delivery to a real collector costs; without it these
+// tests spin the drain loop.
 func acceptDelay() { time.Sleep(200 * time.Microsecond) }
 
-// keepBacklogDeep keeps `depth` records queued behind the head for the duration
-// of the test. Both integration tests below depend on the shape a real node has
-// and a quiet test does not: OTHER batches waiting behind the head, so a
-// rotation actually rotates and deliveries land BETWEEN the head's laps. That is
-// what makes a lap accountable at all — with an empty queue behind it, Requeue
-// reports nothing to rotate past, the head stays put, and the next lap correctly
-// keeps its full backed-off cycle.
-//
-// It maintains the depth by CONSERVATION, not by racing the drain, and that is
-// the whole point of the handshake below. The first version was a background
-// goroutine topping the queue up whenever `stats().Backlog` dipped: on a quiet
-// machine it kept up, and under a loaded `go test -race ./...` it did not — the
-// drain emptied the queue behind the head, one lap in maybe five stopped being
-// accountable, and that lap cost stuckAfterAttempts instead of 1. The assertion
-// below then read 13 wire attempts against a want of 8 (5+5+1+1+1: one extra
-// full cycle), i.e. a real scheduler race presenting as a broken bound. So the
-// sender now ASKS for a replacement for every good batch it accepts and waits
-// for that record to be queued before the drain moves on: the depth is an
-// invariant of the loop rather than the outcome of a race, and the attempt count
-// is exactly what the design predicts on any machine.
-//
-// The producer stays on its own goroutine because that is where a real one is —
-// enqueueing into the same diskqueue the drain holds a reservation on is the
-// production shape, and doing it inline on the drain goroutine would be a
-// re-entrant queue call this code never makes.
-//
-// It returns the sender's replace hook (install it as the sender's onAccept)
-// and the keeper's stop func.
+// keepBacklogDeep keeps depth records queued behind the head. With nothing
+// behind it a head is not rotated and nothing is delivered between its laps, so
+// no lap is accountable. The depth is kept by handshake, not by outrunning the
+// drain: the sender calls replace for every batch it accepts and waits until
+// the new one is queued, which makes attempt counts exact on a loaded machine.
+// The producer has its own goroutine because the drain must not enqueue into
+// its own queue.
 func keepBacklogDeep(t *testing.T, b *Buffered, buf *Buffer, body string, depth int64) (replace func(), stop func()) {
 	t.Helper()
 	req := make(chan chan struct{})
@@ -126,8 +85,7 @@ func keepBacklogDeep(t *testing.T, b *Buffered, buf *Buffer, body string, depth 
 			t.Errorf("keepBacklogDeep enqueue: %v", err)
 		}
 	}
-	// Pre-fill synchronously, so the drain never starts against a queue the
-	// producer has not reached yet.
+	// Fill synchronously, so the drain never starts against an empty queue.
 	for buf.stats().Backlog < depth {
 		add()
 	}
@@ -143,9 +101,8 @@ func keepBacklogDeep(t *testing.T, b *Buffered, buf *Buffer, body string, depth 
 			}
 		}
 	}()
-	// replace is what the sender calls after accepting a batch. It returns
-	// immediately once the keeper is stopped, so a drain still in flight during
-	// teardown cannot block on a goroutine that has gone away.
+	// Returns at once when the keeper is stopped, so a drain still in flight
+	// during teardown cannot block.
 	replace = func() {
 		ack := make(chan struct{})
 		select {
@@ -157,13 +114,13 @@ func keepBacklogDeep(t *testing.T, b *Buffered, buf *Buffer, body string, depth 
 		case <-quit:
 		}
 	}
-	// Idempotent: every caller both defers it and calls it before inspecting the
-	// counters, and a second close(stop) would panic.
+	// Idempotent: callers both defer it and call it before reading the
+	// counters.
 	return replace, func() { once.Do(func() { close(quit) }); <-done }
 }
 
-// The whole finding, end to end: a poison head must be given up on within a few
-// laps and must not spend a full retry cycle at the head on each of them.
+// A poison head is given up on within a few laps, without spending a full retry
+// cycle at the head on each.
 func TestPoisonHeadDoesNotHoldTheQueueForEveryOtherProducer(t *testing.T) {
 	send := &poisonSender{}
 	dir := t.TempDir()
@@ -174,13 +131,11 @@ func TestPoisonHeadDoesNotHoldTheQueueForEveryOtherProducer(t *testing.T) {
 	defer func() { _ = ls.Close() }()
 	b := NewBuffered(send, ls, nil, nil, 20*time.Millisecond, quietLogger())
 
-	// The head is the payload nothing will accept.
 	if err := b.ExportLogs(context.Background(), logsWith("poison-1")); err != nil {
 		t.Fatal(err)
 	}
 	before := obs.BufferDroppedBatches.WithLabelValues("logs").Value()
 
-	// Everything else on the node keeps logging behind it.
 	replace, stopProducing := keepBacklogDeep(t, b, ls, "good", 8)
 	send.mu.Lock()
 	send.onAccept = replace
@@ -204,8 +159,8 @@ func TestPoisonHeadDoesNotHoldTheQueueForEveryOtherProducer(t *testing.T) {
 		t.Fatalf("dropped batches = %v, want the one poison payload", got)
 	}
 	poison, good := send.counts()
-	// One full cycle (the first sighting, before any evidence existed about this
-	// payload) plus one attempt for each accountable lap the drop rule needs.
+	// One full cycle at the first sighting, then one attempt for each lap that
+	// counts toward the drop.
 	if want := stuckAfterAttempts + maxDrainCycles; poison > want {
 		t.Fatalf("the poison payload cost %d wire attempts before it was given up on, want at most %d: "+
 			"every one of them is spent HOLDING THE QUEUE HEAD, so a batch nothing will accept stalls "+
@@ -216,17 +171,16 @@ func TestPoisonHeadDoesNotHoldTheQueueForEveryOtherProducer(t *testing.T) {
 	}
 }
 
-// authFlakySender fails the ONE named body with a RESPONDED transient error —
-// the 401 a bearer-token rotation produces, which IsPermanent deliberately
-// classifies transient — for `fails` attempts and accepts it afterwards.
-// Everything else is accepted, which is what keeps the sink demonstrably warm.
+// authFlakySender fails the one named body `fails` times with the 401 a token
+// rotation produces, which IsPermanent classifies transient, and accepts
+// everything else.
 type authFlakySender struct {
 	mu        sync.Mutex
 	body      string
 	fails     int
 	tries     int
 	delivered bool
-	// onAccept is the backlog keeper's replacement handshake; see backlogKeeper.
+	// onAccept is the replace hook from keepBacklogDeep.
 	onAccept func()
 }
 
@@ -260,15 +214,10 @@ func (a *authFlakySender) state() (tries int, delivered bool) {
 	return a.tries, a.delivered
 }
 
-// The regression the short lap must not reintroduce: a GOOD payload meeting a
-// responded transient error for four consecutive attempts is still delivered on
-// the fifth, however warm the sink is and however deep the backlog behind it.
-//
-// With the gate on "the collector delivered something since the last failure
-// here" this batch got ONE attempt per lap, and — because the deliveries behind
-// it kept landing between its laps — spent the whole poison budget and was
-// DROPPED on its fourth lap, four attempts in. That is a Secret rotation or a
-// collector rollout destroying data the buffer exists to carry through them.
+// A good payload that meets a responded transient error (a token rotation, a
+// collector rollout) keeps its full retry depth however warm the sink is. Short
+// laps must depend on evidence about this payload; gated on the sink's
+// deliveries alone, they would drop it.
 func TestGoodPayloadKeepsItsFullRetryDepthOnAWarmSink(t *testing.T) {
 	send := &authFlakySender{body: "rotating-token", fails: stuckAfterAttempts - 1}
 	dir := t.TempDir()
@@ -279,8 +228,7 @@ func TestGoodPayloadKeepsItsFullRetryDepthOnAWarmSink(t *testing.T) {
 	defer func() { _ = ls.Close() }()
 	b := NewBuffered(send, ls, nil, nil, 2*time.Millisecond, quietLogger())
 
-	// Other producers deliver ahead of it and keep delivering behind it, so the
-	// sink is warm at every point where the old gate looked.
+	// Deliveries ahead of it and behind it keep the sink warm.
 	for range 5 {
 		if err := b.ExportLogs(context.Background(), logsWith("good")); err != nil {
 			t.Fatal(err)
@@ -332,10 +280,8 @@ func TestGoodPayloadKeepsItsFullRetryDepthOnAWarmSink(t *testing.T) {
 	}
 }
 
-// The outage half, which the short lap must not weaken: with the collector
-// refusing EVERYTHING — a memory-limiter overload answers ResourceExhausted to
-// every batch — nothing is poison, nothing may be dropped, and the backed-off
-// cycle must still be what paces the retries.
+// With the collector refusing everything nothing is poison: nothing may be
+// dropped, and the full backed-off cycle must still pace the retries.
 func TestTotalRefusalDropsNothingAndKeepsTheBackedOffCycle(t *testing.T) {
 	send := &poisonSender{refuseAl: true}
 	dir := t.TempDir()
@@ -366,8 +312,6 @@ func TestTotalRefusalDropsNothingAndKeepsTheBackedOffCycle(t *testing.T) {
 	}
 }
 
-// The unit rules behind it, so a change to either condition is visible here
-// rather than as a timing wobble in the integration tests above.
 func TestShortLapNeedsBothPayloadEvidenceAndAResponse(t *testing.T) {
 	newSink := func() *sink[plog.Logs] {
 		return &sink[plog.Logs]{kind: "logs", log: quietLogger(), backoff: time.Millisecond}
@@ -378,20 +322,19 @@ func TestShortLapNeedsBothPayloadEvidenceAndAResponse(t *testing.T) {
 		err         error
 		want        int
 	}{
-		// A lap the drop rule is already counting, and the collector ANSWERING
-		// about this payload: one attempt, then the head is released.
+		// A lap that counts toward the drop, and the collector answering about
+		// this payload: one attempt.
 		{"accountable lap, collector refuses this payload", true, status.Error(codes.ResourceExhausted, "too large"), 1},
 		{"accountable lap, collector answers Internal", true, status.Error(codes.Internal, "bug"), 1},
-		// Back-pressure and transport failures say nothing about the payload, so
-		// they keep the full backed-off cycle however much evidence exists.
+		// Back-pressure and transport failures say nothing about the payload,
+		// so they keep the full cycle whatever the evidence.
 		{"accountable lap, collector back-pressures", true, status.Error(codes.Unavailable, "restarting"), stuckAfterAttempts},
 		{"accountable lap, collector times out", true, context.DeadlineExceeded, stuckAfterAttempts},
 		{"accountable lap, collector answers 503", true, &HTTPStatusError{Code: 503}, stuckAfterAttempts},
 		{"accountable lap, collector answers 429", true, &HTTPStatusError{Code: 429}, stuckAfterAttempts},
-		// No evidence about THIS payload — a first sighting, or a lap no delivery
-		// spans. Nothing may be held against it, whatever the collector answers:
-		// this is the row that keeps a rotating token's 401 and a rollout's 404
-		// from costing good data its retry depth.
+		// No evidence about this payload, so nothing is held against it: a
+		// rotating token's 401 and a rollout's 404 must not cost it its retry
+		// depth.
 		{"no payload evidence, responded", false, status.Error(codes.ResourceExhausted, "too large"), stuckAfterAttempts},
 		{"no payload evidence, 401 on a rotating token", false, status.Error(codes.Unauthenticated, "bad token"), stuckAfterAttempts},
 		{"no payload evidence, 404 through a rollout", false, &HTTPStatusError{Code: 404}, stuckAfterAttempts},
@@ -414,9 +357,8 @@ func TestShortLapNeedsBothPayloadEvidenceAndAResponse(t *testing.T) {
 	}
 }
 
-// A first sighting is never accountable, however many batches the collector has
-// accepted. This is the unit statement of the regression: the old gate was
-// exactly "s.delivered has moved", which is true here.
+// However many batches the collector has accepted, a first sighting is no
+// evidence against this payload.
 func TestFirstSightingIsNeverAccountableHoweverWarmTheSink(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs", log: quietLogger(), backoff: time.Millisecond}
 	s.delivered = 1000 // a busy, demonstrably-live collector
@@ -442,11 +384,9 @@ func TestFirstSightingIsNeverAccountableHoweverWarmTheSink(t *testing.T) {
 	}
 }
 
-// The self-limiting property: the evidence is re-established every lap, so a
-// second short lap has to be earned by a fresh delivery of something else.
-// Without it, a queue holding nothing but a refused payload would spin on it at
-// wire speed. stuckTooLong is what re-stamps it, so the two are driven together
-// here exactly as drainLoop drives them.
+// Each short lap has to be earned by a fresh delivery of something else, or a
+// queue holding only a refused payload would spin at wire speed. stuckTooLong
+// records the evidence, so it is driven here as drainLoop does.
 func TestShortLapMustBeEarnedByAFreshDelivery(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs", log: quietLogger(), backoff: time.Millisecond}
 	s.delivered = 7 // the collector accepted plenty before this batch ever failed

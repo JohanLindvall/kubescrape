@@ -12,9 +12,8 @@ import (
 	"time"
 )
 
-// selfServer serves a pod body with the headers the service sends on
-// /v1/self — `private, max-age` + ETag — honoring If-None-Match, and records
-// the conditional headers it saw.
+// selfServer serves a pod body with the headers the service sends on /v1/self, honours
+// If-None-Match, and records the conditional headers it saw.
 func selfServer(t *testing.T, body string) (*httptest.Server, *int32, func() []string) {
 	t.Helper()
 	var hits int32
@@ -45,8 +44,6 @@ func selfServer(t *testing.T, body string) (*httptest.Server, *int32, func() []s
 	}
 }
 
-// A fresh entry is served locally: re-reading own metadata inside the TTL
-// costs nothing at all.
 func TestSelfServedFromCacheWithinTTL(t *testing.T) {
 	srv, hits, _ := selfServer(t, `{"name":"kubescrape-agent-xyz","namespace":"monitoring","uid":"agent-uid"}`)
 	c := New(Config{Base: srv.URL, Timeout: 5 * time.Second})
@@ -67,9 +64,8 @@ func TestSelfServedFromCacheWithinTTL(t *testing.T) {
 	}
 }
 
-// Past the TTL the re-read is a CONDITIONAL GET: that is what makes polling
-// for a relabelled pod or namespace cheap, and what keeps serving the value
-// when nothing changed.
+// Past the TTL the re-read is a conditional GET, which keeps polling for a relabelled pod
+// cheap.
 func TestSelfRevalidatesAfterTTL(t *testing.T) {
 	srv, hits, conds := selfServer(t, `{"name":"kubescrape-agent-xyz","namespace":"monitoring","uid":"agent-uid"}`)
 	c := New(Config{Base: srv.URL, Timeout: 5 * time.Second})
@@ -96,9 +92,8 @@ func TestSelfRevalidatesAfterTTL(t *testing.T) {
 	}
 }
 
-// A caller the service cannot attribute to a live pod gets an error, not a
-// zero-valued pod that would stamp empty attributes on everything — and the
-// failure is not cached, so the next poll retries for real.
+// A caller the service cannot attribute gets an error, not a zero pod that would stamp
+// empty attributes, and the failure is not cached.
 func TestSelfUnresolved(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -118,16 +113,9 @@ func TestSelfUnresolved(t *testing.T) {
 	}
 }
 
-// The client must never route through an environment proxy: a proxy hop
-// REPLACES the connection's source address, which is the only thing /v1/self
-// attributes the caller by, so a cluster-wide HTTP_PROXY would stamp the
-// PROXY's pod on every agent's self-metrics while the resolved gauge reads 1.
-// The server half of that argument is internal/server's
-// TestASilentReOriginatingHopIsAnsweredWithTheHopsOwnIdentity, which defers
-// the client half to here. It is asserted structurally because it cannot be
-// asserted behaviourally against httptest: http.ProxyFromEnvironment never
-// proxies a loopback address, and it reads the environment only once per
-// process.
+// A proxy hop replaces the connection's source address, the only thing /v1/self
+// attributes the caller by. Asserted structurally, because http.ProxyFromEnvironment
+// never proxies a loopback address and reads the environment only once per process.
 func TestClientNeverUsesAnEnvironmentProxy(t *testing.T) {
 	if NewTransport().Proxy != nil {
 		t.Fatal("NewTransport sets a Proxy; the metadata service must be dialled directly")

@@ -14,30 +14,27 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// TestBankedRecoveryDeliveriesDoNotDropGoodBatch is the regression test for the
-// cross-outage false drop: deliveries banked during an EARLIER recovery (while
-// this batch merely sat in the queue) must not be spent against a single later
-// failure. The earlier code dropped after >=maxDrainCycles cumulative deliveries
-// since first-stuck, regardless of whether this batch was failing across them.
+// Deliveries made during an earlier recovery, while this batch merely sat in
+// the queue, must not count against a single later failure.
 func TestBankedRecoveryDeliveriesDoNotDropGoodBatch(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs"}
 	data := []byte("a perfectly good log batch")
 
-	// Outage: the batch circles the queue, failing every cycle. delivered frozen.
+	// Outage: the batch fails every cycle and nothing is delivered.
 	for i := range 10 {
 		if s.stuckTooLong(data) {
 			t.Fatalf("dropped during the outage at cycle %d", i+1)
 		}
 	}
 
-	// Recovery: the collector accepts THREE other batches from the backlog while
-	// this one waits behind them (not attempted, so no stuck cycle spans them).
+	// Recovery: three other batches are accepted while this one waits,
+	// unattempted.
 	s.delivered += 3
 
-	// It then fails ONCE (a blip while the collector is still cold). One failure
-	// after a recovery this batch did not participate in is not poison evidence.
+	// One failure after that is not poison evidence.
 	if s.stuckTooLong(data) {
 		t.Fatal("ZERO-LOSS BREACH: good batch dropped after a single failure following a recovery " +
 			"it merely sat behind — banked deliveries must not spend the poison budget")
@@ -61,13 +58,10 @@ func (s *flakyThenPermSender) ExportMetrics(context.Context, pmetric.Metrics) er
 	return status.Error(codes.Unavailable, "transient")
 }
 
-// TestStuckEntryForgottenOnPermanentRejection guards the stuck-map leak: a batch
-// that first goes transient-stuck (creating a stuck-tracking entry) and then
-// comes back permanently rejected must have its entry removed, not leaked toward
-// the maxStuckTracked cap.
+// A batch that is first stuck on transient errors and then permanently rejected
+// must lose its stuck entry, or entries leak toward the maxStuckTracked cap.
 func TestStuckEntryForgottenOnPermanentRejection(t *testing.T) {
-	// Transient for the first stuckAfterAttempts sends (→ sendStuck, entry
-	// created), permanent thereafter (→ sendRejected on the next drain cycle).
+	// The first cycle is stuck and creates the entry; the next is rejected.
 	send := &flakyThenPermSender{permFrom: stuckAfterAttempts + 1}
 	dir := t.TempDir()
 	ls, err := OpenBuffer(dir+"/logs", 0)
@@ -91,10 +85,10 @@ func TestStuckEntryForgottenOnPermanentRejection(t *testing.T) {
 	done := make(chan struct{})
 	go func() { b.Run(ctx); close(done) }()
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "batch permanently rejected and dropped", func() bool {
 		return obs.BufferDroppedBatches.WithLabelValues("metrics").Value()-before == 1
-	}, "batch permanently rejected and dropped")
-	waitFor(t, func() bool { return ms.Bytes() == 0 }, "spool drained")
+	})
+	testsupport.WaitFor(t, "spool drained", func() bool { return ms.Bytes() == 0 })
 
 	// Stop the drain goroutine before inspecting the sink's unsynchronized map.
 	cancel()
@@ -104,15 +98,12 @@ func TestStuckEntryForgottenOnPermanentRejection(t *testing.T) {
 	}
 }
 
-// A full stuck map must EVICT its oldest-evidence entry for a new payload, not
-// refuse to track it: entries leak when their payload leaves the queue by a
-// path other than success/permanent/max-cycles (an ErrCorrupt skip-past, a
-// recovery truncation), and a map that refuses new entries at the cap disarms
-// poison detection for every later payload — a genuine poison batch then
-// circles the queue forever, the exact wedge stuckTooLong exists to break.
+// A full stuck map must evict its oldest entry rather than refuse a new
+// payload. Entries leak when a payload leaves the queue another way (ErrCorrupt
+// skip, recovery truncation), and refusing at the cap would let every later
+// poison batch circle forever.
 func TestStuckMapAtCapStillTracksNewPoison(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs", stuckResponded: true}
-	// Fill the map with leaked entries (payloads never seen again).
 	for i := range maxStuckTracked {
 		s.stuckTooLong([]byte{byte(i), byte(i >> 8), byte(i >> 16)})
 	}
@@ -120,8 +111,8 @@ func TestStuckMapAtCapStillTracksNewPoison(t *testing.T) {
 		t.Fatalf("precondition: stuck map holds %d entries, want %d", n, maxStuckTracked)
 	}
 
-	// A genuine poison payload arrives: the live collector delivers others
-	// between its failed laps and responds to every send.
+	// A live collector delivers other batches between the poison payload's laps
+	// and responds to every send.
 	poison := []byte("the poison batch")
 	dropped := false
 	for i := 0; i < maxDrainCycles+2 && !dropped; i++ {
@@ -136,10 +127,9 @@ func TestStuckMapAtCapStillTracksNewPoison(t *testing.T) {
 	}
 }
 
-// TestBlipDeliveryThenOutageDoesNotDrop: a single delivery during a blip must
-// not let the RESUMED outage's transport failures spend the poison budget — the
-// batch was never refused by a live collector. (Laps count only when the
-// collector actually RESPONDED to the send: sink.stuckResponded.)
+// One delivery during a blip must not let the resumed outage's transport
+// failures spend the poison budget: laps count only when the collector
+// responded to the send (sink.stuckResponded).
 func TestBlipDeliveryThenOutageDoesNotDrop(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs"} // stuckResponded=false: transport failures
 	data := []byte("a good batch")
@@ -157,9 +147,8 @@ func TestBlipDeliveryThenOutageDoesNotDrop(t *testing.T) {
 	}
 }
 
-// TestPoisonRespondedLapsDrop pins the drop path: once another batch delivers
-// while this one is stuck AND the collector keeps RESPONDING with rejections,
-// the poison budget is spent and the batch drops.
+// The drop path: the collector keeps responding with rejections to this batch
+// while it delivers others.
 func TestPoisonRespondedLapsDrop(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs", stuckResponded: true} // e.g. ResourceExhausted
 	data := []byte("a poison batch")
@@ -167,8 +156,7 @@ func TestPoisonRespondedLapsDrop(t *testing.T) {
 	if s.stuckTooLong(data) {
 		t.Fatal("dropped on first sighting")
 	}
-	// Every lap must show the collector delivering something ELSE while this
-	// batch keeps failing — that is the evidence, and it expires.
+	// Each lap needs its own delivery of something else; the evidence expires.
 	for lap := 1; lap < maxDrainCycles; lap++ {
 		s.delivered++
 		if s.stuckTooLong(data) {
@@ -181,11 +169,9 @@ func TestPoisonRespondedLapsDrop(t *testing.T) {
 	}
 }
 
-// The bug this rule exists to prevent: ONE early delivery must not licence
-// every later responded lap to spend budget. A collector under memory pressure
-// that answers ResourceExhausted to everything is back-pressuring, not
-// rejecting this payload — and dropping then destroys good data during exactly
-// the outage the disk buffer exists to survive.
+// One early delivery must not license every later lap to spend budget. A
+// collector answering ResourceExhausted to everything is back-pressuring, and
+// dropping then destroys good data in the outage the buffer exists to survive.
 func TestPoisonBudgetNotSpentWithoutConcurrentProgress(t *testing.T) {
 	s := &sink[plog.Logs]{kind: "logs", stuckResponded: true}
 	data := []byte("a batch stuck behind back-pressure")
@@ -197,8 +183,8 @@ func TestPoisonBudgetNotSpentWithoutConcurrentProgress(t *testing.T) {
 	if s.stuckTooLong(data) {
 		t.Fatal("dropped one lap too early")
 	}
-	// From here nothing else gets through. However many laps this takes, the
-	// batch must survive: there is no evidence the collector would accept it.
+	// Nothing else gets through from here, so the batch must survive any number
+	// of laps.
 	for lap := range 10 * maxDrainCycles {
 		if s.stuckTooLong(data) {
 			t.Fatalf("dropped on lap %d with no concurrent delivery: that is a back-pressure outage, not poison", lap)
@@ -206,19 +192,16 @@ func TestPoisonBudgetNotSpentWithoutConcurrentProgress(t *testing.T) {
 	}
 }
 
-// respondedError gates the poison-drop budget: only a collector RESPONSE counts
-// as evidence that this payload is bad, because a transport failure says
-// nothing about the payload and spending the budget during an outage destroys
-// good data. gRPC is the DEFAULT transport, and its arm of that classifier had
-// no test at all — the one existing test hard-codes the boolean it stands for.
+// Only a collector's response is evidence that a payload is bad. A transport
+// failure says nothing about it, and counting one destroys good data in an
+// outage.
 func TestRespondedErrorGRPCArm(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		err  error
 		want bool
 	}{
-		// Back-pressure and outages: the collector may be down or shedding,
-		// which is not evidence about THIS payload.
+		// Back-pressure and outages: not evidence about this payload.
 		{"unavailable", status.Error(codes.Unavailable, "collector restarting"), false},
 		{"deadline", status.Error(codes.DeadlineExceeded, "too slow"), false},
 		{"canceled", status.Error(codes.Canceled, "client went away"), false},

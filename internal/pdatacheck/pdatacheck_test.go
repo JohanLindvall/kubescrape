@@ -9,11 +9,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// The detector is what several producers' tests assert through, so a bug in it
-// — returning nil unconditionally being the obvious one — would make every one
-// of those tests pass vacuously while the invariant they name went unchecked.
-// It is pinned in both directions: it must FLAG an empty metric of every type
-// the wire can carry, and it must not flag a populated one of any of them.
+// Several producers' tests assert through this detector, so one that returned
+// nil would make them all pass vacuously. It must flag an empty metric of
+// every type and no populated one.
 func TestEmptyMetricsFlagsEveryTypeAndOnlyWhenEmpty(t *testing.T) {
 	types := []struct {
 		name string
@@ -35,8 +33,8 @@ func TestEmptyMetricsFlagsEveryTypeAndOnlyWhenEmpty(t *testing.T) {
 		{"summary",
 			func(m pmetric.Metric) { m.SetEmptySummary() },
 			func(m pmetric.Metric) { m.Summary().DataPoints().AppendEmpty().SetCount(1) }},
-		// An untyped metric — a descriptor a sender created and never recorded
-		// into — has no data points by definition and must flag too.
+		// An untyped metric has no data points by definition, so it must be
+		// flagged.
 		{"untyped", func(pmetric.Metric) {}, nil},
 	}
 
@@ -79,8 +77,7 @@ func TestEmptyMetricsFlagsEveryTypeAndOnlyWhenEmpty(t *testing.T) {
 	}
 }
 
-// The path qualification is what makes a failure actionable in a payload
-// holding hundreds of metrics, so it is asserted rather than assumed.
+// The path is what makes a failure actionable in a payload of many metrics.
 func TestEmptyMetricsReportsWhereTheMetricIs(t *testing.T) {
 	md := pmetric.NewMetrics()
 	md.ResourceMetrics().AppendEmpty() // rm[0]: no scopes
@@ -103,8 +100,7 @@ func TestEmptyMetricsReportsWhereTheMetricIs(t *testing.T) {
 	}
 }
 
-// A clean payload returns an EMPTY slice, which is what lets every caller read
-// `if len(names) > 0`.
+// Callers test `len(names) > 0`.
 func TestACleanPayloadReturnsNothing(t *testing.T) {
 	md := pmetric.NewMetrics()
 	m := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()

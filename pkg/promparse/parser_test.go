@@ -69,10 +69,9 @@ untyped_metric{a="b"} 1
 	}
 }
 
-// HELP and UNIT reach every sample of their family — they become the OTLP
-// metric's Description and Unit, which is what an OTLP consumer displays. They
-// are keyed by FAMILY, so a histogram's component series and an OpenMetrics
-// counter's _total series (whose names differ from the family) carry them too.
+// HELP and UNIT reach every sample of their family. They are keyed by FAMILY, so a
+// histogram's component series and an OpenMetrics counter's _total series carry them
+// too.
 func TestParseHelpAndUnit(t *testing.T) {
 	samples := parseAllMode(t, `# HELP http_duration_seconds Latency of \\HTTP\\ requests.\nSecond line.
 # TYPE http_duration_seconds histogram
@@ -98,16 +97,15 @@ undeclared 1
 	if samples[2].Name != "requests_total" || samples[2].Help != "Total requests." || samples[2].Unit != "" {
 		t.Fatalf("counter = %+v", samples[2])
 	}
-	// A family that declared neither carries neither — no leakage from the
-	// previous family through the last-family memo.
+	// A family that declared neither carries neither: no leakage through the
+	// last-family memo.
 	if samples[3].Help != "" || samples[3].Unit != "" {
 		t.Fatalf("undeclared family = %+v", samples[3])
 	}
 }
 
-// The meta table is per-exposition, like the TYPE table: a reused parser (both
-// the plain and the pooled path) must not stamp the previous scrape's HELP on
-// this one's samples.
+// The meta table is per-exposition: a reused parser must not stamp the previous
+// scrape's HELP on this one's samples.
 func TestHelpIsPerExposition(t *testing.T) {
 	first := "# HELP a First.\na 1\n"
 	second := "a 2\n"
@@ -124,8 +122,8 @@ func TestHelpIsPerExposition(t *testing.T) {
 			t.Fatalf("second parse = %+v, want no help", got)
 		}
 	})
-	// On ONE parser, through the pool's own round trip: a Put followed by a Get
-	// need not hand the same parser back.
+	// On ONE parser, through the pool's own round trip: a Put followed by a Get need
+	// not hand the same parser back.
 	t.Run("Pooled", func(t *testing.T) {
 		p := Get(Options{})
 		defer Put(p)
@@ -144,8 +142,8 @@ func TestHelpIsPerExposition(t *testing.T) {
 	})
 }
 
-// A HELP or UNIT line that declares nothing is ignored, not counted malformed:
-// it is a comment, and the parser must not desync on it.
+// A HELP or UNIT line that declares nothing is ignored, not counted malformed: it is
+// a comment.
 func TestMalformedMetaCommentsIgnored(t *testing.T) {
 	p := New(Options{OpenMetrics: true})
 	var got []Sample
@@ -197,13 +195,10 @@ rpc_latency_count 2000
 	}
 }
 
-// A sample carrying a histogram family's BARE name — defined by neither
-// exposition format — is the family's own, never a gauge that happens to be
-// named like it: a consumer building metrics by name would otherwise let that
-// gauge claim the family's name and lose every histogram point to a collision.
-// It is classified RoleHistogramBucket with Name == Family, the one shape a
-// real bucket series (always `<family>_bucket`) never has, so a consumer can
-// refuse it.
+// A sample carrying a histogram family's BARE name is the family's own, never a
+// gauge: a consumer building metrics by name would let that gauge claim the name and
+// lose the histogram. RoleHistogramBucket with Name == Family is a shape no real
+// bucket series has, so a consumer can refuse it.
 func TestBareHistogramFamilyNameIsClassifiedAsTheFamilys(t *testing.T) {
 	samples := parseAll(t, "# TYPE lat histogram\nlat_bucket{le=\"+Inf\"} 2\nlat 42\nlat_count 2\n")
 	if len(samples) != 3 {
@@ -348,9 +343,8 @@ func TestParseOpenMetricsExemplarsDisabled(t *testing.T) {
 	}
 }
 
-// Exemplar labels must use their own positional cache: sharing lastKV with
-// the sample labels would make every exemplar-bearing line evict the sample
-// entries, permanently missing the sample-label fast path.
+// Exemplar labels must use their own positional cache: sharing lastKV would make
+// every exemplar-bearing line evict the sample entries.
 func TestParseExemplarLabelsSeparateCache(t *testing.T) {
 	input := "# TYPE r counter\n" +
 		`r_total{code="200"} 1 # {trace_id="4bf92f3577b34da6a3ce929d0e0e4736",user="x"} 0.5` + "\n" +
@@ -383,8 +377,7 @@ func TestParseExemplarLabelsSeparateCache(t *testing.T) {
 			t.Errorf("sample %d exemplar = %+v", i, got[i].Exemplar)
 		}
 	}
-	// White-box: the sample-label cache still holds the sample's label at
-	// position 0, and the exemplar cache holds the exemplar's.
+	// Each cache holds its own label at position 0.
 	if len(p.lastKV) == 0 || p.lastKV[0].name != "code" {
 		t.Errorf("sample label cache = %+v, want position 0 name %q", p.lastKV, "code")
 	}
@@ -434,9 +427,8 @@ func BenchmarkParseLargeScrape(b *testing.B) {
 	}
 }
 
-// TestZeroMaxLineBytesParsesNormally: 0 means "use the default", not "every
-// line is too long". Read literally it would silently skip every line — the
-// worst kind of default for a public API.
+// 0 means "use the default", not "every line is too long", which would silently skip
+// every line.
 func TestZeroMaxLineBytesParsesNormally(t *testing.T) {
 	body := "# TYPE reqs counter\nreqs{code=\"200\"} 42\n"
 	for name, parse := range map[string]func(emit func(Sample) error) (int, error){
@@ -468,10 +460,8 @@ func TestZeroMaxLineBytesParsesNormally(t *testing.T) {
 	}
 }
 
-// A non-pooled parser reused across expositions must parse each one fully:
-// the previous exposition's `# EOF` flag and TYPE classifications must not
-// leak into the next (the pooled Get/Put path resets them; New()+Parse+Parse
-// is equally legal API use and silently truncated instead).
+// A non-pooled parser reused across expositions must parse each one fully: the
+// previous `# EOF` flag and TYPE classifications must not leak into the next.
 func TestParserSequentialReuse(t *testing.T) {
 	p := New(Options{OpenMetrics: true})
 	count := func(body string) int {
@@ -490,8 +480,7 @@ func TestParserSequentialReuse(t *testing.T) {
 	if got := count("b 1\nc 2\nd 3\n"); got != 3 {
 		t.Fatalf("second exposition after # EOF: %d samples, want 3 (stale eof truncated)", got)
 	}
-	// Stale TYPE roles must not survive either: `a` was untyped above; now a
-	// histogram — its bucket must classify, and vice versa on a third pass.
+	// Stale TYPE roles must not survive either.
 	if got := count("# TYPE a histogram\na_bucket{le=\"+Inf\"} 1\na_count 1\na_sum 1\n# EOF\n"); got != 3 {
 		t.Fatalf("third exposition: %d samples, want 3", got)
 	}
@@ -500,9 +489,9 @@ func TestParserSequentialReuse(t *testing.T) {
 	}
 }
 
-// Prometheus 3 quoted UTF-8 names: the metric name as the first brace entry,
-// quoted label names, quoted families in TYPE/HELP/UNIT — all resolving to
-// the same unescaped strings so classification and metadata line up.
+// Prometheus 3 quoted UTF-8 names: the metric name as the first brace entry, quoted
+// label names, and quoted families in TYPE/HELP/UNIT all resolve to the same
+// unescaped strings.
 func TestQuotedUTF8Names(t *testing.T) {
 	body := `# TYPE "my.requests" counter
 # HELP "my.requests" Dotted requests.
@@ -545,8 +534,7 @@ plain{"dotted.label"="v"} 1
 	}
 }
 
-// Escapes inside quoted names unescape to the real name; degenerate quoted
-// forms stay malformed.
+// Escapes inside quoted names unescape; degenerate quoted forms stay malformed.
 func TestQuotedNameEdgeCases(t *testing.T) {
 	var names []string
 	body := "{\"esc\\\"aped\"} 1\n" + // name with an escaped quote
@@ -570,14 +558,10 @@ func TestQuotedNameEdgeCases(t *testing.T) {
 	}
 }
 
-// An over-long line must be consumed and counted malformed in its ENTIRETY.
-// The tail of such a line is not a line: emitting it invents a series that
-// does not appear in the exposition — a silent data-integrity break for any
-// caller of this package that sets a small MaxLineBytes, not merely a dropped
-// sample. The sizing matters: the physical line has to end with a SHORT final
-// chunk (total = whole read buffers + a remainder under MaxLineBytes), because
-// nothing is appended to the scratch once the budget is blown, so that
-// remainder looked like a complete, in-budget line of its own.
+// An over-long line must be consumed and counted malformed in its ENTIRETY: emitting
+// its tail invents a series. The physical line has to end with a SHORT final chunk
+// (whole read buffers + a remainder under MaxLineBytes), which could pass for an
+// in-budget line of its own.
 func TestOverLongLineDoesNotEmitItsTail(t *testing.T) {
 	const evil = `evil_metric{b="c"} 99` + "\n"
 	for _, tail := range []int{len(evil), len(evil) + 8, 99} {
@@ -603,11 +587,9 @@ func TestOverLongLineDoesNotEmitItsTail(t *testing.T) {
 	}
 }
 
-// A body cut short by a TRANSPORT error ends in a PREFIX, not a line: a value
-// token severed mid-number parses as a smaller, plausible number, and a caller
-// that keeps what was converted before an abort ships it as a real observation
-// — a counter that appears to have reset or plummeted. Prometheus never has
-// this mode: it discards the whole scrape on a read error.
+// A body cut short by a TRANSPORT error ends in a PREFIX, not a line: a value severed
+// mid-number parses as a smaller, plausible one, and a caller that keeps what was
+// converted would ship it as a real observation.
 func TestTruncatedFinalLineIsNotParsed(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		// The true lines were "big_counter_total 12345\n" and
@@ -633,8 +615,7 @@ func TestTruncatedFinalLineIsNotParsed(t *testing.T) {
 	}
 }
 
-// An unterminated FINAL line at a clean EOF is a complete line — the body
-// simply ended without a newline — and stays legal.
+// An unterminated FINAL line at a clean EOF is a complete line.
 func TestUnterminatedFinalLineAtCleanEOF(t *testing.T) {
 	got, malformed, err := collect(t, New(Options{}), "a 1\nb 2")
 	if err != nil || malformed != 0 {
@@ -645,11 +626,8 @@ func TestUnterminatedFinalLineAtCleanEOF(t *testing.T) {
 	}
 }
 
-// A blank between the metric name and the label block is legal classic
-// exposition — prometheus/prometheus skips tabs and spaces between tMName and
-// tBraceOpen, prometheus/common calls skipBlankTabIfCurrentBlankTab after the
-// name — so rejecting it dropped every series of a target that writes it.
-// OpenMetrics forbids the blank, and rejecting it there is correct.
+// A blank between the metric name and the label block is legal in the classic
+// exposition, as Prometheus parses it. OpenMetrics forbids it.
 func TestBlankBetweenNameAndLabels(t *testing.T) {
 	for _, body := range []string{"m {a=\"b\"} 1\n", "m\t{a=\"b\"} 1\n", "m  {a=\"b\"} 1\n"} {
 		got, malformed, err := collect(t, New(Options{}), body)
@@ -664,8 +642,8 @@ func TestBlankBetweenNameAndLabels(t *testing.T) {
 			t.Fatalf("%q: sample = %+v", body, got[0])
 		}
 	}
-	// Consecutive lines take the lastMetric memcmp path, which must reach the
-	// same verdict as the byte scan it short-circuits.
+	// Consecutive lines take the lastMetric memcmp path, which must reach the same
+	// verdict.
 	got, malformed, err := collect(t, New(Options{}), "m {a=\"b\"} 1\nm {a=\"c\"} 2\n")
 	if err != nil || malformed != 0 || len(got) != 2 || got[1].Labels[0].Value != "c" {
 		t.Fatalf("repeated name: samples=%+v malformed=%d err=%v", got, malformed, err)
@@ -676,11 +654,9 @@ func TestBlankBetweenNameAndLabels(t *testing.T) {
 	}
 }
 
-// Options.Exemplars decides whether an exemplar ATTACHES, never whether the
-// LINE is valid: a target emitting trailing "#" text that is not a well-formed
-// exemplar must keep shipping its samples under both settings, or enabling
-// -scrape-exemplars silently starts dropping series with the malformed counter
-// as the only trace.
+// Options.Exemplars decides whether an exemplar ATTACHES, never whether the LINE is
+// valid: otherwise enabling it silently drops the series of a target emitting other
+// trailing "#" text.
 func TestExemplarsFlagDoesNotDecideLineValidity(t *testing.T) {
 	for _, body := range []string{
 		"a 1 # junk\n# EOF\n",
@@ -715,12 +691,9 @@ func TestExemplarsFlagDoesNotDecideLineValidity(t *testing.T) {
 	}
 }
 
-// Keeping the sample must not make the breakage invisible: a target emitting
-// syntactically broken exemplars reads exactly like one emitting none unless
-// the failures are counted somewhere, and the malformed count is the wrong
-// somewhere — it means a DROPPED sample. With the flag off nothing is parsed,
-// so there is nothing to count, which is what keeps parseExemplar's
-// per-exemplar allocations off targets that never asked for exemplars.
+// Broken exemplars are counted apart from malformed lines, which mean a DROPPED
+// sample. With the flag off nothing is parsed or counted, so targets that never asked
+// for exemplars do not pay parseExemplar's allocations.
 func TestMalformedExemplarsAreCountedNotDropped(t *testing.T) {
 	const body = "a 1 # junk\n" +
 		"b 2 # {t=\"x\"} 2 3 4\n" +
@@ -750,8 +723,7 @@ func TestMalformedExemplarsAreCountedNotDropped(t *testing.T) {
 		t.Fatalf("exemplars off: MalformedExemplars = %d, want 0 (nothing is parsed)", off.MalformedExemplars())
 	}
 
-	// The count is per parse: a scrape must not be charged for its
-	// predecessor's exemplars, including through the pool.
+	// The count is per parse, including through the pool.
 	if _, _, err := collect(t, on, "z 1\n# EOF\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -774,18 +746,15 @@ func TestMalformedExemplarsAreCountedNotDropped(t *testing.T) {
 	}
 }
 
-// exemplarRuneSet returns an exemplar label set of exactly `runes` code points:
-// one 1-rune name and a value of two-byte runes, so its BYTE length is nearly
-// twice its rune count and a byte bound would refuse what the spec allows.
+// exemplarRuneSet returns an exemplar label set of exactly `runes` code points, with
+// a value of two-byte runes, so a byte bound would refuse what the spec allows.
 func exemplarRuneSet(runes int) string {
 	return `{t="` + strings.Repeat("é", runes-1) + `"}`
 }
 
-// OpenMetrics bounds an exemplar's label set at 128 code points of names plus
-// values (Prometheus's exemplar.ExemplarMaxLabelSetLength). Past it the
-// exemplar is one no Prometheus-compatible backend keeps, so it is refused and
-// counted — its sample still ships — and the bound is inclusive and counted in
-// RUNES, not bytes. The protobuf front applies the identical rule
+// OpenMetrics bounds an exemplar's label set at 128 code points of names plus values.
+// Past it the exemplar is refused and counted while its sample still ships. The bound
+// is inclusive and in RUNES; the protobuf front applies the identical rule
 // (TestProtoExemplarLabelSetIsBoundedInRunes).
 func TestExemplarLabelSetIsBoundedInRunes(t *testing.T) {
 	body := "a_total 1 # " + exemplarRuneSet(MaxExemplarLabelSetRunes) + " 1\n" +
@@ -808,8 +777,7 @@ func TestExemplarLabelSetIsBoundedInRunes(t *testing.T) {
 	}
 }
 
-// HELP text is free text after exactly one separator byte, so indentation an
-// exposition put in a description survives into the OTLP Description.
+// HELP is free text after exactly one separator byte, so its indentation survives.
 func TestHelpKeepsWhitespacePastTheSeparator(t *testing.T) {
 	got, malformed, err := collect(t, New(Options{}), "# HELP m   two  spaces\nm 1\n")
 	if err != nil || malformed != 0 || len(got) != 1 {
@@ -820,13 +788,9 @@ func TestHelpKeepsWhitespacePastTheSeparator(t *testing.T) {
 	}
 }
 
-// A duplicate label name on one sample is malformed: Prometheus rejects the
-// whole scrape for it, and accepting the pair produced byte-identical
-// duplicate data points in one payload with malformed=0 (the OTLP attribute
-// map upserts, so both pairs collapse identically, while an accumulator key
-// built from the label list keeps both). Only the LINE fails — the deliberate
-// per-line-degradation divergence from Prometheus — so the rest of the scrape
-// survives.
+// A duplicate label name on one sample is malformed: accepted, it produces identical
+// duplicate data points in one payload. Prometheus rejects the whole scrape; here
+// only the LINE fails, a deliberate divergence.
 func TestDuplicateLabelNameIsMalformed(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -855,9 +819,9 @@ func TestDuplicateLabelNameIsMalformed(t *testing.T) {
 	}
 }
 
-// The positional lastKV fast path only short-circuits re-interning a repeated
-// name; it must not let a line that repeats the PREVIOUS line's name at one
-// position and duplicates it at another slip past the duplicate check.
+// The positional lastKV fast path must not let a line that repeats the PREVIOUS
+// line's name at one position and duplicates it at another slip past the duplicate
+// check.
 func TestDuplicateLabelNamePastLastKVFastPath(t *testing.T) {
 	input := `m{a="1",b="2"} 1` + "\n" + `m{a="1",a="3"} 1` + "\ngood 2\n"
 	got, malformed, err := collect(t, New(Options{}), input)
@@ -872,8 +836,8 @@ func TestDuplicateLabelNamePastLastKVFastPath(t *testing.T) {
 	}
 }
 
-// The quoted-name form keeps the metric name on Sample.Name, never as a label
-// entry, so a label that merely equals its metric's name is not a duplicate.
+// The quoted-name form keeps the metric name on Sample.Name, so a label that equals
+// its metric's name is not a duplicate.
 func TestQuotedNameDoesNotCollideWithSameNamedLabel(t *testing.T) {
 	got, malformed, err := collect(t, New(Options{}), `{"my.metric","my.metric"="v"} 1`+"\n")
 	if err != nil || malformed != 0 {
@@ -885,9 +849,8 @@ func TestQuotedNameDoesNotCollideWithSameNamedLabel(t *testing.T) {
 	}
 }
 
-// A duplicate label name in an EXEMPLAR fails only the exemplar (counted in
-// MalformedExemplars), never the sample carrying it — the same policy as any
-// other unparseable exemplar suffix.
+// A duplicate label name in an EXEMPLAR fails only the exemplar, never the sample
+// carrying it.
 func TestDuplicateExemplarLabelDropsOnlyTheExemplar(t *testing.T) {
 	p := New(Options{OpenMetrics: true, Exemplars: true})
 	got, malformed, err := collect(t, p, "# TYPE m counter\n"+`m_total 1 # {t="a",t="b"} 0.5`+"\n# EOF\n")
@@ -902,23 +865,17 @@ func TestDuplicateExemplarLabelDropsOnlyTheExemplar(t *testing.T) {
 	}
 }
 
-// BenchmarkParseLargeScrape REPORTS the budget; a benchmark cannot fail a
-// build, so this is what holds it. The parser exists because expfmt buffers
-// whole metric families and this has to survive 100k series: the interning
-// tables, the last-seen memcmp caches, skipSpaceTab and the keyed
-// map[string(b)] lookups all keep the per-SAMPLE cost at zero allocations, so
-// a whole scrape costs a handful (the pooled reader's growth, nothing else).
-// A fmt call, a per-line []byte->string conversion or a bytes.TrimLeft in the
-// sample path would cost one allocation PER SAMPLE and nothing else would
-// notice.
+// The interning tables and last-seen caches keep the per-SAMPLE cost at zero
+// allocations, so a whole scrape costs a handful. A fmt call or a per-line
+// []byte->string conversion in the sample path would cost one PER SAMPLE and nothing
+// else would notice.
 func TestParseAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
 	}
 	const samples = 10_000
-	// "repeated declarations" is the exporter that re-declares its family's
-	// HELP and TYPE before EVERY sample: an unchanged redeclaration must cost no
-	// copy of the name or the text, or it is three allocations per sample.
+	// "repeated declarations" re-declares HELP and TYPE before EVERY sample: an
+	// unchanged redeclaration must not copy the name or the text.
 	for _, tc := range []struct {
 		name   string
 		repeat bool
@@ -953,8 +910,7 @@ func TestParseAllocationBudget(t *testing.T) {
 			if n != samples {
 				t.Fatalf("parsed %d samples, want %d", n, samples)
 			}
-			// Whole-scrape ceiling, so a per-sample regression is 10_000x over it and
-			// cannot hide in the noise of the pooled reader's growth.
+			// A whole-scrape ceiling: a per-sample regression is far over it.
 			const ceiling = 32
 			if allocs := testing.AllocsPerRun(20, parse); allocs > ceiling {
 				t.Fatalf("parsing %d samples allocates %v times, want <= %d (a per-sample "+
@@ -964,14 +920,10 @@ func TestParseAllocationBudget(t *testing.T) {
 	}
 }
 
-// Exemplar label VALUES are trace and span IDs, which never repeat, and they
-// must not share the intern table sample label values warm up in: one scrape
-// carrying more IDs than the table holds used to fill it mid-parse, after which
-// every later sample value allocated on every occurrence (and a pooled parser
-// clearing the full table at Get evicted the next borrower's warm values too).
-// The body is exemplars with unique IDs followed by an exemplar-free family
-// whose two values alternate, so the positional cache misses on every line and
-// only the intern table can spare them the allocation.
+// Exemplar label VALUES are trace and span IDs, which never repeat. They must not
+// share the sample values' intern table, or one scrape fills it and every later
+// sample value allocates. The gauges' two values alternate, so the positional cache
+// misses on every line and only the intern table can spare the allocation.
 func TestParseExemplarAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -1010,8 +962,8 @@ func TestParseExemplarAllocationBudget(t *testing.T) {
 	if n != exemplars+gauges || withExemplar != exemplars {
 		t.Fatalf("parsed %d samples (%d with exemplars), want %d (%d)", n, withExemplar, exemplars+gauges, exemplars)
 	}
-	// One allocation per unique ID is inherent: the exemplar carries its own
-	// copy. The gauges must cost nothing past their first two values.
+	// One allocation per unique ID is inherent. The gauges must cost nothing past
+	// their first two values.
 	const ceiling = exemplars + 64
 	if allocs := testing.AllocsPerRun(10, parse); allocs > ceiling {
 		t.Fatalf("parsing %d exemplars and %d gauges allocates %v times, want <= %d "+

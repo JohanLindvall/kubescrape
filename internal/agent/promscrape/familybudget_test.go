@@ -16,10 +16,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/promparse"
 )
 
-// retainedAccBytes is what the converter's accumulators actually hold alive
-// while a family is open, walked off the data structures the way a heap profile
-// would rather than read out of c.accBytes — the charge is the thing under test,
-// and a bound that only ever agrees with its own arithmetic is not a bound.
+// retainedAccBytes is what the converter's accumulators hold while a family is open,
+// measured off the data structures and not read from c.accBytes, which is the thing under
+// test.
 func retainedAccBytes(c *converter) int {
 	n := 0
 	for key, acc := range c.hists {
@@ -34,8 +33,8 @@ func retainedAccBytes(c *converter) int {
 	return n
 }
 
-// countingSink is a sink that keeps no pdata: these tests emit tens of
-// thousands of points and only ever ask how many.
+// countingSink keeps no pdata: these tests emit tens of thousands of points and only count
+// them.
 type countingSink struct {
 	numbers, hists, summs int
 	histSums              []float64 // the sum of every emitted histogram point
@@ -67,8 +66,7 @@ func histSample(id string, role promparse.SampleRole, le string, value float64) 
 	return Sample{Name: name, Family: "h", Role: role, Labels: labels, Value: value}
 }
 
-// summSample builds one component sample of a summary family whose label set
-// is identified by id — summary twin of histSample.
+// summSample is histSample's summary twin.
 func summSample(id string, role promparse.SampleRole, quantile string, value float64) Sample {
 	labels := []Label{{Name: "id", Value: id}}
 	name := "s_sum"
@@ -82,16 +80,11 @@ func summSample(id string, role promparse.SampleRole, quantile string, value flo
 	return Sample{Name: name, Family: "s", Role: role, Labels: labels, Value: value}
 }
 
-// A scrape target is input the process does not control, and holding
-// accumulators "for the current family only" bounds nothing when the target
-// decides how big a family is. The reported shape is a 524 KiB gzipped
-// exposition — one histogram family of hundreds of thousands of one-line label
-// sets, which compresses to almost nothing because the lines are nearly
-// identical — driving 447 MiB of peak heap. Scaled down here to ~10x the
-// budget's worth of attempted retention, which is cheap to run.
+// A target decides how big a family is, so holding accumulators "for the current family
+// only" bounds nothing: one family of hundreds of thousands of label sets gzips to almost
+// nothing. This attempts ~10x the budget's worth of retention.
 func TestFamilyAccumulatorRetentionIsBoundedByBytes(t *testing.T) {
-	// Each label set costs roughly accOverheadBytes + its key + its labels, so
-	// this attempts ~80 MiB against an 8 MiB budget.
+	// Roughly 80 MiB attempted against an 8 MiB budget.
 	const sets = 300_000
 
 	sink := &countingSink{}
@@ -110,8 +103,7 @@ func TestFamilyAccumulatorRetentionIsBoundedByBytes(t *testing.T) {
 		}
 	}
 
-	// Measured BEFORE finish: the family is still open, which is exactly when
-	// the agent is holding the heap.
+	// Measured BEFORE finish, while the family is still open.
 	if retained := retainedAccBytes(conv); retained > maxFamilyAccBytes {
 		t.Fatalf("the open family retains %d bytes of accumulators, want <= %d "+
 			"(%d label sets offered: a target chooses its own label sets, so holding a whole family "+
@@ -134,9 +126,8 @@ func TestFamilyAccumulatorRetentionIsBoundedByBytes(t *testing.T) {
 	}
 }
 
-// The same bound on a SUMMARY family: summ() charges its accumulators and every
-// quantile row (quantileRetainBytes) against the one per-family budget, and a
-// target is as free to choose a summary's label sets as a histogram's.
+// The same bound on a SUMMARY family: accumulators and quantile rows (quantileRetainBytes)
+// are charged to the one per-family budget.
 func TestSummaryAccumulatorRetentionIsBoundedByBytes(t *testing.T) {
 	const sets = 300_000
 
@@ -175,11 +166,9 @@ func TestSummaryAccumulatorRetentionIsBoundedByBytes(t *testing.T) {
 	}
 }
 
-// The refusal must not corrupt what it refuses to hold. labelKey's memo records
-// the last label set SEEN, so a refused accumulator that leaves the memo
-// pointing at the previously admitted one folds the refused set's _sum into
-// ANOTHER series' data point — a silently wrong histogram, which is strictly
-// worse than the drop.
+// A refused accumulator must not leave labelKey's memo pointing at the previously admitted
+// one: the refused set's _sum would then fold into ANOTHER series' data point, a silently
+// wrong histogram.
 func TestRefusedLabelSetDoesNotFoldIntoAnotherPoint(t *testing.T) {
 	const poison = 987654.5
 
@@ -200,9 +189,8 @@ func TestRefusedLabelSetDoesNotFoldIntoAnotherPoint(t *testing.T) {
 			}
 		}
 	}
-	// A brand-new label set arriving after the budget is spent: its bucket is
-	// refused, and then its _sum must be refused too rather than landing
-	// somewhere.
+	// A new label set after the budget is spent: its bucket is refused, and its _sum must
+	// be too.
 	for _, s := range []Sample{
 		histSample("refused", RoleHistogramBucket, "1", 1),
 		histSample("refused", RoleHistogramSum, "", poison),
@@ -227,10 +215,8 @@ func TestRefusedLabelSetDoesNotFoldIntoAnotherPoint(t *testing.T) {
 	}
 }
 
-// The summary twin of TestRefusedLabelSetDoesNotFoldIntoAnotherPoint: summ()
-// shares the labelKey memo with hist(), so a refused SUMMARY label set that
-// left lastSummAcc pointing at the previously admitted accumulator would fold
-// its _sum — and its _count — into another series' Summary point, silently.
+// The summary twin of TestRefusedLabelSetDoesNotFoldIntoAnotherPoint: a refused label set
+// must not leave lastSummAcc pointing at the previously admitted accumulator.
 func TestRefusedSummaryLabelSetDoesNotFoldIntoAnotherPoint(t *testing.T) {
 	const poison = 987654.5
 
@@ -251,9 +237,8 @@ func TestRefusedSummaryLabelSetDoesNotFoldIntoAnotherPoint(t *testing.T) {
 			}
 		}
 	}
-	// A brand-new label set arriving after the budget is spent: its quantile is
-	// refused, and then its _sum must be refused too rather than landing
-	// somewhere.
+	// A new label set after the budget is spent: its quantile is refused, and its _sum must
+	// be too.
 	for _, s := range []Sample{
 		summSample("refused", RoleSummaryQuantile, "0.5", 1),
 		summSample("refused", RoleSummarySum, "", poison),
@@ -278,9 +263,8 @@ func TestRefusedSummaryLabelSetDoesNotFoldIntoAnotherPoint(t *testing.T) {
 	}
 }
 
-// The budget is per FAMILY, released with the accumulators it charged. A charge
-// left standing over a flushed family would silently stop converting everything
-// after the first big one — the same defect wearing the opposite mask.
+// The budget is per FAMILY and released with it. A charge left standing over a flushed
+// family would stop converting everything after the first big one.
 func TestFamilyBudgetIsReleasedWithTheFamily(t *testing.T) {
 	sink := &countingSink{}
 	conv := newConverter(sink, nil)
@@ -310,13 +294,10 @@ func TestFamilyBudgetIsReleasedWithTheFamily(t *testing.T) {
 	}
 }
 
-// The refusal must reach an operator, and it must reach them as OUR refusal:
-// the exposition is well-formed, so counting it malformed would send them
-// looking for a defect in the target. Rides the scrape session, which is where
-// the per-scrape counters and the warnOnce dedupe live.
+// The refusal must reach an operator as OURS: the exposition is well-formed, so counting it
+// malformed would send them looking for a defect in the target.
 func TestFamilyBudgetDropsAreCountedOnTheScrapeSession(t *testing.T) {
-	// One line per label set — a body that gzips to almost nothing, which is the
-	// reported shape: small on the wire, enormous in the heap.
+	// One line per label set: small on the wire once gzipped, enormous in the heap.
 	var sb strings.Builder
 	sb.WriteString("# TYPE h histogram\n")
 	for i := range 60_000 {
@@ -347,10 +328,9 @@ func TestFamilyBudgetDropsAreCountedOnTheScrapeSession(t *testing.T) {
 	}
 }
 
-// One label set can be as expensive as many: a single series with a runaway
-// number of buckets is the same unbounded append. Its _count still arrives, so
-// the point it emits stays valid (fillHistogramPoint closes it with the
-// overflow bucket) — the resolution is what degrades.
+// One label set with a runaway number of buckets needs the same bound. Its _count still
+// arrives, so fillHistogramPoint closes the point with the overflow bucket: it stays valid
+// and only its resolution degrades.
 func TestOneLabelSetWithRunawayBucketsIsBounded(t *testing.T) {
 	sink := &countingSink{}
 	conv := newConverter(sink, nil)
@@ -371,11 +351,10 @@ func TestOneLabelSetWithRunawayBucketsIsBounded(t *testing.T) {
 	}
 }
 
-// retainedAfterFlush is the text the converter's REUSE buffers still reference
-// once no family is open: the recycled accumulators' label and exemplar slices,
-// the labelKey scratch and memo, and the emit-order list, each read across its
-// whole backing array. Nothing here is charged to accBytes any more, so any of
-// it that survives is heap the family budget no longer accounts for.
+// retainedAfterFlush is the text the converter's REUSE buffers still reference once no
+// family is open: recycled accumulators' label and exemplar slices, the labelKey scratch
+// and memo, and the emit-order list, each across its whole backing array. None of it is
+// charged to accBytes.
 func retainedAfterFlush(c *converter) int {
 	n := 0
 	labels := func(ls []Label) {
@@ -400,15 +379,10 @@ func retainedAfterFlush(c *converter) int {
 	return n
 }
 
-// The family budget bounds what the OPEN family holds and is released when it
-// closes — so whatever outlives the family has to be released with it too.
-// Recycled accumulators, the labelKey scratch and memo, and the emit-order
-// list were all only resliced, which hid their old entries from len() and not
-// from the GC: families whose label count DECREASES leave one long value at
-// every position no later family reaches. Measured 130 MiB retained after 128
-// in-budget histogram families of 1 MiB values, with dropped=0. Scaled down to
-// 64 families of 256 KiB (and the long value rides on an exemplar and a
-// summary too, so every reuse path is exercised).
+// The family budget is released when the family closes, so its text must be released too.
+// Reslicing the reuse buffers hides old entries from len() but not from the GC: when label
+// counts DECREASE, each family leaves a long value at a position no later one reaches. The
+// exemplar and summary cover every reuse path.
 func TestConverterReleasesFamilyTextOnFlush(t *testing.T) {
 	const families, longLen = 64, 256 << 10
 	long := strings.Repeat("x", longLen)
@@ -445,8 +419,7 @@ func TestConverterReleasesFamilyTextOnFlush(t *testing.T) {
 	if c.dropped != 0 || c.malformed != 0 {
 		t.Fatalf("dropped=%d malformed=%d, want 0: every family here is well inside the budget", c.dropped, c.malformed)
 	}
-	// Once the last family is flushed nothing is open, so nothing of any of
-	// them may still be referenced — not even one long value's worth.
+	// With nothing open, not even one long value may still be referenced.
 	if n := retainedAfterFlush(c); n >= longLen {
 		t.Fatalf("the converter still references %d bytes of label text after its last family flushed "+
 			"(%d families each left a %d-byte value at a position no later family reaches)", n, families, longLen)

@@ -22,21 +22,9 @@ type MetricDoc struct {
 	Labels []string
 }
 
-// ParseMetricDocs extracts every Registry.* registration from path, which is
-// either this package's DIRECTORY — every non-test Go file in it, which is how
-// the generator and its guards call it — or one Go source file. It is the
-// single source of truth behind both docs/METRICS.md and the test that keeps
-// the prose honest.
-//
-// The directory form is what makes the doc complete by construction: reading
-// one named file documented only what that file registered, so a registration
-// placed in any other file of the package shipped with no doc and no test
-// noticing.
-//
-// Names and label names are a public interface — dashboards and alert rules
-// select on them, and a selector naming something that does not exist matches
-// silently instead of erroring — so they are read from the AST rather than
-// maintained by hand in two places.
+// ParseMetricDocs extracts every Registry.* registration from path, which is this
+// package's directory (every non-test Go file) or one Go source file. It is the
+// source behind docs/METRICS.md and the test that keeps the prose honest.
 func ParseMetricDocs(path string) ([]MetricDoc, error) {
 	files, err := sourceFiles(path)
 	if err != nil {
@@ -54,8 +42,8 @@ func ParseMetricDocs(path string) ([]MetricDoc, error) {
 	return out, nil
 }
 
-// sourceFiles resolves ParseMetricDocs' path: a directory's non-test Go files
-// in name order, or the one file named.
+// sourceFiles resolves path to a directory's non-test Go files in name order, or
+// to the one file named.
 func sourceFiles(path string) ([]string, error) {
 	fi, err := os.Stat(path)
 	if err != nil {
@@ -110,9 +98,8 @@ func parseMetricDocsFile(filename string) ([]MetricDoc, error) {
 		help, _ := stringLit(call.Args[1])
 
 		md := MetricDoc{Name: name, Kind: sel.Sel.Name, Help: help}
-		// Label names are the remaining string literals: a description is
-		// argument 1, buckets are a composite literal and funcs are not
-		// literals at all, so anything else that is a plain string is a label.
+		// The remaining string literals are the label names: buckets and funcs are
+		// not literals.
 		for _, a := range call.Args[2:] {
 			if v, ok := stringLit(a); ok {
 				md.Labels = append(md.Labels, v)
@@ -124,15 +111,9 @@ func parseMetricDocsFile(filename string) ([]MetricDoc, error) {
 	return out, nil
 }
 
-// stringLit evaluates a constant string expression: a literal, or literals
-// joined with `+`.
-//
-// The concatenated form is what a help string longer than one line looks like
-// after gofmt, and reading only the BasicLit silently produced an EMPTY help —
-// four metrics (log_archive_errors, log_prefix_lost, log_unresolved_lost,
-// positions_corrupt) shipped a blank cell in docs/METRICS.md, and
-// TestMetricsDocIsCurrent could not see it because it compares the generated
-// doc against the same generator.
+// stringLit evaluates a string literal, or literals joined with `+` as a long help
+// is written. Refusing the joined form would leave its help blank in
+// docs/METRICS.md.
 func stringLit(e ast.Expr) (string, bool) {
 	switch v := e.(type) {
 	case *ast.BasicLit:

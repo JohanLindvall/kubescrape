@@ -12,10 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/owners"
 )
 
-// TestInformerHandlersStampFreshness pins that every event a typed handler
-// delivers — add, update, delete, a delete arriving as a tombstone — stamps
-// its resource's clock, and that a registered resource reads 0 until then:
-// the gauge's whole meaning is "this watch is still delivering".
+// Every event a typed handler delivers must stamp its resource's clock, and a
+// registered resource reads 0 until then. The gauge means "this watch is still
+// delivering".
 func TestInformerHandlersStampFreshness(t *testing.T) {
 	var f informerFreshness
 	note := f.slot("pods")
@@ -39,14 +38,9 @@ func TestInformerHandlersStampFreshness(t *testing.T) {
 	}
 }
 
-// A periodic RESYNC is the informer replaying its own cache — client-go hands
-// the cached object as both halves of the update — and it keeps running while
-// the watch behind it has silently stopped. Stamping it kept the freshness
-// gauge current on a timer through exactly the stall the gauge exists to show,
-// so with -resync at or under the documented alert's window that alert could
-// never fire. A distinct object (the watch, or a relist of an unchanged object,
-// which is freshly decoded) is a delivery and still stamps; the handler itself
-// still runs either way.
+// A resync replays the informer's own cache, with the same object as both halves
+// of the update, even when the watch has stalled. Stamping it would keep the
+// gauge fresh through that stall. A distinct object is a real delivery.
 func TestAResyncDoesNotStampFreshness(t *testing.T) {
 	var f informerFreshness
 	var updates int

@@ -157,9 +157,8 @@ func TestIndex(t *testing.T) {
 	}
 }
 
-// A monitor UPDATED to an unparseable spec must stop being served — silently
-// keeping the previous version forever would diverge from the manifest
-// (prometheus-operator generates no config for an invalid monitor).
+// Serving the previous version would diverge from the manifest;
+// prometheus-operator generates no config for an invalid monitor.
 func TestIndexUnparseableUpdateRemoves(t *testing.T) {
 	ix := NewIndex()
 	if err := ix.Upsert(monitorObj("ns", "a", map[string]any{
@@ -178,18 +177,14 @@ func TestIndexUnparseableUpdateRemoves(t *testing.T) {
 	if got := ix.All(); len(got) != 0 {
 		t.Fatalf("stale monitor still served after unparseable update: %d", len(got))
 	}
-	// And the allowlist shrinks with it: the refused spec must not keep a
-	// Secret reachable through /v1/scrape-auth. The PodMonitor mirror asserts
-	// the same thing, and it is the assertion that survives a mutation which
-	// merely memoizes AuthSecretRefs without invalidating it here.
+	// The refused spec must not keep a Secret reachable through /v1/scrape-auth.
 	if n := ix.AuthSecretRefs().Len(); n != 0 {
 		t.Errorf("the removed monitor's secret refs are still allowlisted: %d", n)
 	}
 }
 
-// All must return monitors in namespace/name order: map iteration order must
-// not decide which monitor a URL-deduped target is attributed to, or the kept
-// target's Monitor field would flip between cache rebuilds.
+// Map iteration order must not decide which monitor a URL-deduped target is
+// attributed to, or its Monitor field flips between cache rebuilds.
 func TestAllIsDeterministicallyOrdered(t *testing.T) {
 	ix := NewIndex()
 	spec := map[string]any{
@@ -214,11 +209,8 @@ func TestAllIsDeterministicallyOrdered(t *testing.T) {
 	}
 }
 
-// prometheus-operator's RelabelConfig.action enum accepts both casings
-// (replace;Replace;keep;Keep;drop;Drop;...) and lowercases the value when
-// generating scrape config, so `action: Drop` is an ordinary, valid, honoured
-// rule. Comparing against the lowercase literals alone discarded it and
-// exported the very series the CR asked to drop.
+// The CRD accepts both casings of an action, so `action: Drop` is a valid rule;
+// ignoring it exports the series the CR asked to drop.
 func TestMetricRelabelActionIsCaseInsensitive(t *testing.T) {
 	u := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"name": "m1", "namespace": "default"},

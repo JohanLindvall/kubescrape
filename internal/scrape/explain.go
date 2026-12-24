@@ -2,14 +2,10 @@
 
 package scrape
 
-// The explain half of the package: the WORDING of the target derivation's
-// decisions, for the GET /v1/explain/{ns}/{pod} endpoint. Nothing here decides
-// anything. targets.go runs the one derivation and reports why it refused what
-// it refused — portTrace for an annotation door's ports, doorRefusal for the
-// door, endpointRefusal for a monitor endpoint, unscrapeable for the pod — and
-// these functions render those codes. A second copy of a rule here, however
-// carefully kept in step, is what used to explain decisions the server does not
-// make.
+// The wording of the target derivation's decisions, for /v1/explain. Nothing here
+// decides anything: these functions render the codes targets.go returns or
+// records (portTrace, doorRefusal, endpointRefusal, unscrapeable). A second copy
+// of a rule here could explain decisions the server does not make.
 
 import (
 	"fmt"
@@ -21,42 +17,24 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// PortVerdict explains one port entry — an entry of a prometheus.io/port
-// annotation, a declared container port standing in for a missing annotation,
-// or a Service port — and what pod ports it resolves to. An empty Ports means
-// the entry yields no target; Note says why (or carries a caveat on a
-// resolving entry).
+// PortVerdict explains one port entry (an annotation entry, a declared container
+// port or a Service port) and the pod ports it resolves to. An empty Ports means
+// it yields no target; Note says why, or carries a caveat.
 type PortVerdict struct {
 	Entry string  `json:"entry"`
 	Ports []int32 `json:"ports,omitempty"`
 	Note  string  `json:"note,omitempty"`
 }
 
-// CeilingNote is the ONE wording for an entry or endpoint the per-pod target
-// ceiling refuses, so every door reports a refusal the same way and an operator
-// can grep for one string across the whole document.
-//
-// It is EXPORTED because the ceiling that finally decides binds where targets
-// ACCUMULATE (server.targetDedup.add), not at any single door: with a 10-entry
-// pod annotation beside a 10-port Service each door is individually under the
-// ceiling and the accumulator still refuses four targets, so only the server
-// knows which ones. The wording lives here anyway — a second spelling over
-// there is exactly the drift this file exists to prevent.
+// CeilingNote words an entry or endpoint the per-pod target ceiling refuses. It
+// is exported because only the server's accumulator knows which ones.
 func CeilingNote(subject string) string {
 	return fmt.Sprintf("%s is over the per-pod ceiling of %d targets and is NOT scraped", subject, MaxPortsPerPod)
 }
 
-// SizeCeilingNote is CeilingNote's sibling for the other per-pod ceiling: the
-// entry or endpoint resolved, and the accumulator refused it because this pod's
-// targets have reached MaxTargetBytesPerPod rather than MaxPortsPerPod.
-//
-// The two are spelled apart on purpose. An operator reading "over the per-pod
-// ceiling of 16 targets" against a pod serving TWO targets would be sent to
-// look for thirteen missing ports that do not exist; the remedy is different
-// too (shrink the pod's annotations, or split the workload — not "declare fewer
-// ports"). podBytes is the measured size of this pod's document, which is the
-// number that explains the refusal, and it is the only pod-derived value on the
-// line: a size, never any of the bytes it measures.
+// SizeCeilingNote words a refusal by MaxTargetBytesPerPod, whose remedy differs
+// from CeilingNote's. podBytes is the pod document's measured size; no pod
+// content may appear in the note.
 func SizeCeilingNote(subject string, podBytes int) string {
 	return fmt.Sprintf("%s resolves, but this pod's targets are over the per-pod ceiling of %d bytes and it is "+
 		"NOT scraped: every target carries a copy of the pod document, which measures %d bytes here (its labels "+
@@ -65,35 +43,24 @@ func SizeCeilingNote(subject string, podBytes int) string {
 		subject, MaxTargetBytesPerPod, podBytes)
 }
 
-// MergedRelabelCeilingNote is the ONE wording — a SUFFIX, appended to the merge
-// note — for a merged endpoint whose metricRelabelings were only partly folded
-// in. It exists for the same reason
-// CeilingNote is: the refusal is invisible in the data (a drop rule that was
-// not applied fails nothing — the series simply arrive), so the explanation
-// has to name it, and it must read identically wherever it is reported.
+// MergedRelabelCeilingNote is a suffix to the merge note, for an endpoint whose
+// metricRelabelings were only partly folded in.
 func MergedRelabelCeilingNote() string {
 	return fmt.Sprintf("; its metricRelabelings are only PARTLY applied — the merged chain for this URL is at "+
 		"the per-target ceiling of %d rules / %d bytes / %d cost units, and the refused rules filter nothing",
 		MaxRelabelChainRules, MaxRelabelChainBytes, MaxRelabelChainCost)
 }
 
-// MergedContributorCeilingNote is the ONE wording — a SUFFIX, appended to the
-// merge note like MergedRelabelCeilingNote — for a merged endpoint whose
-// monitor could not be added to the target's contributor list. Nothing about
-// the SCRAPE changed (the endpoint's rules, cadence and auth merged), so this
-// is the only place an operator can find out why a monitor that is plainly
-// honoured is missing from the `monitors` list of the target it contributed to.
+// MergedContributorCeilingNote is a suffix to the merge note, for an endpoint
+// whose monitor could not be added to the target's contributor list.
 func MergedContributorCeilingNote() string {
 	return fmt.Sprintf("; its configuration merged, but the monitor is NOT listed among this target's "+
 		"contributors — the list is at the per-target ceiling of %d monitors (attribution only; the "+
 		"scrape is unaffected)", MaxContributorsPerTarget)
 }
 
-// pathRefusedNote is the ONE wording for a door whose prometheus.io/path is
-// over MaxTargetPathBytes. It is a whole-door verdict rather than a per-entry
-// one — the path is not per port, so every entry of that door resolves to
-// nothing — and it exists because the refusal is otherwise invisible: the pod
-// is annotated, its ports are declared, and no target appears.
+// pathRefusedNote words a door whose prometheus.io/path is over
+// MaxTargetPathBytes.
 func pathRefusedNote(n int) string {
 	return fmt.Sprintf("the %s annotation is %d bytes, over the ceiling of %d, so NO target is served from this door — "+
 		"a scrape path is copied into the URL of every target the door produces and into the node-targets document on "+
@@ -101,25 +68,17 @@ func pathRefusedNote(n int) string {
 		"URL the annotation does not name", AnnotationPath, n, MaxTargetPathBytes)
 }
 
-// MonitorEndpointNote is the ONE wording for a ServiceMonitor endpoint that
-// resolves to no target on a pod, and it lives here rather than in the handler
-// for the reason the whole file exists: every REASON an endpoint resolves to
-// nothing is decided in this package, and a note spelled over there could name
-// only the ones the handler happened to know about — which it did, twice.
-//
-// The reasons are monitorEndpoint's own (endpointRefusal), in the order an
-// operator should fix them: a refused field, which blanks everything after it;
-// then whatever keeps the endpoint from resolving on ANY pod, the port before
-// the path; and only for an endpoint that would resolve, the pod being excluded.
-// Empty when the endpoint resolves.
+// MonitorEndpointNote says why a ServiceMonitor endpoint resolves to no target on
+// a pod, or returns "" when it resolves. Reasons come in the order to fix them:
+// a refused field, then a port or path that resolves on no pod, then the pod
+// being excluded.
 func MonitorEndpointNote(pod kubemeta.Pod, svc *services.Service, ep servicemonitors.Endpoint) string {
 	return endpointNote(monitorEndpoint(pod, svc, ep).refused, ep,
 		"endpoint resolves to no pod port (port must name a Service port, targetPort a number or declared container-port name; an endpoint naming neither resolves to nothing)")
 }
 
-// PodMonitorEndpointNote is MonitorEndpointNote's PodMonitor half: same reasons
-// in the same order, different port semantics (a PodMonitor's port names a
-// CONTAINER port).
+// PodMonitorEndpointNote is MonitorEndpointNote for a PodMonitor endpoint, whose
+// port names a container port.
 func PodMonitorEndpointNote(pod kubemeta.Pod, ep servicemonitors.Endpoint) string {
 	return endpointNote(podMonitorEndpoint(pod, ep).refused, ep,
 		"endpoint resolves to no pod port (port must name a declared container port; targetPort a number or declared name)")
@@ -133,8 +92,7 @@ func endpointNote(refused endpointRefusal, ep servicemonitors.Endpoint, portWord
 	case refused&endpointNoPort != 0:
 		why = portWording
 	case refused&endpointPathTooLong != 0:
-		// servicemonitors refuses a longer path at parse time, so this is
-		// belt and braces.
+		// servicemonitors already refuses a longer path at parse time.
 		why = fmt.Sprintf("endpoint path is %d bytes, over the ceiling of %d, so it yields NO target", len(ep.Path), MaxTargetPathBytes)
 	}
 	switch {
@@ -146,26 +104,17 @@ func endpointNote(refused endpointRefusal, ep servicemonitors.Endpoint, portWord
 	return why + "; the pod is also excluded from scraping (see notScrapeableWhy)"
 }
 
-// notOptedInNote is the ONE wording for an entry that resolves perfectly well
-// through a door that is NOT opted in: the pod or the Service carries no
-// prometheus.io/scrape="true", and PodTargets/ServiceTargets refuse that door
-// before they resolve a single port. door names which one ("the pod", "this
-// Service").
-//
-// The entries of such a door are still worth listing (a user who set
-// prometheus.io/port and forgot prometheus.io/scrape needs to see what it WOULD
-// resolve to); they must just not claim a target.
+// notOptedInNote words an entry that would resolve through a door that is not
+// opted in: a user who set prometheus.io/port but forgot prometheus.io/scrape
+// still sees what it would resolve to. door names the door.
 func notOptedInNote(subject, door string) string {
 	return fmt.Sprintf("%s would resolve, but %s carries no %s=\"true\" annotation, so this door yields NO target; "+
 		"a ServiceMonitor or PodMonitor selecting the pod is the other way in", subject, door, AnnotationScrape)
 }
 
-// repeatNote is the suffix a folded REPEATED annotation entry adds to its first
-// verdict. The derivation resolves a repeat to nothing new — the port it names
-// was claimed by its first occurrence — so explain lists one verdict per
-// DISTINCT entry and counts the rest here, rather than materialising one
-// verdict (and one formatted note) per repeat of a tenant-authored list of up
-// to ~4,000 entries on an unauthenticated route.
+// repeatNote adds the count of repeated annotation entries to their first
+// verdict. One verdict per repeat would let a tenant-authored list grow the
+// document of an unauthenticated route.
 func repeatNote(note string, repeats int) string {
 	suffix := fmt.Sprintf("the entry is repeated %d more time(s) in the annotation; a repeat adds no target", repeats)
 	if note == "" {
@@ -174,21 +123,16 @@ func repeatNote(note string, repeats int) string {
 	return note + "; " + suffix
 }
 
-// notScrapeableNote is the ONE wording for an entry or endpoint that resolves
-// perfectly well and yields no target anyway, because the POD is excluded.
-//
-// It names notScrapeableWhy rather than repeating the reasons: those are
-// ScrapeableReasons' and they are already at the head, per pod, once.
+// notScrapeableNote words an entry or endpoint that resolves but yields no target
+// because the pod is excluded.
 func notScrapeableNote(subject string) string {
 	return fmt.Sprintf("%s resolves, but the pod itself is excluded from scraping, so it yields NO target; "+
 		"see notScrapeableWhy", subject)
 }
 
-// retractRefusedDoor applies the derivation's whole-door gates to a door's
-// verdicts: PodTargets and ServiceTargets resolve no port at all through a door
-// that is not opted in, or for a pod that is not Scrapeable, so every entry that
-// would resolve loses its `ports` and says why. The pod-level reason wins when
-// both apply. door names the door ("the pod", "this Service").
+// retractRefusedDoor applies the whole-door gates (the pod not scrapeable, the
+// door not opted in) to a door's verdicts. The pod-level reason wins when both
+// apply. door names the door.
 func retractRefusedDoor(pod kubemeta.Pod, refused doorRefusal, door string, verdicts []PortVerdict) {
 	switch {
 	case !Scrapeable(pod):
@@ -198,11 +142,9 @@ func retractRefusedDoor(pod kubemeta.Pod, refused doorRefusal, door string, verd
 	}
 }
 
-// retractPorts is what both whole-door gates do to a door's verdicts: every
-// RESOLVING entry loses its `ports` (listing them is what reads as "this port
-// is scraped", exactly as for a ceiling-refused entry) and says why through
-// note, and an entry resolving to nothing is left alone — its own note is
-// still true and is the sharper answer.
+// retractPorts removes the ports of every resolving entry, since listed ports
+// read as scraped, and says why through note. An entry that resolves to nothing
+// keeps its own, sharper note.
 func retractPorts(verdicts []PortVerdict, note func(subject string) string) {
 	for i := range verdicts {
 		v := &verdicts[i]
@@ -218,11 +160,8 @@ func retractPorts(verdicts []PortVerdict, note func(subject string) string) {
 	}
 }
 
-// refusedEndpointNote explains a refused endpoint, naming the fields and WHY
-// each refused it (servicemonitors.Endpoint.RefusalReasons: a size ceiling, an
-// uncompilable relabel regex, or a keep/drop depending on an unapplied mutating
-// rule) — never their VALUES, which are the tenant's megabyte and, for the
-// credential refs, secret-bearing names.
+// refusedEndpointNote explains a refused endpoint by field and reason, never by
+// value: values are tenant-sized and, for credential refs, name secrets.
 func refusedEndpointNote(ep servicemonitors.Endpoint) string {
 	why := strings.Join(ep.RefusalReasons(), ", ")
 	if why == "" {
@@ -236,10 +175,8 @@ func refusedEndpointNote(ep servicemonitors.Endpoint) string {
 		"present a different credential than the monitor declares", why)
 }
 
-// ScrapeableReasons returns why a pod cannot yield scrape targets — one
-// reason per failed condition of Scrapeable, empty when it is scrapeable. It
-// renders unscrapeableReasons, the one definition of those conditions, so it
-// cannot disagree with Scrapeable.
+// ScrapeableReasons returns one reason per failed condition of Scrapeable, empty
+// when the pod is scrapeable.
 func ScrapeableReasons(pod kubemeta.Pod) []string {
 	u := unscrapeableReasons(&pod)
 	if u == 0 {
@@ -268,7 +205,6 @@ type DeclaredPort struct {
 	Port      int32  `json:"port"`
 }
 
-// DeclaredPorts lists every containerPort the pod's containers declare.
 func DeclaredPorts(pod kubemeta.Pod) []DeclaredPort {
 	var out []DeclaredPort
 	for _, c := range pod.Containers {
@@ -280,9 +216,8 @@ func DeclaredPorts(pod kubemeta.Pod) []DeclaredPort {
 }
 
 // ExplainPodPorts explains what PodTargets does with this pod's ports: one
-// verdict per distinct annotation entry, or — with no (non-blank) annotation —
-// one per declared container port. annotated reports which of the two shapes
-// applied. The ports it claims are exactly the ones PodTargets serves.
+// verdict per distinct annotation entry or, without an annotation, per declared
+// container port. annotated reports which applied.
 func ExplainPodPorts(pod kubemeta.Pod) (verdicts []PortVerdict, annotated bool) {
 	_, _, refused := annotationDoor(pod.Annotations)
 	if refused&doorPathTooLong != 0 {
@@ -308,9 +243,7 @@ func pathRefusedVerdicts(annotations map[string]string) []PortVerdict {
 	return []PortVerdict{{Entry: AnnotationPath, Note: pathRefusedNote(len(annotations[AnnotationPath]))}}
 }
 
-// podPortVerdict words one step of podPorts, including the caveat the user
-// cannot see from the target list alone: a NUMERIC entry resolves whether or not
-// any container declares the port.
+// podPortVerdict words one step of podPorts.
 func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
 	v := PortVerdict{Entry: st.entry}
 	declared := st.entry == ""
@@ -347,7 +280,6 @@ func podPortVerdict(pod kubemeta.Pod, st portStep) PortVerdict {
 	return foldRepeats(v, st)
 }
 
-// foldRepeats counts the entries folded into st on its verdict (repeatNote).
 func foldRepeats(v PortVerdict, st portStep) PortVerdict {
 	if st.repeats > 0 {
 		v.Note = repeatNote(v.Note, st.repeats)
@@ -355,10 +287,8 @@ func foldRepeats(v PortVerdict, st portStep) PortVerdict {
 	return v
 }
 
-// ExplainServicePorts explains what ServiceTargets does with this pod behind
-// this service: which service ports its annotation selects and what pod port
-// each translates to. annotated reports whether a port annotation narrowed
-// the selection. The ports it claims are exactly the ones ServiceTargets serves.
+// ExplainServicePorts explains what ServiceTargets does with this pod behind this
+// service. annotated reports whether a port annotation narrowed the selection.
 func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []PortVerdict, annotated bool) {
 	_, _, refused := annotationDoor(svc.Annotations)
 	if refused&doorPathTooLong != 0 {
@@ -366,8 +296,8 @@ func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []Po
 	}
 	ann, annotated := portAnnotation(svc.Annotations)
 	var tr portTrace
-	// The door as it would be if it were opted in: what a refused one WOULD
-	// resolve to is still worth listing (notOptedInNote).
+	// Built even for a door that is not opted in: what it would resolve to is
+	// worth listing (notOptedInNote).
 	door := ServiceDoor{ports: selectServicePorts(svc, &tr)}
 	door.podPorts(nil, pod, &tr)
 	if annotated && len(tr.steps) == 0 {
@@ -383,7 +313,6 @@ func ExplainServicePorts(pod kubemeta.Pod, svc *services.Service) (verdicts []Po
 	return verdicts, annotated
 }
 
-// servicePortVerdict words one step of the Service door's walk.
 func servicePortVerdict(pod kubemeta.Pod, st portStep, tr *portTrace) PortVerdict {
 	sp := st.svcPort
 	v := PortVerdict{Entry: st.entry}
@@ -416,27 +345,20 @@ func servicePortVerdict(pod kubemeta.Pod, st portStep, tr *portTrace) PortVerdic
 	return foldRepeats(v, st)
 }
 
-// nameRemedy identifies the path a duplicate-name note is attached to, which
-// is what decides the REMEDY: the other declarations are reached differently
-// depending on who resolved the name, and a note offering the wrong one sends
-// an operator to edit a field that cannot change the outcome.
+// nameRemedy is the path a duplicated port name was resolved through, which
+// decides how the other declarations can be reached.
 type nameRemedy int
 
 const (
-	// podAnnotationRemedy: the pod's own prometheus.io/port named the port, so
-	// the pod's annotation can name the others by number.
+	// podAnnotationRemedy: the pod's prometheus.io/port named the port.
 	podAnnotationRemedy nameRemedy = iota
-	// servicePortRemedy: a SERVICE port's named targetPort resolved the name.
-	// Numbers in the pod annotation are a different discovery path entirely
-	// (source "pod", not "service"), and they cannot reach a second declaration
-	// THROUGH this Service — the fix belongs in the Service.
+	// servicePortRemedy: a Service port's named targetPort did. The fix belongs
+	// in the Service: the pod annotation is a different discovery path.
 	servicePortRemedy
 )
 
-// duplicateNameNote is the caveat a duplicated container-port name earns on
-// every path that resolves one: containerPortByName resolves ONE declaration,
-// the target list shows one port, and nothing in it says the pod declares the
-// name twice. Empty when the name is declared once, which is the normal case.
+// duplicateNameNote is the caveat for a port name the pod declares more than
+// once, of which containerPortByName resolves one. Empty when declared once.
 func duplicateNameNote(pod kubemeta.Pod, name string, resolved int32, remedy nameRemedy) string {
 	n := containerPortDeclarations(pod, name)
 	if n < 2 {
@@ -444,21 +366,10 @@ func duplicateNameNote(pod kubemeta.Pod, name string, resolved int32, remedy nam
 	}
 	fix := "Name the ports by number in prometheus.io/port to scrape the others"
 	if remedy == servicePortRemedy {
-		// Not "name them by number in the pod annotation": that would be a
-		// second, pod-source target rather than this Service's, and it does not
-		// exist unless the pod is itself scrape-annotated.
 		fix = "A named targetPort can only ever reach this one declaration; give the Service a second port whose targetPort is another declaration's NUMBER to scrape it"
 	}
-	// Not "the FIRST declaration": the resolver prefers a REGULAR container's
-	// over an init/sidecar or ephemeral one, so on the shape this note exists
-	// for — a native sidecar declaring the app's port name — the winner is not
-	// the first one the pod document lists.
-	// The EndpointSlice-controller comparison holds only while a REGULAR
-	// container declares the name: podutil.FindPort walks spec.Containers and
-	// has no answer at all for a name only an init/sidecar or ephemeral
-	// container declares, which is the case this resolver deliberately still
-	// answers (see containerPortByName). Claiming the comparison there would be
-	// telling an operator their sidecar port is what Kubernetes routes to.
+	// Kubernetes' own resolution (podutil.FindPort) looks at regular containers
+	// only, so the comparison with it holds only if one declares the name.
 	_, regularHasIt := portByName(pod, name, true)
 	var agrees string
 	if regularHasIt {
@@ -470,7 +381,7 @@ func duplicateNameNote(pod kubemeta.Pod, name string, resolved int32, remedy nam
 }
 
 // containerDeclaresNumber reports whether any container declares this port
-// number. Purely informational: numeric resolution never requires it.
+// number. Informational: numeric resolution never requires it.
 func containerDeclaresNumber(pod kubemeta.Pod, n int32) bool {
 	for _, c := range pod.Containers {
 		for _, p := range c.Ports {

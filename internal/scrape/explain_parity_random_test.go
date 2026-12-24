@@ -13,26 +13,13 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The ports /v1/explain claims for a door (ExplainPodPorts, ExplainServicePorts)
-// must be exactly the ones the derivation serves through it (PodTargets,
-// ServiceTargets), opt-in gate included. The two share one walk — explain reads
-// its portTrace — so what is left to get wrong is a trace that changes the walk
-// (it runs on past the ceiling and folds repeats) or a wording that claims a
-// port the step did not serve.
-//
-// So this checks the contract over GENERATED configurations — the port
-// annotation's entries (names, numbers, the signed/zero-padded/overflowing
-// spellings parsePort has to get exactly right, blanks), the container port
-// declarations (name, number, regular/init/ephemeral), the Service ports with
-// numeric, named and absent targetPorts, and the scrape annotation on both the
-// pod and the Service — through ONE checker, driven by a seeded loop that runs
-// in every `go test` and by FuzzExplainPortsMatchDerivation for deeper runs.
-//
-// The door as it would be if it were opted in is checked too, on every
-// configuration, so the refused two thirds of them still exercise the walk.
+// Explain must claim exactly the ports the derivation serves, over generated
+// port annotations, container ports, Service ports and scrape annotations. Each
+// configuration is also checked opted in, so refused ones still exercise the
+// walk.
 
-// parityChoices decodes a configuration from a byte stream, so the seeded loop
-// and the fuzz target share ONE generator. An exhausted stream reads as zeros.
+// parityChoices decodes a configuration from bytes, so the seeded loop and the
+// fuzz target share one generator. An exhausted stream reads as zeros.
 type parityChoices struct {
 	b []byte
 	i int
@@ -51,8 +38,7 @@ var (
 	// Port NAMES as Kubernetes admits them: never all-digit.
 	parityNames = []string{"metrics", "http", "web", "admin"}
 	parityNums  = []int32{80, 8080, 9090, 9100}
-	// Port-annotation entries: names (declared and not), numbers (declared and
-	// not), and every spelling parsePort must accept or refuse exactly as
+	// Entries parsePort must accept or refuse exactly as
 	// strconv.ParseInt(entry, 10, 32) plus the 1-65535 range would.
 	parityEntries = []string{
 		"metrics", "http", "web", "admin", "nope",
@@ -63,7 +49,6 @@ var (
 	parityTypes = []string{"", "init", "ephemeral"}
 )
 
-// genParityCase builds one pod and one Service selecting it.
 func genParityCase(c *parityChoices) (kubemeta.Pod, *services.Service) {
 	pod := kubemeta.Pod{
 		Name: "pod1", Namespace: "default", PodIP: "10.0.0.5", Phase: "Running",
@@ -122,8 +107,7 @@ func genParityCase(c *parityChoices) (kubemeta.Pod, *services.Service) {
 	return pod, svc
 }
 
-// claimedPorts is every pod port a door's explain verdicts claim resolve,
-// sorted.
+// claimedPorts is the sorted pod ports the verdicts claim resolve.
 func claimedPorts(verdicts []PortVerdict) []int32 {
 	var out []int32
 	for _, v := range verdicts {
@@ -133,7 +117,6 @@ func claimedPorts(verdicts []PortVerdict) []int32 {
 	return out
 }
 
-// derivedPorts is the pod ports of a door's targets, sorted.
 func derivedPorts(targets []kubemeta.ScrapeTarget) []int32 {
 	out := make([]int32, 0, len(targets))
 	for _, t := range targets {
@@ -143,7 +126,6 @@ func derivedPorts(targets []kubemeta.ScrapeTarget) []int32 {
 	return out
 }
 
-// optedIn is a copy of annotations with the door opted in.
 func optedIn(annotations map[string]string) map[string]string {
 	out := make(map[string]string, len(annotations)+1)
 	maps.Copy(out, annotations)
@@ -151,10 +133,9 @@ func optedIn(annotations map[string]string) map[string]string {
 	return out
 }
 
-// checkPortParity asserts, for both doors of one configuration as given and
-// opted in, that explain claims the ports the derivation serves. It reports
-// whether they agree, so a loop can stop at the first counterexample instead of
-// burying it.
+// checkPortParity checks both doors of one configuration, as given and opted
+// in. It reports whether they agree, so a loop can stop at the first
+// counterexample.
 func checkPortParity(t *testing.T, pod kubemeta.Pod, svc *services.Service) bool {
 	t.Helper()
 	optedPod, optedSvc := pod, *svc
@@ -181,8 +162,7 @@ func checkPortParity(t *testing.T, pod kubemeta.Pod, svc *services.Service) bool
 	return ok
 }
 
-// A deterministic seed, so a failure reproduces; 20,000 configurations run in
-// well under a second.
+// A deterministic seed, so a failure reproduces.
 func TestExplainPortsMatchDerivationOverGeneratedConfigurations(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x6b75626573, 0x7061726974))
 	buf := make([]byte, 96)

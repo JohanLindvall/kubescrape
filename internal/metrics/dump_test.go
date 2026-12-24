@@ -15,8 +15,8 @@ import (
 )
 
 // Dump must leave every piece of interval state the OTLP push path depends on
-// untouched: repeated dumps are identical, counters keep their synthetic-zero
-// initial flag, and a counter func's delta bookkeeping (last) stays unspent.
+// untouched: the counters' synthetic-zero initial flag and a counter func's delta
+// bookkeeping (last).
 func TestDumpNonMutating(t *testing.T) {
 	r := NewRegistry()
 	c := r.Counter("kubescrape_test_total", "d")
@@ -29,8 +29,7 @@ func TestDumpNonMutating(t *testing.T) {
 		t.Fatalf("dumps differ:\n%v\n%v", d1, d2)
 	}
 
-	// The plain counter's sample still awaits its FIRST export: initial (the
-	// synthetic-zero baseline marker) and exported must be untouched.
+	// The plain counter's sample still awaits its FIRST export.
 	for _, samp := range r.series[0].db {
 		if !samp.initial || samp.exported {
 			t.Fatalf("dump consumed interval state: initial=%v exported=%v", samp.initial, samp.exported)
@@ -82,8 +81,7 @@ func TestDumpHistogramShape(t *testing.T) {
 		t.Fatalf("labels = %v", p.Labels)
 	}
 
-	// The dump is a snapshot: Buckets is CLONED off the live counts array,
-	// which keeps counting after Dump returns — a later observation must not
+	// Buckets is CLONED off the live counts array: a later observation must not
 	// rewrite an already-returned dump.
 	h.WithLabelValues("x").Observe(0.5)
 	if !reflect.DeepEqual(p.Buckets, []uint64{2, 3}) {
@@ -106,13 +104,9 @@ func TestDumpGaugeFuncVec(t *testing.T) {
 	}
 }
 
-// A repeated registration of one NAME reuses the series (Registry.byName) but
-// keeps a gaugeFunc per registration — the shape the per-instance Register*
-// hooks advertise (two DynamicMetricSets in one process each publishing the
-// drop family). Dump must still emit that name ONCE: two entries become two
-// const metrics with an identical name and label set, which fails prometheus
-// Gather and answers 500 to every /metrics scrape, taking the go_*/process_*
-// collectors down with the kubescrape_* ones.
+// A repeated registration of one NAME reuses the series but keeps a gaugeFunc per
+// registration. Dump must still emit that name ONCE: a duplicate fails prometheus
+// Gather and answers 500 to every /metrics scrape.
 func TestDumpMergesRepeatedFuncRegistrations(t *testing.T) {
 	r := NewRegistry()
 	r.CounterFunc("kubescrape_dropped_total", "d", func() float64 { return 3 })
@@ -134,8 +128,8 @@ func TestDumpMergesRepeatedFuncRegistrations(t *testing.T) {
 		byName[d.Name] = d
 	}
 
-	// Merged the way Export merges them into the shared series: a counter
-	// accumulates both funcs' totals, a gauge keeps the last registration's.
+	// Merged as Export merges them: a counter accumulates both funcs' totals, a
+	// gauge keeps the last registration's.
 	if v := byName["kubescrape_dropped_total"].Points[0].Value; v != 7 {
 		t.Errorf("counter funcs = %v, want 7 (3+4, as Export accumulates them)", v)
 	}
@@ -154,10 +148,9 @@ func TestDumpMergesRepeatedFuncRegistrations(t *testing.T) {
 	}
 }
 
-// The /metrics bridge makes Dump a SECOND concurrent reader of the registry,
-// alongside the push path's Export and the producers' observations. Nothing
-// may race, and no lock ordering between the registry, series and func mutexes
-// may deadlock.
+// Dump is a SECOND concurrent reader of the registry, alongside Export and the
+// producers' observations. Nothing may race, and the registry, series and func
+// mutexes may not deadlock.
 func TestDumpConcurrentWithObserveAndExport(t *testing.T) {
 	r := NewRegistry()
 	c := r.CounterVec("kubescrape_x_total", "d", "k")

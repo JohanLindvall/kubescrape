@@ -14,12 +14,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 )
 
-// TestHistogramCardinalityCountsLabelSets pins the UNIT of maxCardinality: it
-// caps distinct label combinations, not live samples. The store keys samples
-// per bucket stream, so comparing the raw map size against the cap divided a
-// histogram's configured cap by its bucket count behind the user's back — a
-// default-bucket histogram at maxCardinality 10000 admitted 666 label sets
-// while the config, the README and the warning all said 10000.
+// maxCardinality caps distinct label combinations, not bucket streams: counted per
+// stream, a histogram's configured cap would be divided by its bucket count.
 func TestHistogramCardinalityCountsLabelSets(t *testing.T) {
 	const want = 5
 	set, err := newTestSet([]Dynamic{{
@@ -29,8 +25,8 @@ func TestHistogramCardinalityCountsLabelSets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
-	// Ten distinct label sets against a cap of five: exactly five must land,
-	// each one sample carrying its full per-bucket distribution.
+	// Ten distinct label sets against a cap of five: exactly five must land, each
+	// one sample carrying its full per-bucket distribution.
 	for i := range 10 {
 		id := strconv.Itoa(i)
 		set.Add(func(k string) (float64, bool, bool) { return 1, k == "v", k == "v" },
@@ -47,9 +43,8 @@ func TestHistogramCardinalityCountsLabelSets(t *testing.T) {
 	}
 }
 
-// A histogram whose label-set cap times its bucket count would outgrow the
-// store's bucket-slot budget (per-sample counts memory, per-export rendered
-// bucket series) is rejected at compile time — loudly, up front.
+// A histogram whose label-set cap times its bucket count would outgrow the store's
+// bucket-slot budget is rejected at compile time.
 func TestHistogramStreamBudgetGuard(t *testing.T) {
 	buckets := make([]float64, 200)
 	for i := range buckets {
@@ -70,8 +65,7 @@ func TestHistogramStreamBudgetGuard(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("500 x 201 = 100500 samples rejected: %v", err)
 	}
-	// A small cap on a default-bucket histogram is fine — it means few label
-	// sets, not "nothing can ever be admitted".
+	// A small cap on a default-bucket histogram is fine: it means few label sets.
 	if _, err := newTestSet([]Dynamic{{
 		Name: "h", Type: HistogramType, Value: "v", MaxCardinality: 5,
 	}}); err != nil {
@@ -87,10 +81,9 @@ func TestStreamCapMatchesDefaultHistogram(t *testing.T) {
 	}
 }
 
-// TestRuleRequiresValueSource: a rule whose action must read a value but names
-// no value source (no value, no valueRegexp) records nothing on every line — a
-// silent misconfiguration now rejected at compile time. Gauge inc/dec/count
-// tally lines and legitimately need no value.
+// A rule whose action must read a value but names no value source would record
+// nothing on every line, so it is rejected. Gauge inc/dec/count tally lines and
+// need no value.
 func TestRuleRequiresValueSource(t *testing.T) {
 	for _, d := range []Dynamic{
 		{Name: "c", Type: CounterType},
@@ -114,9 +107,8 @@ func TestRuleRequiresValueSource(t *testing.T) {
 	}
 }
 
-// Rules sharing a metric name must agree on histogram buckets: the second
-// rule's buckets would otherwise be silently ignored (the first rule's series
-// wins), observing into bounds the config never declared.
+// Rules sharing a metric name must agree on histogram buckets: the first rule's
+// series wins, so the second's would be silently ignored.
 func TestSharedNameConflictingBucketsRejected(t *testing.T) {
 	_, err := newTestSet([]Dynamic{
 		{Name: "h", Type: HistogramType, Value: "v", Buckets: []float64{1, 2, 3}},
@@ -135,11 +127,9 @@ func TestSharedNameConflictingBucketsRejected(t *testing.T) {
 	}
 }
 
-// The same holds for every other shape field a later rule can declare and the
-// shared series cannot honour. A second rule asking for a tight maxCardinality
-// because ITS label set is the riskier one used to start cleanly and admit label
-// sets up to the first rule's cap — the memory blow-up the field was set to
-// prevent, with nothing said about it.
+// The same holds for every other shape field: a second rule's tighter
+// maxCardinality, silently ignored, would admit label sets up to the first rule's
+// cap.
 func TestSharedNameConflictingLimitsRejected(t *testing.T) {
 	base := Dynamic{
 		Name: "m", Type: CounterType, Value: "1",
@@ -165,8 +155,8 @@ func TestSharedNameConflictingLimitsRejected(t *testing.T) {
 		})
 	}
 
-	// Unset means "whatever the name already has", and an equal declaration —
-	// however it is spelled — is not a conflict.
+	// Unset means "whatever the name already has", and an equal declaration,
+	// however it is spelled, is not a conflict.
 	if _, err := newTestSet([]Dynamic{
 		base,
 		{Name: "m", Type: CounterType, Value: "1"},
@@ -176,12 +166,9 @@ func TestSharedNameConflictingLimitsRejected(t *testing.T) {
 	}
 }
 
-// Two configs that used to compile cleanly and then do nothing, both invited by
-// the DSL the metrics engine shares with logs.rules: __severity__ is resolved
-// only by the rules tier (a metric naming it is permanently absent) and
-// __line__ is resolved by the LABEL tier but not the value one (a metric naming
-// it as its value records nothing). Silence is the defect — an operator reads a
-// clean start as a working rule.
+// Two keys the metrics engine cannot resolve though the DSL it shares with
+// logs.rules can: __severity__ exists only in the rules tier, and __line__ is not a
+// value. A rule naming one would record nothing, so it must be refused.
 func TestKeysTheMetricsEngineCannotResolveAreRejected(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -203,8 +190,8 @@ func TestKeysTheMetricsEngineCannotResolveAreRejected(t *testing.T) {
 		})
 	}
 
-	// The keys each tier DOES resolve stay working: __line__ as a label and as
-	// a selector, and a real line field as the value.
+	// The keys each tier DOES resolve stay working: __line__ as a label and as a
+	// selector, and a real line field as the value.
 	set, err := newTestSet([]Dynamic{{
 		Name: "m", Type: GaugeType, Value: "amount",
 		MatchRegexp: []string{logline.LineKey + "=amount"},
@@ -284,16 +271,9 @@ func TestBucketsOnlyForHistogram(t *testing.T) {
 	}
 }
 
-// A zero or negative maxAge would send every sample idle at the next export:
-// a running gauge would be zeroed every interval (a per-interval delta) and a
-// cumulative kind exported only when observed, restarting from zero after the
-// 4-minute grace; reject at load.
-//
-// A MALFORMED one must also name the field: this was the one duration parser
-// in the repo that returned time.ParseDuration's bare error, so
-// `maxAge: 5 minutes` failed startup with `time: unknown unit " " in duration
-// "5 minutes"` and nothing pointing at which of a config's metrics carried it.
-// config.Duration names the field and the value in every error.
+// A zero or negative maxAge would send every sample idle at the next export: a
+// running gauge would be zeroed every interval and a cumulative kind would restart
+// after the grace. A MALFORMED one must name the field and the value.
 func TestNonPositiveMaxAgeRejected(t *testing.T) {
 	for _, age := range []string{"0s", "-1h"} {
 		if _, err := newTestSet([]Dynamic{{Name: "x", Type: CounterType, Value: "1", MaxAge: age}}); err == nil {
@@ -309,10 +289,9 @@ func TestNonPositiveMaxAgeRejected(t *testing.T) {
 	}
 }
 
-// Only `\/` and `\\` are DSL escapes in the /pattern/replacement/ form; any
-// other backslash sequence must reach the regex compiler intact — the escape
-// branch used to eat EVERY backslash, silently compiling `error (d+)` from
-// `error (\d+)` so the replace never fired.
+// Only `\/` and `\\` are DSL escapes in the /pattern/replacement/ form; any other
+// backslash sequence must reach the regex compiler intact, or `\d` silently becomes
+// `d` and the replace never fires.
 func TestRegexpReplaceKeepsRegexEscapes(t *testing.T) {
 	cases := []struct {
 		in, pattern, repl string
@@ -333,9 +312,8 @@ func TestRegexpReplaceKeepsRegexEscapes(t *testing.T) {
 	}
 }
 
-// A mask on a missing source field must drop the label, not fabricate one
-// from the mask's literal characters ("_xx" buckets for lines without the
-// field) — matching the plain passthrough's behavior.
+// A mask on a missing source field must drop the label, not fabricate one from the
+// mask's literal characters.
 func TestMaskPatternMissingFieldDropsLabel(t *testing.T) {
 	if got := maskPattern("", "_xx"); got != "" {
 		t.Fatalf("maskPattern(missing) = %q, want empty", got)
@@ -345,11 +323,9 @@ func TestMaskPatternMissingFieldDropsLabel(t *testing.T) {
 	}
 }
 
-// A LITERAL value cannot carry a transform: the constant arm wins, so
-// `class=status(_xx)` compiled to the constant label class="status" and
-// `path=api/x/y/` to path="api" — one merged series, wrong forever, from a
-// config whose only defect is a forgotten '$'. Refuse it, and keep the bare
-// form (which promotes to a key) working.
+// A LITERAL value cannot carry a transform: `class=status(_xx)`, a forgotten '$',
+// would compile to the constant label class="status" and merge every series. Refuse
+// it, but keep the bare form, which promotes to a key.
 func TestLiteralValueWithTransformRejected(t *testing.T) {
 	for _, spec := range []string{"class=status(_xx)", "path=api/x/y/"} {
 		_, err := parseLabelTemplate(spec, "")
@@ -378,19 +354,16 @@ func TestLiteralValueWithTransformRejected(t *testing.T) {
 	}
 }
 
-// The fast path's ASCII probe must read no more of the value than the overlay
-// itself does. Probing the WHOLE value made a mask cost time proportional to the
-// LINE — `class=$__line__(_xx)` over a 1 MiB entry burned ~300us of the single
-// sweep goroutine per record — while the loop it guards reads at most
-// len(pattern) bytes. Non-ASCII beyond that prefix cannot change the overlay, so
-// it must not push the value onto the slow path either.
+// The fast path's ASCII probe must read no more of the value than the overlay does:
+// probing the WHOLE value makes a mask cost time proportional to the line. Non-ASCII
+// beyond that prefix must not push the value onto the slow path either.
 func TestMaskPatternProbeIsBoundedByThePattern(t *testing.T) {
 	long := strings.Repeat("5", 1<<10) + "é"
 	if !asciiOverlay(long, "_xx") {
 		t.Error("a non-ASCII byte past the mask's reach refused the byte overlay: the probe scans the whole value")
 	}
-	// Bounded, but never narrower than the overlay: a rune straddling the cut
-	// ends the prefix on a continuation byte and belongs to the rune loop.
+	// Never narrower than the overlay: a rune straddling the cut belongs to the
+	// rune loop.
 	if asciiOverlay("é50", "_xx") {
 		t.Error("a value whose FIRST rune is multi-byte took the byte overlay")
 	}
@@ -404,8 +377,8 @@ func TestMaskPatternProbeIsBoundedByThePattern(t *testing.T) {
 	}
 }
 
-// maskRunes is the unconditional rune-stepped overlay — maskPattern's slow path,
-// spelled out so the test can compare the fast path against it.
+// maskRunes is maskPattern's slow path, spelled out so the test can compare the fast
+// path against it.
 func maskRunes(value, pattern string) string {
 	out := make([]byte, 0, len(pattern)+len(value))
 	rest := value
@@ -421,10 +394,9 @@ func maskRunes(value, pattern string) string {
 	return string(out)
 }
 
-// The mask steps by RUNE. Byte indexing split a multi-byte rune straddling a
-// boundary, and that value is hashed, retained and written to a pcommon.Map —
-// an invalid-UTF-8 string in the marshaled payload, which a strict protobuf
-// receiver rejects PERMANENTLY, dropping every metric sharing that resource.
+// The mask steps by RUNE. Splitting a multi-byte rune puts invalid UTF-8 in the
+// payload, which a strict protobuf receiver rejects PERMANENTLY, dropping every
+// metric sharing that resource.
 func TestMaskPatternIsRuneAware(t *testing.T) {
 	for _, c := range []struct{ value, pattern, want string }{
 		{"é50", "_xx", "éxx"},

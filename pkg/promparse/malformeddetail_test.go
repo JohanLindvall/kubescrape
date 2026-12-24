@@ -9,9 +9,8 @@ import (
 	"testing"
 )
 
-// The four attributed reasons exist so an operator can tell a bound of OURS
-// (an over-long line) from a target bug (a repeated label name) from a cut
-// connection — the total alone reads the same for all three.
+// The attributed reasons let an operator tell a bound of OURS (an over-long line)
+// from a target bug (a repeated label name) and from a cut connection.
 func TestMalformedDetailAttributesEachCause(t *testing.T) {
 	t.Parallel()
 	body := "dup{a=\"1\",a=\"2\"} 1\n" + // duplicate label name
@@ -41,8 +40,8 @@ func TestMalformedDetailAttributesEachCause(t *testing.T) {
 	}
 }
 
-// A body that ends mid-line is a CUT SCRAPE, which is why it is attributed
-// apart from a line that merely failed to parse.
+// A body that ends mid-line is a CUT SCRAPE, attributed apart from a line that
+// failed to parse.
 func TestMalformedDetailCountsTruncatedBody(t *testing.T) {
 	t.Parallel()
 	r := io.MultiReader(strings.NewReader("a 1\nb 2"), errReader{})
@@ -55,8 +54,8 @@ func TestMalformedDetailCountsTruncatedBody(t *testing.T) {
 	}
 }
 
-// The counts are PER PARSE: a pooled parser must not charge one target's
-// broken exposition to the next scrape that borrows it.
+// The counts are PER PARSE: a pooled parser must not charge one target's broken
+// exposition to the next scrape.
 func TestMalformedDetailResetsPerParse(t *testing.T) {
 	t.Parallel()
 	p := New(Options{})
@@ -74,13 +73,9 @@ func TestMalformedDetailResetsPerParse(t *testing.T) {
 	}
 }
 
-// MalformedDetail describes sample LINES DROPPED — its doc says so and the
-// contract on MalformedDetail() says its sum never exceeds the malformed count.
-// parseLabels is also the EXEMPLAR label parser, and a broken exemplar drops
-// nothing: finishSample still emits its sample and the fault is already counted
-// on MalformedExemplars. Attributing it here made the sum exceed the total (0
-// malformed, 1 duplicate) and, in the agent, made one genuinely bad line report
-// `malformed=1 duplicateLabels=5000` for a scrape that lost exactly one line.
+// MalformedDetail attributes sample LINES DROPPED, so its sum never exceeds the
+// malformed count. parseLabels also parses EXEMPLAR labels, and a broken exemplar
+// drops nothing: it is counted on MalformedExemplars only.
 func TestExemplarLabelFailuresAreNotAttributedToDroppedSamples(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -115,8 +110,7 @@ func TestExemplarLabelFailuresAreNotAttributedToDroppedSamples(t *testing.T) {
 	}
 }
 
-// And the SAMPLE label block must still be attributed, or the fix above would
-// have bought the invariant by blinding the detail entirely.
+// The SAMPLE label block must still be attributed.
 func TestSampleLabelFailuresAreStillAttributed(t *testing.T) {
 	t.Parallel()
 	body := "dup{a=\"1\",a=\"2\"} 1\n" +

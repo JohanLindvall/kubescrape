@@ -14,17 +14,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// kindTable is the ONE enumeration of the Kubernetes object kinds this package
-// maps to attributes: the k8s.<kind>.name each becomes, and whether the kind
-// names the pod's WORKLOAD (what service.name derives from). ServiceName and
-// KindAttribute both read it, so adding a kind is one row here — and
-// TestKindTableCoversOwnerResolver cross-checks the rows against
-// internal/owners.AllGVRs, so a kind added to the owner resolver without a row
-// fails a test naming this file.
+// kindTable enumerates the Kubernetes kinds this package maps to attributes.
+// TestKindTableCoversOwnerResolver checks it against internal/owners.AllGVRs.
 //
-// workload is false for ReplicaSet (its Deployment is the workload; a bare
-// ReplicaSet owner falls through to the pod name) and Node (a Node owner ref —
-// mirror/static pods — is placement, not a workload).
+// workload is false for ReplicaSet, whose Deployment is the workload, and for Node,
+// whose owner reference (static pods) is placement.
 var kindTable = map[string]struct {
 	attr     string // the k8s.<kind>.name resource attribute
 	workload bool   // ServiceName derives from owners of this kind
@@ -38,9 +32,8 @@ var kindTable = map[string]struct {
 	"Node":        {attr: "k8s.node.name"},
 }
 
-// ServiceName derives the OTLP service.name for a pod: the name of its
-// workload owner (Deployment/StatefulSet/DaemonSet/Job/CronJob), falling back
-// to the pod name. A ReplicaSet owner is not used (its Deployment is).
+// ServiceName derives the OTLP service.name for a pod: the name of its workload
+// owner, falling back to the pod name.
 func ServiceName(pod kubemeta.Pod) string {
 	name := pod.Name
 	for _, o := range pod.Owners {
@@ -51,18 +44,15 @@ func ServiceName(pod kubemeta.Pod) string {
 	return name
 }
 
-// KindAttribute maps a Kubernetes object kind to its k8s.<kind>.name resource
-// attribute (e.g. "Deployment" -> "k8s.deployment.name"); ok is false for a kind
-// with no such attribute. Shared by the pod owner-chain and the events exporter.
+// KindAttribute maps a Kubernetes kind to its k8s.<kind>.name resource attribute;
+// ok is false for a kind without one.
 func KindAttribute(kind string) (string, bool) {
 	e, ok := kindTable[kind]
 	return e.attr, ok
 }
 
-// Pod sets the pod-level resource attributes. Empty fields are omitted, never
-// stamped as "": a partially-filled Pod must not mint empty-string resource
-// attributes (an empty k8s.namespace.name would still participate in routing
-// and identity derivation as if it were a value).
+// Pod sets the pod-level resource attributes. Empty fields are omitted: an empty
+// k8s.namespace.name would still take part in routing and series identity.
 func Pod(res pcommon.Resource, pod kubemeta.Pod) {
 	a := res.Attributes()
 	if pod.Namespace != "" {
@@ -106,37 +96,17 @@ func Pod(res pcommon.Resource, pod kubemeta.Pod) {
 	}
 }
 
-// bulkLabelThreshold is the label count above which Pod stamps labels in ONE
-// linear pass instead of one PutStr each.
-//
-// pcommon.Map.PutStr scans the map for an existing key before it appends, so n
-// labels cost O(n^2) key compares — and a label COUNT is tenant-authored and
-// bounded only by the API server's object size (the metadata service
-// deliberately does not cap labels: they are selection input). Build runs per
-// RESOURCE per cycle (per pod and per container on the cadvisor scrape, per
-// target, per described object on a split), so one pod with tens of thousands
-// of labels spent seconds of the node agent's scrape budget on every cycle:
-// measured 0.5 s at 10k labels and 7 s at 40k, against ~14 ms and ~43 ms on
-// the bulk path. pdata has no append-without-lookup, and Map.FromRaw is its
-// only O(n) bulk write.
-//
-// Below the threshold the PutStr loop stays: it is the allocation-budgeted
-// path every real pod takes (TestBuildAllocationBudget), and at a few dozen
-// labels the quadratic term is noise. Merge takes its bulk path above the same
-// source size, for the same quadratic.
+// bulkLabelThreshold is the attribute count above which Pod and Merge write in one
+// linear pass. PutStr scans the map for the key first, so n labels cost O(n²), and
+// the label count is tenant-authored: at 40k labels one resource took 7 s. Below
+// the threshold the loop allocates less (TestBuildAllocationBudget).
 const bulkLabelThreshold = 64
 
-// putLabelsBulk writes the prefixed pod and namespace labels into a with the
-// same result the PutStr loop gives — a label OVERWRITES a same-named
-// attribute already on the resource, and every other attribute keeps its type
-// and value — in time linear in the attribute count: the map round-trips
-// through AsRaw/FromRaw, which rebuilds it in one pass.
+// putLabelsBulk writes the prefixed pod and namespace labels into a, with the
+// result of the PutStr loop but in linear time.
 //
-// Two differences from the PutStr loop, neither observable to anything in this
-// repo: attribute ORDER follows Go map iteration (the labels' order was
-// already random, and every resource identity fold is order-independent), and
-// a key the resource carried TWICE collapses to its last value, where Get
-// would have read the first — Build's inputs never carry a duplicate.
+// Two differences are harmless here: attribute order is random, and a key the
+// resource carried twice collapses to its last value.
 func putLabelsBulk(a pcommon.Map, podLabels, nsLabels map[string]string) {
 	raw := a.AsRaw()
 	for k, v := range podLabels {
@@ -145,17 +115,13 @@ func putLabelsBulk(a pcommon.Map, podLabels, nsLabels map[string]string) {
 	for k, v := range nsLabels {
 		raw[prefixedKey(nsLabelKeys, nsLabelPrefix, k)] = v
 	}
-	// FromRaw fails only on a value type AsRaw never produces, so the error is
-	// unreachable here; the map is fully rebuilt either way.
+	// FromRaw fails only on a value type AsRaw never produces.
 	_ = a.FromRaw(raw)
 }
 
-// The prefixed attribute key for a label is memoized: label VALUES are data,
-// but label KEYS are a property of the cluster's workloads and low-cardinality
-// across it, while the concatenation is one allocation per label per RESOURCE
-// — paid once per described object on a split path, where a 12k-object scrape
-// makes it 84k allocations a cycle. The cache evicts (genCache), so a workload
-// minting label keys from data cannot grow it without bound.
+// The prefixed key of each label is memoized, to save an allocation per label per
+// resource. The cache evicts, so label keys minted from data cannot grow it without
+// bound.
 const (
 	podLabelPrefix = "k8s.pod.label."
 	nsLabelPrefix  = "k8s.namespace.label."
@@ -176,13 +142,8 @@ func prefixedKey(c *genCache[string], prefix, key string) string {
 	return full
 }
 
-// Container adds the container-level resource attributes on top of Pod's.
-// Empty fields are omitted, never stamped as "", for Pod's reason: an empty
-// k8s.container.name (or container.id) would enter series identity and
-// log-metric label sets as a value rather than an absence. (There is no
-// sender value for an empty stamp to blank on the ingest path: the
-// application-facing receivers strip a sender's own k8s.container.name at
-// receipt, before enrichment runs — otlpingest.Enricher.SenderIdentityStrip.)
+// Container adds the container-level resource attributes on top of Pod's. Empty
+// fields are omitted, as in Pod.
 func Container(res pcommon.Resource, c kubemeta.Container) {
 	a := res.Attributes()
 	if c.Name != "" {
@@ -199,10 +160,8 @@ func Container(res pcommon.Resource, c kubemeta.Container) {
 	}
 }
 
-// Service adds attributes identifying the Service a scrape target was
-// discovered through. Empty fields are omitted for Pod's reason — a Service
-// resolved by name but not by UID must not put an empty k8s.service.uid into
-// the series identity, where it reads as a value rather than as an absence.
+// Service adds attributes identifying the Service a scrape target was discovered
+// through. Empty fields are omitted, as in Pod.
 func Service(res pcommon.Resource, svc *kubemeta.Service) {
 	if svc == nil {
 		return
@@ -216,15 +175,12 @@ func Service(res pcommon.Resource, svc *kubemeta.Service) {
 	}
 }
 
-// Identity sets service.namespace and service.instance.id so a Prometheus
-// backend (e.g. Mimir) derives a unique job (service.namespace/service.name)
-// and instance (service.instance.id). It reads the identity attributes already
-// on the resource, so it works for pod/container/node resources as well as
-// pre-populated ones (kube-state-metrics splitters, ingest, log metrics).
-// Neither attribute is overwritten if already set, so a template still wins.
+// Identity sets service.namespace and service.instance.id, from which a Prometheus
+// backend derives job and instance. It reads the attributes already on the
+// resource and never overwrites either one, so a template wins.
 //
 // service.instance.id falls back in order: container.id, pod.uid[/container],
-// namespace/pod[/container], node.name — mirroring the cmb-alloy pipeline.
+// namespace/pod[/container], node.name.
 func Identity(res pcommon.Resource) {
 	a := res.Attributes()
 	get := func(k string) string {
@@ -264,29 +220,15 @@ func Identity(res pcommon.Resource) {
 	}
 }
 
-// FillAbsent adds src's attributes to dst, never overwriting a key dst already
-// has — Merge with nothing replaced. The self-metadata stamping applies it
-// over a process's own identity, where the existing value is the
-// authoritative one.
+// FillAbsent adds src's attributes to dst, never overwriting a key dst already has.
 func FillAbsent(src, dst pcommon.Map) { Merge(src, dst, nil) }
 
-// Merge writes src's attributes into dst: a key dst lacks is added, and a key
-// dst already has is replaced only when replace(key) reports true (nil
-// replaces nothing). src is only READ. It is the one "someone else knows more
-// about this resource" merge: FillAbsent, the ingest enricher's resolved-wins
-// merge over a sender's resource, and the split path's overwrite of a
-// described object's.
+// Merge writes src's attributes into dst: a key dst lacks is added, and a key dst
+// already has is replaced only when replace(key) reports true (nil replaces
+// nothing). src is only read.
 //
-// It is linear in the attribute count whatever the sizes. The obvious per-key
-// loop is not: pcommon.Map's Get and PutEmpty each SCAN for the key, so it
-// costs O(|src| x (|dst|+|src|)) key compares — and on the ingest path both
-// sides are tenant-authored: src carries the resolved pod's labels (a count
-// bounded only by the API server's object size; attrs.Pod already stamps them
-// in one pass for that reason) and dst is the sender's resource, merged once
-// per resource of every push. Above bulkLabelThreshold src attributes the
-// merge therefore rebuilds dst in one pass (mergeBulk); at or below it the
-// loop stays — allocation-free, order-preserving, and linear in |dst| for a
-// src that small.
+// It must stay linear in the attribute count: on the ingest path both sides are
+// tenant-authored, and pcommon.Map scans for the key on every Get and PutEmpty.
 func Merge(src, dst pcommon.Map, replace func(key string) bool) {
 	if src.Len() > bulkLabelThreshold {
 		mergeBulk(src, dst, replace)
@@ -300,20 +242,11 @@ func Merge(src, dst pcommon.Map, replace func(key string) bool) {
 	})
 }
 
-// mergeBulk is Merge in one pass. Each output key's source is decided through
-// a Go map, the output is allocated by ONE Map.FromRaw of placeholder values —
-// pdata's only linear bulk write — and the values then go in: dst's are MOVED
-// (a pointer move, so a sender's structured value is never boxed through
-// AsRaw nor deep-copied, the cost attrs.Pod's AsRaw round trip can afford on
-// label strings and this path cannot on sender content), src's are copied.
+// mergeBulk is Merge in one pass. dst's values are moved, not copied through AsRaw,
+// since a sender's structured values can be large; src's are copied.
 //
-// Two differences from the per-key loop, neither observable to anything in
-// this repo: attribute ORDER follows Go map iteration (every resource
-// identity fold is order-independent), and a key dst carried TWICE collapses
-// to one entry — the first, which is what Get reads and what the loop would
-// have written into — where the loop left the later copy on the wire beside
-// it. When nothing is added or replaced dst is left exactly as it was, as the
-// loop leaves it.
+// Two differences from the loop are harmless here: attribute order is random, and a
+// key dst carried twice collapses to its first entry, the one Get reads.
 func mergeBulk(src, dst pcommon.Map, replace func(key string) bool) {
 	type slot struct {
 		v       pcommon.Value
@@ -342,7 +275,7 @@ func mergeBulk(src, dst pcommon.Map, replace func(key string) bool) {
 		keys[k] = nil
 	}
 	out := pcommon.NewMap()
-	// Every value is nil, which FromRaw maps to an empty Value: it cannot fail.
+	// FromRaw cannot fail on nil values.
 	_ = out.FromRaw(keys)
 	out.Range(func(k string, ov pcommon.Value) bool {
 		if s := slots[k]; s.fromSrc {
@@ -355,14 +288,11 @@ func mergeBulk(src, dst pcommon.Map, replace func(key string) bool) {
 	out.MoveTo(dst)
 }
 
-// PrefixInstance prepends prefix (+ "-") to service.instance.id so resources
-// produced by an exporter that DESCRIBES other objects — cadvisor, or a
-// kube-state-metrics splitter — get an instance distinct from those objects'
-// own self-scraped metrics (which share the same service.name / namespace).
-// Without it the two collide on (job, instance) with different resource
-// attributes, flapping target_info. Mirrors cmb-alloy's instance_prefix. A
-// resource with no service.instance.id is left alone — a bare prefix would
-// stamp every such resource with the same meaningless instance. No-op for "".
+// PrefixInstance prepends prefix (+ "-") to service.instance.id, so that an
+// exporter describing other objects (cadvisor, kube-state-metrics) does not collide
+// with their own metrics on (job, instance) and flap target_info. A resource
+// without an instance is left alone: a bare prefix would give them all the same
+// one. No-op for "".
 func PrefixInstance(res pcommon.Resource, prefix string) {
 	if prefix == "" {
 		return
@@ -373,18 +303,9 @@ func PrefixInstance(res pcommon.Resource, prefix string) {
 	}
 }
 
-// identityKeys is the set behind IdentityKeys: every FIXED resource-attribute
-// key the built-in mapping can emit, i.e. everything Pod, Container, Service,
-// ServiceName and Identity put — the attributes that describe the resource's
-// OWN object. The kind attributes are derived from kindTable (itself
-// test-pinned against owners.AllGVRs), and
-// TestIdentityKeysCoverEveryFixedEmission pins the rest against the actual
-// emissions, so a key added to any of those functions without landing here
-// fails a test naming this file.
-//
-// Deliberately NOT here: the label attributes (k8s.pod.label.*,
-// k8s.namespace.label.*), whose keys are data (one per cluster label key) and
-// cannot be enumerated — consumers of this list strip by exact key.
+// identityKeys is every fixed resource-attribute key that Pod, Container, Service
+// and Identity put. TestIdentityKeysCoverEveryFixedEmission checks it. The label
+// attributes are left out: their keys are data, and consumers strip by exact key.
 var identityKeys = func() []string {
 	set := map[string]struct{}{
 		// Pod
@@ -412,56 +333,33 @@ var identityKeys = func() []string {
 	return slices.Sorted(maps.Keys(set))
 }()
 
-// IdentityKeys returns (a copy of) every fixed resource-attribute key this
-// package's built-in mapping can EMIT, sorted — the builder's own emission
-// set, and nothing a sender alone might set. It is NOT the list a receiver
-// strips: SenderIdentityKeys extends it with the sender-only keys
-// (container.name), and that superset is what the ingest splitter removes
-// from a sender's resource before re-labelling it as a described object's.
-// This one stays exported as the independent oracle for that superset —
-// otlpingest's senderidentity_test asserts the splitter's list covers every
-// key the builder can emit, which comparing SenderIdentityKeys with itself
-// could not.
+// IdentityKeys returns a copy of every fixed resource-attribute key this package
+// can emit, sorted. A receiver strips SenderIdentityKeys instead; this list is the
+// independent check on that one in otlpingest's tests.
 func IdentityKeys() []string {
 	return slices.Clone(identityKeys)
 }
 
-// senderOnlyIdentityKeys are identity attributes this package never EMITS but
-// which name a resource's own object just as surely, because SDK detectors set
-// them. They exist so SenderIdentityKeys can be a superset of IdentityKeys
-// without anyone hand-copying a list: a receiver deciding "does this attribute
-// claim WHO the resource is" has to answer yes for these too.
+// senderOnlyIdentityKeys name a resource's own object but are never emitted here;
+// SDK detectors set them.
 var senderOnlyIdentityKeys = []string{
-	// container.name: the bare semconv sibling of k8s.container.name. The
-	// builder never emits it (kubemeta names containers under the k8s.* form),
-	// but Go's resource.WithContainer, the Java ContainerResource detector and
-	// the collector's resourcedetection processor all do.
+	// Set by Go's resource.WithContainer, the Java ContainerResource detector and
+	// the collector's resourcedetection processor.
 	"container.name",
 }
 
-// SenderIdentityKeys returns (a copy of) every resource-attribute key that
-// names WHOSE data a resource is — IdentityKeys plus the semconv siblings a
-// SENDER may set that this package never emits, sorted.
+// SenderIdentityKeys returns a copy of every resource-attribute key that names
+// whose data a resource is, sorted: IdentityKeys plus the ones only a sender sets.
 //
-// It is the list a receiver uses when it must treat a sender's identity
-// attributes as claims rather than facts: the ingest splitter strips exactly
-// these from a resource it is about to re-label as a DESCRIBED object's,
-// because the overwrite that follows only replaces keys the builder emits for
-// that object, so any key the described object lacks would survive from the
-// exporter onto the object it describes.
-//
-// It lives here, next to the mapping it is derived from, because a hand-copied
-// copy of it in the consumer had already drifted once — a sender's
-// k8s.service.name/uid leaked onto every split-described object when Service
-// grew those keys. TestSenderIdentityKeysCoverEveryBuilderIdentityKey pins it
-// in both directions.
+// The ingest splitter strips these before re-labelling a sender's resource as a
+// described object's. A key missing here would leak from the exporter onto every
+// object it describes.
 func SenderIdentityKeys() []string {
 	out := append(slices.Clone(identityKeys), senderOnlyIdentityKeys...)
 	slices.Sort(out)
 	return out
 }
 
-// reservedIdentity is the set behind ReservedIdentity/ReservedIdentityKeys.
 var reservedIdentity = map[string]struct{}{
 	"k8s.namespace.name":  {},
 	"k8s.pod.name":        {},
@@ -475,67 +373,48 @@ var reservedIdentity = map[string]struct{}{
 	"service.instance.id": {},
 }
 
-// ReservedIdentity reports whether key is a RESOLVED-identity resource
-// attribute — one the agent derives from the API server — which a workload
-// (pod annotation) or a log line must therefore never set.
+// ReservedIdentity reports whether key is a resolved-identity resource attribute,
+// which a workload (pod annotation) or a log line must never set.
 //
-// The boundary is security, not tidiness: `k8s.namespace.name` is what
-// internal/agent/route keys tenancy on, so an unfiltered write would let
-// anyone who can annotate a pod in their OWN namespace — an ordinary
-// namespace-scoped action — send that pod's telemetry to a different tenant's
-// endpoint under that tenant's header, and remove it from their own. The
-// service.instance.id / service.namespace / k8s.pod.* / container.* keys forge
-// series identity in the backend and on every log-derived metric bound to the
-// resource. The operator's attrs.Filter cannot stand in for this check: it
-// runs inside Builder.Build, BEFORE workload- or line-supplied attributes are
-// applied on top.
+// This is a security boundary: internal/agent/route keys tenancy on
+// k8s.namespace.name, so anyone who can annotate a pod could otherwise send its
+// telemetry to another tenant. The other keys forge series identity. The
+// operator's Filter cannot stand in, because it runs in Builder.Build, before those
+// attributes are applied.
 //
-// `service.name` is deliberately NOT reserved — it is descriptive, and
-// overriding it (renaming the workload's own series, not moving them to
-// another owner) is the pod annotation's documented purpose.
+// service.name is not reserved: renaming the workload's own series is what the pod
+// annotation is for.
 func ReservedIdentity(key string) bool {
 	_, bad := reservedIdentity[key]
 	return bad
 }
 
-// ReservedIdentityKeys returns the reserved key set, sorted, for callers that
-// enumerate it (documentation, tests) rather than test membership.
+// ReservedIdentityKeys returns the reserved key set, sorted.
 func ReservedIdentityKeys() []string {
 	return slices.Sorted(maps.Keys(reservedIdentity))
 }
 
-// reservedPlumbing is the set behind ReservedPlumbing: kubescrape's OWN
-// control-plane resource attributes, which describe how the pipeline should
-// treat a payload rather than what the payload is ABOUT. They must never be set
-// by an untrusted input surface. The literals are duplicated here (rather than
-// imported from internal/agent/route and internal/agent/transform, which
-// would be an import cycle — both depend on this package) and pinned to the
-// originals by TestReservedPlumbingMatchesTheMarkers so they cannot drift.
+// reservedPlumbing is kubescrape's own control-plane resource attributes. The
+// literals are copies, because importing route and transform would be a cycle;
+// TestReservedPlumbingMatchesTheMarkers checks them.
 var reservedPlumbing = map[string]struct{}{
 	"kubescrape.route":    {}, // == route.ScriptMarker
 	"__kubescrape_drop__": {}, // == transform.DropMarker
 }
 
 // ReservedPlumbing reports whether key is one of kubescrape's own control-plane
-// markers — the router's route selector and the transform prune marker — which
-// a workload (pod annotation) or a log line must NEVER set.
+// markers, which a workload (pod annotation) or a log line must never set.
 //
-// The boundary is security, the sibling of ReservedIdentity's: the router
-// honours route.ScriptMarker on a resource BEFORE its namespace globs, so an
-// unfiltered write lets anyone who can annotate a pod in their own namespace
-// steer that pod's telemetry to a different tenant's route and its tenant
-// headers (X-Scope-OrgID) — the same attack ReservedIdentity blocks via the
-// k8s.namespace.name relabel, reached here more directly. The application-facing
-// ingest listeners already strip these keys (otlpingest.ReservedAttrs); this is
-// the predicate the per-node input surfaces (the tailer's pod annotation, a
-// logAttributes rule) share so a fourth surface cannot drift from the strip.
+// This is a security boundary, like ReservedIdentity: the router honours its marker
+// before the namespace globs, so a pod annotation could otherwise steer telemetry
+// to another tenant's route and headers. The ingest listeners strip the same keys
+// (otlpingest.ReservedAttrs).
 func ReservedPlumbing(key string) bool {
 	_, bad := reservedPlumbing[key]
 	return bad
 }
 
-// ReservedPlumbingKeys returns the reserved plumbing set, sorted, for callers
-// that enumerate it (documentation, the drift cross-check test).
+// ReservedPlumbingKeys returns the reserved plumbing set, sorted.
 func ReservedPlumbingKeys() []string {
 	return slices.Sorted(maps.Keys(reservedPlumbing))
 }

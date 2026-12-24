@@ -21,20 +21,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// /v1/explain's port entries answer "which of my ports are scraped?", and the
-// answer must be the SERVED one: the set of pod ports the document claims
-// resolve — over the pod's own entries and every listed Service's — must equal
-// the set of ports the node's target list actually serves for the pod.
-//
-// The per-door verdicts are checked against the derivation in internal/scrape
-// (TestExplainPortsMatchDerivationOverGeneratedConfigurations). What only THIS
-// layer can get wrong is everything on top of them: the ceiling notes, which
-// Service's verdicts land where, and the whole-door gates (opt-in, excluded pod)
-// reaching the document — this layer must not undo them. Every earlier
-// fixture opted both doors in, which is exactly how explain came to list an
-// unannotated door's ports as resolving beside an empty target list — so this
-// varies the scrape annotation on both doors, the pod's phase and deletion, the
-// port annotations and the declarations, over generated configurations.
+// The pod ports explain claims resolve, over the pod's entries and every listed
+// Service's, must equal the ports served for the pod. internal/scrape tests
+// each door's verdicts; this covers what the server adds: ceiling notes, which
+// Service a verdict lands under, and the opt-in and excluded-pod gates.
 func TestExplainPortsMatchTheServedTargetsOverGeneratedPods(t *testing.T) {
 	st := store.New(time.Minute)
 	svcs := services.NewIndex()
@@ -101,8 +91,6 @@ func TestExplainPortsMatchTheServedTargetsOverGeneratedPods(t *testing.T) {
 				}
 				ctr.Ports = append(ctr.Ports, p)
 			}
-			// A native sidecar or init container declaring a port is the shape
-			// the regular-first name resolution exists for.
 			if c > 0 && pick(2) == 0 {
 				pod.Spec.InitContainers = append(pod.Spec.InitContainers, ctr)
 			} else {
@@ -170,8 +158,8 @@ func TestExplainPortsMatchTheServedTargetsOverGeneratedPods(t *testing.T) {
 				pod.Spec.Containers, pod.Spec.InitContainers, svc.Annotations, svc.Spec.Ports, doc.PortEntries, doc.Services)
 		}
 	}
-	// Both halves must actually be exercised: a generator that stopped
-	// producing served targets would agree on the empty set forever.
+	// A generator that stopped producing served targets would agree on the
+	// empty set.
 	if servedCases < cases/10 || servedCases > cases-cases/10 {
 		t.Errorf("%d of %d generated cases serve a target; the generator no longer covers both halves", servedCases, cases)
 	}

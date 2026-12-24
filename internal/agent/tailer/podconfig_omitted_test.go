@@ -12,8 +12,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// filteredMeta serves pod metadata whose annotations went through the metadata
-// service's REAL filter (kubemeta.FilterAnnotations), as every served pod does.
+// filteredMeta filters its annotations as the metadata service does.
 type filteredMeta struct{ annotations map[string]string }
 
 func (m filteredMeta) Container(_ context.Context, id string, _ time.Duration) (*kubemeta.ContainerMetadata, error) {
@@ -27,13 +26,9 @@ func (m filteredMeta) Container(_ context.Context, id string, _ time.Duration) (
 	}, nil
 }
 
-// A kubescrape.io/logs value over the metadata service's per-annotation ceiling
-// is omitted WHOLE from the pod document, so the agent receives no such key.
-// Read as "no annotation", the pod's opt-out (or drop rules, or attributes) was
-// silently discarded and the pod collected with the source defaults, while the
-// only evidence sat on the metadata service. It must take the malformed path
-// instead: logs still flow, and the refusal is counted and named on
-// /debug/tailer on the node whose behaviour it changed.
+// The metadata service omits an oversized kubescrape.io/logs value whole. Read as "no
+// annotation", the pod's opt-out would be ignored silently. It must be handled like a
+// malformed one: logs flow, and the refusal is counted and shown on /debug/tailer.
 func TestAnOmittedPodLogAnnotationIsReportedNotSilentlyIgnored(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -61,9 +56,8 @@ func TestAnOmittedPodLogAnnotationIsReportedNotSilentlyIgnored(t *testing.T) {
 	}
 }
 
-// The other side of the same check: a pod with NO log annotation — including
-// one whose OTHER annotations were refused for size — is simply unconfigured.
-// Nothing is counted and nothing is reported.
+// A pod without a log annotation is unconfigured, even if its other annotations were
+// refused for size.
 func TestAPodWithoutALogAnnotationIsNotReported(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

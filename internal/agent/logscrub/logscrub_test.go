@@ -56,9 +56,8 @@ func TestPrivateKeyAfterSecretKeyIsRedactedWhole(t *testing.T) {
 	}
 }
 
-// ScrubUncounted is the same redaction with kubescrape_log_scrubbed_total left
-// alone — the entry point for a record an earlier pass already counted (a
-// tailer rewind re-reading the same bytes; logchain.Input.Observed).
+// ScrubUncounted is for a record an earlier pass already counted, such as a tailer rewind
+// (logchain.Input.Observed).
 func TestScrubUncountedRedactsIdenticallyAndCountsNothing(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}, Rules: []Rule{{Name: "uncounted-probe", Regexp: `pin=\d+`}}})
 	in := "Authorization: Bearer abc.def.ghi pin=1234"
@@ -88,7 +87,7 @@ func TestNoMatchReturnsSameString(t *testing.T) {
 }
 
 func TestOptInPatternsAndUserRules(t *testing.T) {
-	// email/credit-card are NOT in defaults.
+	// email and credit-card are opt-in.
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	if got := s.Scrub("mail bob@example.com now"); !strings.Contains(got, "bob@example.com") {
 		t.Fatalf("email redacted by defaults: %q", got)
@@ -128,8 +127,7 @@ func BenchmarkScrubNoMatch(b *testing.B) {
 	}
 }
 
-// Mixed-case keywords must still be redacted — the (?i) regexes intend
-// case-insensitive matching, so the prefilter must not be narrower.
+// The prefilter must not be narrower than the case-insensitive regexes.
 func TestScrubMixedCaseKeywords(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	cases := []string{
@@ -144,9 +142,7 @@ func TestScrubMixedCaseKeywords(t *testing.T) {
 	}
 }
 
-// A connection string's password is a credential with no key=value shape for
-// secret-kv to match, and it reaches logs through dial-failure messages and
-// config dumps.
+// A connection string's password has no key=value shape for secret-kv to match.
 func TestURLUserinfoRedacted(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, tc := range []struct{ in, wantNot string }{
@@ -162,37 +158,28 @@ func TestURLUserinfoRedacted(t *testing.T) {
 			t.Errorf("nothing redacted in %q -> %q", tc.in, got)
 		}
 	}
-	// A URL without userinfo must be untouched.
 	plain := "GET https://api.example.com/v1/things?page=2"
 	if got := s.Scrub(plain); got != plain {
 		t.Errorf("over-redacted a plain URL: %q -> %q", plain, got)
 	}
 
-	// ONLY the password half goes. The scheme, the user, the host and the path
-	// are what make a dial-failure line diagnosable at all, and they are also
-	// what logAttributes/enrich parse out of it afterwards — a pattern that
-	// eats them turns one redaction into a destroyed record.
+	// Only the password goes: the rest makes a dial failure diagnosable, and logAttributes
+	// and enrich parse it afterwards.
 	const dsn = "connect failed: https://user:hunter2@host/path?retry=1"
 	if got := s.Scrub(dsn); got != "connect failed: https://user:[REDACTED]@host/path?retry=1" {
 		t.Errorf("userinfo redaction must replace the password and nothing else:\n  in:  %s\n  out: %s", dsn, got)
 	}
 }
 
-// A DSN password may itself contain '@' — `p@ssw0rd` is not an exotic choice,
-// and a URL-encoding library is what usually hides it. Excluding '@' from the
-// password class stopped the match at the FIRST one and emitted
-// `svc:[REDACTED]@ss@db-1`: a line that claims a redaction and still carries
-// most of the credential, which is the one failure obs.LogScrubbed cannot
-// distinguish from a clean one. The class is greedy, so leaving '@' in runs to
-// the LAST one inside the token; what bounds the token is the delimiter set,
-// pinned by TestURLUserinfoDoesNotEatSurroundingContent.
+// A password may contain '@'. Stopping at the first one would report a redaction with most
+// of the credential still on the line. The match runs to the last '@' in the token;
+// TestURLUserinfoDoesNotEatSurroundingContent pins what bounds the token.
 func TestURLUserinfoRedactsPasswordContainingAtSign(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, c := range []struct{ in, want string }{
 		{`dial failed: postgres://svc:p@ss@db-1:5432/app`, `dial failed: postgres://svc:[REDACTED]@db-1:5432/app`},
 		{`{"dsn":"postgres://u:p@ss@h/db"}`, `{"dsn":"postgres://u:[REDACTED]@h/db"}`},
 		{`redis://:h@nt@r2@cache:6379`, `redis://:[REDACTED]@cache:6379`},
-		// The single-'@' spellings must be untouched by the same change.
 		{`connect failed: https://user:hunter2@host/path?retry=1`, `connect failed: https://user:[REDACTED]@host/path?retry=1`},
 		{`amqp://guest:guest@rabbit:5672/`, `amqp://guest:[REDACTED]@rabbit:5672/`},
 	} {
@@ -202,34 +189,26 @@ func TestURLUserinfoRedactsPasswordContainingAtSign(t *testing.T) {
 	}
 }
 
-// The userinfo pattern must not walk past the credential into ordinary
-// content. Scrubbing runs BEFORE logAttributes, enrich, logMetrics and the
-// rules, so a corrupted line kills every field extraction downstream of it.
+// Scrubbing runs before logAttributes, enrich, logMetrics and the rules, so eating past
+// the credential destroys the fields they read.
 func TestURLUserinfoDoesNotEatSurroundingContent(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, in := range []string{
 		`{"msg":"connecting","dsn":"redis://cache:6379","user":"admin@corp.com"}`,
 		`endpoint=amqp://rabbit:5672,owner=ops@corp.com`,
 		`see http://docs.example.com:8080/guide and mail ops@corp.com`,
-		// The two shapes ordinary application logs are actually written in: a
-		// structured line whose `url` field is a plain request URL, and a
-		// logfmt access line. Neither carries a credential; both contain
-		// `://`, so both reach the regex.
+		// Request URLs without a credential; `://` sends both lines to the regex.
 		`{"level":"info","url":"https://api.example.com/v1/items?since=2026-01-01","status":200}`,
 		`time="2026-07-30T10:00:00Z" msg="GET https://svc/health 200"`,
-		// The same request logged with an explicit PORT and an ordinary
-		// address later in the line. `host:port` is exactly the shape the
-		// pattern reads as `user:password`, and an unbounded password charset
-		// then ran from the port through the JSON quote and every field after
-		// it to whatever '@' came next — here destroying the `url` field that
-		// logAttributes and enrich key on, on a line with no credential in it.
+		// `host:port` looks like `user:password`: an unbounded password class would run
+		// from the port to the later '@', eating the fields between.
 		`{"level":"info","upstream":"https://api.example.com:443","actor":"alice@corp.com","url":"https://api.example.com/v1/items?since=2026-01-01"}`,
 	} {
 		if got := s.Scrub(in); got != in {
 			t.Errorf("no credential present, but the line was rewritten:\n  in:  %s\n  out: %s", in, got)
 		}
 	}
-	// ...while the empty-user spelling, the standard Redis one, IS redacted.
+	// The empty-user spelling, standard for Redis, is redacted.
 	const redis = `redis://:hunter2@cache:6379`
 	got := s.Scrub(redis)
 	if !strings.Contains(got, redacted) || strings.Contains(got, "hunter2") {
@@ -237,11 +216,8 @@ func TestURLUserinfoDoesNotEatSurroundingContent(t *testing.T) {
 	}
 }
 
-// hostileLine is a 1 MiB record containing the secret-kv keywords but no
-// assignment anywhere — the shape the old word-anywhere prefilter admitted,
-// after which the regex walked the whole megabyte to find nothing. It runs on
-// the SINGLE sweep goroutine that serves every log file on the node, so this
-// benchmark is a latency budget, not a curiosity.
+// hostileLine is 1 MiB of secret-kv keywords with no assignment. The scrubber runs on the
+// one goroutine that reads every log file on the node, so its cost is latency.
 func hostileLine() string {
 	return strings.Repeat("token secret password key ", (1<<20)/26)
 }
@@ -258,10 +234,8 @@ func BenchmarkScrubHostileLongLine(b *testing.B) {
 	}
 }
 
-// The performance fix is a CORRECTNESS property of the prefilter: a line whose
-// keywords are not followed by an assignment cannot match, so it must never
-// reach the regex. (The regex answer is unchanged either way; what changes is
-// whether a megabyte of log costs 100 ms of the node's only sweep goroutine.)
+// Keywords without an assignment cannot match, so such a line must not reach the regex,
+// which would walk all of it on the node's only sweep goroutine.
 func TestSecretKVPrefilterRejectsUnmatchableLines(t *testing.T) {
 	p := builtins["secret-kv"]
 	for _, in := range []string{
@@ -287,8 +261,7 @@ func TestSecretKVPrefilterRejectsUnmatchableLines(t *testing.T) {
 	}
 }
 
-// altCaseASCII renders a word in alternating ASCII case (sEcReT) — the mixed
-// form the prefilter's fold must treat exactly as the regex's case classes do.
+// altCaseASCII alternates ASCII case (sEcReT).
 func altCaseASCII(w string) string {
 	b := []byte(strings.ToLower(w))
 	for i := 1; i < len(b); i += 2 {
@@ -299,14 +272,8 @@ func altCaseASCII(w string) string {
 	return string(b)
 }
 
-// The prefilter may only ever be WIDER than its regex. This walks the cross
-// product of the keyword spellings, separators, quoting and suffixes rather
-// than a handful of probes: a shape the regex matches and the prefilter rejects
-// is a secret shipped in clear.
-//
-// The keyword and suffix axes DERIVE from the vocabulary tables (kvKeywords /
-// kvSuffixes) — the same tables the regex and the dispatch render from — so a
-// word added there is covered here with no hand-synced list to forget.
+// A shape the regex matches and the prefilter rejects is a secret shipped in clear. The
+// keywords and suffixes come from the vocabulary tables, so new words are covered.
 func TestSecretKVPrefilterCoversEveryMatchingShape(t *testing.T) {
 	p := builtins["secret-kv"]
 	var keywords []string
@@ -320,21 +287,13 @@ func TestSecretKVPrefilterCoversEveryMatchingShape(t *testing.T) {
 		suffixes = append(suffixes, "_"+w, "-"+strings.ToUpper(w), altCaseASCII(w))
 	}
 	prefixes := []string{"", "x_", "MY.", "aws-", "{\"", "  ", `{\"`}
-	// The last two separators are ESCAPE-quoted: a message stringified into a
-	// JSON field carries `{\"password\":\"…`, so the key's closing quote is a
-	// backslash-quote pair the prefilter has to walk past exactly as the regex
-	// does.
+	// The escape-quoted separators are from a message stringified into a JSON field.
 	seps := []string{":", "=", " : ", "\t=\t", "\": \"", "'='", `\": \"`, `\'=\'`,
 		":=", " := ", "=>", `"=>`, `\" => `, "==", " == "}
-	// "\vraw" is deliberate: \v is not in Go regexp's \s, so it is a legal
-	// first byte of the value class — a prefilter treating it as whitespace
-	// would reject a line the regex matches. The next three embed the OPPOSITE
-	// quote kind in a quoted value: a legal first value byte a same-kind-only
-	// terminator must not reject. The next three are the escape-quoted value
-	// branches, plus a bare backslash value. The last three are PLAINLY quoted
-	// values carrying an ESCAPED quote of their own kind — the branches now
-	// read an escape and its escapee as one unit, so they reach past a `\"` the
-	// prefilter must also walk past.
+	// "\vraw": \v is not in Go regexp's \s, so it can start a value and is not whitespace.
+	// Next come values embedding the other quote kind, then escape-quoted values and a
+	// bare backslash value, and last plainly quoted values carrying an escaped quote,
+	// which the prefilter must walk past too.
 	values := []string{"hunter2", "0", `"quoted"`, "sk-12345", "\vraw", `"don't"`, `'a"b'`, `"'"`,
 		`\"escaped\"`, `\'escaped\'`, `C:\Users\svc`,
 		`"a\"b"`, `'a\'b'`, `"C:\Users\svc"`,
@@ -359,18 +318,14 @@ func TestSecretKVPrefilterCoversEveryMatchingShape(t *testing.T) {
 			}
 		}
 	}
-	// A derivation bug that emptied an axis would pass vacuously.
+	// An empty axis would pass vacuously.
 	if matched == 0 {
 		t.Fatal("cross product produced no matching lines; the derivation is broken")
 	}
 }
 
-// The same property, fuzzed: the seed corpus runs on every `go test`, and
-// `-fuzz` explores from there. Any input where a built-in's regex matches and
-// its prefilter does not is a redaction the scrubber silently skips. It covers
-// EVERY built-in with a prefilter — it used to cover secret-kv alone, leaving
-// the hand-written digitRun and the `://`, '@' and "PRIVATE KEY" gates with no
-// systematic superset check.
+// Any input a built-in's regex matches and its prefilter rejects ships unredacted. Covers
+// every built-in with a prefilter.
 func FuzzBuiltinPrefiltersNotNarrower(f *testing.F) {
 	for _, s := range prefilterProbes {
 		f.Add(s)
@@ -379,21 +334,14 @@ func FuzzBuiltinPrefiltersNotNarrower(f *testing.F) {
 		"password=hunter2", "token_count=42", "SECRET_KEY=abc", `{"secretKey":"x"}`,
 		"a perfectly innocuous log line", "pwd:'x'", "api-key\t=\tv", "accessToken: abc",
 		"secret_key_ref: db-creds", "AWS_SECRET_ACCESS_KEY=abc", "toKen=abcdef",
-		// Mixed-quote values: each quoted branch excludes only its OWN kind,
-		// so the other quote is a legal value byte the prefilter must admit.
+		// Each quoted branch excludes only its own quote kind, so the other one is a value
+		// byte the prefilter must admit.
 		`password="don't tell"`, `secret='he said "go"'`, `password="'"`, `token=''`,
-		// ESCAPE-quoted values and keys — the shape a payload stringified into
-		// a JSON message field takes. The value branches start at a backslash
-		// and the key's closing quote is a backslash-quote pair; a prefilter
-		// walking past neither is narrower than its pattern on the most
-		// ordinary secret spelling there is.
+		// Escape-quoted values and keys, from a payload stringified into a JSON field.
 		`{"msg":"password=\"hunter2\" tail"}`, `{\"password\":\"hunter2\"}`,
 		`password=\'x\'`, `password=\"\"`, `password=\"`, `password=C:\Users\svc`,
-		// A PLAINLY quoted value carrying an escaped quote of its own kind:
-		// the branch reads `\"` as content and runs past it, so the prefilter
-		// has to admit the whole shape too. The last two are the edges of that
-		// rule — an escaped backslash, and a value that is a lone trailing
-		// backslash (which the escape-unit form no longer matches at all).
+		// Plainly quoted values carrying an escaped quote, which is content. The edges are
+		// an escaped backslash and a lone trailing backslash, which does not match.
 		`{"password":"he said \"hi\" ok"}`, `secret='don\'t tell'`,
 		`password="C:\Users\svc"`, `{"password":"a\\","user":"bob"}`, `password="\`,
 		`password := "x"`, `{"password"=>"x"}`, `token == \'x\'`, `password==`,
@@ -417,10 +365,8 @@ func FuzzBuiltinPrefiltersNotNarrower(f *testing.F) {
 	})
 }
 
-// A QUOTED secret runs to its closing quote. The value class is the UNQUOTED
-// terminator set, and applying it inside quotes redacted only the first
-// fragment — so any passphrase containing a space, comma, semicolon, ampersand
-// or closing bracket shipped its tail in clear.
+// A quoted secret runs to its closing quote: applying the unquoted delimiters inside it
+// would ship the rest of a passphrase in clear.
 func TestSecretKVRedactsWholeQuotedValue(t *testing.T) {
 	s, err := New(Config{Builtin: []string{"defaults"}})
 	if err != nil {
@@ -432,12 +378,11 @@ func TestSecretKVRedactsWholeQuotedValue(t *testing.T) {
 		{`token='part1,part2;part3'`, `token='[REDACTED]'`},
 		{`secret="a}b"`, `secret="[REDACTED]"`},
 		{`api_key="a&b;c d]e"`, `api_key="[REDACTED]"`},
-		// The unquoted form is unchanged: it still stops at the delimiter, so
-		// the surrounding JSON/logfmt structure survives for the extractors
-		// that run after scrubbing.
+		// The unquoted form stops at a delimiter, so the surrounding structure survives
+		// for the extractors that run after scrubbing.
 		{`password=nospaces`, `password=[REDACTED]`},
 		{`{"password":nospaces}`, `{"password":[REDACTED]}`},
-		// An empty value is not a credential and matched neither branch before.
+		// An empty value is not a credential.
 		{`password=""`, `password=""`},
 	}
 	for _, c := range cases {
@@ -447,11 +392,8 @@ func TestSecretKVRedactsWholeQuotedValue(t *testing.T) {
 	}
 }
 
-// A quoted value ends at the closing quote of its OWN kind: a double-quoted
-// value may contain apostrophes and a single-quoted one double quotes. A value
-// class excluding BOTH kinds stops a double-quoted value at an embedded
-// apostrophe — `password="don't tell"` redacts `don` and ships `'t tell` in
-// clear. The WHOLE value must go.
+// A quoted value ends at its own quote kind: stopping `password="don't tell"` at the
+// apostrophe would ship `'t tell` in clear.
 func TestSecretKVMixedQuoteValues(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	cases := []struct{ in, want string }{
@@ -459,10 +401,9 @@ func TestSecretKVMixedQuoteValues(t *testing.T) {
 		{`{"token":"it's-a-secret"}`, `{"token":"[REDACTED]"}`},
 		{`secret='he said "go away"'`, `secret='[REDACTED]'`},
 		{`pwd='embedded "quotes" here'`, `pwd='[REDACTED]'`},
-		// A value that is ONLY the other quote kind is still a value.
+		// Only the other quote kind is still a value.
 		{`password="'"`, `password="[REDACTED]"`},
 		{`api_key='"'`, `api_key='[REDACTED]'`},
-		// The empty value still matches neither branch.
 		{`password=""`, `password=""`},
 		{`password=''`, `password=''`},
 	}
@@ -473,11 +414,8 @@ func TestSecretKVMixedQuoteValues(t *testing.T) {
 	}
 }
 
-// A user rule whose regex proves a literal prefix carries a Contains admission
-// gate (LiteralPrefix: every match must BEGIN with the literal, so a line not
-// containing it cannot match anywhere). The gate may only ever SKIP lines the
-// regex cannot match — gated and ungated evaluation must be indistinguishable
-// on every input.
+// A user rule whose regex proves a literal prefix is gated on Contains. The gate may skip
+// only lines the regex cannot match.
 func TestUserRulePrefilterMatchesUngated(t *testing.T) {
 	cfg := Config{Rules: []Rule{
 		{Name: "session", Regexp: `sess_[0-9a-f]{8}`},
@@ -491,8 +429,7 @@ func TestUserRulePrefilterMatchesUngated(t *testing.T) {
 	for i := range ungated.patterns {
 		ungated.patterns[i].prefilter = nil
 	}
-	// The plain-literal rule must actually carry a gate, or this only proves
-	// two ungated scrubbers equal.
+	// Without a gate this would compare two ungated scrubbers.
 	if gated.patterns[0].prefilter == nil {
 		t.Fatal("rule with a literal prefix got no prefilter")
 	}
@@ -500,8 +437,7 @@ func TestUserRulePrefilterMatchesUngated(t *testing.T) {
 		"sess_deadbeef at line start",
 		"in the middle sess_0123abcd of the line",
 		"and at the very end: sess_cafef00d",
-		// Near miss: the literal is present but the regex fails — the gate
-		// admits, the regex declines, and the line must be untouched.
+		// The literal is present but the regex declines.
 		"sess_XYZ literal without a match",
 		"card=123456789012",
 		"prefix card=123456789012 not at start",
@@ -518,29 +454,19 @@ func TestUserRulePrefilterMatchesUngated(t *testing.T) {
 	}
 }
 
-// maxEnumWindow bounds how far apart the default names may sit and still read
-// as ONE enumeration. The widest today is CONFIGURATION-LOGS.md's, whose secret-kv
-// entry carries a parenthetical gloss (~350 bytes); 600 leaves room for prose
-// without letting a mention on the other side of the file stand in for a list
-// entry.
+// maxEnumWindow bounds how far apart the names may sit and still read as one enumeration.
+// The widest is the logs page's (~350 bytes, with a gloss on secret-kv).
 const maxEnumWindow = 600
 
-// defaultSet is a security control, and its documentation is part of it: an
-// operator who spells the list out instead of writing `defaults` gets exactly
-// what the docs told them the default was. url-userinfo was added to the set
-// and to none of the three places that enumerate it, so following the docs
-// silently disabled DSN-password redaction. Nothing pinned that; this does.
+// An operator who spells the default list out gets what the docs say it is, so a name
+// missing there silently disables a redaction.
 //
-// It pins the ENUMERATION, not the bare name. A Contains check was vacuous for
-// the member most likely to be dropped as a duplicate: `bearer` occurs ten-plus
-// times in each of these files for unrelated OTLP- and scrape-auth-token
-// reasons, so deleting it from all three lists left the guard green. Requiring
-// every name inside ONE small window is what makes a deletion visible.
+// All names must sit in one small window: a bare Contains is vacuous for `bearer`, which
+// these files mention for other reasons.
 func TestDefaultSetIsDocumented(t *testing.T) {
 	docs := []string{
 		"../../../README.md",
 		"../../../docs/CONFIGURATION-LOGS.md",
-		"../../../AGENTS.md",
 	}
 	for _, name := range defaultSet {
 		if _, ok := builtins[name]; !ok {
@@ -566,10 +492,8 @@ func TestDefaultSetIsDocumented(t *testing.T) {
 		}
 	}
 
-	// The FOURTH enumeration is in this package: Config.Builtin's doc comment,
-	// whose own text claims this test pins it. Only the comment block is
-	// scanned — over the whole file defaultSet's own literal would satisfy any
-	// check trivially.
+	// Config.Builtin's doc comment enumerates the set too. Only that block is scanned:
+	// defaultSet's own literal would satisfy a check over the whole file.
 	src, err := os.ReadFile("logscrub.go")
 	if err != nil {
 		t.Fatalf("reading logscrub.go: %v", err)
@@ -585,10 +509,8 @@ func TestDefaultSetIsDocumented(t *testing.T) {
 	}
 }
 
-// The guard above is only worth having if it DISCRIMINATES: this is the exact
-// regression it exists for — the enumeration with `bearer` deleted, beside the
-// unrelated `-otlp-bearer-token-file` prose that kept a bare Contains check
-// green while DSN-token redaction quietly left the documented default set.
+// The enumeration without `bearer`, beside unrelated `-otlp-bearer-token-file` prose, must
+// fail the window check.
 func TestEnumWindowCatchesADroppedName(t *testing.T) {
 	list := "`basic-auth`, `secret-kv`, `aws-key`, `private-key`, `url-userinfo`"
 	filler := strings.Repeat("unrelated prose. ", 100) // well past maxEnumWindow
@@ -603,7 +525,7 @@ func TestEnumWindowCatchesADroppedName(t *testing.T) {
 		t.Errorf("a list with `bearer` deleted still read as an enumeration (window %d bytes)", w)
 	}
 
-	// Positive control: put it back and the same text is one enumeration.
+	// Positive control: the intact list is one enumeration.
 	intact := strings.Replace(dropped, "expands to `basic-auth`", "expands to `bearer`, `basic-auth`", 1)
 	if w := minEnumWindow(intact, defaultSet); w < 0 || w > maxEnumWindow {
 		t.Errorf("the intact list did not read as an enumeration (window %d bytes)", w)

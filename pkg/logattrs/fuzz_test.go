@@ -4,13 +4,8 @@ package logattrs
 
 import "testing"
 
-// FuzzExtract drives the extractor over arbitrary lines. The line is the one
-// input every producer hands it verbatim — a container log line, a journal
-// entry, a Kubernetes event body, an Azure diagnostic record, a pushed OTLP log
-// body — so a panic here is a crash reachable by anything that can write a
-// log line, on the single sweep goroutine that serves every file on the node.
-// The rules cover both decoders (a nested JSON path and top-level keys, which
-// the logfmt reader also serves) and every target.
+// Every producer hands Extract its line verbatim, so a panic here is a crash reachable by
+// anything that can write a log line. The rules cover both decoders and every target.
 func FuzzExtract(f *testing.F) {
 	e, err := New(&Config{Rules: []Rule{
 		{Key: "user.id", Attribute: "enduser.id", Target: TargetResource},

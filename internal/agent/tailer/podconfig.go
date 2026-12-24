@@ -24,7 +24,6 @@ import (
 //	   "rules": [{"action": "drop", "matchRegexp": ["level=debug"]}]}
 const LogAnnotation = "kubescrape.io/logs"
 
-// podLogConfig is the parsed annotation.
 type podLogConfig struct {
 	// Exclude skips this pod's log files entirely.
 	Exclude bool `json:"exclude,omitempty"`
@@ -80,8 +79,8 @@ func parsePodLogConfig(raw string) (*podLogConfig, *logline.LineFilter, error) {
 	return &cfg, rules, nil
 }
 
-// rejectPodConfig records a pod log annotation the file cannot honour. It is kept
-// on the file for /debug/tailer, because the Warn lands on one node only.
+// rejectPodConfig records an unusable annotation, also on the file: the Warn lands
+// on one node only, while /debug/tailer can be asked.
 func (t *Tailer) rejectPodConfig(f *file, err error) {
 	f.podConfigErr = err.Error()
 	obs.LogPodConfigInvalid.Inc()
@@ -94,8 +93,8 @@ func (t *Tailer) applyPodConfig(f *file, annotations map[string]string) {
 	raw, ok := annotations[LogAnnotation]
 	if !ok || raw == "" {
 		if kubemeta.AnnotationWasOmitted(annotations, LogAnnotation) {
-			// Omitted for size, which would otherwise read as "no log config" and
-			// silently ignore the pod's opt-out and drop rules.
+			// Otherwise this reads as "no log config" and silently ignores the
+			// pod's opt-out and drop rules.
 			t.rejectPodConfig(f, fmt.Errorf("the metadata service omitted the %s annotation for size "+
 				"(a value over %d bytes, or the pod's %d-byte annotation budget spent; the pod's %s annotation names it)",
 				LogAnnotation, kubemeta.MaxAnnotationValueBytes, kubemeta.MaxAnnotationBytes, kubemeta.OmittedAnnotation))
@@ -120,8 +119,8 @@ func (t *Tailer) applyPodConfig(f *file, annotations map[string]string) {
 		f.multiline = cfg.Multiline
 		t.newPipeline(f)
 	}
-	// Vet once, here, and keep only the result: buildResource re-applies it on
-	// every render, where vetting would re-count and re-warn each time.
+	// Vet once: buildResource re-applies the result on every render, where
+	// vetting would count and warn again.
 	f.podService = cfg.ServiceName
 	f.podAttrs = nil
 	for k, v := range cfg.Attributes {
@@ -139,10 +138,9 @@ func (t *Tailer) applyPodConfig(f *file, annotations map[string]string) {
 	f.applyPodResource(t.cfg.Attrs)
 }
 
-// applyPodResource stamps the pod annotation's vetted overrides onto the file's
-// resource. They land last among the writers, but the operator's
-// resourceAttributes filter runs after them: the annotation is TENANT-authored and
-// must not export keys the operator drops.
+// applyPodResource stamps the vetted overrides onto the file's resource. The
+// operator's resourceAttributes filter runs after them: the annotation is
+// TENANT-authored and must not export keys the operator drops.
 func (f *file) applyPodResource(b *attrs.Builder) {
 	if f.podService == "" && len(f.podAttrs) == 0 {
 		return

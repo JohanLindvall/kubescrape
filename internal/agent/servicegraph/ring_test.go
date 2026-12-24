@@ -10,9 +10,8 @@ import (
 	"testing"
 )
 
-// randTraceIDs builds n pseudo-random 16-byte trace ids from a FIXED seed, so
-// the statistical assertions below are a deterministic pass/fail rather than a
-// test that flakes one run in a hundred.
+// randTraceIDs builds n pseudo-random trace ids from a fixed seed, so the
+// statistical assertions are deterministic.
 func randTraceIDs(n int) [][]byte {
 	rng := rand.New(rand.NewPCG(0x5eed, 0xf00d))
 	out := make([][]byte, n)
@@ -36,10 +35,8 @@ func shardNames(n int) []string {
 	return out
 }
 
-// TestTokenForMatchesStdlib pins the hand-rolled FNV-1 against hash/fnv's
-// New32 — the whole point of TokenFor is that it IS Tempo's, and Tempo's is
-// hash/fnv. An accidental slide into FNV-1a (xor before multiply) would still
-// distribute fine and would never be noticed without this.
+// TokenFor must match Tempo's hash, which is hash/fnv's New32. FNV-1a would
+// distribute just as well, so only this test would notice the slip.
 func TestTokenForMatchesStdlib(t *testing.T) {
 	rng := rand.New(rand.NewPCG(1, 2))
 	for i := range 1000 {
@@ -58,23 +55,16 @@ func TestTokenForMatchesStdlib(t *testing.T) {
 			t.Fatalf("TokenFor(%q, %x) = %d, hash/fnv New32 = %d", tenant, id, got, want)
 		}
 	}
-	// A known-answer check for the empty key, so a future refactor of the
-	// constants cannot pass by breaking both sides identically.
+	// A known answer, so changing the constants cannot break both sides identically.
 	if got := TokenFor("", nil); got != fnvOffset32 {
 		t.Fatalf("TokenFor(\"\", nil) = %d, want the FNV offset basis %d", got, uint32(fnvOffset32))
 	}
 }
 
-// The ring's token DERIVATION is a cross-VERSION contract, not only a
-// cross-process one: during a rolling update of the tier, old and new binaries
-// route the same trace ids at once, and if they place the shards' tokens
-// differently the two halves of one request land on two owners — no edge pairs,
-// and the tail sampler judges fragments — for as long as the rollout lasts.
-// Every other ring test compares rings built by ONE binary, and the distribution
-// tests pass for any decent mixer, so a changed constant would sail through
-// them. These literals are what the shipped binaries compute; changing them is a
-// wire change to be made on purpose, with the rollout hazard above in mind (the
-// sampling hash carries the same warning in tracehash's package doc).
+// The token derivation is a cross-version contract: if old and new binaries place
+// tokens differently, the halves of a request land on two owners for as long as a
+// rollout lasts. The other ring tests compare rings built by one binary and cannot
+// catch that. Changing these literals is a wire change.
 func TestRingDerivationKnownAnswers(t *testing.T) {
 	want := []uint32{0x06921e15, 0xfbe3b7df, 0x51aaec8e, 0xf70df6b0}
 	if got := shardTokens("kubescrape-servicegraph-0", 4); !slices.Equal(got, want) {
@@ -94,11 +84,8 @@ func TestRingDerivationKnownAnswers(t *testing.T) {
 	}
 }
 
-// TestOwnerStable is the invariant the whole feature rests on: the same trace
-// id must resolve to the same shard every time, in every process. Two
-// independently constructed rings (from differently ORDERED name lists) must
-// agree, or two agents would send the two halves of one request to two
-// different shards and no edge would ever form.
+// Rings built from differently ordered name lists must agree, or two shards would
+// send the halves of one request to different owners and no edge would form.
 func TestOwnerStable(t *testing.T) {
 	names := shardNames(8)
 	a := NewRing(names, 0)
@@ -106,9 +93,8 @@ func TestOwnerStable(t *testing.T) {
 	rand.New(rand.NewPCG(7, 7)).Shuffle(len(shuffled), func(i, j int) {
 		shuffled[i], shuffled[j] = shuffled[j], shuffled[i]
 	})
-	// Duplicates and an empty entry must not perturb the ring either: a
-	// rendered config can repeat a name, and dropping one would re-partition
-	// the circle for that agent alone.
+	// Nor may duplicates or an empty entry perturb the ring: a rendered config
+	// can repeat a name.
 	shuffled = append(shuffled, shuffled[0], "")
 	b := NewRing(shuffled, 0)
 
@@ -131,8 +117,7 @@ func TestEmptyRing(t *testing.T) {
 	if len(r.Shards()) != 0 {
 		t.Fatalf("empty ring has shards %v", r.Shards())
 	}
-	// One shard owns everything, and the arc accounting must say so (the
-	// n == 1 wrap case).
+	// One shard owns everything (the n == 1 wrap case).
 	one := NewRing([]string{"only"}, 1)
 	if got := one.Ownership()["only"]; got != 1 {
 		t.Fatalf("single-token ring ownership = %v, want 1", got)
@@ -142,8 +127,7 @@ func TestEmptyRing(t *testing.T) {
 	}
 }
 
-// TestDistribution checks both the ring's exact arc ownership and an actual
-// draw of 100k trace ids against uniformity for 8 shards.
+// Checks both the exact arc ownership and an actual draw of trace ids.
 func TestDistribution(t *testing.T) {
 	const (
 		shards    = 8
@@ -176,11 +160,8 @@ func TestDistribution(t *testing.T) {
 	}
 }
 
-// TestScaleMovesOneOverN is the consistent-hashing property: growing the tier
-// from N to N+1 shards must move ~1/(N+1) of the keys and leave the rest
-// exactly where they were. A naive modulo-of-hash sharding would move ~N/(N+1)
-// — i.e. nearly everything — and every in-flight half-edge in the tier would
-// be orphaned on every scale change.
+// Growing from N to N+1 shards must move about 1/(N+1) of the keys. Modulo sharding
+// would move nearly all of them and orphan every in-flight half-edge.
 func TestScaleMovesOneOverN(t *testing.T) {
 	const n = 8
 	before := NewRing(shardNames(n), 0)
@@ -205,16 +186,14 @@ func TestScaleMovesOneOverN(t *testing.T) {
 	if frac < want*0.7 || frac > want*1.3 {
 		t.Errorf("scaling moved %.3f of keys, want ~%.3f (1/N)", frac, want)
 	}
-	// Every moved key must have moved TO the new shard: consistent hashing
-	// never reshuffles keys between incumbents.
+	// Consistent hashing never reshuffles keys between incumbents.
 	if movedToNew != moved {
 		t.Errorf("%d of %d moved keys went somewhere other than the new shard", moved-movedToNew, moved)
 	}
 }
 
-// TestTokensPerShardTightensDistribution documents why the default is not
-// Cortex's 128: more tokens is strictly less skew, and the default must be on
-// the flat part of that curve for a single-digit shard count.
+// Why the default is not Cortex's 128: more tokens means less skew, and the default
+// must be on the flat part of that curve for a single-digit shard count.
 func TestTokensPerShardTightensDistribution(t *testing.T) {
 	names := shardNames(4)
 	spread := func(tokens int) float64 {

@@ -11,9 +11,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// One target's short interval must not re-clock every OTHER target: Run ticks
-// at the finest requested cadence, and targets without their own interval are
-// scraped on every tick.
+// One target's short interval must not re-clock every OTHER target: Run ticks at the finest
+// requested cadence, and a target without its own interval still follows the agent's.
 func TestShortIntervalDoesNotReclockOtherTargets(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	fast := testTarget(srv.URL)
@@ -40,9 +39,8 @@ func TestShortIntervalDoesNotReclockOtherTargets(t *testing.T) {
 	}
 }
 
-// The tick has a one-second FLOOR: a monitor's `interval: 100ms` (or a typo of
-// one) may speed up its own target, but it must not spin Run's loop — and with
-// it the target-list fetch and the kubelet due checks — ten times a second.
+// The tick has a one-second FLOOR: a monitor's `interval: 100ms` must not spin Run's loop,
+// the target-list fetch and the kubelet due checks.
 func TestTickIntervalHasAOneSecondFloor(t *testing.T) {
 	srv := serveBody(t, "m 1\n")
 	tgt := testTarget(srv.URL)
@@ -57,9 +55,8 @@ func TestTickIntervalHasAOneSecondFloor(t *testing.T) {
 	}
 }
 
-// A non-positive -scrape-interval must not reach time.NewTicker, which panics
-// on it — and cmd/kubescrape-agent does not refuse the flag, so Run's guard is
-// the only thing between an operator's `-scrape-interval=0` and a crash-looping
+// time.NewTicker panics on a non-positive interval and cmd/kubescrape-agent does not refuse
+// the flag, so Run's guard is what keeps `-scrape-interval=0` from crash-looping the
 // DaemonSet. It means "never": no cycle runs, and Run still returns on cancel.
 func TestRunWithNonPositiveIntervalReturnsOnCancel(t *testing.T) {
 	for _, iv := range []time.Duration{0, -time.Second} {

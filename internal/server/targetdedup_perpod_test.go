@@ -2,18 +2,8 @@
 
 package server
 
-// Two pods on one node can legitimately produce the SAME scrape URL: hostNetwork
-// pods share the node address and every port on it, and so — for the length of
-// the recycle window the store's whole ipSeq machinery exists for — do two
-// Running pods reporting one recycled pod IP.
-//
-// That shape is what the per-pod half of the dedup and the last tiebreak of the
-// target sort are for, and neither was pinned: `clear(d.urlOwner)` could be
-// deleted (one of the two pods silently stops being scraped) and so could the
-// Pod.UID tiebreak (the response body, hence its ETag, becomes a function of
-// PodsOnNode's map iteration). Both are silent — the first has no counter and no
-// up=0, because the target never appears at all; the second just turns every
-// agent poll into a full 200 forever.
+// Two pods on one node can have the same scrape URL: hostNetwork pods share the
+// node address, and two Running pods may briefly report one recycled IP.
 
 import (
 	"fmt"
@@ -28,9 +18,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// sharedAddressServer puts n annotated hostNetwork pods on node1, all reporting
-// the node's address, so every one of them resolves to the identical URL,
-// Source and (empty) Monitor.
+// sharedAddressServer puts n annotated hostNetwork pods on node1, which all
+// resolve to one URL.
 func sharedAddressServer(t *testing.T, n int) *Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -58,11 +47,8 @@ func sharedAddressServer(t *testing.T, n int) *Server {
 	})
 }
 
-// The dedup is PER POD. Carrying urlOwner across pods makes the second pod's
-// target collide with the first one's — and an annotation target cannot replace
-// an annotation target (configuredTarget is false for both), so it is neither
-// appended nor promoted: the pod simply stops being scraped, with no counter, no
-// log and no up=0, because no target for it is ever served.
+// The dedup is per pod: carrying urlOwner over would drop the second pod's
+// target, and nothing would report it.
 func TestTargetsOfTwoPodsSharingOneURLAreBothServed(t *testing.T) {
 	s := sharedAddressServer(t, 2)
 	targets, _ := s.nodeTargets("node1")
@@ -81,19 +67,9 @@ func TestTargetsOfTwoPodsSharingOneURLAreBothServed(t *testing.T) {
 	}
 }
 
-// With the URL, Monitor and Source all tied, the Pod.UID tiebreak is the only
-// thing making the sort a TOTAL order — and sort.Slice is not stable, so
-// without it the served order is PodsOnNode's map iteration order. The body is
-// hashed into the ETag, so an order that shuffles per request mints a fresh
-// ETag every time and every agent poll on that node re-downloads the whole
-// pod set (measured elsewhere in this repo at 2.21 MB for 110 pods) instead of
-// getting a 304, forever.
-//
-// The Monitor and Source tiebreaks above it order more finely than stability
-// needs — two targets can only tie on all of URL, Monitor and Source when they
-// belong to different pods, since two monitors at one URL on ONE pod merge into
-// a single target. They group a URL's targets by declaration; the UID is what
-// makes the comparator separate every pair.
+// URL, Monitor and Source tie here, so only the Pod.UID tiebreak makes the
+// order total. Without it the body follows map iteration order, the ETag
+// changes on every request, and agents never get a 304.
 func TestNodeTargetsOrderIsStableAcrossRebuilds(t *testing.T) {
 	s := sharedAddressServer(t, 4)
 	seq := func() string {

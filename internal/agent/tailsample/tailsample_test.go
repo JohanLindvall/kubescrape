@@ -20,9 +20,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/tracesample"
 )
 
-// documentedYAML is the policy list as an operator writes it: the Collector's
-// policy vocabulary in this repo's camelCase, with durations as parseable
-// strings. Every policy type appears.
+// documentedYAML is the policy list as an operator writes it. Every policy type
+// appears.
 const documentedYAML = `
 policies:
   - name: exclude-health-checks
@@ -91,13 +90,9 @@ policies:
       spansPerSecond: 1000
 `
 
-// The test the whole config surface is worth: the agent config decodes through
-// sigs.k8s.io/yaml (YAML -> JSON -> encoding/json) and is UnmarshalStrict'ed, so
-// a field this package spells differently from its documentation does not
-// degrade — it rejects the ENTIRE agent config and the DaemonSet does not start.
-// That is the bug class that shipped last time (a time.Duration field against a
-// documented "10s"), and it is why the duration fields here are STRINGS: the
-// `threshold: 500ms` below has to survive the round trip.
+// The config is decoded strictly, so a field spelled differently from its
+// documentation rejects the whole agent config. A time.Duration field would refuse
+// the documented `threshold: 500ms`, so the durations are strings.
 func TestConfigDecodesFromDocumentedYAML(t *testing.T) {
 	t.Parallel()
 	var cfg Config
@@ -113,14 +108,12 @@ func TestConfigDecodesFromDocumentedYAML(t *testing.T) {
 	if got, want := len(cfg.Policies), 9; got != want {
 		t.Fatalf("decoded %d policies, want %d", got, want)
 	}
-	// Spot-check the shapes that a rename or a retyping would silently break.
+	// The shapes a rename or a retyping would silently break.
 	if got := cfg.Policies[0].StringAttribute; got == nil || !got.InvertMatch ||
 		!got.EnabledRegexMatching || got.CacheMaxSize != 500 || len(got.Values) != 2 {
 		t.Fatalf("stringAttribute decoded as %+v", got)
 	}
-	// The durations decode as the STRINGS they were written as, and parse to
-	// what they read like. A time.Duration field would have failed the
-	// UnmarshalStrict above outright.
+	// The durations decode as the strings they were written as.
 	lat := cfg.Policies[2].Latency
 	if lat == nil || lat.Threshold != "500ms" || lat.Upper != "30s" {
 		t.Fatalf("latency decoded as %+v", lat)
@@ -142,8 +135,7 @@ func TestConfigDecodesFromDocumentedYAML(t *testing.T) {
 		t.Fatalf("composite decoded as %+v", got)
 	}
 
-	// And it compiles: -check-config validating a config that New then refuses
-	// would be worse than no dry run at all.
+	// It compiles too: -check-config must not pass what New refuses.
 	e, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -153,10 +145,8 @@ func TestConfigDecodesFromDocumentedYAML(t *testing.T) {
 	}
 }
 
-// A Collector policy is transcribed, not pasted, and a snake_case key left
-// behind must SAY so: strict decoding rejects it rather than ignoring it. Same
-// for a mis-cased body key and a mis-cased type value — a policy that decodes
-// but never fires is the failure mode this pins shut.
+// A Collector policy transcribed with a snake_case or mis-cased key must be
+// rejected rather than decode into a policy that never fires.
 func TestUnknownPolicyFieldIsRejected(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -187,8 +177,8 @@ policies:
 		})
 	}
 
-	// A mis-cased TYPE value decodes (it is just a string) but must not
-	// compile: the type table is the second half of the same guarantee.
+	// A mis-cased type value decodes, since it is just a string, but must not
+	// compile.
 	t.Run("snake_case type value", func(t *testing.T) {
 		var cfg Config
 		if err := yaml.UnmarshalStrict([]byte(`
@@ -234,9 +224,7 @@ func TestValidateRejectsBadShapes(t *testing.T) {
 			return p
 		}()}, []string{"a \"latency\" body is also set"}},
 
-		// The duration fields are strings, so an unparseable one is a config
-		// error that has to name the field AND the value — the operator's typo
-		// is in neither the field list nor the policy name.
+		// The error must name the field and the value.
 		{"unparseable threshold", []PolicyConfig{latCfg("500", "")},
 			[]string{"latency.threshold", `"500"`, "missing unit"}},
 		{"unparseable upper", []PolicyConfig{latCfg("500ms", "30 seconds")},
@@ -340,8 +328,7 @@ func TestValidateRejectsBadShapes(t *testing.T) {
 					t.Errorf("error %q does not mention %q", err, w)
 				}
 			}
-			// Validate and New must agree: a dry run that passes what the real
-			// start refuses is worse than no dry run.
+			// Validate and New must agree, or a dry run passes what a start refuses.
 			if _, nerr := New(cfg); nerr == nil {
 				t.Errorf("New accepted what Validate rejected")
 			}
@@ -349,9 +336,8 @@ func TestValidateRejectsBadShapes(t *testing.T) {
 	}
 }
 
-// An absent or empty section is not an error — the feature is simply off — but
-// building an evaluator out of it is a caller bug, because such an evaluator
-// drops every trace it is handed.
+// An empty section means the feature is off, but building an evaluator from it is a
+// caller bug: it would drop every trace.
 func TestEmptyConfigIsDisabledNotInvalid(t *testing.T) {
 	t.Parallel()
 	var nilCfg *Config
@@ -373,11 +359,9 @@ func TestEmptyConfigIsDisabledNotInvalid(t *testing.T) {
 	}
 }
 
-// UsesScript is what the agent's validateConfig asks to require a transforms
-// file with a sample: section. Validate cannot catch a missing one (it compiles
-// with a placeholder body, so -check-config needs no wiring) while a real start
-// refuses it — so a script policy UsesScript misses, NESTED inside and or
-// composite, passes -check-config and then fails the rollout.
+// Validate compiles scripts with a placeholder body, so it cannot see a missing
+// sample: section. UsesScript is what lets -check-config require one; a nested script
+// policy it misses would pass the dry run and fail the rollout.
 func TestUsesScriptFindsNestedPolicies(t *testing.T) {
 	t.Parallel()
 	and := func(subs ...PolicyConfig) PolicyConfig {
@@ -404,8 +388,7 @@ func TestUsesScriptFindsNestedPolicies(t *testing.T) {
 			if got := cfg.UsesScript(); got != tc.want {
 				t.Fatalf("UsesScript = %v, want %v", got, tc.want)
 			}
-			// The property UsesScript stands in for: without an injected body,
-			// the real start refuses exactly the lists it reports.
+			// Without an injected body, a real start refuses exactly these lists.
 			if _, err := New(cfg); (err != nil) != tc.want {
 				t.Fatalf("New without a script body: err = %v, want an error = %v", err, tc.want)
 			}
@@ -416,9 +399,8 @@ func TestUsesScriptFindsNestedPolicies(t *testing.T) {
 	}
 }
 
-// First match wins, in configured order, and the Decision names the policy that
-// won — that name is the metric label an operator answers "why was this trace
-// kept" with, so it has to be the one rule, not a set.
+// The Decision names the one policy that won: it is the metric label that says why a
+// trace was kept.
 func TestFirstMatchWinsInOrder(t *testing.T) {
 	t.Parallel()
 	errs := pol("errors", TypeStatusCode)
@@ -434,7 +416,6 @@ func TestFirstMatchWinsInOrder(t *testing.T) {
 	if got := mustNew(t, slow, errs).Decide(slowError); got.Policy != "slow" {
 		t.Fatalf("Decide = %+v, want the FIRST matching policy (slow)", got)
 	}
-	// A policy that does not match abstains and the next one decides.
 	fast := mkTrace(2, nil, spanDef{start: 0, end: 1, status: ptrace.StatusCodeError})
 	if got := mustNew(t, slow, errs).Decide(fast); !got.Sampled || got.Policy != "errors" {
 		t.Fatalf("Decide = %+v, want errors after slow abstained", got)
@@ -446,10 +427,9 @@ func TestFirstMatchWinsInOrder(t *testing.T) {
 	}
 }
 
-// The inverted-policy contract, which is where this package deliberately parts
-// from the Collector: a match VETOES and ends the evaluation; no match ABSTAINS
-// and the later policies still decide. The Collector would sample everything the
-// rule does not name, which makes an exclusion silently switch on 100% sampling.
+// An inverted policy's match vetoes; no match abstains, and later policies decide.
+// The Collector would sample everything the rule does not name, so an exclusion
+// would switch on 100% sampling.
 func TestInvertedPolicyAbstainsAndLetsLaterPoliciesDecide(t *testing.T) {
 	t.Parallel()
 	excl := pol("exclude-healthz", TypeStringAttribute)
@@ -468,7 +448,7 @@ func TestInvertedPolicyAbstainsAndLetsLaterPoliciesDecide(t *testing.T) {
 	if got := e.Decide(checkout); !got.Sampled || got.Policy != "errors" {
 		t.Fatalf("Decide = %+v, want errors: a non-matching exclusion must abstain, not sample", got)
 	}
-	// The Collector's reading is one line away, and says what it means.
+	// The Collector's reading needs an explicit catch-all.
 	all := mustNew(t, excl, errs, pol("everything-else", TypeAlwaysSample))
 	plain := mkTrace(3, nil, spanDef{start: 0, end: 1, attrs: map[string]any{"http.route": "/checkout"}})
 	if got := all.Decide(plain); !got.Sampled || got.Policy != "everything-else" {
@@ -476,9 +456,8 @@ func TestInvertedPolicyAbstainsAndLetsLaterPoliciesDecide(t *testing.T) {
 	}
 }
 
-// A policy earlier in the list that samples must not spend a later
-// rateLimiting policy's budget — that is what makes "keep every error, then
-// rate-limit the rest" mean what it reads like.
+// A trace an earlier policy samples must not spend a later rateLimiting policy's
+// budget, so "keep every error, then rate-limit the rest" means what it says.
 func TestEarlierMatchDoesNotSpendTheRateBudget(t *testing.T) {
 	t.Parallel()
 	errs := pol("errors", TypeStatusCode)
@@ -505,10 +484,8 @@ func TestEarlierMatchDoesNotSpendTheRateBudget(t *testing.T) {
 	}
 }
 
-// Names lists every string a Decision can carry, so a caller can create its
-// decision counter's label values up front: a series that only appears once a
-// policy first fires makes "kept nothing" indistinguishable from "does not
-// exist".
+// Names lets a caller create its counter's label values up front; a series that
+// appears only once a policy fires hides a policy that kept nothing.
 func TestNamesCoversEveryDecisionLabel(t *testing.T) {
 	t.Parallel()
 	errs := pol("errors", TypeStatusCode)
@@ -523,8 +500,8 @@ func TestNamesCoversEveryDecisionLabel(t *testing.T) {
 	}
 }
 
-// An assembler that has no resource for a span must lose attribute matching,
-// not the process: pdata panics on a zero-initialised Map.
+// An assembler with no resource for a span must lose attribute matching, not the
+// process: pdata panics on a zero-initialised Map.
 func TestZeroResourceMapIsTolerated(t *testing.T) {
 	t.Parallel()
 	td := ptrace.NewTraces()
@@ -545,9 +522,8 @@ func TestZeroResourceMapIsTolerated(t *testing.T) {
 	}
 }
 
-// Decide runs on whatever goroutines the assembly layer decides makes traces,
-// so the two pieces of mutable state (regex caches, token buckets) have to hold
-// up. Run with -race; the budget assertion is the non-race half.
+// Covers the two pieces of mutable state, regex caches and token buckets. Run under
+// -race; the budget assertion is the non-race half.
 func TestDecideIsSafeForConcurrentUse(t *testing.T) {
 	t.Parallel()
 	attr := pol("attr", TypeStringAttribute)
@@ -567,7 +543,7 @@ func TestDecideIsSafeForConcurrentUse(t *testing.T) {
 		go func(w int) {
 			defer wg.Done()
 			for i := range each {
-				// Distinct route values keep the bounded regex cache churning.
+				// More routes than CacheMaxSize, so the regex cache keeps evicting.
 				tr := mkTrace(byte(w), nil, spanDef{attrs: map[string]any{
 					"http.route": "/orders/" + string(rune('a'+i%26)),
 				}})
@@ -587,12 +563,9 @@ func TestDecideIsSafeForConcurrentUse(t *testing.T) {
 	}
 }
 
-// The probabilistic policy shares agent/tracesample's hash and threshold
-// arithmetic, and this pins the consequence the package doc claims: a tail
-// policy at 50% keeps EXACTLY the traces a head sampler at probability 0.5
-// already kept, so the two stages nest instead of compounding into a quarter.
-// If either side ever changes its hash, salts it, or rounds its threshold
-// differently, this fails.
+// The probabilistic policy shares the head sampler's hash and threshold, so a tail
+// policy at 50% keeps exactly the traces a head sampler at 0.5 kept. Otherwise the
+// two stages would compound into a quarter.
 func TestProbabilisticNestsWithTheHeadSampler(t *testing.T) {
 	t.Parallel()
 	const n = 2000
@@ -642,16 +615,9 @@ func (c *headCapture) ExportTraces(_ context.Context, td ptrace.Traces) error {
 	return nil
 }
 
-// go vet's printf analyser checks errPolicy's ~37 call sites only while it can
-// INFER that errPolicy is a printf wrapper, and it infers that from exactly one
-// shape: a call forwarding the trailing `format string, args ...any` parameters
-// VERBATIM to a printf function. Building the format by concatenation, or the
-// args by append, is enough to lose the inference — and losing it is silent:
-// every call site simply stops being checked, `go vet` still exits 0, and a %d
-// on a string ships. (That is precisely how this regressed once; see errPolicy.)
-//
-// This pins the shape so the next edit to errPolicy either keeps it or fails
-// here, rather than quietly disabling a whole package's format checking.
+// go vet checks errPolicy's call sites only while it can infer that errPolicy is a
+// printf wrapper, which needs the trailing `format string, args ...any` forwarded
+// verbatim to a printf function. Losing that inference is silent.
 func TestErrPolicyKeepsThePrintfWrapperShape(t *testing.T) {
 	t.Parallel()
 	fset := token.NewFileSet()
@@ -670,9 +636,8 @@ func TestErrPolicyKeepsThePrintfWrapperShape(t *testing.T) {
 		t.Fatal("errPolicy not found in tailsample.go")
 	}
 
-	// The last two parameters must be `format string` and `args ...T` (grouped
-	// declarations flattened): the analyser looks for that signature before it
-	// looks at the body at all.
+	// The analyser needs the last two parameters to be `format string` and
+	// `args ...T`. Grouped declarations are flattened first.
 	type param struct {
 		name string
 		typ  ast.Expr
@@ -724,9 +689,8 @@ func TestErrPolicyKeepsThePrintfWrapperShape(t *testing.T) {
 	}
 }
 
-// The two properties the shape above exists to protect, asserted on the helper
-// itself: the rendered text still names the policy, and the cause stays
-// reachable however many wrappers the formatting takes.
+// What the wrapper shape protects: the text names the policy and the cause stays
+// reachable.
 func TestErrPolicyPrefixesAndWraps(t *testing.T) {
 	t.Parallel()
 	leaf := errors.New("boom")
@@ -739,10 +703,8 @@ func TestErrPolicyPrefixesAndWraps(t *testing.T) {
 	}
 }
 
-// A rateAllocation an operator wrote to total exactly 100% must be accepted,
-// including when float summation lands a hair over (compositeShares tolerates
-// a 1e-9 epsilon). A genuine over-allocation (60+60) is still refused by the
-// "rateAllocation over 100%" case above.
+// A rateAllocation totalling exactly 100% must be accepted even when float
+// summation lands a hair over.
 func TestRateAllocationSummingToWholeBudgetIsAccepted(t *testing.T) {
 	cfg := Config{Policies: []PolicyConfig{compositeCfg(10, nil,
 		[]RateAllocationConfig{

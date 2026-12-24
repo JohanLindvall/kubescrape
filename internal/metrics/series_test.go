@@ -19,10 +19,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// TestHistogramLeIsRefusedAtCompile pins the config-load half of the "le" rule.
-// A histogram keyed on a label set containing "le" would split its distribution
-// into one sample per value, each rendering a full bucket set, so the label is
-// refused where its name is known — statically, from the spec plus labelPrefix.
+// A histogram keyed on a label set containing "le" would split its distribution into
+// one sample per value, each rendering a full bucket set, so the label is refused at
+// compile time.
 func TestHistogramLeIsRefusedAtCompile(t *testing.T) {
 	_, err := newTestSet([]Dynamic{{
 		Name:    "h",
@@ -38,8 +37,7 @@ func TestHistogramLeIsRefusedAtCompile(t *testing.T) {
 		t.Errorf("error must name the label and the metric: %v", err)
 	}
 
-	// The prefixed form is the same label and must be refused identically —
-	// the name is checked AFTER labelPrefix is applied.
+	// The name is checked AFTER labelPrefix is applied.
 	if _, err := newTestSet([]Dynamic{{
 		Name: "h2", Type: HistogramType, Value: "ms", Buckets: []float64{1},
 		LabelPrefix: "l", Labels: []string{"e=$bucket"},
@@ -55,13 +53,9 @@ func TestHistogramLeIsRefusedAtCompile(t *testing.T) {
 	}
 }
 
-// TestHistogramResourceLabelLeIsRefusedAtCompile pins the OTHER static door.
-// resourceLabels folds into the same series identity as labels (observeFold
-// XORs its term into the key), so an "le" there splits the distribution
-// identically — and, being a resource attribute, it is the one that meets the
-// generated bucket label downstream once a collector promotes resource
-// attributes onto data points. The guard checked only `labels` and this
-// compiled clean.
+// resourceLabels folds into the same series identity as labels, so an "le" there
+// splits the distribution identically, and it meets the generated bucket label once a
+// collector promotes resource attributes onto data points.
 func TestHistogramResourceLabelLeIsRefusedAtCompile(t *testing.T) {
 	_, err := newTestSet([]Dynamic{{
 		Name:           "h",
@@ -73,8 +67,7 @@ func TestHistogramResourceLabelLeIsRefusedAtCompile(t *testing.T) {
 	if err == nil {
 		t.Fatal("a histogram rule setting le via resourceLabels compiled; want a startup error")
 	}
-	// The message must name the list that carried it, or an operator reads a
-	// refusal about `labels` while staring at a clean `labels`.
+	// The message must name the list that carried it.
 	if !strings.Contains(err.Error(), "resourceLabels") {
 		t.Errorf("error must name the resourceLabels list: %v", err)
 	}
@@ -82,7 +75,7 @@ func TestHistogramResourceLabelLeIsRefusedAtCompile(t *testing.T) {
 		t.Errorf("error must name the label and the metric: %v", err)
 	}
 
-	// labelPrefix composes into resourceLabels too — same name, same refusal.
+	// labelPrefix composes into resourceLabels too.
 	if _, err := newTestSet([]Dynamic{{
 		Name: "h2", Type: HistogramType, Value: "ms", Buckets: []float64{1},
 		LabelPrefix: "l", ResourceLabels: []string{"e=$code"},
@@ -90,7 +83,7 @@ func TestHistogramResourceLabelLeIsRefusedAtCompile(t *testing.T) {
 		t.Error("labelPrefix composing to \"le\" in resourceLabels compiled; want a startup error")
 	}
 
-	// And the data-point door still names ITS list, so the two are told apart.
+	// And the data-point door still names ITS list.
 	_, err = newTestSet([]Dynamic{{
 		Name: "h3", Type: HistogramType, Value: "ms", Buckets: []float64{1},
 		Labels: []string{"le=$code"},
@@ -107,9 +100,8 @@ func TestHistogramResourceLabelLeIsRefusedAtCompile(t *testing.T) {
 	}
 }
 
-// TestHistogramLeIsRefusedByEmitDirect pins the runtime half. A Starlark
-// script's label map is the ONE door whose keys are not known at compile time,
-// so it carries the only remaining check.
+// A Starlark script's label map is the ONE door whose keys are not known at compile
+// time, so EmitDirect checks at runtime.
 func TestHistogramLeIsRefusedByEmitDirect(t *testing.T) {
 	set, err := newTestSet([]Dynamic{
 		{Name: "h", Type: HistogramType, Value: "ms", Buckets: []float64{1, 5}},
@@ -143,8 +135,8 @@ func TestHistogramLeIsRefusedByEmitDirect(t *testing.T) {
 	}
 }
 
-// TestEvictThenReadmitAtCap: at maxSize, a new label set is refused; after the
-// old sample expires and is swept, the SAME refused hash must be admitted.
+// At maxSize a new label set is refused; after the old sample expires and is swept,
+// the SAME refused hash must be admitted.
 func TestEvictThenReadmitAtCap(t *testing.T) {
 	t0 := int64(1_700_500_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -158,10 +150,8 @@ func TestEvictThenReadmitAtCap(t *testing.T) {
 		t.Fatalf("cap drops = %d, want 1", got)
 	}
 
-	// Past expiration + 4 min grace: the sweep deletes u=a. Its single
-	// observation (value 1) never reached an export, so the delete sweep must
-	// emit it once before dropping it (the never-exported guarantee) — then the
-	// sample is gone from the db.
+	// Past expiration + 4 min grace the sweep deletes u=a. It never reached an
+	// export, so the delete must emit it once first.
 	setTimeForTest(time.Unix(t0+60+240, 0))
 	if out := s.snapshot(); len(out) != 1 || out[0].value != 1 {
 		t.Fatalf("expired-but-never-exported sample must ship once on delete: %+v", out)
@@ -181,13 +171,10 @@ func TestEvictThenReadmitAtCap(t *testing.T) {
 	}
 }
 
-// TestCappedDropsAreReportedPerMetricAndOnlyOnceTheyHappen pins what
-// kubescrape_log_metrics_dropped_capped_total{metric} reads: the count per
-// metric NAME (two rules sharing a name share one series, so they must be
-// counted once, not once per rule), and nothing at all for a metric that has
-// dropped nothing — the family is documented as absent until something drops.
-// The counts live on the series, so this walks the set rather than a set-wide
-// map; the concurrent half is what -race checks for the lock-free refusal path.
+// kubescrape_log_metrics_dropped_capped_total{metric} reads a count per metric NAME
+// (two rules sharing a name share one series, counted once), and nothing for a
+// metric that has dropped nothing. The concurrent half is for -race: the refusal path
+// is lock-free.
 func TestCappedDropsAreReportedPerMetricAndOnlyOnceTheyHappen(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_520_000, 0))
 	defer testEpoch.Store(0)
@@ -238,20 +225,16 @@ func TestCappedDropsAreReportedPerMetricAndOnlyOnceTheyHappen(t *testing.T) {
 	}
 }
 
-// TestExpiryEmitsBeforeDiscarding: the snapshot idle branch used to zero a
-// non-aggregating sample WITHOUT emitting it — with maxAge shorter than the
-// export interval (legal; nothing clamps it), every observation made since
-// the last export was silently destroyed: observed at t, exported never.
-// Regression guard for the fix: an observation must appear in at least one
-// export before the idle branch goes quiet on it (expiringSample.exported) —
-// and, the counter being cumulative, the idle branch must not zero it either,
-// so a re-observation continues the running total.
+// With maxAge shorter than the export interval, an observation must still appear in
+// at least one export before the idle branch goes quiet on it
+// (expiringSample.exported). The idle branch must not zero a cumulative counter
+// either: a re-observation continues the running total.
 func TestExpiryEmitsBeforeDiscarding(t *testing.T) {
 	t0 := int64(1_700_510_000)
 	setTimeForTest(time.Unix(t0, 0))
 	defer testEpoch.Store(0)
 
-	// maxAge 10s, export gap 30s — a legal configuration (maxAge: 10s).
+	// maxAge 10s, export gap 30s: a legal configuration.
 	s := newTestSeries(seriesSpec{name: "c", kind: kindCounter, expiration: 10 * time.Second})
 	s.observe(labels{}.set("k", "v"), 1, xxh3.Uint128{}, emptyResource, nil)
 
@@ -270,8 +253,6 @@ func TestExpiryEmitsBeforeDiscarding(t *testing.T) {
 		t.Fatalf("last export = %+v, want the cumulative 2: the idle branch zeroed the counter", last)
 	}
 }
-
-// --- Angle 3: aggregating gauge windows across export cycles ----------------
 
 func TestAggregationsAcrossThreeExports(t *testing.T) {
 	const eps = 1e-6
@@ -305,8 +286,7 @@ func TestAggregationsAcrossThreeExports(t *testing.T) {
 		if len(out) != 1 || math.Abs(out[0].value-c.w1) > eps {
 			t.Errorf("action %d idle export2 = %+v, want %v (kept)", c.action, out, c.w1)
 		}
-		// New values after the seal start a FRESH window (no leakage of the
-		// old min/max/Welford state).
+		// New values after the seal start a FRESH window.
 		setTimeForTest(time.Unix(t0+120, 0))
 		for _, v := range []float64{2, 4} {
 			s.observe(lbls, v, xxh3.Uint128{}, emptyResource, nil)
@@ -319,9 +299,8 @@ func TestAggregationsAcrossThreeExports(t *testing.T) {
 	testEpoch.Store(0)
 }
 
-// TestUnknownAggregationActionsRejected: the action set is deliberately
-// closed (derivable aggregations belong in backend recording rules); an
-// unknown action must fail startup, never silently mean something else.
+// The action set is deliberately closed (derivable aggregations belong in backend
+// recording rules); an unknown action must fail startup.
 func TestUnknownAggregationActionsRejected(t *testing.T) {
 	for _, action := range []string{"stddev", "range", "p99"} {
 		_, err := newTestSet([]Dynamic{{
@@ -333,24 +312,11 @@ func TestUnknownAggregationActionsRejected(t *testing.T) {
 	}
 }
 
-// --- Angle 4: resource grouping ----------------------------------------------
-
-// --- Angle 9: hash domain separation between the three label namespaces -------
-//
-// TestResourceAndDataPointLabelsHaveSeparateHashDomains: the series key used
-// to be a plain sum of combineHash(key,value) over the data-point labels, the
-// resource attributes and the resource labels — all three namespaces folded
-// into ONE accumulator with NO domain tag. A pair contributed as a DATA-POINT
-// label was indistinguishable from the same pair contributed as a RESOURCE
-// attribute (the primary AND check hashes were identical by construction), so
-// the second observation merged into the first sample — recorded under the
-// wrong identity.
-//
-// Reachable whenever two rules share a metric name (a documented feature —
-// "rules sharing a name share one series") and one lifts a key onto the resource
-// that the other keeps on the data point. Regression guard for the fix: the
-// resource contributions fold under a separate hash domain
-// (combineResHash/combineResCheck).
+// The series key folds resource contributions under a separate hash domain
+// (combineResHash). Otherwise a pair on the data point and the same pair on the
+// RESOURCE hash alike, and one merges into the other under the wrong identity. That
+// is reachable when two rules share a metric name and one lifts a key onto the
+// resource.
 func TestResourceAndDataPointLabelsHaveSeparateHashDomains(t *testing.T) {
 	setTimeForTest(time.Unix(1_701_100_000, 0))
 	defer testEpoch.Store(0)
@@ -368,9 +334,8 @@ func TestResourceAndDataPointLabelsHaveSeparateHashDomains(t *testing.T) {
 	set.Add(nil, labelsFrom(map[string]string{"kind": "dp", "tenant": "acme"}), pod, "")
 	set.Add(nil, labelsFrom(map[string]string{"kind": "res", "tenant": "acme"}), pod, "")
 
-	// Ground truth: two DISTINCT identities — {tenant="acme"} on the data point
-	// (resource: pod only) and tenant="acme" on the RESOURCE (no data-point
-	// label). Two data points, each 1.
+	// Two DISTINCT identities: tenant="acme" on the data point, and on the RESOURCE.
+	// Two data points, each 1.
 	exp := &capExporter{}
 	if err := set.Export(context.Background(), exp, 0); err != nil {
 		t.Fatal(err)
@@ -408,11 +373,9 @@ func TestResourceAndDataPointLabelsHaveSeparateHashDomains(t *testing.T) {
 	}
 }
 
-// TestResourceValueSwapDoesNotCollide is the same flaw with a single rule: a
-// data-point label whose NAME matches a resource attribute's name. Pod A's
-// resource says name=A while its line says B, and vice versa — the two sums are
-// the same multiset of (key,value) pairs, so both the hash and the check hash
-// collide EXACTLY and the two pods' observations merge into one sample.
+// The same with a single rule: a data-point label NAMED like a resource attribute.
+// Pod A's resource says A while its line says B, and vice versa: the same multiset
+// of pairs, which must not merge.
 func TestResourceValueSwapDoesNotCollide(t *testing.T) {
 	setTimeForTest(time.Unix(1_701_200_000, 0))
 	defer testEpoch.Store(0)
@@ -433,29 +396,15 @@ func TestResourceValueSwapDoesNotCollide(t *testing.T) {
 	}
 }
 
-// TestDeleteEmitsNeverExportedSample: snapshot() grew an emit-before-reset
-// guard for the `idle > 0` branch (expiringSample.exported), but the branch
-// ABOVE it — `idle >= 4*60`, which DELETES the sample outright — was left alone.
-// It is the same loss, and it is reachable with the same "maxAge below the
-// export interval" configuration the fix was written for: whenever
-//
-//	exportInterval > maxAge + 240s
-//
-// a sample observed just after an export is deleted at the next one, having
-// never been emitted. -logs-metrics-interval=5m with `maxAge: 30s` (both legal,
-// neither clamped nor validated) loses every observation, permanently and
-// silently — the counter reports nothing at all.
-//
-// The package's own TestEvictThenReadmitAtCap asserts exactly this loss
-// (snapshot at t0+300 returns 0 samples for a series observed at t0), so the
-// hole is codified rather than caught.
+// The grace delete must emit a sample that never reached an export. That happens
+// whenever exportInterval > maxAge + 240s, a legal configuration that would
+// otherwise lose every observation silently.
 func TestDeleteEmitsNeverExportedSample(t *testing.T) {
 	t0 := int64(1_700_900_000)
 	setTimeForTest(time.Unix(t0, 0))
 	defer testEpoch.Store(0)
 
-	// maxAge 30s, export interval 5m: both legal, and their combination means
-	// idle == 300-30 == 270 >= 240 at the very first export.
+	// maxAge 30s, export interval 5m: idle == 270 >= 240 at the first export.
 	s := newTestSeries(seriesSpec{name: "c", kind: kindCounter, expiration: 30 * time.Second})
 	s.observe(labels{}.set("k", "v"), 7, xxh3.Uint128{}, emptyResource, nil)
 
@@ -491,11 +440,8 @@ func TestAggregatingGaugeEmittedBeforeDelete(t *testing.T) {
 	}
 }
 
-// TestAggregatingGaugeNotReEmittedAtDelete: once the aggregating branch has
-// snapshotted (and thus exported) a window, the later 4-minute grace-DELETE
-// must NOT emit that same window a second time — the DELETE guard is `!exported`
-// and the aggregating branch now marks the window exported. Without that mark
-// the window is double-counted (emitted at the snapshot AND again at delete).
+// Once a snapshot has exported an aggregating window, the later grace DELETE must NOT
+// emit it a second time: the aggregating branch has to mark the window exported.
 func TestAggregatingGaugeNotReEmittedAtDelete(t *testing.T) {
 	t0 := int64(1_700_900_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -511,8 +457,8 @@ func TestAggregatingGaugeNotReEmittedAtDelete(t *testing.T) {
 		t.Fatalf("first snapshot = %+v, want one sample value 5", got)
 	}
 
-	// Second snapshot past maxAge+grace with no new observation: the DELETE
-	// branch fires and must emit nothing — the window was already exported.
+	// Past maxAge+grace with no new observation: the DELETE branch fires and must
+	// emit nothing.
 	setTimeForTest(time.Unix(t0+400, 0)) // idle = 400-30 = 370 >= 240
 	if got := s.snapshot(); len(got) != 0 {
 		t.Fatalf("delete-time snapshot = %+v, want 0 samples: an already-exported "+
@@ -520,11 +466,9 @@ func TestAggregatingGaugeNotReEmittedAtDelete(t *testing.T) {
 	}
 }
 
-// TestHistogramIdleEmitThroughExport is the end-to-end counterpart to
-// TestHistogramIdleEmitKeepsAllBuckets: it drives the partial-emit scenario
-// through the real Dynamic.Add + Export (OTLP) path and asserts the RENDERED
-// histogram point carries the complete, correct distribution across an idle
-// reset — not just the buckets the last observation touched.
+// End to end through Add and Export: the RENDERED histogram point carries the
+// complete distribution across an idle gap, not just the buckets the last
+// observation touched.
 func TestHistogramIdleEmitThroughExport(t *testing.T) {
 	t0 := int64(1_700_800_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -567,8 +511,7 @@ func TestHistogramIdleEmitThroughExport(t *testing.T) {
 	if s := dp.Sum(); s < 12.9 || s > 13.1 {
 		t.Fatalf("sum = %v, want 13 (5+8)", s)
 	}
-	// Absolute bucket counts [le1, (1,5], (5,7.5], (7.5,10], +Inf]: the value-5
-	// observation must sit in (1,5], not be dropped or misplaced up to (7.5,10].
+	// Absolute bucket counts [le1, (1,5], (5,7.5], (7.5,10], +Inf].
 	got := dp.BucketCounts().AsRaw()
 	want := []uint64{0, 1, 0, 1, 0}
 	if len(got) != len(want) {
@@ -581,19 +524,15 @@ func TestHistogramIdleEmitThroughExport(t *testing.T) {
 	}
 }
 
-// TestHistogramIdleEmitKeepsAllBuckets: with the export interval longer than
-// maxAge, the idle snapshot's emit must carry the COMPLETE cumulative
-// distribution — an observation that lands only in the upper buckets must not
-// narrow what the point reports (with the old one-sample-per-bucket layout
-// that was a real bug; with counts on one sample it is structural, and this
-// pins the emitted copy). The live distribution is NOT reset by going idle (a
-// histogram is cumulative), and the emitted copy must not move with it.
+// With the export interval longer than maxAge, the idle emit must carry the COMPLETE
+// cumulative distribution. Going idle does NOT reset the live histogram, and the
+// emitted copy must not move with it.
 func TestHistogramIdleEmitKeepsAllBuckets(t *testing.T) {
 	t0 := int64(1_700_600_000)
 	setTimeForTest(time.Unix(t0, 0))
 	defer testEpoch.Store(0)
 
-	// maxAge 30s, export gap 60s — a legal configuration.
+	// maxAge 30s, export gap 60s: a legal configuration.
 	s := newTestSeries(seriesSpec{name: "h", kind: kindHistogram,
 		buckets: []float64{1, 5, 7.5, 10}, expiration: 30 * time.Second})
 	lbls := labels{}.set("route", "/x")
@@ -612,8 +551,8 @@ func TestHistogramIdleEmitKeepsAllBuckets(t *testing.T) {
 		t.Fatalf("idle snapshot emitted %d samples, want 1", len(out))
 	}
 	sm := out[0]
-	// Cumulative counts over bounds {1,5,7.5,10} must reflect BOTH
-	// observations: one <=5, both <=10; +Inf (the total) is sm.count.
+	// Cumulative counts over bounds {1,5,7.5,10}: one <=5, both <=10; +Inf (the
+	// total) is sm.count.
 	want := []uint64{0, 1, 1, 2}
 	for i, c := range sm.counts {
 		if c != want[i] {
@@ -624,9 +563,8 @@ func TestHistogramIdleEmitKeepsAllBuckets(t *testing.T) {
 		t.Fatalf("+Inf count = %d, want 2", sm.count)
 	}
 
-	// The live distribution kept counting — and an observation after the
-	// snapshot must not reach the emitted copy (counts is cloned: export
-	// retention and the render both read it after the lock is released).
+	// The live distribution kept counting. A later observation must not reach the
+	// emitted copy: retention and the render read it after the lock is released.
 	s.observe(lbls, 0.5, xxh3.Uint128{}, emptyResource, nil)
 	for i, c := range sm.counts {
 		if c != want[i] {
@@ -763,14 +701,9 @@ func TestGaugeAggregationWindow(t *testing.T) {
 	}
 }
 
-// TestCardinalityWarningNamesTheResourceThatWasRefused pins the cap's warn
-// line. maxCardinality bounds SERIES — (resource, label-combination) pairs —
-// so one agent-wide set shared by every pod on the node exhausts its budget
-// across pods, not across label sets. The line used to name only the label set
-// and the cap ("labels={path=\"/a\"} maxsize=10000"), which reads as one label
-// set against ten thousand: self-contradictory on its face, and no help at all
-// in finding WHICH pod stopped being measured. Naming the resource is what
-// makes the sizing surprise falsifiable from the logs.
+// maxCardinality bounds (resource, label-combination) pairs across every pod on the
+// node, so the warning must name the resource: the label set alone does not say WHICH
+// pod stopped being measured.
 func TestCardinalityWarningNamesTheResourceThatWasRefused(t *testing.T) {
 	t0 := int64(1_700_600_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -787,8 +720,7 @@ func TestCardinalityWarningNamesTheResourceThatWasRefused(t *testing.T) {
 		m.PutStr("k8s.pod.name", pod)
 		return m
 	}
-	// ONE label combination, two pods. The cap binds on the second pod, which
-	// is the whole point: the label set is not what exhausted it.
+	// ONE label combination, two pods: the cap binds on the second pod.
 	lbls := labels{}.set("path", "/a")
 	for _, pod := range []string{"web-0", "web-1"} {
 		r := res(pod)

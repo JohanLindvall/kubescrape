@@ -42,11 +42,11 @@
   Refuse the RENDER rather than ship a StatefulSet that cannot start. The
   binary already refuses `-service-graph` without `-service-graph-token-file`
   (the internal span receiver is reachable from every pod in the cluster and
-  what it accepts is treated as final), but the template used to omit the flag
-  and render the workload anyway — so `serviceGraph.enabled: true` alone
-  installed cleanly and then CrashLoopBackOff'd on every shard, with the reason
-  visible only in a pod log. A helm error naming the value is the same refusal
-  delivered where it can still be acted on. Same shape as
+  what it accepts is treated as final), so rendering the workload without the
+  flag would let `serviceGraph.enabled: true` alone install cleanly and then
+  CrashLoopBackOff on every shard, with the reason visible only in a pod log.
+  A helm error naming the value is the same refusal delivered where it can still
+  be acted on. Same shape as
   `kubescrape.logsMetricsMaxBytes`: the fail() lives in the template, so it
   protects subchart use too, where the parent's schema does not apply.
 */}}
@@ -402,13 +402,12 @@ spec:
   policyTypes: [Ingress]
   ingress:
     # FOUR rules, because these ports have four different audiences and a
-    # NetworkPolicy rule's `from` and `ports` apply TOGETHER. They used to be one
-    # rule, so `serviceGraph.ingest.allowFrom` — whose documented job is to scope
-    # who may push TRACES — silently scoped the internal shard port along with
-    # them and BROKE THE RING at this chart's own default replicas: 2. Shard 0
-    # could no longer reach shard 1, every re-shard hop failed the application's
-    # push, and half of every cross-node edge simply never formed, for a reason
-    # nothing in values.yaml mentions.
+    # NetworkPolicy rule's `from` and `ports` apply TOGETHER. In a single rule,
+    # `serviceGraph.ingest.allowFrom` — whose documented job is to scope who
+    # may push TRACES — would silently scope the internal shard port along with
+    # them and BREAK THE RING at this chart's own default replicas: 2: shard 0
+    # could not reach shard 1, every re-shard hop would fail the application's
+    # push, and half of every cross-node edge would simply never form.
     #
     # 1. The -listen port: /healthz and /readyz, which the kubelet probes, the
     #    /debug index — and /debug/otlp + /debug/otlp/ui, which on a shard
@@ -445,7 +444,7 @@ spec:
             matchLabels:
               app: {{ .Release.Name }}-servicegraph
     {{- /* An endpoint must EXIST, not just be enabled: an empty `ports` list
-           renders `ports: null`, i.e. every port — so allowFrom would have been
+           renders `ports: null`, i.e. every port — so allowFrom would be
            granted the probe, metrics and internal shard ports too. */}}
     {{- if and $sg.ingest.enabled (or $sg.ingest.grpcEndpoint $sg.ingest.httpEndpoint) }}
     # 4. The application OTLP trace ports — the ones allowFrom is FOR, and the

@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-// Package positions is the agent's unified, on-disk position store. A single
-// file holds both the log tailer's per-file read offsets and the journald
-// reader's cursor, so a restart resumes every input from one mounted file.
+// Package positions is the agent's on-disk position store: one file holding the
+// tailer's per-file offsets and the journald cursor.
 //
-// The two producers run on different goroutines and update independent
-// sections; the Store keeps both sections in memory and rewrites the whole
-// document atomically under a mutex, so neither clobbers the other's data.
+// The two producers run on different goroutines, so the store keeps both sections
+// in memory and rewrites the whole document under a mutex.
 package positions
 
 import (
@@ -25,38 +23,29 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// LogPos is one log file's committed position and identity fingerprint:
-// Offset is the committed offset within the CURRENT incarnation at the path,
-// identified by Inode plus the head fingerprint.
+// LogPos is one log file's position: Offset is committed within the CURRENT
+// incarnation at the path, identified by Inode plus the head fingerprint.
 type LogPos struct {
 	Offset          int64  `json:"offset"`
 	Inode           uint64 `json:"inode"`
 	FingerprintLen  int64  `json:"fpLen,omitempty"`
 	FingerprintHash uint64 `json:"fpHash,omitempty"`
-	// Pending names the rotated-away incarnations of this path whose bytes are
-	// not yet fully committed, oldest first — EVERY such incarnation, not only
-	// those holding part of a multi-line group buffered across the rotation (a
-	// plain rename whose fed range has not committed yet is one too). On
-	// restart they are re-read in order before the current file, so nothing
-	// they owe is lost and a straddling group reconstructs even across several
-	// rotations.
+	// Pending names every rotated-away incarnation of this path with
+	// uncommitted bytes, oldest first. A restart re-reads them in order before
+	// the current file, so a group straddling rotations is rebuilt.
 	Pending []Prefix `json:"pending,omitempty"`
 }
 
-// Prefix identifies the owed, not-yet-committed range of a rotated-away
-// incarnation of a log file, by inode plus head fingerprint.
+// Prefix identifies the uncommitted range of a rotated-away incarnation.
 type Prefix struct {
 	Inode           uint64 `json:"inode"`
 	FingerprintLen  int64  `json:"fpLen,omitempty"`
 	FingerprintHash uint64 `json:"fpHash,omitempty"`
-	// From is the commit PROGRESS within the rotated file, not the start of
-	// the range it once owed: a restart re-reads only [From, To).
+	// From is the commit progress: a restart re-reads only [From, To).
 	From int64 `json:"from"`
-	// To is the end of the owed range, or -1 when it is unknown — a drain that
-	// ended unfinished (a mid-drain export failure or the per-drain cap), or a
-	// rotation that happened while the agent was down or while no descriptor
-	// was held — in which case the replay reads the rotated file to EOF and
-	// pins To there.
+	// To is the end of the owed range, or -1 when unknown: the drain did not
+	// finish, or the rotation happened with no descriptor held. The replay then
+	// reads to EOF and pins To there.
 	To int64 `json:"to"`
 }
 
@@ -65,9 +54,8 @@ type doc struct {
 	Logs          map[string]LogPos `json:"logs,omitempty"`
 	JournalCursor string            `json:"journalCursor,omitempty"`
 	// JournalStart is the realtime (microseconds) at which the journald reader
-	// first started without a matching entry: the resume position until there is
-	// one whose cursor can take its place. An agent that predates it ignores
-	// it, and drops it on the next save.
+	// first started without a matching entry: the resume position until a
+	// cursor is stored.
 	JournalStart uint64 `json:"journalStart,omitempty"`
 }
 
@@ -76,54 +64,32 @@ type Store struct {
 	mu   sync.Mutex
 	path string
 	doc  doc
-	// corrupt records that the file existed but failed to decode — a syntax
-	// error keeps nothing, a type error keeps the well-formed entries — so a
-	// missing entry must not be mistaken for a first run (see Corrupt).
+	// corrupt records that the file existed but failed to decode (see Corrupt).
 	corrupt bool
-	// written identifies the document THIS process last renamed into place, so
-	// save can skip a write whose bytes are already durable. It is a 128-bit
-	// xxh3 of the marshalled document rather than the bytes themselves: this is
-	// identity hashing (a collision would skip a write that was needed), which
-	// is what the repo's 128-bit half is for, and retaining the bytes would pin
-	// a second copy of a document that reaches ~1.8 MB at 3000 tracked files.
-	// writtenValid is false until a write of ours has SUCCEEDED, so the first
-	// save of a process always writes: the file on disk may have been left by
-	// an older build, or hand-edited, and its bytes are not ours to assume.
+	// written hashes the document this process last renamed into place, so save
+	// can skip an identical one. A hash because the bytes reach ~1.8 MB, 128-bit
+	// because a collision would skip a needed write. writtenValid is false until
+	// a write succeeds: a file from an earlier process is not ours to assume.
 	written      [16]byte
 	writtenValid bool
-	// logsJSON caches the encoded log section, re-encoded only when it changed
-	// (logsDirty): see encode. It retains one encoded copy of the section —
-	// ~19 KB at 100 tracked files, ~580 KB at 3000 (BenchmarkMarshal's long
-	// containerd paths) — in exchange for not re-marshalling that whole
-	// unchanged map, by reflection and under s.mu, on every journald cursor
-	// commit.
+	// logsJSON caches the encoded log section, so a journald cursor commit does
+	// not re-marshal it. logsDirty says it must be re-encoded.
 	logsJSON  []byte
 	logsDirty bool
 }
 
-// Open loads the store at path, tolerating a missing or corrupt file (it
-// then starts empty; a subsequent Save rewrites it). Any other read error is
-// returned: starting empty on a transient EACCES/EIO would skip every
-// existing log to its end and then overwrite the good file on the next Save,
-// silently losing the entire unshipped window the file exists to protect.
+// Open loads the store at path, starting empty if the file is missing or corrupt.
+// Any other read error is returned: starting empty on a transient EIO would skip
+// every existing log to its end and then overwrite the good file.
 func Open(path string) (*Store, error) {
 	s := &Store{path: path, logsDirty: true}
-	// Sweep temp files left by saves that died between CreateTemp and Rename
-	// (the exact "<base>.tmp-*" shape save creates; nothing ever renames or
-	// reuses one, so they would accumulate forever). Removing a temp that
-	// belongs to a still-live concurrent writer — a terminating pod's agent
-	// overlapping its replacement — is safe: that writer's rename simply
-	// fails, a save the design already treats as losable, and its next save
-	// starts from a fresh temp.
+	// Sweep temp files left by saves that died before Rename. Removing a live
+	// writer's temp (an overlapping agent) only fails that one save.
 	//
-	// List the directory and match the basename prefix in code rather than
-	// embedding the path in a filepath.Glob pattern: a positions path holding
-	// a glob metacharacter ([ * ?) would otherwise make the pattern match — and
-	// remove — files that are not this store's temps.
+	// Match the prefix in code: a glob metacharacter in the path would make
+	// filepath.Glob match, and remove, other files.
 	if entries, err := os.ReadDir(filepath.Dir(path)); err != nil {
-		// Not fatal — a missing or unreadable parent is diagnosed properly
-		// below, on the path where it decides whether saves can work at all —
-		// but worth saying, because it is also why no sweep happened.
+		// Not fatal: a bad parent directory is diagnosed below.
 		slog.Debug("could not list the positions directory to sweep stale temporary files",
 			"dir", filepath.Dir(path), "error", err)
 	} else {
@@ -140,13 +106,6 @@ func Open(path string) (*Store, error) {
 			swept++
 		}
 		if failed > 0 {
-			// Each leftover is a save that died between CreateTemp and Rename,
-			// and one that cannot be removed says the directory is not writable
-			// the way this store needs it — which is the same condition that
-			// will make every save fail (counted
-			// kubescrape_positions_save_errors_total, but only once a save is
-			// attempted, which is one flush interval too late to be the first
-			// thing an operator sees).
 			slog.Warn("could not remove stale positions temporary files; the positions directory may not be writable",
 				"dir", filepath.Dir(path), "entries", failed)
 		} else if swept > 0 {
@@ -158,11 +117,8 @@ func Open(path string) (*Store, error) {
 		if !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		// An absent FILE is a first run; an absent (or non-directory) PARENT
-		// means every save must fail — CreateTemp needs the directory. Callers
-		// only Warn on failed saves, so a mistyped path or an unmounted volume
-		// would run with no persistence at all: refuse it here, at startup,
-		// where the error is fatal and diagnosable.
+		// An absent file is a first run, but without its parent directory every
+		// save fails, and callers only warn. Refuse at startup.
 		dir := filepath.Dir(path)
 		fi, statErr := os.Stat(dir)
 		if statErr != nil {
@@ -171,58 +127,40 @@ func Open(path string) (*Store, error) {
 		if !fi.IsDir() {
 			return nil, fmt.Errorf("positions file %s: parent %s is not a directory", path, dir)
 		}
-		// FIRST RUN, and it is worth one line, because of what follows from it:
-		// with no stored positions -logs-unknown-files=auto resolves to "end",
-		// so every log file that already exists on the node is skipped to its
-		// end as history and its current contents are never exported. That is
-		// the intended behaviour and it is also the single most common "the
-		// agent is not collecting anything" report on a first live run — an
-		// operator who sees this line knows to look at the flag rather than at
-		// the pipeline.
+		// Say so: under -logs-unknown-files=auto existing files are skipped to
+		// their end, which otherwise looks like an agent collecting nothing.
 		slog.Info("no positions file yet; this is a first run for this volume, so existing log files are treated per -logs-unknown-files and the journal starts at its tail",
 			"path", path)
 		return s, nil
 	}
-	// A corrupt file must not wedge startup, but it must not look like a FIRST
-	// RUN either. What a failed decode leaves depends on the error class: a
-	// SYNTAX error decodes nothing (the store comes up empty), while a TYPE
-	// error keeps decoding past the offending value, so the well-formed
-	// entries ARE kept and only the mistyped ones are missing. Either way an
-	// input with no entry must not read as "no store, treat existing files as
-	// history" — that skips it to its end and its whole unshipped window is
-	// lost, silently and indistinguishably from a clean first start. Record
-	// that a store EXISTED so `auto` can choose re-reading (duplicates, which
-	// at-least-once already tolerates) over losing data.
+	// Must not wedge startup, nor look like a first run, which would skip the
+	// unshipped window. A type error keeps the well-formed entries; a syntax
+	// error keeps none.
 	if err := json.Unmarshal(data, &s.doc); err != nil {
 		obs.PositionsCorrupt.Inc()
 		s.corrupt = true
 		slog.Warn("positions file corrupt; whatever decoded is kept, and inputs without an entry are re-read from the start rather than skipped as history",
 			"path", path, "error", err)
 	}
-	// Lifecycle, once: WHERE the agent resumes from. Without it a restart that
-	// silently resumed at zero (a wiped volume, a mistyped -positions-file
-	// pointing somewhere new) looks exactly like a healthy one until the
-	// duplicate records arrive downstream. Counts only — a cursor is opaque and
-	// a path list is unbounded, and neither belongs on a startup line.
+	// A restart resuming from zero (wiped volume, mistyped path) must be visible.
+	// Counts only: a path list is unbounded.
 	slog.Info("positions loaded", "path", path, "entries", len(s.doc.Logs),
 		"bytes", len(data), "journalCursor", s.doc.JournalCursor != "",
 		"journalStart", s.doc.JournalStart != 0, "corrupt", s.corrupt)
 	return s, nil
 }
 
-// Corrupt reports that the positions file existed but failed to decode (in
-// full or in part), so a missing entry is missing for a reason that is NOT
-// "first run". Callers deciding where an unknown file starts must prefer
-// re-reading over skipping to the end.
+// Corrupt reports that the file existed but failed to decode, in full or in part.
+// A missing entry is then not a first run, so callers must re-read unknown files
+// rather than skip to their end.
 func (s *Store) Corrupt() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.corrupt
 }
 
-// Logs returns a copy of the stored log positions, deep through Pending: the
-// caller uses the result on its own goroutine, and a shared slice header
-// would put its appends outside this store's mutex.
+// Logs returns a deep copy of the log positions: the caller uses it outside the
+// mutex, so it must not share a Pending slice.
 func (s *Store) Logs() map[string]LogPos {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -234,9 +172,8 @@ func (s *Store) Logs() map[string]LogPos {
 	return out
 }
 
-// SetLogs replaces the log section and persists. The map and its Pending
-// slices are copied, never retained: the caller keeps mutating both after
-// the call, on a goroutine this store's mutex does not cover.
+// SetLogs replaces the log section and persists. m is deep-copied, so the caller
+// may keep mutating it.
 func (s *Store) SetLogs(m map[string]LogPos) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -249,16 +186,8 @@ func (s *Store) SetLogs(m map[string]LogPos) error {
 	return s.save()
 }
 
-// SetLogsOwned replaces the log section with a map the store TAKES OVER, and
-// persists. The caller must never read or write m (nor any Pending slice it
-// holds) after the call — the store keeps it, and Logs hands copies out from
-// it on other goroutines.
-//
-// It exists for the tailer's saveCheckpoints, which builds a fresh map on every
-// save and drops it on return: SetLogs' defensive copy then duplicated ~3000
-// entries and every Pending slice for nothing, on the single sweep goroutine
-// that serves every log file on the node. Callers that keep their map must use
-// SetLogs.
+// SetLogsOwned is SetLogs without the copy: the store keeps m, so the caller must
+// never read or write it, or a Pending slice in it, after the call.
 func (s *Store) SetLogsOwned(m map[string]LogPos) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,8 +195,7 @@ func (s *Store) SetLogsOwned(m map[string]LogPos) error {
 	return s.save()
 }
 
-// clonePrefixes copies a Pending slice (Prefix holds no reference types, so a
-// slice copy is a deep one); len 0 maps to nil, keeping omitempty encoding.
+// clonePrefixes copies a Pending slice, mapping empty to nil for omitempty.
 func clonePrefixes(p []Prefix) []Prefix {
 	if len(p) == 0 {
 		return nil
@@ -306,36 +234,15 @@ func (s *Store) SetJournalCursor(cursor string) error {
 	return s.save()
 }
 
-// save writes the whole document atomically and durably (write + fsync +
-// rename + best-effort directory sync), unless the document is byte-identical
-// to the one this process last wrote (see below). The caller holds the mutex.
-// Without
-// the fsync a power loss shortly after the rename can leave a zero-length
-// file — and an empty positions file means the tailer skips every existing
-// log to its end and journald seeks to the tail, silently losing the entire
-// unshipped window, precisely when durability matters most.
+// save writes the whole document atomically and durably. The caller holds the
+// mutex. Without the fsync a power loss after the rename can leave an empty file,
+// and the unshipped window is then skipped. The directory sync is best effort.
 //
-// A failure is counted here (kubescrape_positions_save_errors_total), not at
-// the call sites: callers only Warn and carry on, so offsets silently not
-// persisting — a bad path, a read-only mount, a full disk — would otherwise
-// leave every metric flat while a restart re-reads or skips a stale window.
+// Failures are counted here because callers only warn and carry on.
 //
-// A save whose document is byte-identical to the one this process last wrote
-// is SKIPPED. That is not an optimisation with a semantic cost: writing bytes
-// that are already durable at that path changes nothing on disk, and it is
-// what the two fsyncs are spent on. Measured on ext4/nvme, one save is ~11 ms
-// at 100 tracked files and ~15 ms at 3000, of which ~11 ms is the two fsyncs
-// and the rest is marshalling — so the skip turns the tailer's 10-second
-// cadence on a quiet node, and every repeat save inside one sweep, from a
-// whole-node stall into a marshal.
-//
-// The one behaviour it gives up is re-asserting our document over a
-// concurrent writer's: a terminating pod's agent and its replacement overlap
-// for a few seconds, and where the old code would rename our (identical)
-// document back over the old process's final save, we now leave that one in
-// place while ours is unchanged. Both are complete documents and "last rename
-// wins" already permitted exactly that ordering (see write); as soon as this
-// process makes any progress its next save writes.
+// An unchanged document is not rewritten, which saves two fsyncs (~11 ms). So an
+// overlapping agent's final save may stay in place until ours changes, as "last
+// rename wins" already allows.
 func (s *Store) save() error {
 	data, err := s.encode()
 	if err != nil {
@@ -347,9 +254,7 @@ func (s *Store) save() error {
 		return nil
 	}
 	if err := s.write(data); err != nil {
-		// The identity is cleared, not left stale: a failed write may have
-		// renamed nothing, or (a full disk mid-fsync) left the path holding
-		// something else entirely, so the next save must write unconditionally.
+		// The path may now hold anything, so the next save must write.
 		s.writtenValid = false
 		obs.PositionsSaveErrors.Inc()
 		return err
@@ -358,15 +263,9 @@ func (s *Store) save() error {
 	return nil
 }
 
-// encode renders the document save writes, byte-identical to
-// json.Marshal(&s.doc) (TestEncodeMatchesMarshal) — so the on-disk format and
-// save's identity skip are unchanged — but re-marshals the log section only
-// when it CHANGED since the last encode. SetJournalCursor runs once per settled
-// journald batch (every -journald-flush-interval, 2s by default), and it used to
-// re-marshal the tailer's whole unchanged map with it: ~6000 allocations and
-// ~1.5 MB allocated at 3000 tracked files, under the mutex the tailer's saves
-// wait on, where the cursor-only encode is 3 allocations (BenchmarkMarshal).
-// The caller holds the mutex.
+// encode renders exactly what json.Marshal(&s.doc) would, re-marshalling the log
+// section only when it changed: a journald cursor commit otherwise costs ~1.5 MB
+// at 3000 files, under the mutex. The caller holds the mutex.
 func (s *Store) encode() ([]byte, error) {
 	if s.logsDirty {
 		s.logsJSON = nil
@@ -411,14 +310,9 @@ func (s *Store) encode() ([]byte, error) {
 	return append(data, '}'), nil
 }
 
-// write is save's I/O half: unique temp file, fsync, rename, best-effort
-// directory sync.
 func (s *Store) write(data []byte) error {
-	// Unique temp name (not a fixed ".tmp"): a terminating pod's agent and
-	// its replacement can briefly run concurrently, and with a shared name
-	// one writer could rename the other's half-written file into place.
-	// Each writer renames only its own fully-synced file; last rename wins
-	// with a complete document either way.
+	// A unique name, because a terminating agent and its replacement can overlap:
+	// with a shared one, a writer could rename the other's half-written file.
 	tmp, err := os.CreateTemp(filepath.Dir(s.path), filepath.Base(s.path)+".tmp-*")
 	if err != nil {
 		return err
@@ -439,8 +333,6 @@ func (s *Store) write(data []byte) error {
 	return nil
 }
 
-// writeAndSync writes data and fsyncs before closing, so the rename that
-// follows cannot surface a zero-length file after a power loss.
 func writeAndSync(f *os.File, data []byte) error {
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()

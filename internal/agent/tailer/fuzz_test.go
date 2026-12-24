@@ -10,21 +10,17 @@ import (
 	"time"
 )
 
-// FuzzFeedLine pushes arbitrary byte lines (split on '\n', as consume does)
-// through feedLine on a containerd file, with the trace-joining stage on and
-// off and varying entry-size limits. Invariants: no panics anywhere in the
-// two-stage pipeline; watermark never exceeds the total bytes fed; every
-// batched entry's [start, offset) range lies within the fed bytes with
-// start <= offset, and offsets are non-decreasing per stream; stopPipeline
-// drains without panicking and emits only in-bounds entries.
+// FuzzFeedLine pushes arbitrary lines through feedLine, with trace joining on and off and
+// varying entry limits. The watermark stays within the bytes fed, every entry's [start,
+// offset) is in bounds, offsets do not decrease per stream, and stopPipeline drains
+// without panicking.
 func FuzzFeedLine(f *testing.F) {
 	ts := timeNowCRI()
 	seeds := []string{
-		// Plain CRI traffic.
 		ts + " stdout F hello\n" + ts + " stderr F world\n",
-		// P/F fragment runs, including an unclosed trailing run.
+		// Fragment runs, one left open.
 		ts + " stdout P frag1\n" + ts + " stdout P frag2\n" + ts + " stdout F end\n" + ts + " stdout P dangling\n",
-		// Stack-trace continuation lines (multiline join) after a CRI line.
+		// Stack-trace continuation lines.
 		ts + " stderr F panic: boom\n" + ts + " stderr F \tat main.go:1\n" + ts + " stderr F \tat main.go:2\n",
 		// Non-CRI passthrough, NULs, invalid UTF-8, CRI lookalikes.
 		"not a cri line\n\x00\x01\x02\n\xff\xfe bad utf8\n" +
@@ -35,7 +31,6 @@ func FuzzFeedLine(f *testing.F) {
 			ts + " stdout P\n" + ts + " stdout F\n",
 		// Timestamps going backwards mid-run.
 		"2026-07-05T10:00:01Z stdout P new\n2020-01-01T00:00:00Z stdout F old\n",
-		// Empty lines and whitespace.
 		"\n\n   \n\t\n",
 		// Interleaved streams splitting fragment runs.
 		ts + " stdout P a\n" + ts + " stderr P b\n" + ts + " stdout F c\n" + ts + " stderr F d\n",
@@ -43,12 +38,12 @@ func FuzzFeedLine(f *testing.F) {
 	for _, s := range seeds {
 		f.Add([]byte(s), true, byte(0))
 		f.Add([]byte(s), false, byte(0))
-		f.Add([]byte(s), true, byte(1)) // tiny entry cap: exercise truncation/drop paths
+		f.Add([]byte(s), true, byte(1)) // tiny entry cap, to reach truncation and drops
 	}
 	f.Fuzz(func(t *testing.T, data []byte, multiline bool, sizeClass byte) {
 		maxEntry := 1 << 20
 		if sizeClass%2 == 1 {
-			maxEntry = 96 // small cap: over-limit truncation and drop paths
+			maxEntry = 96 // small cap, to reach truncation and drops
 		}
 		tl, file := benchTailer(t, Config{Multiline: multiline, MaxEntryBytes: maxEntry})
 		ctx := context.Background()
@@ -64,7 +59,7 @@ func FuzzFeedLine(f *testing.F) {
 			start := total
 			total += int64(len(line)) + 1
 			if len(line) == 0 {
-				continue // consume drops empty physical lines but the offset advances
+				continue // consume drops empty lines but advances the offset
 			}
 			tl.feedLine(ctx, file, string(line), start, total, time.Now())
 			checkWatermark("after feed")
@@ -95,31 +90,22 @@ func FuzzFeedLine(f *testing.F) {
 	})
 }
 
-// FuzzIngestChunk drives consume — the physical-line splitter from untrusted,
-// tenant-written bytes at arbitrary read-chunk boundaries to the offsets
-// checkpoints are built from — through ingestChunk exactly as every read loop
-// does. FuzzFeedLine does its own '\n' split and never reaches it, so the
-// interacting lineStart/pending/skipEnd/discarding/limited state went unfuzzed.
+// FuzzIngestChunk drives consume, the line splitter that produces checkpoint offsets, at
+// arbitrary chunk boundaries. Rate limiting is off, in drop mode or in pause mode, with an
+// entry cap small enough to reach the oversized-line discard. After every chunk and pause
+// retry:
 //
-// Rate limiting runs off, in DROP mode and in PAUSE mode (readFile's retry is
-// modelled: refill the bucket and consume again before the next read), with a
-// small entry cap so the oversized-line discard window is reachable — the carry
-// cap is MaxEntryBytes+oversizeSlack, so a seed carries a newline-free run past
-// it. Invariants, after every chunk and every pause retry:
+//   - lineStart + len(pending) == readPos;
+//   - skipEnd <= lineStart, and skipEnd is 0 or follows a '\n';
+//   - committed <= lineStart, on a line boundary;
+//   - the watermark is at or below lineStart;
+//   - limited implies pending begins with a whole, non-blank line: blank lines and
+//     discarded tails are handled before the limiter, so they cannot pause the file.
 //
-//   - lineStart + len(pending) == readPos (file's state invariant, file.go);
-//   - skipEnd <= lineStart, and skipEnd is 0 or follows a '\n' in the data;
-//   - committed <= lineStart and on a line boundary;
-//   - the watermark sits at or below lineStart;
-//   - limited implies pending begins with a whole, non-blank line: a pause
-//     holds a LINE, never a blank line or a discarded tail, which are handled
-//     ahead of the limiter precisely so they cannot defer the file's reading.
-//
-// After stopPipeline every batched entry's range lies on line boundaries within
-// [0, lineStart]. And with rate limiting off and no oversized line in either
-// run, the entries do not depend on the chunking. (An oversized line is the
-// deliberate exception: consume discards a line longer than the carry cap when
-// it arrives in pieces but feeds it, truncated, when one read holds it whole.)
+// After stopPipeline every entry's range lies on line boundaries within [0, lineStart].
+// With rate limiting off the entries do not depend on the chunking, except for an
+// oversized line: it is discarded when it arrives in pieces but fed, truncated, when one
+// read holds it whole.
 func FuzzIngestChunk(f *testing.F) {
 	ts := timeNowCRI()
 	long := strings.Repeat("x", 4096+200) // past a 96-byte cap's MaxEntryBytes+oversizeSlack
@@ -173,8 +159,7 @@ func FuzzIngestChunk(f *testing.F) {
 					}
 				}
 			}
-			// readFile stops reading a paused file and retries once tokens
-			// refill: model exactly that before every read.
+			// Like readFile: stop reading a paused file and retry once tokens refill.
 			unpause := func() {
 				for n := 0; fl.limited; n++ {
 					if n > len(data)+2 {
@@ -218,7 +203,7 @@ func FuzzIngestChunk(f *testing.F) {
 		}
 		tlB, fB := run(false)
 		if fA.oversized != 0 || fB.oversized != 0 {
-			return // the documented exception: see above
+			return // the exception documented above
 		}
 		if len(tlA.batch) != len(tlB.batch) {
 			t.Fatalf("chunking changed the entry count: %d chunked vs %d whole", len(tlA.batch), len(tlB.batch))

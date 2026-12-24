@@ -29,10 +29,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// mapLister serves PartialObjectMetadata out of a map, standing in for the
-// metadata informer's lister so this test drives the REAL owners.Resolver
-// rather than server_test.go's stub — the cap and the annotation budget both
-// live below the server, and a stub would prove neither.
+// mapLister stands in for the metadata informer's lister, so the test drives
+// the real owners.Resolver: the owner cap and annotation budget live there.
 type mapLister map[string]*metav1.PartialObjectMetadata
 
 func (l mapLister) List(labels.Selector) ([]runtime.Object, error) { return nil, nil }
@@ -55,17 +53,10 @@ type mapNSLister struct {
 func (n mapNSLister) List(labels.Selector) ([]runtime.Object, error) { return nil, nil }
 func (n mapNSLister) Get(name string) (runtime.Object, error)        { return n.l.get(n.ns + "/" + name) }
 
-// THE ATTACK the pod-document ceilings exist for, driven end to end.
-//
-// A tenant with edit rights in ONE namespace creates 100 ReplicaSets each
-// carrying a 200 KiB annotation and points every pod's ownerReferences at all
-// of them. Kubernetes caps neither the ownerReferences count nor the annotation
-// per owner, and one fat owner is shared by every pod that names it, so the pod
-// DOCUMENT — which /v1/nodes/{node}/targets carries once per scrapeable pod on
-// the node, re-derived and re-marshalled on every agent poll, in the singleton
-// the chart requests 128Mi for with no memory limit — grew to ~25 MB per pod.
-// scrape.MaxTargetBytesPerPod cannot see it: the pod's FIRST target is
-// unconditional by design, and this is entirely inside that first target.
+// Kubernetes caps neither a pod's ownerReferences nor the annotations of each
+// owner, and one fat owner is shared by every pod naming it.
+// MaxTargetBytesPerPod cannot help, because a pod's first target is
+// unconditional, so the document itself must be bounded.
 func TestFatOwnerChainCannotInflateThePodDocument(t *testing.T) {
 	const fatOwners = 100
 	const podsOnNode = 5
@@ -120,17 +111,15 @@ func TestFatOwnerChainCannotInflateThePodDocument(t *testing.T) {
 	t.Logf("%d owners x 200 KiB + a 200 KiB namespace annotation, %d pods -> %d byte targets document "+
 		"(unbounded: ~%d MB)", fatOwners, podsOnNode, len(body), podsOnNode*fatOwners*(200<<10)>>20)
 
-	// MaxOwners owners plus the namespace plus the pod itself, each bounded by
-	// kubemeta's per-object annotation budget, times the pods on the node —
-	// plus generous slack for labels, containers and framing. Unbounded this
-	// was ~125 MB.
+	// MaxOwners owners, the namespace and the pod, each within the per-object
+	// annotation budget, times the pods, plus slack for labels, containers and
+	// framing.
 	perPod := (owners.MaxOwners + 2) * (kubemeta.MaxAnnotationBytes + 4096)
 	if want := podsOnNode*perPod + (16 << 10); len(body) > want {
 		t.Errorf("node targets document is %d bytes for %d pods, want at most %d", len(body), podsOnNode, want)
 	}
 
-	// TRUTHFULNESS: a document that is short must say so, or the next reader
-	// takes it for the whole truth. /v1/pods serves the same pod one at a time.
+	// A shortened document must say so.
 	var pod kubemeta.Pod
 	if err := json.Unmarshal(httpGet(t, srv.URL+"/v1/pods/default/web-0"), &pod); err != nil {
 		t.Fatal(err)
@@ -152,11 +141,8 @@ func TestFatOwnerChainCannotInflateThePodDocument(t *testing.T) {
 	}
 }
 
-// The namespace document is copied into EVERY pod document — the enrich memo
-// shares one value per request in memory, but the marshalled response repeats
-// it once per pod, and /v1/pods must serve it standalone. Deduplicating it on
-// the wire would be a response-format change that helps only one of the two
-// routes, so the honest bound is the same per-object annotation budget.
+// The namespace document is repeated in every pod document, so its annotations
+// need the same per-object budget.
 func TestANamespacesAnnotationsAreBoundedInEveryPodDocument(t *testing.T) {
 	ns := mapLister{"default": {ObjectMeta: metav1.ObjectMeta{
 		UID:         "ns-uid",
@@ -213,11 +199,8 @@ func httpGet(t *testing.T, url string) []byte {
 	return body
 }
 
-// /v1/explain answers "why is this pod not scraped?", and an annotation refused
-// at the SOURCE is the one case where every field below the head describes a
-// pod the derivation never saw: podAnnotated reads false because
-// prometheus.io/scrape is genuinely absent from the served document. The head
-// has to say what went, or the endpoint is confidently wrong.
+// When the pod's own annotations were refused, podAnnotated is false for an
+// annotated pod. Explain must say what was dropped, or it is confidently wrong.
 func TestExplainSaysWhenThePodsAnnotationsWereRefused(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{
@@ -225,9 +208,8 @@ func TestExplainSaysWhenThePodsAnnotationsWereRefused(t *testing.T) {
 			Name: "web-0", Namespace: "default", UID: "p", ResourceVersion: "1",
 			Labels: map[string]string{"app": "web"},
 			Annotations: map[string]string{
-				// Over kubemeta.MaxAnnotationValueBytes: a port list nobody
-				// could use, refused whole rather than truncated into a
-				// half-parseable one.
+				// Over kubemeta.MaxAnnotationValueBytes: refused whole, not
+				// truncated into a half-parseable list.
 				scrape.AnnotationScrape: "true",
 				scrape.AnnotationPort:   strings.Repeat("9090,", (kubemeta.MaxAnnotationValueBytes/5)+1),
 			},

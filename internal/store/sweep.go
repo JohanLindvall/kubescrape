@@ -2,10 +2,6 @@
 
 package store
 
-// Tombstone expiry: the pending list every stamp is recorded on, and the sweep
-// that walks it on Run's ticker so its cost is what expired rather than what
-// the store holds.
-
 import (
 	"context"
 	"time"
@@ -13,20 +9,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// pendingExpiry is one stamped tombstone waiting to be swept: a pod record or
-// a container entry.
+// pendingExpiry is one stamped tombstone waiting to be swept. It is only a
+// hint: the sweep re-reads expireAt on the record or entry, which may have been
+// resurrected, re-stamped or replaced since.
 //
-// It is a HINT, never the truth. The truth is the expireAt on the record or
-// entry itself, which the sweep re-reads before removing anything: a tombstone
-// can be resurrected (UpsertPod clears the stamp), re-stamped later (a
-// replayed DeletePod), replaced (a restart re-indexes the ID) or already gone
-// (its pod swept it), and each of those simply makes the hint a no-op. The
-// cost of a stale hint is one map probe.
-//
-// isPod says which map to look in, rather than the emptiness of uid or id: a
-// record keyed by an empty UID is degenerate but perfectly representable, and
-// a discriminator that reads it as a container id would leave that record's
-// tombstone in the store forever.
+// isPod selects the map to look in; an empty uid must not be read as a
+// container id.
 type pendingExpiry struct {
 	when  time.Time
 	uid   types.UID
@@ -34,45 +22,23 @@ type pendingExpiry struct {
 	isPod bool
 }
 
-// stampLocked records a tombstone that sweep must revisit. EVERY assignment to
-// a record's or an entry's expireAt goes through here (there are exactly two
-// callers, deletePodLocked and expireEntryLocked); one that did not would be a
-// tombstone nothing ever reclaims, since the sweep no longer scans the store
-// looking for them.
-//
-// The list is kept in stamp order, which is also expiry order: every stamp is
-// now+ttl for one ttl fixed at construction, and now does not go backwards
-// (time.Now carries a monotonic reading; the injectable test clock only
-// advances). sweep therefore stops at the first unexpired entry instead of
-// walking the rest. Were that ever violated, the entries behind the head would
-// be swept in a later window rather than leak — a delay, not a loss.
+// stampLocked lists a tombstone for sweep. EVERY assignment to an expireAt must
+// be paired with a call, or the tombstone is never reclaimed. Stamps are in
+// expiry order (now plus a fixed ttl), which lets sweep stop at the first
+// unexpired one.
 func (s *Store) stampLocked(p pendingExpiry) {
 	s.pending = append(s.pending, p)
 }
 
-// expired reports whether a tombstone stamp has lapsed. A zero expireAt is
-// the live marker (no tombstone), never "expired at the epoch"; a stamped
-// entry expires strictly AFTER its instant, so an injected test clock sitting
-// exactly on the stamp still resolves. Every expiry decision — the lookups'
-// present-but-unswept checks and sweep itself — goes through here so they
-// cannot disagree on either edge.
+// expired reports whether a tombstone stamp has lapsed. A zero expireAt means
+// live.
 func expired(expireAt, now time.Time) bool {
 	return !expireAt.IsZero() && now.After(expireAt)
 }
 
-// sweep removes expired tombstones. Run calls it periodically; tests call it
-// directly.
-//
-// It walks the PENDING list, not the store. sweep holds the exclusive write
-// lock, so every container lookup, every pod lookup and every node-targets
-// request waits behind it, and the informer's own upserts queue up too — the
-// cost has to be proportional to what expired. Scanning byContainer and pods
-// instead made it proportional to the whole store whether or not anything was
-// due: at 20k pods a sweep with NOTHING to remove measured 0.77-1.02 ms
-// against 73-99 ns now, and it runs on a ticker of ttl/4 clamped to
-// [5s, 60s] — so a short -cache-ttl paid that every five seconds for nothing.
-// Both figures are indicative; the durable claim is
-// TestSweepCostDoesNotScaleWithTheStore, which measures the SHAPE.
+// sweep removes expired tombstones. It walks the pending list, not the store,
+// because it holds the exclusive lock: its cost must follow what expired
+// (TestSweepCostDoesNotScaleWithTheStore).
 func (s *Store) sweep() {
 	now := s.now()
 	s.mu.Lock()
@@ -91,45 +57,25 @@ func (s *Store) sweep() {
 		}
 	}
 	if n > 0 {
-		// Something was actually removed. A sweep that finds nothing due — the
-		// common case, on a ticker as short as every five seconds — must leave
-		// the token alone, or the memo it guards would lapse on that ticker
-		// rather than on change. And it stamps NO node: a tombstone left byNode
-		// in deletePodLocked, so removing one cannot change any PodsOnNode
-		// answer, and stamping would lapse node memos on the same ticker.
+		// Bump only when something was removed, or memos would lapse on the
+		// ticker. No node is stamped: a tombstone has already left byNode.
 		defer s.bumpLocked()
 	}
 	if n == 0 {
 		return
 	}
-	// Compact rather than reslice. A reslice walks the backing array forward
-	// until its capacity runs out and then reallocates, and in the steady state
-	// of one stamp arriving per sweep that is a fresh array every time.
+	// Compact rather than reslice, which would reallocate as the array walks
+	// forward.
 	rest := copy(s.pending, s.pending[n:])
 	clear(s.pending[rest:]) // the moved-from tail keeps its strings alive
 	s.pending = s.pending[:rest]
 	s.pending = shrinkPending(s.pending)
 }
 
-// shrinkPending gives back a pending array that a burst grew and occupancy no
-// longer justifies.
-//
-// A rollout of a 5000-pod deployment stamps three tombstones per pod and then
-// drains them inside one TTL. Reusing the array is the point of compacting, but
-// keeping the PEAK of it for the process lifetime is not — and releasing it only
-// when the list drains to ZERO was not enough, because under steady churn it
-// never does: a single fresh stamp per tick kept an 11,136-slot array (~696 KiB)
-// resident behind ten live entries for as long as the churn lasted. So the test
-// is OCCUPANCY: past maxIdlePendingStamps, an array less than a quarter full is
-// copied into one sized max(2*len, maxIdlePendingStamps). That copies fewer than
-// cap/4 entries, and the new array is at least half full, so a shrink cannot be
-// undone by the next append and the two cannot thrash — each shrink at least
-// halves the capacity, so the copying over a whole drain is geometric.
-//
-// The pending array is the store's largest burst-retained structure, not its
-// only one: Go maps never shrink either, so pods and byContainer keep the bucket
-// arrays of their peak too (~29 B per slot against 64 B per stamp here). Those
-// are the price of map lookups; this one had no such excuse.
+// shrinkPending gives back the memory of a pending array that a burst grew,
+// once it is less than a quarter full. It must not wait for the list to empty,
+// which never happens under steady churn. The new array is at most half as
+// large and has room to grow, so the two cannot thrash.
 func shrinkPending(p []pendingExpiry) []pendingExpiry {
 	c := cap(p)
 	if c <= maxIdlePendingStamps || len(p) >= c/4 {
@@ -141,23 +87,18 @@ func shrinkPending(p []pendingExpiry) []pendingExpiry {
 	return append(make([]pendingExpiry, 0, max(2*len(p), maxIdlePendingStamps)), p...)
 }
 
-// maxIdlePendingStamps is the pending capacity sweep always keeps for reuse:
-// 1024 stamps, ~64 KB, comfortably more than steady-state churn between two
-// ticks. Above it the array is sized by occupancy (shrinkPending), so a burst's
-// high-water mark is not resident forever — drained or not.
+// maxIdlePendingStamps is the pending capacity always kept for reuse (~64 KB).
 const maxIdlePendingStamps = 1024
 
-// sweepContainerLocked removes one container entry if the stamp that listed it
-// is still the entry's own and has lapsed. A restart that re-indexed the ID
-// installed a fresh entry with no stamp, and this must not remove that.
+// sweepContainerLocked removes one container entry if its own stamp has lapsed;
+// a restart may have re-indexed the ID since.
 func (s *Store) sweepContainerLocked(id string, now time.Time) {
 	if e := s.byContainer[id]; e != nil && expired(e.expireAt, now) {
 		delete(s.byContainer, id)
 	}
 }
 
-// sweepPodLocked retires one lapsed pod tombstone and every index that still
-// points at it.
+// sweepPodLocked removes one lapsed pod tombstone from every index.
 func (s *Store) sweepPodLocked(uid types.UID, now time.Time) {
 	rec := s.pods[uid]
 	if rec == nil || !expired(rec.expireAt, now) {

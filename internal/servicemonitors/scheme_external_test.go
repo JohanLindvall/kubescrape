@@ -13,10 +13,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// End to end through the real derivation: a PodMonitor endpoint declaring
-// `scheme: HTTPS` beside a bearer credential must yield an https:// target —
-// the credential rides on the target either way, so the scheme is the only
-// thing standing between it and the pod network in cleartext.
+// End to end through the real derivation: the credential rides on the target
+// either way, so only the scheme keeps it from crossing the network in cleartext.
 func TestUpperCaseSchemeMonitorTargetIsHTTPS(t *testing.T) {
 	pm, err := servicemonitors.ParsePodMonitor(&unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{"namespace": "tenant", "name": "pm"},

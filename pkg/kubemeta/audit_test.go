@@ -4,8 +4,7 @@ package kubemeta
 
 import "testing"
 
-// TestAudit_NormalizeContainerID covers every runtime prefix plus garbage, and
-// pins idempotence (the agent and the HTTP handler both normalize).
+// The agent and the HTTP handler both normalise, so it must be idempotent.
 func TestAudit_NormalizeContainerID(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"containerd://abc123", "abc123"},
@@ -34,7 +33,7 @@ func TestAudit_NormalizeContainerID(t *testing.T) {
 		if again := NormalizeContainerID(got); again != got {
 			t.Errorf("NOT IDEMPOTENT: NormalizeContainerID(%q) = %q, then %q", tc.in, got, again)
 		}
-		// The result must never retain a colon — that is what makes it idempotent.
+		// No colon may remain: that is what makes it idempotent.
 		for _, r := range got {
 			if r == ':' {
 				t.Errorf("NormalizeContainerID(%q) = %q still contains a colon", tc.in, got)

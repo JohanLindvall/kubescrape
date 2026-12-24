@@ -4,14 +4,8 @@
 // precedence: an explicit path, then in-cluster credentials, then the default
 // loading rules.
 //
-// It is a SUBPACKAGE of internal/cli rather than a function in it, and the
-// reason is linkage, not taste. clientcmd drags k8s.io/client-go and the API
-// machinery in with it, and internal/cli is imported by both binaries for
-// their logger, their shared flag blocks and their memory limit — so a
-// KubeConfig sitting beside those pinned the whole Kubernetes client into an
-// agent built WITHOUT the `events` tag, which is the one thing that tag exists
-// to remove (2.71 MiB of the shipped binary, on top of the 28.65 MiB the tag
-// itself removes). One implementation still, one import away.
+// It is a subpackage of internal/cli because clientcmd links k8s.io/client-go,
+// which an agent built without the `events` tag must not do.
 package kubecfg
 
 import (
@@ -25,14 +19,8 @@ import (
 // KubeConfig prefers an explicit kubeconfig path, then in-cluster config, then
 // the default kubeconfig loading rules ($KUBECONFIG, ~/.kube/config).
 //
-// When the in-cluster attempt fails for a reason OTHER than "not in a cluster"
-// and the fallback finds nothing either, the error carries both. The in-cluster
-// one is the diagnosis: a pod with KUBERNETES_SERVICE_HOST set but no readable
-// ServiceAccount token (automountServiceAccountToken: false, a hand-written
-// manifest) otherwise failed startup with clientcmd's "no configuration has
-// been provided, try setting KUBERNETES_MASTER environment variable" — a
-// variable nothing here reads — while the missing token file was named
-// nowhere.
+// When both the in-cluster attempt and the fallback fail, the error carries both:
+// in a pod without a ServiceAccount token the first is the diagnosis.
 func KubeConfig(path string) (*rest.Config, error) {
 	var inClusterErr error
 	if path == "" {

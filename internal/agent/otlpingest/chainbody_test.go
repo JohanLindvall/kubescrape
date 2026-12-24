@@ -2,10 +2,6 @@
 
 package otlpingest
 
-// The ingest log chain's body bound (chainBody, logchain.go): what a nested
-// structured body costs before it is rendered, and what happens when it is
-// over the bound — refused a text view, counted, and still forwarded.
-
 import (
 	"strings"
 	"testing"
@@ -16,10 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// nestedBody wraps a leaf under depth single-entry maps: ~10 wire bytes per
-// level buys an unauthenticated sender the whole 16 MiB body cap below any
-// depth cut-off, which is what made the flat 16-byte charge for an unwalked
-// subtree unenforceable.
+// nestedBody wraps a leaf under depth single-entry maps, at ~10 wire bytes per
+// level.
 func nestedBody(lr plog.LogRecord, depth int, leaf func(pcommon.Map)) {
 	m := lr.Body().SetEmptyMap()
 	for range depth {
@@ -28,11 +22,9 @@ func nestedBody(lr plog.LogRecord, depth int, leaf func(pcommon.Map)) {
 	leaf(m)
 }
 
-// The body bound must hold at EVERY nesting depth: the estimate is the only
-// gate before AsString, so a subtree the walk refuses to descend into has to
-// count as over budget. It is also the depth scrubValue stops at, so what sits
-// below it is unscrubbed and must not become the text view enrichment,
-// log-metrics and the rules read.
+// The estimate is the only gate before AsString, so a subtree the walk does
+// not descend into has to count as over budget. scrubValue stops at the same
+// depth, so what lies below is unscrubbed and must not become the text view.
 func TestDeepBodyIsRefusedRatherThanRendered(t *testing.T) {
 	lr := plog.NewLogRecord()
 	nestedBody(lr, maxBodyScrubDepth+2, func(m pcommon.Map) {
@@ -44,16 +36,14 @@ func TestDeepBodyIsRefusedRatherThanRendered(t *testing.T) {
 			maxBodyScrubDepth+2, maxChainBodyBytes+1, len(body))
 	}
 
-	// The trade the fail-closed cut-off buys: a SMALL body nested past the cap
-	// also skips line-derived processing. Deliberate — it is the same subtree
-	// the scrub walk never reached.
+	// Deliberate: a small body nested past the cap also skips line-derived
+	// processing, since the scrub walk never reached it.
 	small := plog.NewLogRecord()
 	nestedBody(small, maxBodyScrubDepth+2, func(m pcommon.Map) { m.PutStr("payload", "tiny") })
 	if _, ok := chainBody(small); ok {
 		t.Errorf("a body nested past the scrub depth was admitted")
 	}
 
-	// Shallow bodies are unaffected: measured, admitted, rendered.
 	shallow := plog.NewLogRecord()
 	nestedBody(shallow, 2, func(m pcommon.Map) { m.PutStr("payload", "hunter2") })
 	body, ok := chainBody(shallow)
@@ -62,13 +52,11 @@ func TestDeepBodyIsRefusedRatherThanRendered(t *testing.T) {
 	}
 }
 
-// End to end: the refusal is the documented one — body_too_large moves, the
-// record is still forwarded.
+// body_too_large moves and the record is still forwarded.
 func TestDeepBodyCountsBodyTooLargeAndStillForwards(t *testing.T) {
 	exp := &captureExporter{}
 	s := NewServer(ServerConfig{
-		// -enrich is the default, and it alone puts every record through
-		// chainBody: the bound has to hold on the shipped configuration.
+		// -enrich is the default and puts every record through chainBody.
 		Enricher:    NewEnricher(Config{Meta: newMeta(), MetricsMode: MetricsAuto}),
 		EnrichLines: true,
 		Exporter:    exp,

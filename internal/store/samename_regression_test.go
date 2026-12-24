@@ -7,13 +7,9 @@ import (
 	"time"
 )
 
-// A pod name reused by a NEW UID means the old pod is gone. Its own Delete
-// event normally handles that — client-go even synthesizes one from a
-// DeletedFinalStateUnknown tombstone across a relist gap — but every index
-// except byPodName is keyed by UID, so if that delete is ever missed the old
-// record keeps its byNode entry and is served as a live scrape target forever.
-// StatefulSets make the collision routine: stable name, fresh UID per
-// recreation.
+// A pod name reused by a new UID means the old pod is gone, routinely so for
+// StatefulSets. Most indexes are keyed by UID, so if its Delete is missed the old
+// record would stay in byNode as a live scrape target.
 func TestSameNameReplacementRetiresOldRecord(t *testing.T) {
 	s, _ := newTestStore(5 * time.Minute)
 
@@ -23,8 +19,7 @@ func TestSameNameReplacementRetiresOldRecord(t *testing.T) {
 		t.Fatalf("setup: PodsOnNode = %d, want 1", got)
 	}
 
-	// Replacement under the SAME name with a new UID, and NO delete for the
-	// old one — the case a lost delete produces.
+	// Same name, new UID, and no delete for the old one.
 	repl := makePod("uid-new", "web-0", "node-a", "1", map[string]string{"app": "bbb"})
 	s.UpsertPod(repl)
 
@@ -36,8 +31,8 @@ func TestSameNameReplacementRetiresOldRecord(t *testing.T) {
 		t.Errorf("PodsOnNode returned UID %q, want uid-new", pods[0].Pod.UID)
 	}
 
-	// The retired pod is tombstoned, not erased: its containers must stay
-	// resolvable for the TTL so a draining pod's last logs are attributable.
+	// The retired pod is tombstoned, not erased, so that a draining pod's last
+	// logs stay attributable for the TTL.
 	if res := mustGet(t, s, "aaa"); res.Pod.UID != "uid-old" {
 		t.Errorf("old container resolved to UID %q, want uid-old", res.Pod.UID)
 	}

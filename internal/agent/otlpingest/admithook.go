@@ -2,9 +2,8 @@
 
 package otlpingest
 
-// The operator's ingest admission hook (ServerConfig.Admit — the transforms
-// file's ingest: section), applied per pushed resource on all three signals.
-// Not admission CONTROL (admit.go), which bounds what the receiver holds.
+// The operator's ingest admission hook, not admission control (admit.go), which
+// bounds what the receiver holds.
 
 import (
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -14,20 +13,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// admitLogs/admitMetrics/admitTraces apply the operator's ingest admission
-// hook (ServerConfig.Admit — the transforms file's ingest: section) per
-// pushed RESOURCE, AFTER the reserved strip and BEFORE enrichment: a rejected
-// resource is removed and counted, the push is still acked, and an emptied
-// payload acks without a send.
-//
-// Before enrichment deliberately — a rejected sender must not spend a metadata
-// lookup per resource on its way out (the same argument as RejectTraces). AFTER
-// the strip equally deliberately, and it is the half that was wrong: the hook
-// was reading the sender's unverified identity claim one line before the
-// receiver deleted it, so an operator policy keyed on k8s.namespace.name gated
-// nothing at all. The strip costs no lookup, so putting it first preserves the
-// pre-enrichment argument intact. See ServerConfig.Admit for what the hook can
-// therefore key on.
+// admitLogs/admitMetrics/admitTraces apply ServerConfig.Admit per pushed
+// resource: a rejected resource is removed and counted, and the push is still
+// acked. They must run after the reserved strip, or the hook reads an unverified
+// identity claim, and before enrichment, so a rejected sender costs no lookup.
 func (s *Server) admitLogs(ld plog.Logs) {
 	if s.cfg.Admit == nil {
 		return

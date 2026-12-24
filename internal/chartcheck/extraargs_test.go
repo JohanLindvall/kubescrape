@@ -16,41 +16,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// TestFlowSequenceExtraArgsExamplesDoNotSplitAtAComma pins the one thing a
-// golden file cannot see: the extraArgs SNIPPETS the chart documents in
-// comments. helm never evaluates a comment, so every rendered-output test in
-// this package is blind to them — yet a backticked snippet is precisely what an
-// operator copies verbatim.
-//
-// The hazard is YAML's, not the chart's: a PLAIN scalar inside a flow sequence
-// ends at the comma, so `extraArgs: [-monitor-namespaces=monitoring,platform]`
-// is two entries, and the chart faithfully renders `- -monitor-namespaces=monitoring`
-// followed by a bare `- platform`. Neither binary inspects flag.Args(), so that
-// stray positional is ignored AND terminates flag.Parse: every extraArgs entry
-// after it is silently never parsed, including one that would otherwise exit 2
-// as undefined. For -monitor-namespaces — a multi-tenancy gate — the mis-parse
-// fails closed to a narrower allowlist whose only trace is a Debug line and
-// kubescrape_monitor_namespace_refused_total, both indistinguishable from the
-// gate working exactly as configured.
-//
-// The invariant asserted is the general one rather than "quote this one line":
-// every element of a documented flow-sequence extraArgs example must be a FLAG.
-// A bare word can only be a plain scalar that split at a comma (or an example
-// that would not work anyway), so the check needs no list of known-bad values
-// and catches the next snippet someone writes. Block-style examples are exempt
-// by construction — a block plain scalar may contain commas — which is why the
-// scan looks only for `extraArgs:` followed by `[`.
-//
-// Two corpora, each with its own floor: the chart and deploy/ manifests, and
-// the MARKDOWN docs (README.md and everything under docs/). The same snippet
-// for the same tenancy gate is documented in both, and the doc copy is the one
-// an operator is likelier to find first — a guard over the chart alone would
-// stay green while README taught the splitting form.
+// A plain scalar in a YAML flow sequence ends at the comma, so
+// `extraArgs: [-monitor-namespaces=a,b]` renders a stray `b`, and Go's flag
+// package stops parsing there: every later extraArgs entry is silently ignored.
+// Operators copy the documented snippets, so each element in one must be a flag.
 func TestFlowSequenceExtraArgsExamplesDoNotSplitAtAComma(t *testing.T) {
 	t.Parallel()
-	// manifestcheck.ManifestFiles, not a glob: it WALKS and takes .yml too, so
-	// a template grouped into a subdirectory (which helm renders exactly like a
-	// flat one) or renamed cannot drop out of the scan silently.
 	manifests, err := manifestcheck.ManifestFiles(
 		chartDir,
 		filepath.Join("..", "..", "deploy"),
@@ -81,20 +52,16 @@ func TestFlowSequenceExtraArgsExamplesDoNotSplitAtAComma(t *testing.T) {
 		for _, p := range problems {
 			t.Error(p)
 		}
-		// The shipped values are all `extraArgs: []`, so only a documented
-		// EXAMPLE has elements to check. A scan that silently found none would
-		// go green after a reword moved every snippet out of the matched form —
-		// the same failure as no test at all.
+		// The shipped values are all `extraArgs: []`, so finding no example means the scan
+		// stopped matching.
 		if examples == 0 {
 			t.Errorf("found no non-empty flow-sequence extraArgs example in the %s; the scan has stopped matching the documented form", corpus.name)
 		}
 	}
 }
 
-// The doc corpus is markdown, where the snippet sits in inline backticks and,
-// in CONFIGURATION-METADATA.md, inside a table cell beside other backticked text. This
-// pins that the scan reads those shapes — and that an unquoted example there is
-// reported, which is the whole point of adding the docs to the scan.
+// In the docs the snippet sits in inline backticks, or in a table cell beside
+// other backticked text.
 func TestExtraArgsScanReadsMarkdownSnippets(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -125,9 +92,8 @@ func TestExtraArgsScanReadsMarkdownSnippets(t *testing.T) {
 	}
 }
 
-// extraArgsSplitProblems scans files for single-line flow-sequence extraArgs
-// examples and returns one problem per example element that is not a flag,
-// plus how many non-empty examples it found (the callers' vacuity floor).
+// extraArgsSplitProblems returns one problem per example element that is not a
+// flag, and the number of non-empty single-line examples found.
 func extraArgsSplitProblems(files []string) (problems []string, examples int, err error) {
 	for _, path := range files {
 		b, err := os.ReadFile(path)
@@ -163,8 +129,7 @@ func extraArgsSplitProblems(files []string) (problems []string, examples int, er
 	return problems, examples, nil
 }
 
-// markdownDocs returns readme plus every *.md file under docsDir, WALKED (a
-// doc grouped into a subdirectory must not drop out of the scan) and sorted.
+// markdownDocs returns readme and every *.md file below docsDir.
 func markdownDocs(readme, docsDir string) ([]string, error) {
 	out := []string{readme}
 	err := filepath.WalkDir(docsDir, func(path string, d fs.DirEntry, err error) error {
@@ -183,11 +148,7 @@ func markdownDocs(readme, docsDir string) ([]string, error) {
 	return out, nil
 }
 
-// flowSequenceAfter returns the `[...]` flow sequence following key on line,
-// comment prefix and any surrounding backticks stripped by construction (the
-// slice starts at `[` and ends at the first `]`). Single-line only: every
-// example the chart documents in this form fits on one line, and a multi-line
-// flow sequence in a comment is not a copy-pasteable snippet.
+// flowSequenceAfter returns the single-line `[...]` that follows key.
 func flowSequenceAfter(line, key string) (string, bool) {
 	_, after, ok := strings.Cut(line, key)
 	if !ok {

@@ -14,13 +14,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// A FAILED assignment must leave NO partial mutation. SetKey adds the key with
-// PutEmpty before converting the value, so a conversion error used to leave an
-// Empty-valued attribute behind — which the ingest `admit` hook, fail-open and
-// (then) writable, forwarded while reporting that the hook did nothing.
-// Regression for SetKey's convertibility pre-check. Driven through SetKey
-// directly: admit's view is read-only now (TestAdmitResourceIsReadOnly), so an
-// assignment there is refused before SetKey runs and would pass vacuously.
+// A failed assignment must leave nothing behind: SetKey adds the key before
+// converting the value, so it must check first that the value converts. Driven
+// directly, because admit's read-only view would refuse the assignment before
+// SetKey runs.
 func TestFailedAssignmentLeavesNoPartial(t *testing.T) {
 	m := pcommon.NewMap()
 	if err := (attrsView{m}).SetKey(starlark.String("team"), starlark.NewDict(0)); err == nil {
@@ -31,10 +28,8 @@ func TestFailedAssignmentLeavesNoPartial(t *testing.T) {
 	}
 }
 
-// The sharper half of the same contract: a failed assignment to an EXISTING key
-// must leave that key's value ALONE. The first fix returned the error and left
-// an Empty value; the second removed the key, which DELETED a good pre-existing
-// value — data loss on any payload a failed script leaves behind.
+// A failed assignment to an existing key must leave its value alone, neither
+// emptied nor removed.
 func TestFailedAssignmentPreservesAnExistingValue(t *testing.T) {
 	m := pcommon.NewMap()
 	m.PutStr("service.name", "checkout")
@@ -55,8 +50,8 @@ func TestFailedAssignmentPreservesAnExistingValue(t *testing.T) {
 	}
 }
 
-// An out-of-range int is the non-type-mismatch failure, and the pre-check has
-// to model it too or it silently diverges from fromStarlark.
+// An out-of-range int fails for another reason than its type, and the check
+// before conversion must cover it too or it diverges from fromStarlark.
 func TestOutOfRangeIntLeavesTheExistingValue(t *testing.T) {
 	m := pcommon.NewMap()
 	m.PutStr("n", "original")
@@ -69,13 +64,10 @@ func TestOutOfRangeIntLeavesTheExistingValue(t *testing.T) {
 	}
 }
 
-// admit is a PREDICATE, and the resource it judges is read-only. It used to be
-// handed the writable view, so a script that wrote and then erred forwarded
-// its write — breaking the fail-open contract ("a hook error did nothing")
-// that the targets hook keeps by restoring the pre-script target — and a
-// successful write persisted too, undocumented, after the receipt-time strip
-// the hook runs behind. An assignment is now a script error: counted, admitted
-// (fail-open), and the resource is exactly what arrived.
+// admit is a predicate, so its resource is read-only. A write would survive a
+// later script error, breaking the rule that a failed hook did nothing, and it
+// would land after the receipt-time strip. An assignment is a script error:
+// counted, and admitted unchanged.
 func TestAdmitResourceIsReadOnly(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
 		{"a write then an error", "      resource[\"team\"] = \"written\"\n      fail(\"boom\")\n"},
@@ -99,7 +91,6 @@ func TestAdmitResourceIsReadOnly(t *testing.T) {
 			}
 		})
 	}
-	// Reading is unaffected.
 	w := hookWrapper(t, "ingest: |\n  def admit(resource):\n      return \"keep\" in resource and resource[\"keep\"] != \"me\"\n")
 	m := pcommon.NewMap()
 	m.PutStr("keep", "me")
@@ -108,11 +99,8 @@ func TestAdmitResourceIsReadOnly(t *testing.T) {
 	}
 }
 
-// dupKeyLogs decodes a one-record logs payload whose record and resource
-// attributes are ORDERED lists, so a key may repeat. OTLP/JSON is the one
-// encoder reachable from here that can express that — every pcommon.Map setter
-// resolves through Get and overwrites — and it models attributes as the
-// repeated field they are on the wire, which pdata's decoder keeps verbatim.
+// dupKeyLogs decodes a one-record payload whose attribute lists may repeat a
+// key. It uses OTLP/JSON because every pcommon.Map setter overwrites.
 func dupKeyLogs(t *testing.T, res, rec string) plog.Logs {
 	t.Helper()
 	doc := `{"resourceLogs":[{"resource":{"attributes":[` + res +
@@ -129,7 +117,7 @@ func strKV(k, v string) string {
 	return `{"key":"` + k + `","value":{"stringValue":"` + v + `"}}`
 }
 
-// keysOf lists m's keys in storage order — Get cannot see a duplicate.
+// keysOf lists m's keys in storage order; Get cannot see a duplicate.
 func keysOf(m pcommon.Map) []string {
 	var ks []string
 	for k := range m.All() {
@@ -138,13 +126,9 @@ func keysOf(m pcommon.Map) []string {
 	return ks
 }
 
-// A script's delete and overwrite act on EVERY occurrence of a key. pdata's
-// Remove and PutEmpty stop at the FIRST match, and an OTLP attribute list is a
-// repeated field, so a sender that wrote an attribute twice kept a copy through
-// `attrs[k] = None` (the script itself still read `k in attrs` as True) and
-// shipped its original value beside an overwrite — an operator's redaction
-// bypassed by repetition, the hole otlpingest's removeAll closed for the
-// receipt-time strip.
+// A sender may repeat an attribute, and pdata's Remove and PutEmpty stop at the
+// first match. A script's delete or overwrite must reach every occurrence, or
+// repeating a key bypasses an operator's redaction.
 func TestScriptDeleteAndOverwriteReachEveryDuplicateKey(t *testing.T) {
 	prog, err := Compile([]byte(`logs: |
   def transform(batch):
@@ -189,9 +173,8 @@ func TestScriptDeleteAndOverwriteReachEveryDuplicateKey(t *testing.T) {
 	}
 }
 
-// An overwrite of an ORDINARY key keeps its position, and a delete keeps the
-// order of what is left: the duplicate sweep must not turn every assignment
-// into a move to the end of the map.
+// An overwrite keeps the key's position and a delete keeps the order of the
+// rest.
 func TestAttributeWritesPreserveOrder(t *testing.T) {
 	m := pcommon.NewMap()
 	for _, k := range []string{"a", "b", "c", "d"} {

@@ -2,9 +2,8 @@
 
 package otlpingest
 
-// The "same Kubernetes object" predicate and the payload that told its two
-// former copies apart: container A's ID on the resource, container B's ID on
-// the data points, both containers in ONE pod.
+// Two containers of one pod: container A's ID on the resource, container B's
+// on the data points.
 
 import (
 	"context"
@@ -13,8 +12,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// twoContainerMeta resolves two container ids into the SAME pod: cid-a is
-// container app-a and cid-b is container app-b, both of web-1/pod-uid-1.
+// twoContainerMeta resolves cid-a (app-a) and cid-b (app-b) into one pod.
 func twoContainerMeta() *fakeMeta {
 	pod := kubemeta.Pod{Name: "web-1", Namespace: "default", UID: "pod-uid-1", NodeName: "node1"}
 	return &fakeMeta{
@@ -25,10 +23,8 @@ func twoContainerMeta() *fakeMeta {
 	}
 }
 
-// samePodDifferentContainer is the payload the two predicate copies disagreed
-// on: the resource names container A (plus the sender's own service.name), the
-// data point names container B — a sibling container of the same pod, i.e. a
-// pod-internal exporter describing its co-container.
+// samePodDifferentContainer is the resource, naming container A, of a
+// pod-internal exporter that describes its co-container B.
 func samePodDifferentContainer() map[string]string {
 	return map[string]string{"container.id": "cid-a", "service.name": "sender-chosen"}
 }

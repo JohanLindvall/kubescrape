@@ -17,7 +17,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/tailsample"
 )
 
-// chainOut is p.out for the chain tests: the collector end of the owner chain.
+// chainOut is the collector end of the owner chain.
 type chainOut struct {
 	captureTraces
 }
@@ -25,8 +25,8 @@ type chainOut struct {
 func (*chainOut) ExportLogs(context.Context, plog.Logs) error          { return nil }
 func (*chainOut) ExportMetrics(context.Context, pmetric.Metrics) error { return nil }
 
-// tailCfg is a policy list keeping only traces with an ERROR span, plus a window
-// long enough that nothing decides itself during the test.
+// tailCfg keeps only traces with an ERROR span and has a window that never closes
+// during the test.
 func tailCfg() *tailbuffer.Config {
 	return &tailbuffer.Config{
 		Config: tailsample.Config{Policies: []tailsample.PolicyConfig{{
@@ -54,17 +54,14 @@ func tailChain(t *testing.T, proc *servicegraph.Processor) (*pipelines, serviceg
 	return p, chain, out, func() { cancel(); wg.Wait() }
 }
 
-// The composition rule the whole ordering exists for: edge pairing (and, when it
-// is on, the span-metrics tap) counts REQUESTS, so it must see every span —
-// including the ones tail sampling is about to throw away. Tail sampling is
-// therefore the LAST thing above the exporter, and a span it drops has already
-// been counted by everything above it.
+// Edge pairing and span metrics count requests, so they must see the spans that
+// tail sampling drops: the tail sampler is the last step above the exporter.
 func TestTailSamplingSitsBelowThePairTap(t *testing.T) {
 	proc := servicegraph.NewProcessor(servicegraph.Config{}, nil, slog.New(slog.DiscardHandler))
 	p, chain, out, stop := tailChain(t, proc)
 	defer stop()
 
-	// A CLIENT span with no error: the policy list will drop this trace.
+	// No error, so the policy drops this trace.
 	if err := chain.ExportTraces(context.Background(), oneClientSpan()); err != nil {
 		t.Fatalf("ExportTraces: %v", err)
 	}
@@ -78,17 +75,14 @@ func TestTailSamplingSitsBelowThePairTap(t *testing.T) {
 		t.Fatalf("the tail buffer holds %d spans, want 1", got)
 	}
 
-	// The window never elapses here; the shutdown flush decides it, and the
-	// verdict is drop.
+	// The shutdown flush decides the trace.
 	p.tailBuffer.Flush(context.Background())
 	if got := out.spans(); got != 0 {
 		t.Fatalf("%d spans reached the collector for a trace no policy matched", got)
 	}
 }
 
-// And the keep half, through the same chain: the flush is what makes a graceful
-// stop lose nothing (see agent/tailbuffer's package doc on why a hard kill
-// does).
+// Buffered spans are already acked, so a graceful stop must export the keeps.
 func TestShutdownFlushExportsTheKeeps(t *testing.T) {
 	proc := servicegraph.NewProcessor(servicegraph.Config{}, nil, slog.New(slog.DiscardHandler))
 	p, chain, out, stop := tailChain(t, proc)
@@ -108,8 +102,6 @@ func TestShutdownFlushExportsTheKeeps(t *testing.T) {
 	}
 }
 
-// Off unless configured: the tier must not start buffering traces because the
-// binary can.
 func TestTailSamplingIsOffWithoutPolicies(t *testing.T) {
 	proc := servicegraph.NewProcessor(servicegraph.Config{}, nil, slog.New(slog.DiscardHandler))
 	out := &chainOut{}

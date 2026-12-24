@@ -16,15 +16,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// -max-blocked-lookups exists because the cap it sets is a MEMORY budget
-// divided by a MEASURED per-waiter cost, and the memory in that division is the
-// 128Mi the DEFAULT chart gives this pod. An operator who gives it more, or runs
-// a fleet bigger than the default cap admits, has to be able to say so — the cap
-// was previously a compile-time constant with no production caller for the
-// setter, so a pod given 2Gi still shed at the small-pod number.
-//
-// The flag's default must stay the derivation, not a copy of today's value of
-// it: a hand-typed default drifts silently the moment either constant moves.
+// The cap is a memory budget divided by the measured cost of a waiter. The
+// default must stay that derivation, or it drifts when either constant moves.
 func TestMaxBlockedLookupsDefaultsToTheDerivedCap(t *testing.T) {
 	f := flag.CommandLine.Lookup("max-blocked-lookups")
 	if f == nil {
@@ -48,17 +41,14 @@ func TestCheckWaiterCap(t *testing.T) {
 		wantErr bool
 		wantLog bool
 	}{
-		// 0 and below mean "shed every blocking lookup", which would 503 the
-		// first log line of every container on every node.
+		// 0 or less would shed every blocking lookup.
 		{name: "zero", n: 0, wantErr: true},
 		{name: "negative", n: -1, wantErr: true},
 		{name: "one", n: 1},
 		{name: "the default", n: store.DefaultMaxWaiters},
-		// Exactly at the budget is still within it — the default IS this value,
-		// so warning here would warn on every default start.
+		// The default is exactly this value, so it must not warn.
 		{name: "at the budget", n: store.WaiterBudgetBytes / store.WaiterCostBytes},
-		// Past it is allowed and warned: the operator may have given the pod the
-		// memory, but the multiplication has to be visible somewhere.
+		// Allowed, since the pod may have been given more memory, but warned about.
 		{name: "over the budget", n: store.WaiterBudgetBytes/store.WaiterCostBytes + 1, wantLog: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,15 +72,12 @@ func TestCheckWaiterCap(t *testing.T) {
 	}
 }
 
-// …and the flag has to REACH the shed decision. The setter it drives had no
-// production caller before this flag existed, so the cap was whatever the
-// constant said however much memory the pod had been given; a flag that is
-// parsed and then dropped would look exactly the same from outside.
+// The flag's value must reach the store, not only be parsed.
 func TestWaiterCapReachesTheShedDecision(t *testing.T) {
 	st := newMetadataStore(time.Minute, 1)
 
 	ctx := t.Context()
-	// One blocking lookup for an id no upsert will ever supply: it parks.
+	// No upsert supplies this id, so the lookup parks.
 	go func() { _, _, _ = st.GetContainer(ctx, strings.Repeat("a", 64)) }()
 	deadline := time.Now().Add(10 * time.Second)
 	for st.BlockedLookups() < 1 {
@@ -100,10 +87,9 @@ func TestWaiterCapReachesTheShedDecision(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// The second one is over the cap of 1, so it must be SHED — retryably, not
-	// as a miss: a 404 would tell the agent the container does not exist. The
-	// deadline is what turns "the cap was not applied" into a FAILURE rather
-	// than a hang: without it this lookup simply parks alongside the first.
+	// The second lookup must be shed with a retryable error: a miss would mean that
+	// the container does not exist. The deadline makes an ignored cap fail instead of
+	// hang.
 	shedCtx, shedCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer shedCancel()
 	_, ok, err := st.GetContainer(shedCtx, strings.Repeat("b", 64))

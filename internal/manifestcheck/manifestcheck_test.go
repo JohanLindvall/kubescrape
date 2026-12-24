@@ -10,18 +10,9 @@ import (
 	"testing"
 )
 
-// One file, two workloads. The classification is what decides which binary's
-// flag set a manifest is checked against, so it has to follow the CONTAINER: a
-// per-file verdict asserted one document's flags against the other binary, and
-// a flag that exists in neither would then have been reported as existing in
-// one — the CrashLoop this package exists to catch, passing its own check.
-//
-// Both dash spellings are extracted, because Go's flag package accepts both: a
-// manifest written the GNU way used to yield no flags at all and be asserted on
-// vacuously. So is a QUOTED list item, in either quote style: YAML strips the
-// quotes before the container sees the argument, so `- "-flag=x"` passes the
-// flag exactly as `- -flag=x` does, and it used to be skipped — the same
-// bypass the dash spelling was, one character earlier.
+// One file, two workloads: each document's flags must be checked against the binary
+// its own container runs. Go accepts both dash spellings and YAML strips quotes, so
+// every such spelling passes a flag and must be extracted.
 func TestFlagsClassifiesPerDocumentAndReadsBothDashSpellings(t *testing.T) {
 	dir := t.TempDir()
 	manifest := `apiVersion: apps/v1
@@ -72,11 +63,9 @@ spec:
 	}
 }
 
-// The agent binary is recognised as a WHOLE path. A substring test also
-// matched the agent's state directory, so a service manifest naming
-// /var/lib/kubescrape-agent was asserted against the AGENT's flag set and
-// failed on the service-only flags every service manifest passes. A comment in
-// a chart template is never rendered, so it classifies nothing either.
+// The agent binary is matched as a whole path: the service manifest names the agent's
+// state directory /var/lib/kubescrape-agent. A chart template comment is never
+// rendered, so it classifies nothing either.
 func TestFlagsClassifiesByTheAgentBinaryNotBySubstrings(t *testing.T) {
 	dir := t.TempDir()
 	manifest := `apiVersion: apps/v1
@@ -114,7 +103,6 @@ spec:
 		t.Errorf("a service document was classified as the agent (agent flags = %v)", got)
 	}
 
-	// And each spelling the real manifests use for the binary itself still is.
 	for _, doc := range []string{
 		`command: ["` + AgentCommand + `"]`,
 		`command: [` + AgentCommand + `]`,
@@ -126,9 +114,7 @@ spec:
 	}
 }
 
-// A document with no container spec carries no flags, and a file with none at
-// all is not reported at all — the callers fail when the result is EMPTY, so a
-// phantom entry would be worse than none.
+// Callers fail when the result is empty, so a phantom entry would hide that.
 func TestFlagsSkipsManifestsWithoutContainers(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "rbac.yaml")
@@ -144,16 +130,9 @@ func TestFlagsSkipsManifestsWithoutContainers(t *testing.T) {
 	}
 }
 
-// The manifest corpus is WALKED, and both YAML extensions count.
-//
-// A flat listing of *.yaml was the whole reach of this package: helm renders a
-// template in a subdirectory of templates/ exactly like a flat one, so grouping
-// templates into templates/rbac/ — or renaming one to .yml — took every flag it
-// passes out of the assertion. Nothing would have said so, because the vacuity
-// guard in each binary's test is whole-corpus (it asks only whether ANY
-// manifest was found), so the four flat files kept it green while the new one
-// shipped a flag the binary no longer defines: flag.Parse's ExitOnError, exit 2
-// on every node, one line of container log.
+// helm renders templates in subdirectories and .yml files too. A missed file's flags
+// go unchecked with no other sign, since the callers only ask whether any manifest
+// was found.
 func TestFlagsWalksSubdirectoriesAndBothYAMLExtensions(t *testing.T) {
 	dir := t.TempDir()
 	manifest := func(flagName string) []byte {
@@ -201,12 +180,9 @@ spec:
 	}
 }
 
-// A commented-out list entry is how the raw manifests OFFER an opt-in pipeline,
-// and uncommenting it is the documented way to enable one — so the offer has
-// to name a flag the binary defines, or it is a CrashLoop waiting for whoever
-// follows the docs. OfferedFlags is what makes that assertable: the commented
-// entries, in every spelling Flags reads a live one in, classified per
-// document exactly as Flags classifies, and never mixed into the passed set.
+// Uncommenting an entry is the documented way to enable an opt-in pipeline, so the
+// offer must name a flag the binary defines. The commented entries are classified as
+// Flags does and never mixed into the passed set.
 func TestOfferedFlagsReadsTheCommentedOffersPerBinary(t *testing.T) {
 	dir := t.TempDir()
 	manifest := `apiVersion: apps/v1
@@ -268,8 +244,7 @@ spec:
 	}
 }
 
-// ManifestFiles is the one listing, and it must not pick up the things that sit
-// beside a chart's templates.
+// It must not pick up the other files that sit beside a chart's templates.
 func TestManifestFilesTakesOnlyYAMLAndIsStablyOrdered(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o700); err != nil {
@@ -294,9 +269,8 @@ func TestManifestFilesTakesOnlyYAMLAndIsStablyOrdered(t *testing.T) {
 	}
 }
 
-// ArgEntry is argEntry's grammar applied to one line, returning the VALUE too:
-// internal/chartcheck's values-path scan reads through it, so both scanners of
-// the same templates accept exactly the same argument spellings.
+// internal/chartcheck's values-path scan reads through ArgEntry too, so both scanners
+// accept the same argument spellings.
 func TestArgEntryReadsEverySpellingAndItsValue(t *testing.T) {
 	type got struct {
 		name, value string
@@ -331,9 +305,7 @@ func TestArgEntryReadsEverySpellingAndItsValue(t *testing.T) {
 	}
 }
 
-// Documents splits on the separator LINE, trailing blanks included, and never
-// on a `---` that is not alone in column 0 (an indented block-scalar line, or
-// text that merely contains one).
+// Only a `---` alone in column 0 separates documents, trailing blanks allowed.
 func TestDocumentsSplitsOnSeparatorLinesOnly(t *testing.T) {
 	src := "---\nkind: A\n---  \nkind: B\n  ---\nx: a---b\n---\nkind: C\n"
 	docs := Documents(src)

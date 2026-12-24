@@ -8,10 +8,10 @@
 # only once its whole range has committed — so densely numbered lines written
 # across many rotations must all arrive.
 #
-# The test PROVES it rotated. An earlier version wrote a few hundred kilobytes
-# against the kubelet's 10Mi default, rotated nothing, and passed vacuously —
-# so this asserts the rotation count before it asserts the invariant, and fails
-# loudly if the cluster's threshold makes the write volume a no-op.
+# The test PROVES it rotated. Writing too little for the kubelet's threshold
+# (10Mi by default) rotates nothing and passes vacuously, so this asserts the
+# rotation count before it asserts the invariant, and fails loudly if the
+# cluster's threshold makes the write volume a no-op.
 # hack/kind-config.yaml sets containerLogMaxSize: 1Mi for exactly this reason.
 set -uo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"

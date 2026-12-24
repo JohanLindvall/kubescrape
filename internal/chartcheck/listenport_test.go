@@ -8,14 +8,10 @@ import (
 	"testing"
 )
 
-// Every containerPort, NetworkPolicy port and prometheus.io/port the chart
-// renders is derived from a listen address, and the 32 inline copies read
-// `(split ":" X)._1` — the SECOND colon-separated field. A bracketed IPv6
-// address (`[::]:9090`) therefore rendered containerPort 0, a NetworkPolicy
-// `port: 0` and `prometheus.io/port: ""`; the first two fail the install, the
-// last silently stops the workload's own metrics being scraped. This renders
-// every workload with IPv6 listen addresses on every derived port and requires
-// the real port numbers everywhere.
+// Container ports, NetworkPolicy ports and prometheus.io/port are derived from the
+// listen addresses. Splitting a bracketed IPv6 address at its first ':' gives port
+// 0, which fails the install, or an empty scrape port, which silently stops
+// scraping.
 func TestIPv6ListenAddressesRenderTheirPorts(t *testing.T) {
 	helm := helmBin(t)
 	out := renderAllWorkloads(t, helm,
@@ -51,8 +47,7 @@ func TestIPv6ListenAddressesRenderTheirPorts(t *testing.T) {
 		}
 	}
 
-	// A listen address with no port is one the binary cannot listen on either;
-	// the render refuses it instead of emitting port 0.
+	// The binary cannot listen on an address with no port either.
 	if out, err := templateAllWorkloads(helm, "metrics.listen=localhost"); err == nil || !strings.Contains(string(out), "names no port") {
 		t.Errorf("metrics.listen=localhost rendered (err=%v) instead of failing with a named reason:\n%s", err, out)
 	}

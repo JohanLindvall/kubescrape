@@ -19,15 +19,14 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// feedSegments feeds the unfinished segments' owed ranges into the pipeline,
-// oldest first, before anything newer is read. Lines are fed under their
-// segment's id, so that their commits reach that segment.
+// feedSegments feeds the unfinished segments' owed ranges into the pipeline, oldest
+// first, before anything newer. Lines are fed under their segment's id, so that
+// their commits reach that segment.
 func (t *Tailer) feedSegments(ctx context.Context, f *file) {
 	if len(f.segments) == 0 || f.segmentsFed {
 		return
 	}
-	// Over a clone: retire compacts f.segments in place, and ranging over the
-	// live slice would yield a nil segment.
+	// A clone, because retire compacts f.segments in place.
 	allDone := true
 	for _, sg := range slices.Clone(f.segments) {
 		f.feeding = sg.id
@@ -38,22 +37,17 @@ func (t *Tailer) feedSegments(ctx context.Context, f *file) {
 		}
 		allDone = false
 		t.chargeStall(f, sg, gen, progressBefore)
-		// Stop at the first unfinished segment: a later one's lines must not
-		// precede its remainder.
+		// A later segment's lines must not precede this one's remainder.
 		break
 	}
 	f.feeding = 0
-	// Only when every segment has finished: a segment marked fed is not
-	// replayed again, so a transient failure would strand it.
+	// A segment marked fed is not replayed again, so one failure keeps the flag off.
 	f.segmentsFed = allDone
 }
 
-// chargeStall gives up on a segment whose source stays unreadable. The live
-// tail is not read while a replay is unfinished, so an error that never clears
-// (EACCES, EMFILE, EIO) would stop the file's collection.
-//
-// Feeding, discarding part of an oversized line, and a rewind all count as
-// progress.
+// chargeStall gives up on a segment whose source stays unreadable: the live tail is
+// gated behind the replay, so a permanent error would stop the file's collection.
+// Feeding, discarding part of an oversized line, and a rewind count as progress.
 func (t *Tailer) chargeStall(f *file, sg *segment, gen int, progressBefore int64) {
 	stalled, spent := t.stallSpent(&sg.stalledSince,
 		f.rewindGen != gen || max(sg.fedTo, sg.skipTo) > progressBefore)
@@ -84,12 +78,12 @@ func (t *Tailer) stallSpent(since *time.Time, reset bool) (stalled time.Duration
 	return stalled, stalled >= t.stallLimit
 }
 
-// openSegmentSource returns a readable handle for a segment: the retained fd,
-// which outlives the file's deletion, or else the rotated file found by name.
+// openSegmentSource returns a readable handle for a segment: the retained fd, or the
+// rotated file found by name.
 //
-// A source that no longer exists is counted and the segment retired, since it
-// could never commit its range. retired is false for a transient failure, which
-// keeps the segment for another sweep.
+// A source that no longer exists is counted and the segment retired, since it could
+// never commit. retired is false for a transient failure, which keeps the segment
+// for another sweep.
 func (t *Tailer) openSegmentSource(f *file, p *segment) (fh *os.File, path string, closeFh func(), ok, retired bool) {
 	if p.fd != nil {
 		return p.fd, f.path, func() {}, true, false
@@ -97,16 +91,14 @@ func (t *Tailer) openSegmentSource(f *file, p *segment) (fh *os.File, path strin
 	opened, err := t.findRotated(f, p)
 	if errors.Is(err, os.ErrNotExist) {
 		obs.LogPrefixLost.Inc()
-		// The range is logged because the counter only counts segments. to is
-		// -1 when the end is unknown.
+		// The counter only counts segments. to is -1 when the end is unknown.
 		t.log.Warn("rotated segment source not found; its lines are lost",
 			"path", f.path, "inode", p.inode, "committed", p.committed, "to", p.to)
 		f.retire(p)
-		return nil, "", nil, false, true // retired: nothing to open, nothing owed
+		return nil, "", nil, false, true
 	}
 	if err != nil {
-		// The file may still be there, so the caller must report the pass
-		// unfinished.
+		// The file may still be there.
 		t.log.Warn("looking for a rotated segment's source failed; retrying", "path", f.path, "inode", p.inode, "error", err)
 		return nil, "", nil, false, false
 	}
@@ -134,30 +126,23 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 		// Open-ended: read to EOF and pin the end there.
 		remaining = 1 << 62
 	}
-	// carryBase is the backing array of carry, reused so that reads do not
-	// allocate (see file.pendingBase).
+	// carryBase is the reused backing array of carry (see file.pendingBase).
 	var carry, carryBase []byte
 	cur := from
-	// fed is the end of the last fed line, the only offset commits can reach.
-	// Not from, which may lie inside a discarded line: a segment ending there
-	// could never retire.
+	// fed is the end of the last fed line, the only offset commits can reach. Not
+	// from, which may lie inside a discarded line.
 	fed := max(p.committed, p.fedTo)
 	var lastErr error
-	// Resumed from the segment, or the rest of an oversized line would be fed
-	// as a record.
+	// Or the rest of an oversized line would be fed as a record.
 	discarding := p.discarding
 	buf := t.scratch()
-	// Bounded per sweep: an open-ended segment may be large, and it would hold
-	// the sweep goroutine and build one enormous batch.
+	// Bounded per sweep: an open-ended segment may be large.
 	budget := int64(t.cfg.MaxBytesPerSweep)
-	// A line longer than the budget would never progress if every pass stopped
-	// at the budget. So a pass that spends it mid-line reads on until that line
-	// is fed or a part of it is discarded. overrunFrom is the frontier at that
-	// moment; once it is passed the overrun ends, rather than reading the whole
-	// range.
+	// A pass that spends the budget mid-line reads on until that line is fed or a
+	// part of it discarded, or a line longer than the budget would never progress.
+	// overrunFrom is the frontier at that moment; passing it ends the overrun.
 	overrun := false
 	var overrunFrom int64
-	// One clock read per chunk is precise enough for f.lastFed.
 	var fedAt time.Time
 	for remaining > 0 && (budget > 0 || overrun) {
 		want := remaining
@@ -174,19 +159,16 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 			for {
 				i := bytes.IndexByte(carry, '\n')
 				if i < 0 {
-					// Bound the incomplete line as consume does, instead of
-					// loading an oversized one into memory.
+					// Bound the incomplete line as consume does.
 					if t.overCap(len(carry)) {
 						cur += int64(len(carry))
 						carry = carry[:0]
-						// Counted once per line, not per discarded part or
-						// pass.
+						// Once per line, not per discarded part or pass.
 						if !discarding {
 							f.noteOversized()
 						}
 						discarding = true
-						// Before the flush below: a failed one zeroes the
-						// frontier, which must not be restored afterwards.
+						// Before the flush below, whose failure zeroes the frontier.
 						p.skipTo, p.discarding = cur, true
 					}
 					break
@@ -220,31 +202,27 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 		case budget <= 0 && len(carry) > 0:
 			overrun, overrunFrom = true, max(fed, p.skipTo)
 		}
-		// Export as we go, not a whole rotated file in one payload.
+		// Not a whole rotated file in one payload.
 		if t.maybeFlush(ctx, f) {
-			// The failed flush purged what this pass fed. Reading on would let
-			// later lines commit past that prefix, which would then never be
-			// exported.
+			// The failed flush purged what this pass fed. Reading on would let later
+			// lines commit past that prefix.
 			return false
 		}
 	}
 	if budget <= 0 && remaining > 0 {
-		// p.committed only advances when entries export, so a failed export
-		// still re-reads them.
 		return false
 	}
 	if lastErr != nil && !errors.Is(lastErr, io.EOF) {
-		// Before the open-ended completion below, which would take the error
-		// for EOF and lose the remainder uncounted.
+		// Or the completion below would take the error for EOF and lose the
+		// remainder uncounted.
 		t.log.Warn("reading rotated segment", "path", path, "error", lastErr)
 		return false
 	}
 	if p.to < 0 {
 		// Pin the end at the last fed line: nothing past it can commit.
 		if len(carry) > 0 && !discarding {
-			// Nothing reads past the pinned end again, so the fragment is lost.
-			// While discarding, it belongs to an oversized line that is already
-			// counted.
+			// Nothing reads past the pinned end again. While discarding, the
+			// fragment belongs to an oversized line that is already counted.
 			obs.LogTornFinalLines.Inc()
 			t.log.Warn("unterminated final line lost at rotation", "path", path, "bytes", len(carry))
 		}
@@ -257,8 +235,8 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 		return true
 	}
 	if remaining > 0 && errors.Is(lastErr, io.EOF) {
-		// The source is shorter than the owed range, so the missing tail is
-		// lost. End the segment at the last fed line, or it could never retire.
+		// The missing tail is lost. End the segment at the last fed line, or it could
+		// never retire.
 		obs.LogPrefixLost.Inc()
 		t.log.Warn("rotated segment shorter than its checkpointed range; missing tail lost",
 			"path", path, "committed", p.committed, "to", p.to, "fed", fed)
@@ -268,15 +246,13 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 			f.retire(p) // nothing recoverable at all
 		}
 	}
-	// The owed lines are live, so an entry that spans this segment may claim
-	// its end (see segment.fed).
+	// See segment.fed.
 	p.fed = true
 	return true
 }
 
 // findRotated opens the rotated-away file with p's identity in the log's target
-// directory. An error matching os.ErrNotExist means the file is absent; any
-// other says nothing about it.
+// directory. Only os.ErrNotExist means the file is absent.
 func (t *Tailer) findRotated(f *file, p *segment) (*os.File, error) {
 	if p.fp.Len == 0 && f.inodeReused(p) {
 		return nil, os.ErrNotExist
@@ -309,9 +285,9 @@ func (t *Tailer) findRotated(f *file, p *segment) (*os.File, error) {
 	return nil, os.ErrNotExist
 }
 
-// inodeReused reports whether a later incarnation of the file has p's inode, so
-// that p's own file must be gone. An unrelated file that took the inode is not
-// noticed: without a fingerprint it is replayed as p.
+// inodeReused reports whether a later incarnation of the file has p's inode, so that
+// p's own file must be gone. Accepted: an unrelated file that took the inode is not
+// noticed, and without a fingerprint is replayed as p.
 func (f *file) inodeReused(p *segment) bool {
 	return p.inode == f.inode || slices.ContainsFunc(f.segments, func(sg *segment) bool {
 		return sg.id > p.id && sg.inode == p.inode

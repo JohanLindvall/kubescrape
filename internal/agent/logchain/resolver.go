@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// Package logchain holds the pieces every log-producing pipeline shares.
-//
-// The tailer, journald, the Kubernetes-events reader and the Azure-diagnostics
-// reader all run the same chain over a record — scrub, lift attributes,
-// enrich, log-metrics, keep/drop rules — and each had its own copy of the key
-// resolver that chain needs. Four byte-identical copies plus a fifth
-// open-coded one in the agent's -test-config harness meant every future
-// synthetic key had five places to land, and the copies had already drifted
-// where it mattered (one producer never named its scope, and two JSON field
-// extractors disagreed about integer precision).
+// Package logchain holds the pieces every log-producing pipeline shares: the
+// per-record chain, its key resolver, grouping and batch settlement.
 package logchain
 
 import (
@@ -27,50 +19,27 @@ import (
 )
 
 // SeverityKey is the synthetic key exposing a record's enriched severity to
-// keep/drop rules. It is available to RULES only: metric labels have no such
-// key in production, so a resolver used for labels must not invent one.
-//
-// The name is logline's, not this package's, so the log-metrics engine — which
-// shares the selector language but not this key — can refuse a config naming it
-// instead of compiling a rule that matches nothing.
+// keep/drop RULES. Metric labels must not resolve it; it is defined in logline
+// so the log-metrics engine can refuse a config naming it.
 const SeverityKey = logline.SeverityKey
 
-// Resolver resolves metric label/value keys and rule keys for ONE record: the
-// record's own attributes (line-derived + enriched) first, then the resource's
-// (k8s metadata, the journal unit, the ARM resource).
+// Resolver resolves metric label/value keys and rule keys for one record: its
+// own attributes first, then the lifted ones, then the resource's.
 //
-// The RESOLVED-IDENTITY keys (attrs.ReservedIdentity: k8s.namespace.name,
-// k8s.pod.*, k8s.node.name, container.*, ...) are the exception and resolve
-// RESOURCE-first: identity is a resource concern — routing keys tenancy on the
-// resource's k8s.namespace.name, and a log-derived series' identity is its
-// bound resource — so a record-level copy (a sender's record attribute on the
-// ingest path, a `target: log` lift of the line) must not shadow the resolved
-// value for a logs.rules key or a log-metric label. Record-first, a pushed
-// record declaring k8s.namespace.name=payments satisfied a namespace
-// keep-allowlist and minted that label while the resource it shipped under
-// said otherwise. The record still answers when neither the resource nor a
-// lift carries the key.
+// Resolved-identity keys (attrs.ReservedIdentity) go RESOURCE-first: otherwise
+// a pushed record declaring its own k8s.namespace.name would satisfy a
+// namespace keep rule, or label a metric, against the resource it ships under.
 //
-// The three closures are bound once, at construction; per record only the
-// Record/Resource/Severity fields change, so evaluating a record allocates no
-// closures. Callers keep one Resolver per flush/convert and re-point it.
+// The closures are bound once, so evaluating a record allocates none: keep one
+// Resolver per flush and re-point it.
 type Resolver struct {
-	// Record and Resource are the attribute maps consulted, in that order
-	// (the reverse for a resolved-identity key — see Resolver).
+	// Record and Resource are the attribute maps consulted (see Resolver for
+	// the order).
 	Record, Resource pcommon.Map
-	// Lifted are resource attributes extracted from THIS line by
-	// logAttributes, consulted between the two.
-	//
-	// They are a separate slice only because of where the tailer sits: every
-	// other producer builds its exported resource first and hands the merged
-	// map over as Resource, so their rules and metric labels see line-lifted
-	// keys. The tailer resolves against the FILE's base resource while the
-	// lifted attributes are still a pending []Attr driving the flush grouping
-	// — so the identical logAttributes + logs.rules config selected
-	// differently depending on which producer carried the line, which is
-	// exactly what "one chain, one order" is supposed to rule out. A slice
-	// scan, not a map: rules number in the handful and the scan runs only for
-	// keys a rule or label actually asks for.
+	// Lifted are resource attributes logAttributes extracted from THIS line.
+	// The tailer resolves against the file's base resource before they are
+	// merged in, so without them its rules and labels would select differently
+	// from producers that merge first.
 	Lifted []logattrs.Attr
 	// Severity is the lowercased severity text SeverityKey resolves to.
 	Severity string
@@ -89,31 +58,27 @@ func New() *Resolver {
 	return r
 }
 
-// Set re-points the resolver at one record. Cheaper than allocating a new one
-// per record, which is the point of keeping the closures bound.
+// Set re-points the resolver at one record and clears Lifted.
 func (r *Resolver) Set(rec, res pcommon.Map, severity string) {
 	r.Record, r.Resource, r.Severity = rec, res, severity
 	r.Lifted = nil
 }
 
-// SetLifted adds this line's logAttributes-lifted RESOURCE attributes, which
-// rank between the record's and the resource's. Call after Set.
+// SetLifted adds this line's lifted RESOURCE attributes. Call after Set.
 func (r *Resolver) SetLifted(lifted []logattrs.Attr) { r.Lifted = lifted }
 
 // LabelFn resolves a metric LABEL key (no synthetic keys).
 func (r *Resolver) LabelFn() func(string) string { return r.labelFn }
 
-// ValueFn resolves a metric VALUE key, numerically. The three-valued result is
-// metrics.ValueFunc's: the third says the key was PRESENT in the attributes, so
-// the log-metrics engine can tell "not a number here" from "not here" without a
-// second walk of the ranks.
+// ValueFn resolves a metric VALUE key, numerically; the third result reports the
+// key present (metrics.ValueFunc).
 func (r *Resolver) ValueFn() metrics.ValueFunc { return r.valueFn }
 
 // RuleFn resolves a RULE key, including the synthetic SeverityKey.
 func (r *Resolver) RuleFn() func(string) string { return r.ruleFn }
 
-// liftedValue returns the last lifted attribute for k (last wins, matching
-// how Put applies them to a resource).
+// liftedValue returns the last lifted attribute for k, matching how Put applies
+// them to a resource.
 func (r *Resolver) liftedValue(k string) (any, bool) {
 	for _, v := range slices.Backward(r.Lifted) {
 		if v.Key == k {
@@ -139,13 +104,11 @@ func (r *Resolver) label(k string) string {
 	return ""
 }
 
-// identityLabel is label() for a resolved-identity key: the resource first,
-// then a lift, then the record. See Resolver.
+// identityLabel is label for a resolved-identity key: resource, lift, record.
 //
-// Every producer has already written the lift onto that resource, so there it
-// wins; ingest never writes it, so there the value the sender was RESOLVED to
-// wins. Documented (CONFIGURATION-LOGS.md, log attributes) and pinned by otlpingest's
-// TestLiftsSelectLikeAProducersExceptForIdentity.
+// Producers have already written the lift onto the resource, so there it wins;
+// ingest never writes it, so there the resolved value wins. Documented in
+// CONFIGURATION-LOGS.md, log attributes.
 func (r *Resolver) identityLabel(k string) string {
 	if v, ok := r.Resource.Get(k); ok {
 		return v.AsString()
@@ -159,15 +122,9 @@ func (r *Resolver) identityLabel(k string) string {
 	return ""
 }
 
-// attrString renders a lifted value the way pcommon.Value.AsString would —
-// EXACTLY, floats included. A bare FormatFloat('f') diverged from pcommon's
-// ES6 rendering outside [1e-6, 1e21): the same lifted field minted label
-// "0.0000005" through this path (a lifted RESOURCE attribute, read from the
-// lifted slice) and "5e-7" through the record path (target: log, read back
-// off pdata by AsString) — two series for one value, the divergence the
-// shared resolver exists to end. logattrs.FloatString is that one rendering,
-// shared with the LINE-FIELD path (internal/logline), which had the same
-// divergence for the same reason.
+// attrString must render exactly as pcommon.Value.AsString does, floats
+// included: otherwise one value mints two series depending on whether it was
+// lifted or read back off the record.
 func attrString(v any) string {
 	switch x := v.(type) {
 	case string:
@@ -192,24 +149,12 @@ func (r *Resolver) ruleKey(k string) string {
 	return r.label(k)
 }
 
-// value resolves a numeric key in the SAME order label() resolves a string
-// one: the record's own attributes, then the line-lifted ones, then the
-// resource. It ranked lifted attributes above the record's, so one key could
-// take its label from the record and its VALUE from the resource — the two
-// halves of a log-derived metric disagreeing about which attribute they mean.
+// value resolves a numeric key in the same order label does, so a metric's label
+// and value name the same attribute.
 //
-// Ranking is by PRESENCE, not by convertibility: a present-but-non-numeric
-// value is a miss for this key, not a reason to fall through to a lower rank.
-//
-// present is that same first-present rank rendering NON-EMPTY — exactly what
-// label() would return for the key — and it is answered from THIS walk because
-// it is what tells the log-metrics engine whether to read the line instead
-// (metrics.ValueFunc). Asking the label closure for it afterwards walked all
-// three ranks again on every line whose value key lives on the line, which is
-// the common case.
-//
-// A resolved-identity key ranks resource-first here too (see Resolver), so its
-// label and its value still name the same attribute.
+// Ranking is by presence: a present but non-numeric value is a miss, not a
+// reason to try a lower rank. The third result is whether label would return
+// non-empty for the key.
 func (r *Resolver) value(k string) (float64, bool, bool) {
 	if attrs.ReservedIdentity(k) {
 		if v, ok := r.Resource.Get(k); ok {
@@ -253,9 +198,7 @@ func liftedNumeric(lv any) (float64, bool, bool) {
 	}
 }
 
-// numeric converts a pcommon.Value the way value() needs it, and reports
-// whether it renders non-empty — label()'s answer for the same value, from the
-// one AsString this already pays for.
+// numeric converts v and reports whether it renders non-empty.
 func numeric(v pcommon.Value) (float64, bool, bool) {
 	switch v.Type() {
 	case pcommon.ValueTypeDouble:
@@ -270,15 +213,8 @@ func numeric(v pcommon.Value) (float64, bool, bool) {
 }
 
 // LowerSeverity normalises a record's severity text for SeverityKey selectors.
-//
-// One implementation, because there were five: journald's allocation-free
-// version, the tailer's (which alone handled WARNING, so the same log line
-// selected differently depending on which pipeline carried it) and three plain
-// strings.ToLower calls that allocate on every record for input that is almost
-// always already one of these constants. The constant list covers BOTH
-// vocabularies that reach it: enrich's levels (trace..fatal) and journald's
-// syslog texts (emerg/alert/crit/err/notice — stamped lowercase, and the
-// pipeline whose allocation-free copy this replaced must stay free per entry).
+// The constants cover enrich's levels and journald's syslog texts, so the usual
+// input costs no allocation.
 func LowerSeverity(s string) string {
 	switch s {
 	case "":
@@ -308,9 +244,7 @@ func LowerSeverity(s string) string {
 	case "FATAL", "fatal":
 		return "fatal"
 	}
-	// Anything else lowers only if something is actually upper: returning the
-	// input unchanged keeps unusual-but-already-lower severities free of the
-	// per-record allocation too.
+	// Return already-lower input unchanged, to avoid the allocation.
 	upper := -1
 	for i := 0; i < len(s); i++ {
 		if 'A' <= s[i] && s[i] <= 'Z' {
@@ -333,15 +267,9 @@ func LowerSeverity(s string) string {
 	return string(out)
 }
 
-// RecordSeverity resolves the severity string the rules' __severity__ key
-// sees for a record: the lowercased SeverityText when present, else the OTLP
-// severity-NUMBER band ("trace".."fatal"). The fallback exists for ingest —
-// an SDK may legally set only the number, and this repo's own producers
-// always stamp text, so before it a SeverityNumber-only pushed record
-// resolved __severity__ to "" and a `drop __severity__=error` rule silently
-// missed exactly the records it was written for. The number's fine grades
-// (error2..error4) fold into their band's base word, which is what rules
-// match on.
+// RecordSeverity resolves __severity__ for a record: the lowercased SeverityText,
+// else the severity-NUMBER band's base word. Ingest needs the fallback, since an
+// SDK may legally set only the number.
 func RecordSeverity(lr plog.LogRecord) string {
 	if s := lr.SeverityText(); s != "" {
 		return LowerSeverity(s)

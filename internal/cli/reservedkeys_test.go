@@ -2,33 +2,10 @@
 
 package cli_test
 
-// The structural guard behind the logfmt guarantee: no log call may use a key
-// slog itself writes.
-//
-// logfmt_test.go proves the HANDLER emits logfmt. That is necessary and not
-// sufficient — a call site can still corrupt a record without the handler doing
-// anything wrong, by naming an attribute after a built-in field. slog writes
-// `time=`, `level=` and `msg=` itself and does not dedupe against user
-// attributes, so
-//
-//	log.Debug("...", "level", "container")
-//
-// renders `time=... level=DEBUG msg="..." level=container`. Both pairs are
-// valid logfmt, so a parser accepts the line — and WHICH of the two a consumer
-// keeps depends on the reader: this repo's logfmt.Get keeps the first
-// (TestBuiltinKeyCollisionShadowsRatherThanCorrupts), while a consumer that
-// builds a map from the pairs typically keeps the last. Either way the record's
-// own field is lost to one of them: the line reads as DEBUG to a human and as
-// level="container" to a map-building pipeline, where a severity filter then
-// silently drops it. That is a log line the operator cannot see, produced by
-// code that looks correct.
-//
-// It was a live defect (the cadvisor unresolved-row line, found by reading the
-// agent's actual debug output on a kind cluster), which is why this is a
-// structural check over the whole repo rather than a note in a comment.
-//
-// Deliberately NOT reserved here: "source". slog writes it only under
-// HandlerOptions.AddSource, which cli.NewLogfmtHandler does not set.
+// slog writes time, level and msg itself and does not dedupe, so a call that logs
+// "level" renders two level= pairs, and a consumer that builds a map keeps the
+// wrong one: its severity filter then drops the line. "source" is not reserved,
+// since NewLogfmtHandler does not set AddSource.
 
 import (
 	"go/ast"
@@ -41,11 +18,9 @@ import (
 	"testing"
 )
 
-// reserved are the keys slog's own record fields occupy.
 var reserved = map[string]bool{"time": true, "level": true, "msg": true}
 
-// keyStart is where the attribute arguments begin, per method name. A method
-// not listed here is not a logging call.
+// keyStart is where the attribute arguments begin, per logging method.
 var keyStart = map[string]int{
 	// (msg, args...)
 	"Debug": 1, "Info": 1, "Warn": 1, "Error": 1,
@@ -59,38 +34,29 @@ var keyStart = map[string]int{
 	"With": 0,
 }
 
-// attrsOnly are the methods whose trailing arguments are all slog.Attr values
-// rather than slog's mixed key/value-or-Attr list.
+// attrsOnly are the methods that take only slog.Attr values.
 var attrsOnly = map[string]bool{"LogAttrs": true}
 
-// attrCtors are the slog constructors that take the attribute KEY as their
-// first argument. Each is ONE argument in a log call, where a bare string key
-// is two — which is why a scan stepping by two misaligned on the first Attr.
+// attrCtors are the slog constructors whose first argument is the key. Each call
+// is one argument, where a bare string key takes two.
 var attrCtors = map[string]bool{
 	"String": true, "Int": true, "Int64": true, "Uint64": true, "Float64": true,
 	"Bool": true, "Duration": true, "Time": true, "Any": true, "Group": true,
 }
 
-// reservedUse is one argument that names a key slog writes itself.
 type reservedUse struct {
 	pos token.Pos
 	key string
 }
 
-// reservedKeyUses returns every argument of call that puts a reserved key at
-// the TOP level of the record, walking the arguments the way slog's own
-// argsToAttr consumes them: a string literal is a key and takes its value with
-// it (two slots); a slog.<Ctor>("key", …) call or a slog.Attr{Key: "key"}
-// literal is one Attr (one slot), whose literal key is checked. A slog.Group
-// with an EMPTY key is inlined by slog, so its own arguments are walked as
-// top-level ones; any other group's keys render as "group.key" and cannot
-// collide. An argument of any other shape — a variable, a call returning a
-// string — cannot be classified without type information: it is taken as a
-// key (two slots), the common case, and not checked.
+// reservedKeyUses returns every argument of call that puts a reserved key at the
+// top level of the record. It consumes the arguments as slog does. A group with an
+// empty key is inlined, so its arguments count as top-level; other groups' keys
+// cannot collide. An argument that cannot be classified without types is taken as
+// an unchecked key.
 func reservedKeyUses(call *ast.CallExpr) []reservedUse { return keyUses(call, reserved) }
 
-// keyUses is reservedKeyUses over any key set: every argument of call that puts
-// a key in bad at the TOP level of the record.
+// keyUses is reservedKeyUses for any key set.
 func keyUses(call *ast.CallExpr, bad map[string]bool) []reservedUse {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
@@ -161,7 +127,6 @@ func stringLit(e ast.Expr) (string, bool) {
 	return s, err == nil
 }
 
-// isSlogCtor reports whether c is slog.<Ctor>(…) for a key-taking constructor.
 func isSlogCtor(c *ast.CallExpr) bool {
 	sel, ok := c.Fun.(*ast.SelectorExpr)
 	if !ok || !attrCtors[sel.Sel.Name] {
@@ -180,9 +145,7 @@ func isSlogAttrType(t ast.Expr) bool {
 	return ok && pkg.Name == "slog"
 }
 
-// The scanner itself, over the shapes a pairwise walk got wrong: a positional
-// Attr shifts every later key onto the offset a step-by-two walk skips, a key
-// inside a constructor was never examined, and LogAttrs was not a log call.
+// A positional Attr takes one slot, so it shifts every later key.
 func TestReservedKeyScannerFollowsSlogArgumentRules(t *testing.T) {
 	for _, tc := range []struct {
 		src  string
@@ -227,13 +190,9 @@ func TestNoLogCallUsesASlogReservedKey(t *testing.T) {
 	})
 }
 
-// neverSpellings are the synonyms the vocabulary in cli.go names NEVER, each
-// with the key to use instead. A vocabulary nothing enforces drifts: `file`,
-// `podUID`, `remoteAddr` and three spellings of elapsed time had all crept in
-// beside the entries they duplicate, and a grep for `path=` or `elapsed=` then
-// silently misses the lines that spelled it differently. "reason" is NEVER for
-// the error but a real key for a metric-label classification, so it cannot be
-// listed here.
+// neverSpellings are the synonyms that the vocabulary in cli.go rules out, each
+// with the key to use: a grep for `path=` misses a line that says `file=`.
+// "reason" cannot be listed, as it is a real key for a metric-label classification.
 var neverSpellings = map[string]string{
 	"err":          "error",
 	"cause":        "error",
@@ -259,8 +218,7 @@ func TestNoLogCallUsesANeverSpelling(t *testing.T) {
 	})
 }
 
-// forEachLogCall parses every non-test Go file in the repo and hands each call
-// expression to fn (keyUses decides whether it is a log call).
+// forEachLogCall hands fn every call expression in the repo's non-test Go files.
 func forEachLogCall(t *testing.T, fn func(*token.FileSet, *ast.CallExpr)) {
 	t.Helper()
 	root := filepath.Join("..", "..")
@@ -271,8 +229,6 @@ func forEachLogCall(t *testing.T, fn func(*token.FileSet, *ast.CallExpr)) {
 			return err
 		}
 		if d.IsDir() {
-			// bin/ holds build output; testdata holds fixtures that are not
-			// this repo's code.
 			if n := d.Name(); n == "bin" || n == "testdata" || n == ".git" {
 				return fs.SkipDir
 			}
@@ -283,8 +239,7 @@ func forEachLogCall(t *testing.T, fn func(*token.FileSet, *ast.CallExpr)) {
 		}
 		f, perr := parser.ParseFile(fset, path, nil, 0)
 		if perr != nil {
-			// A file this test cannot parse is not this test's business (build
-			// tags never make a file unparseable; a syntax error fails the build).
+			// A syntax error fails the build anyway.
 			return nil
 		}
 		ast.Inspect(f, func(n ast.Node) bool {

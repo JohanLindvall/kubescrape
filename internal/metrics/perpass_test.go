@@ -10,8 +10,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// fourFieldSource is a stats source published as four func metrics, the shape
-// obs's Register*Stats hooks give every multi-field snapshot. Each call bumps
+// fourFieldSource is a stats source published as four func metrics. Each call bumps
 // every field, so a pass that sampled it more than once reports fields that
 // disagree.
 type fourFieldSource struct {
@@ -34,9 +33,8 @@ func registerFourFields(r *Registry, snap func() fourFields) {
 	r.GaugeFunc("perpass_d", "d", func() float64 { return snap().d })
 }
 
-// One Export evaluates the four funcs back to back; unmemoised, that took the
-// source's lock four times per export and published four separately-sampled
-// readings of a struct whose whole point is that it is one instant.
+// One Export evaluates the four funcs back to back and must publish one instant of
+// the source, taking its lock once.
 func TestPerPassSamplesTheSourceOncePerExport(t *testing.T) {
 	r := NewRegistry()
 	src := &fourFieldSource{}
@@ -76,11 +74,8 @@ func TestPerPassSamplesTheSourceOncePerDump(t *testing.T) {
 	}
 }
 
-// The memo is a pass, not a cache: the next pass sees the source as it is
-// then — including one that runs immediately after, which is the shutdown
-// path's shape (Registry.Run's cancel-time export, then the mains' FinalExport
-// after a final sweep moved the source). A clock-window memo republished the
-// pre-sweep reading there unless its caller remembered to invalidate it.
+// The memo is a pass, not a cache: the next pass reads afresh even immediately after,
+// as at shutdown, where FinalExport follows Registry.Run's cancel-time export.
 func TestPerPassBackToBackPassesEachReadAfresh(t *testing.T) {
 	r := NewRegistry()
 	src := &fourFieldSource{}
@@ -115,11 +110,9 @@ func TestPerPassBeforeAnyPassIsNotMemoised(t *testing.T) {
 	}
 }
 
-// After a pass has started, a direct call is attributed to it: the registry
-// numbers a pass when it BEGINS and records no end, so a call between passes
-// cannot tell it is outside one. It returns the latest pass's reading rather
-// than re-sampling — the doc used to promise a fresh read "outside a pass",
-// which held only before the first one — and the next pass reads afresh.
+// After a pass has started, a direct call returns the latest pass's reading: the
+// registry numbers a pass when it BEGINS and records no end. The next pass reads
+// afresh.
 func TestPerPassDirectCallAfterAPassReturnsThatPassesReading(t *testing.T) {
 	r := NewRegistry()
 	src := &fourFieldSource{}
@@ -138,9 +131,8 @@ func TestPerPassDirectCallAfterAPassReturnsThatPassesReading(t *testing.T) {
 		t.Fatalf("the source was sampled %d times for one export and two direct calls, want 1", src.calls)
 	}
 
-	// An unregistered wrapper (one no pass evaluates) is still attributed to
-	// the latest pass: the first direct call claims that pass, and a call after
-	// the next pass reads afresh.
+	// A wrapper no pass evaluates is still attributed to the latest pass: its first
+	// direct call claims that pass.
 	other := &fourFieldSource{}
 	unregistered := PerPass(r, other.read)
 	unregistered()
@@ -161,9 +153,8 @@ func TestPerPassDirectCallAfterAPassReturnsThatPassesReading(t *testing.T) {
 	}
 }
 
-// Export and Dump may overlap (the Registry supports concurrent exporters), so
-// the memo is shared between passes running at once: it must stay race-free
-// and can at most re-sample, never sample more than once per pass started.
+// Export and Dump may overlap, so the memo is shared between concurrent passes: it
+// must stay race-free and never sample more than once per pass started.
 func TestPerPassUnderConcurrentPasses(t *testing.T) {
 	r := NewRegistry()
 	var mu sync.Mutex

@@ -16,6 +16,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/tailsample"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -28,7 +29,7 @@ func hookWrapper(t *testing.T, cfg string) *Wrapper {
 	return Wrap(&capExp{}, nil, prog)
 }
 
-// ingest: admit(resource) — False rejects; a script error fails OPEN.
+// admit(resource): False rejects; a script error admits.
 func TestAdmitResourceHook(t *testing.T) {
 	w := hookWrapper(t, `
 ingest: |
@@ -46,23 +47,21 @@ ingest: |
 		t.Fatal("banned resource admitted")
 	}
 
-	// Error → fail open.
 	we := hookWrapper(t, "ingest: |\n  def admit(resource):\n      fail(\"boom\")\n")
 	if !we.AdmitResource(ok) {
 		t.Fatal("a script error must fail OPEN (admit)")
 	}
 
-	// No section → admit, whatever the resource: receivers install
-	// AdmitResource unconditionally (a hot reload may add the section later),
-	// so the absent hook must read as "admit", never as "reject".
+	// Receivers install AdmitResource unconditionally, since a hot reload may
+	// add the section later, so a missing hook must admit.
 	wn := hookWrapper(t, "logs: |\n  def transform(batch): pass\n")
 	if !wn.AdmitResource(ok) || !wn.AdmitResource(bad) {
 		t.Fatal("no ingest section must admit every resource")
 	}
 }
 
-// targets: target(t) — drop by pod label, rewrite the path (URL re-renders);
-// errors keep the target.
+// target(t): drop by pod label, or rewrite the path, which renders the URL
+// again.
 func TestTargetHook(t *testing.T) {
 	w := hookWrapper(t, `
 targets: |
@@ -98,16 +97,14 @@ targets: |
 		t.Fatalf("wrong survivor: %+v", out[1].Pod.Name)
 	}
 
-	// Error → every target kept untouched.
 	we := hookWrapper(t, "targets: |\n  def target(t):\n      fail(\"boom\")\n")
 	if got := we.TransformTargets(ts[:1]); len(got) != 1 || got[0].URL != ts[0].URL {
 		t.Fatal("a script error must keep the target untouched")
 	}
 }
 
-// cachedTargets builds the same three-target slice every call: one the hook
-// drops, two it path-rewrites. A fresh copy per call is what lets the tests
-// below compare a slice the hook saw against one it never did.
+// cachedTargets builds the same three targets on every call, so a slice the
+// hook saw can be compared with one it did not.
 func cachedTargets() []kubemeta.ScrapeTarget {
 	return []kubemeta.ScrapeTarget{
 		{
@@ -125,9 +122,8 @@ func cachedTargets() []kubemeta.ScrapeTarget {
 	}
 }
 
-// dropAndRewrite drops "drop-me" and rewrites every other path — the two
-// writes the hook is allowed to make, aimed at the two ways it used to reach
-// the caller's slice (compaction into ts[:0], Path/URL through &ts[i]).
+// dropAndRewrite drops "drop-me" and rewrites every other path, the two writes
+// the hook may make.
 const dropAndRewrite = `
 targets: |
   def target(t):
@@ -137,11 +133,9 @@ targets: |
       t.path = "/rewritten"
 `
 
-// The input slice is metaclient's CACHED value (shallow-copied out under the
-// treat-as-immutable contract): the hook must never write the slice or its
-// elements. It used to compact survivors into ts[:0] — leaving the cached
-// backing array as [B, C, C], one target scraped twice per cycle — and wrote
-// Path/URL through the shared elements.
+// The input slice is metaclient's cached value, so the hook must not write to
+// it or its elements: compacting it in place would leave one target scraped
+// twice.
 func TestTransformTargetsDoesNotMutateInput(t *testing.T) {
 	w := hookWrapper(t, dropAndRewrite)
 	ts := cachedTargets()
@@ -156,9 +150,8 @@ func TestTransformTargetsDoesNotMutateInput(t *testing.T) {
 	}
 }
 
-// A cache hit re-serves the SAME slice: the second invocation must see the
-// original targets, not the first invocation's output (shifted survivors,
-// compounded path rewrites).
+// A cache hit serves the same slice again, so the second call must see the
+// original targets.
 func TestTransformTargetsSecondInvocationSeesOriginals(t *testing.T) {
 	w := hookWrapper(t, dropAndRewrite)
 	ts := cachedTargets()
@@ -174,11 +167,9 @@ func TestTransformTargetsSecondInvocationSeesOriginals(t *testing.T) {
 	}
 }
 
-// A script that WRITES and then errors must not ship its partial state:
-// SetField has already applied t.path when fail() unwinds, so appending the
-// working copy emitted a target whose Path disagreed with its never
-// re-rendered URL. "Errors keep the target untouched" means byte-identical
-// to the input — drop() marks included, since fail-open keeps the target.
+// A script that writes and then fails must not ship partial state, such as a
+// changed Path with the old URL. The target stays identical to the input,
+// drop() marks included.
 func TestTargetHookErrorKeepsTargetUntouched(t *testing.T) {
 	w := hookWrapper(t, `
 targets: |
@@ -198,8 +189,8 @@ targets: |
 	}
 }
 
-// sample: decide(trace) — True samples, False drops, None abstains; wired as
-// tailsample's `type: script` policy.
+// decide(trace): True samples, False drops, None abstains. It is tailsample's
+// `type: script` policy.
 func TestSampleDeciderHook(t *testing.T) {
 	w := hookWrapper(t, `
 sample: |
@@ -237,7 +228,6 @@ sample: |
 		t.Fatal("unmatched trace must abstain")
 	}
 
-	// The evaluator end-to-end: script leaf inside a policy list.
 	ev, err := tailsample.New(tailsample.Config{
 		Policies: []tailsample.PolicyConfig{{Name: "custom", Type: tailsample.TypeScript}},
 		Script:   decider,
@@ -248,7 +238,6 @@ sample: |
 	if d := ev.Decide(mkTrace("always", 5)); !d.Sampled || d.Policy != "custom" {
 		t.Fatalf("decision = %+v", d)
 	}
-	// And the config-time refusal without the injection.
 	if _, err := tailsample.New(tailsample.Config{
 		Policies: []tailsample.PolicyConfig{{Name: "custom", Type: tailsample.TypeScript}},
 	}); err == nil {
@@ -256,12 +245,9 @@ sample: |
 	}
 }
 
-// decide() sees a read-only span, and read-only must not mean NARROWER: every
-// field a traces-batch script can read, a sampling script reads too, with the
-// same value. The two views used to resolve their fields separately and had
-// drifted — status_message and span_id were missing from decide()'s view, so a
-// policy matching on an error message failed on every trace and, a hook
-// failing open, silently abstained.
+// decide() sees a read-only span, which must have every field a traces script
+// can read, with the same value. A missing field fails the script, and a
+// failing policy silently abstains.
 func TestSampleSpansReadEveryFieldABatchSpanReads(t *testing.T) {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -282,7 +268,6 @@ func TestSampleSpansReadEveryFieldABatchSpanReads(t *testing.T) {
 	}
 	fields := "[" + strings.Join(quoted, ", ") + "]"
 
-	// What a traces batch script reads, field by field.
 	prog, err := Compile([]byte("traces: |\n  def transform(batch):\n      for s in batch:\n" +
 		"          s.attributes[\"view\"] = repr([getattr(s, f) for f in " + fields + "])\n"))
 	if err != nil {
@@ -296,7 +281,7 @@ func TestSampleSpansReadEveryFieldABatchSpanReads(t *testing.T) {
 		t.Fatalf("the batch view did not read the span: %v", view.AsString())
 	}
 
-	// decide() must read the same fields, advertise them, and see the same values.
+	// decide() must read the same fields, list them and see the same values.
 	w := hookWrapper(t, "sample: |\n  def decide(trace):\n      for s in trace.spans:\n"+
 		"          if not all([f in dir(s) for f in "+fields+"]):\n              return False\n"+
 		"          return repr([getattr(s, f) for f in "+fields+"]) == "+strconv.Quote(view.Str())+"\n")
@@ -313,15 +298,12 @@ func TestSampleSpansReadEveryFieldABatchSpanReads(t *testing.T) {
 	}
 }
 
-// A hot reload that REMOVES the sample: section must be as loud as a script
-// error, never a silent abstain: the sectionless file compiles, so it commits
-// as an APPLIED reload, and the startup UsesScript/HasSample cross-check does
-// not re-run — the counter and the throttled warn are the only signal that a
-// live `type: script` policy stopped deciding. The decider is captured by
-// tailsample once at startup, so ONE closure must decide normally, abstain
-// loudly while the section is gone, and resume when a reload restores it.
-// Warn assertions ride the throttle gate (this package's tests assert
-// counters, not log output): a claimed gate is the proof the warn fired.
+// A reload that removes the sample section compiles, so it is applied, and the
+// startup UsesScript/HasSample check does not run again. The counter and a
+// throttled warning are then the only signs that a `type: script` policy
+// stopped deciding. tailsample captures the decider once, so one closure must
+// decide, abstain while the section is gone, and resume. A claimed throttle
+// gate proves the warning fired.
 func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 	withSample := "sample: |\n  def decide(trace):\n      return True\n"
 	withoutSample := "logs: |\n  def transform(batch): pass\n"
@@ -338,7 +320,6 @@ func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 	}
 	tr := tailsample.Trace{} // the script returns True without reading it
 
-	// (1) Section present: decides normally, the error counter stays still.
 	errs := obs.TransformErrors.WithLabelValues("sample")
 	before := errs.Value()
 	if s, ab := decider(tr); !s || ab {
@@ -348,19 +329,17 @@ func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 		t.Fatalf("transform_errors{sample} moved %v on a normal decision", got)
 	}
 
-	// The REAL reload path commits the edit that removes the section.
+	// Remove the section through the real reload path.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); Reload(ctx, w, path, 20*time.Millisecond, testLogger()) }()
 	defer func() { cancel(); <-done }()
 	writeAtomic(t, path, withoutSample)
-	waitFor(t, "the sectionless program to go active", func() bool {
+	testsupport.WaitFor(t, "the sectionless program to go active", func() bool {
 		return w.Active().Hash == contentHash([]byte(withoutSample))
 	})
 
-	// (2)+(3) Section gone: abstain, counter on EVERY decision, warn once —
-	// the gate claim after the first decision proves the warn fired, and the
-	// second decision must keep counting while the gate throttles its warn.
+	// Section gone: abstain, count every decision, warn once.
 	before = errs.Value()
 	if s, ab := decider(tr); s || !ab {
 		t.Fatalf("section gone: sample=%v abstain=%v, want abstain", s, ab)
@@ -375,10 +354,9 @@ func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 		t.Fatalf("transform_errors{sample} moved %v across two decisions, want 2", got)
 	}
 
-	// (4) Restoring the section resumes normal decisions through the SAME
-	// closure, and the counter goes quiet again.
+	// Restoring the section resumes decisions through the same closure.
 	writeAtomic(t, path, withSample)
-	waitFor(t, "the restored program to go active", func() bool {
+	testsupport.WaitFor(t, "the restored program to go active", func() bool {
 		return w.Active().Hash == contentHash([]byte(withSample))
 	})
 	before = errs.Value()
@@ -390,8 +368,8 @@ func TestSampleDeciderReloadRemovingSectionCountsAndWarns(t *testing.T) {
 	}
 }
 
-// parse: parse(line) — dict sets body/severity/timestamp; None leaves the
-// line alone; errors leave it alone.
+// parse(line): a dict sets body, severity and timestamp; None or an error
+// leaves the line alone.
 func TestParseLineHook(t *testing.T) {
 	w := hookWrapper(t, `
 parse: |
@@ -414,7 +392,6 @@ parse: |
 	if !w.Active().HasParse() {
 		t.Fatal("Program.HasParse = false with a parse section")
 	}
-	// No section → every line is left alone.
 	wn := hookWrapper(t, "logs: |\n  def transform(batch): pass\n")
 	if _, ok := wn.ParseLine("<log>hello"); ok {
 		t.Fatal("no parse section must leave the line unparsed")

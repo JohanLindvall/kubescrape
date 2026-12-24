@@ -11,14 +11,9 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-// A pod whose service env vars are set but whose ServiceAccount token is not
-// mounted (automountServiceAccountToken: false) used to fail with clientcmd's
-// advice to set KUBERNETES_MASTER — which nothing here reads — because the
-// in-cluster error was discarded. The error must name the real cause.
-//
-// KUBECONFIG is pointed at a file that does not exist: the default loading
-// rules read it at call time, whereas ~/.kube/config is captured at package
-// init, so setting HOME would NOT keep a developer's own kubeconfig out.
+// In a pod without a mounted ServiceAccount token the error must name that cause,
+// not only clientcmd's advice. KUBECONFIG and not HOME is set, because client-go
+// reads ~/.kube/config's path at package init.
 func TestInClusterFailureIsReportedWhenTheFallbackFindsNothing(t *testing.T) {
 	if _, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount/token"); err == nil {
 		t.Skip("running in a pod with a ServiceAccount token mounted: the in-cluster config would succeed")
@@ -36,8 +31,7 @@ func TestInClusterFailureIsReportedWhenTheFallbackFindsNothing(t *testing.T) {
 	}
 }
 
-// Outside a cluster the in-cluster attempt failing is expected, not a cause:
-// the error stays the kubeconfig one alone.
+// Outside a cluster the in-cluster failure is expected, not the cause.
 func TestNotInClusterLeavesTheKubeconfigErrorAlone(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
 	t.Setenv("KUBERNETES_SERVICE_PORT", "")

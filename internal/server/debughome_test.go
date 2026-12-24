@@ -11,8 +11,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// The homepage serves UNREADY (that is when someone reaches for it), carries
-// the explain form, and the root redirects to it.
+// The homepage must serve while unready, which is when someone reaches for it.
 func TestDebugHomepage(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := testServer(t, st, make(chan struct{})) // never ready

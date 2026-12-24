@@ -64,8 +64,8 @@ func TestResolveJobToCronJob(t *testing.T) {
 	if len(got) != 2 || got[1].Kind != "CronJob" || got[1].Name != "backup" {
 		t.Fatalf("got %+v", got)
 	}
-	// CronJob metadata is not cached in this test; the owner still appears
-	// with its identity from the Job's owner reference.
+	// CronJob metadata is not cached here; the owner still appears with the
+	// identity from the Job's reference.
 	if got[1].Labels != nil {
 		t.Fatalf("unexpected labels on uncached parent: %+v", got[1].Labels)
 	}
@@ -94,19 +94,14 @@ func TestResolveNonFollowedKinds(t *testing.T) {
 	}
 }
 
-// StatefulSets and DaemonSets own their pods DIRECTLY, with no intermediate
-// ReplicaSet/Job to hang the workload's identity on. Without metadata
-// informers for them, a Deployment pod carried its workload's labels and
-// annotations while every StatefulSet and DaemonSet pod carried a bare
-// reference — so any attribute or alert derived from an owner label simply
-// had no value for those workloads.
+// StatefulSets and DaemonSets own their pods directly, so they need informers of
+// their own or their pods carry a bare reference with no workload labels.
 func TestResolveDirectOwnerWorkloadLabels(t *testing.T) {
 	ctrl := true
 	r := fakeResolver(map[string]*metav1.PartialObjectMetadata{
 		"statefulsets/db/postgres": obj("sts-uid", map[string]string{"app": "postgres", "team": "data"}),
 		"daemonsets/kube-system/fluentd": obj("ds-uid", map[string]string{"app": "fluentd"},
-			// A DaemonSet's own owners (an operator CR, say) are not followed,
-			// exactly like a Deployment's.
+			// Not followed, like a Deployment's own owners.
 			metav1.OwnerReference{APIVersion: "example.com/v1", Kind: "Agent", Name: "logging", UID: "cr-uid"}),
 	})
 
@@ -128,8 +123,7 @@ func TestResolveDirectOwnerWorkloadLabels(t *testing.T) {
 		t.Errorf("daemonset owner = %+v; want the DaemonSet's own labels and no parent", ds)
 	}
 
-	// The kinds must also be WATCHED, or the listers backing the resolver are
-	// empty in production no matter what ownerRow maps.
+	// The kinds must also be watched, or the listers are empty in production.
 	for _, gvr := range []schema.GroupVersionResource{StatefulSetGVR, DaemonSetGVR} {
 		if !slices.Contains(AllGVRs, gvr) {
 			t.Errorf("%s missing from AllGVRs: no informer would populate its cache", gvr.Resource)
@@ -163,8 +157,7 @@ func TestNamespaceMetadata(t *testing.T) {
 	}
 }
 
-// NewFromListers backs the resolver with real informer listers: verify both
-// the namespaced and cluster-key Get paths and the nil-lister guard.
+// Covers the namespaced and cluster-key Get paths and the nil-lister guard.
 func TestNewFromListers(t *testing.T) {
 	rsGVR := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "replicasets"}
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
@@ -186,8 +179,7 @@ func TestNewFromListers(t *testing.T) {
 		t.Fatalf("resolved = %+v", got)
 	}
 
-	// Unknown resource kinds (no lister) and unknown names resolve to the
-	// direct reference only, without panicking.
+	// A kind with no lister resolves to the direct reference only.
 	got, _ = r.Resolve("default", []metav1.OwnerReference{{
 		APIVersion: "batch/v1", Kind: "Job", Name: "j1", UID: "j-uid", Controller: &ctrl,
 	}})
@@ -199,9 +191,8 @@ func TestNewFromListers(t *testing.T) {
 	}
 }
 
-// A same-name owner recreated with a new UID must not lend its labels (or
-// parents) to a reference naming the OLD UID — reachable while a pod
-// tombstone outlives its deleted owner.
+// An owner recreated with a new UID must not lend its labels or parents to a
+// reference naming the old UID, as when a pod tombstone outlives its owner.
 func TestResolveUIDMismatchKeepsRefIdentity(t *testing.T) {
 	ctrl := true
 	r := fakeResolver(map[string]*metav1.PartialObjectMetadata{
@@ -220,13 +211,9 @@ func TestResolveUIDMismatchKeepsRefIdentity(t *testing.T) {
 	}
 }
 
-// SameServedRefs is what the owner change token compares a cached owner's
-// references with (cmd/kubescrape's ownerChangeHandler), and it is only sound
-// while it agrees with Resolve: a difference it cannot see must be one Resolve
-// does not serve, or the node-targets memo 304s a chain that changed. Each case
-// edits ONE field of a ReplicaSet's reference to its Deployment — the reference
-// Resolve FOLLOWS — and requires the two answers to agree. BlockOwnerDeletion
-// and a re-allocated Controller pointer are the edits neither may notice.
+// A difference SameServedRefs cannot see must be one Resolve does not serve, or the
+// node-targets memo answers 304 for a chain that changed. Each case edits one field
+// of the reference Resolve follows.
 func TestSameServedRefsAgreesWithWhatResolveServes(t *testing.T) {
 	yes, no := true, false
 	base := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "dep-uid", Controller: &yes}

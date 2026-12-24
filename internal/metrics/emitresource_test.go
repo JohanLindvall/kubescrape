@@ -2,20 +2,17 @@
 
 package metrics
 
-// The resource an emit_metric observation is keyed on is the one the caller
-// holds AT THE CALL, and a transform script mutates its resource in place.
-// These pin that rule so it cannot drift into "the resource as the batch
-// arrived" — see EmitDirect's doc for why the call-time reading is the one
-// every other read in a script agrees with.
+// An emit_metric observation is keyed on the resource AS IT IS AT THE CALL, not as
+// the batch arrived: a transform script mutates its resource in place, and every
+// other read in a script sees the current state.
 
 import (
 	"testing"
 	"time"
 )
 
-// A script that edits the resource between two emits puts the two observations
-// in two series. Deterministic (the script is hermetic and its statements are
-// ordered), documented, and the same answer whichever verb reads the map.
+// A script that edits the resource between two emits puts the two observations in
+// two series.
 func TestEmitDirectKeysOnTheResourceAtCallTime(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_600_000, 0))
 	defer testEpoch.Store(0)
@@ -39,9 +36,8 @@ func TestEmitDirectKeysOnTheResourceAtCallTime(t *testing.T) {
 		t.Fatalf("live samples = %d, want 2: an emit is keyed on the resource AS OF THAT CALL, "+
 			"so an edit between two emits separates them", len(db))
 	}
-	// And the earlier sample keeps the identity it was admitted under: the
-	// rendering happens at admit, so mutating the caller's map afterwards
-	// cannot rewrite a series that already exists.
+	// The earlier sample keeps the identity it was admitted under: rendering
+	// happens at admit.
 	var withTenant, without int
 	for _, samp := range db {
 		if samp.value != 1 {
@@ -64,8 +60,7 @@ func TestEmitDirectKeysOnTheResourceAtCallTime(t *testing.T) {
 	}
 }
 
-// The other half of the rule: emits made under the same resource state share a
-// series however many times the map is read.
+// Emits made under the same resource state share a series.
 func TestEmitDirectUnmutatedResourceSharesOneSeries(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_600_100, 0))
 	defer testEpoch.Store(0)
@@ -85,13 +80,9 @@ func TestEmitDirectUnmutatedResourceSharesOneSeries(t *testing.T) {
 	}
 }
 
-// -logs-metrics-name-prefix prefixes every EXPORTED series name, and a script
-// names the metric the way the logMetrics config does. EmitDirect compared the
-// script's name against the PREFIXED series name, so the moment an operator
-// set a prefix, every script following the documented contract failed every
-// batch with "no logMetrics rule declares this metric" — a failed export, and
-// on the tailer's in-place seam a rewind that re-read and re-failed the same
-// files on every sweep.
+// -logs-metrics-name-prefix prefixes every EXPORTED series name, but a script names
+// the metric as the logMetrics config does. EmitDirect must match the declared name,
+// or setting a prefix fails every batch of every such script.
 func TestEmitDirectAcceptsTheDeclaredNameUnderANamePrefix(t *testing.T) {
 	setTimeForTest(time.Unix(1_800_600_200, 0))
 	defer testEpoch.Store(0)
@@ -114,8 +105,7 @@ func TestEmitDirectAcceptsTheDeclaredNameUnderANamePrefix(t *testing.T) {
 	if err := set.EmitDirect("errors_total", 1, nil, noRes()); err != nil {
 		t.Fatalf("the declared name under a prefix: %v", err)
 	}
-	// The prefixed spelling still works, for a script written around the old
-	// behaviour.
+	// The prefixed spelling works too.
 	if err := set.EmitDirect("app_errors_total", 1, nil, noRes()); err != nil {
 		t.Fatalf("the prefixed name: %v", err)
 	}

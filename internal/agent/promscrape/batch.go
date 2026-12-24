@@ -2,14 +2,8 @@
 
 package promscrape
 
-// The plain batcher — its lifecycle, and its emission half: how a converted
-// point lands in the one resource of a target's payload — and the four
-// interfaces the batchers are driven through: sink, which the converter and the
-// protobuf front write every point to; expSink, which only the plain and split
-// batchers implement; batch, the chunk lifecycle the shared size bound and the
-// one export site (session.go) read, which the /stats/summary batcher
-// implements too; and chunker, the two together. The point writers and the size
-// model all the batchers share are in otlppoint.go.
+// The plain batcher, and the interfaces every batcher is driven through. The
+// point writers and size model they share are in otlppoint.go.
 
 import (
 	"time"
@@ -29,21 +23,15 @@ type sink interface {
 	addSummary(family string, acc *summAcc)
 }
 
-// expSink is a chunker that can take exponential histogram points (the plain
-// and split batchers; the cadvisor batcher does not — the kubelet scrape
-// stays on the text exposition).
+// expSink is a chunker that also takes exponential histogram points. The
+// cadvisor batcher does not: the kubelet scrape stays on the text exposition.
 type expSink interface {
 	addExponential(family string, p expPoint)
 }
 
-// batch is the chunk-lifecycle half: what a batcher has to offer for the shared
-// BatchPoints/BatchBytes bound (Scraper.chunkFull) to apply to it. It is split
-// out of chunker because the /stats/summary batcher builds its points from JSON
-// and never receives an exposition Sample — implementing sink there would mean
-// three methods that can never be called, while the bound is the half that MUST
-// be shared: it is what keeps a chunk under the collector's receive limit, and
-// summary.go's one-resource-per-object shape is exactly where an unbounded
-// batch goes past it.
+// batch is the chunk lifecycle the shared BatchPoints/BatchBytes bound
+// (Scraper.chunkFull) reads. It is separate from sink because the
+// /stats/summary batcher receives no exposition Sample but must be bounded too.
 type batch interface {
 	take() pmetric.Metrics
 	count() int
@@ -56,8 +44,7 @@ type chunker interface {
 	batch
 }
 
-// batcher accumulates samples of one source into a pmetric.Metrics payload
-// with a single resource, grouping data points by metric name.
+// batcher accumulates one source's samples under a single resource.
 type batcher struct {
 	fillResource func(pcommon.Resource)
 	startTS      pcommon.Timestamp
@@ -66,8 +53,7 @@ type batcher struct {
 	sm           pmetric.ScopeMetrics
 	byName       map[string]pmetric.Metric
 	// lastName/lastMetric short-circuit the byName probe: consecutive samples
-	// almost always belong to the same family, and names are interned so the
-	// comparison is usually pointer-equal.
+	// almost always belong to the same family.
 	lastName   string
 	lastMetric pmetric.Metric
 	lastOK     bool
@@ -113,8 +99,6 @@ func (b *batcher) take() pmetric.Metrics {
 func (b *batcher) count() int { return b.points }
 func (b *batcher) size() int  { return b.bytes }
 
-// metricByName resolves the batch's metric for a family name, with a
-// last-seen fast path (samples arrive family-ordered).
 func (b *batcher) metricByName(name string) (pmetric.Metric, bool) {
 	if b.lastOK && name == b.lastName {
 		return b.lastMetric, true
@@ -126,10 +110,8 @@ func (b *batcher) metricByName(name string) (pmetric.Metric, bool) {
 	return m, ok
 }
 
-// createMetric appends the metric for a family name the batch does not hold
-// yet: shape sets its kind, its descriptor — name, framing and HELP/UNIT — is
-// charged to the chunk-size estimate through chargeDescriptor, and it is indexed
-// as the last-seen metric. shape runs synchronously and is never retained (see
+// createMetric adds the metric for a family the batch does not hold yet and
+// charges its descriptor to the size estimate. shape must not be retained (see
 // the shape funcs).
 func (b *batcher) createMetric(name string, meta metricMeta, shape func(pmetric.Metric)) pmetric.Metric {
 	m := b.sm.Metrics().AppendEmpty()
@@ -141,7 +123,6 @@ func (b *batcher) createMetric(name string, meta metricMeta, shape func(pmetric.
 	return m
 }
 
-// addNumber emits a gauge or (monotonic cumulative) sum data point.
 func (b *batcher) addNumber(s Sample, monotonic bool) {
 	m, ok := b.metricByName(s.Name)
 	if !ok {
@@ -162,9 +143,6 @@ func (b *batcher) addNumber(s Sample, monotonic bool) {
 	b.bytes += numberBytes(s)
 }
 
-// addHistogram emits one Histogram data point from accumulated cumulative
-// buckets: bounds exclude +Inf, bucket counts are de-cumulated, the overflow
-// bucket is derived from the total count.
 func (b *batcher) addHistogram(family string, acc *histAcc) {
 	m, ok := b.metricByName(family)
 	if !ok {
@@ -184,8 +162,6 @@ func (b *batcher) addHistogram(family string, acc *histAcc) {
 	b.bytes += histBytes(acc)
 }
 
-// addExponential appends one native-histogram point as an OTLP exponential
-// histogram (cumulative; the schema IS the OTLP scale — both are base-2).
 func (b *batcher) addExponential(family string, p expPoint) {
 	m, ok := b.metricByName(family)
 	if !ok {
@@ -205,7 +181,6 @@ func (b *batcher) addExponential(family string, p expPoint) {
 	b.bytes += expHistBytes(&p)
 }
 
-// addSummary emits one Summary data point from accumulated quantiles.
 func (b *batcher) addSummary(family string, acc *summAcc) {
 	m, ok := b.metricByName(family)
 	if !ok {

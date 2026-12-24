@@ -50,10 +50,8 @@ func TestExtractJSON(t *testing.T) {
 	for _, a := range r.Log {
 		got[a.Key] = a.Val
 	}
-	// status is an INTEGRAL JSON number, so it decodes as int64 (float64 cannot
-	// hold a 64-bit id exactly); ratio keeps float64. Either way apply.Put
-	// stores a whole number inside ±2^53 with PutInt, so the exported
-	// attribute is the same.
+	// An integral JSON number decodes as int64, since float64 cannot hold a 64-bit id. Put
+	// stores either kind of whole number inside ±2^53 as an int.
 	if got["level"] != "warn" || got["status"] != int64(503) || got["cached"] != true || got["ratio"] != 0.5 {
 		t.Errorf("log = %+v", got)
 	}
@@ -80,7 +78,6 @@ func TestExtractLogfmt(t *testing.T) {
 		t.Errorf("resource = %+v", r.Resource)
 	}
 
-	// A duplicated key keeps its last value.
 	r = e.Extract(`level=info level=warn`)
 	if len(r.Log) != 1 || r.Log[0].Val != "warn" {
 		t.Errorf("duplicate key = %+v, want last value", r.Log)
@@ -157,12 +154,8 @@ func TestKeyStability(t *testing.T) {
 	}
 }
 
-// LoadConfig loads a standalone config file. Production config arrives solely
-// through the unified agent config (cmd/kubescrape-agent -config, the
-// logAttributes section); this loader survives only for the strict-YAML
-// parse tests here — it has no place in a public package, where it dragged os
-// and sigs.k8s.io/yaml into every consumer's dependency graph for a function
-// only this file called.
+// LoadConfig is for the strict-YAML tests here. It stays out of the package so that
+// consumers do not depend on sigs.k8s.io/yaml.
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -192,18 +185,14 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
-// The pooled scratch must hold no reference into the line once Extract has
-// returned. The JSON arm's raws are read-only VIEWS into it, and the GC scans a
-// slice's whole backing array — so truncating the length released nothing and
-// one pooled holder pinned the last line (up to MaxEntryBytes, 1 MiB) until its
-// next use. The twin holder in internal/logline was fixed for exactly this.
+// raws are views into the line and the GC scans the whole backing array, so a pooled
+// scratch must nil them: truncating would pin the last line.
 func TestExtractDoesNotPinTheLine(t *testing.T) {
 	t.Parallel()
 	e := mustExtractor(t, Rule{Key: "msg"}, Rule{Key: "level"})
 	line := `{"level":"info","msg":"` + strings.Repeat("x", 1<<20) + `"}`
 
-	// A scratch straight off the JSON arm, then released: every slot must be
-	// nil, not merely out of the slice's LENGTH.
+	// Every slot must be nil, not merely past the slice's length.
 	sc := &scratch{vals: make([]string, len(e.rules)), found: make([]bool, len(e.rules))}
 	raws, err := ljson.GetPaths([]byte(line), e.paths, sc.raws[:0])
 	if err != nil {
@@ -220,10 +209,8 @@ func TestExtractDoesNotPinTheLine(t *testing.T) {
 		}
 	}
 
-	// And Extract must go through release. The pooled object is usually the one
-	// this goroutine just returned; when the pool hands back something else
-	// there is nothing to assert, so the check is on what it does hand back —
-	// a false failure here would be worse than the occasional skipped round.
+	// Extract must release too. The pool may hand back another object, which leaves
+	// nothing to assert.
 	if r := e.Extract(line); len(r.Log) != 2 {
 		t.Fatalf("extracted %d attributes, want 2", len(r.Log))
 	}
@@ -236,10 +223,8 @@ func TestExtractDoesNotPinTheLine(t *testing.T) {
 	}
 }
 
-// A logfmt value with nothing to decode ALIASES the line, as the JSON arm's
-// escape-free strings do; only a quoted value carrying an escape is copied.
-// The logfmt arm used to copy every value (string(val)), under a comment
-// saying the common path cost "no copy".
+// A logfmt value with nothing to decode aliases the line; only a quoted value carrying an
+// escape is copied.
 func TestExtractLogfmtAliasesValuesWithNothingToDecode(t *testing.T) {
 	t.Parallel()
 	e := mustExtractor(t,
@@ -274,8 +259,7 @@ func TestExtractLogfmtAliasesValuesWithNothingToDecode(t *testing.T) {
 	}
 }
 
-// ...and the pooled scratch must not keep the last line alive through those
-// aliases once Extract returns.
+// The pooled scratch must not keep the line alive through those aliases.
 func TestExtractLogfmtReleasesTheLineOnRelease(t *testing.T) {
 	t.Parallel()
 	e := mustExtractor(t, Rule{Key: "msg"})
@@ -286,8 +270,7 @@ func TestExtractLogfmtReleasesTheLineOnRelease(t *testing.T) {
 	}
 }
 
-// The benchmark reports it; this enforces it. Four allocations: the two Result
-// slices and the two string values boxed into Attr.Val.
+// Four allocations: the two Result slices and the two values boxed into Attr.Val.
 func TestExtractLogfmtAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector changes escape analysis and adds bookkeeping allocations")
@@ -352,10 +335,8 @@ func BenchmarkExtractNoMatchJSON(b *testing.B) {
 	}
 }
 
-// Key must honor the full Attr.Val contract, int64 included: a producer
-// following the contract must not have its values silently dropped from the
-// grouping key (two sets differing only in an int64 value would merge into
-// one mis-attributed resource/scope).
+// Dropping an int64 value from the key would merge two sets into one mis-attributed
+// resource or scope.
 func TestKeyDistinguishesInt64Values(t *testing.T) {
 	t.Parallel()
 	a := Key([]Attr{{Key: "pid", Val: int64(1)}})
@@ -363,13 +344,9 @@ func TestKeyDistinguishesInt64Values(t *testing.T) {
 	if a == b {
 		t.Fatalf("int64 values dropped from the grouping key: %q == %q", a, b)
 	}
-	// int64 must not alias the STRING form of the same digits — but a WHOLE
-	// float64 must key identically to the int64, because Put stores both with
-	// PutInt (inside ±2^53, storedAsInt): key identity follows stored
-	// identity, or {"shard":2} and
-	// {"shard":2.0} split into two ResourceLogs whose exported resources are
-	// byte-identical (a duplicate resource per payload for an emitter mixing
-	// spellings).
+	// An int64 must not key like the string of its digits, but a whole float64 must key
+	// like the int64 it is stored as (inside ±2^53): otherwise {"shard":2} and
+	// {"shard":2.0} split into two identical resources.
 	f := Key([]Attr{{Key: "pid", Val: float64(1)}})
 	if a != f {
 		t.Fatalf("whole float64 keys differently from the int64 it is stored as: i=%q f=%q", a, f)
@@ -383,11 +360,8 @@ func TestKeyDistinguishesInt64Values(t *testing.T) {
 	}
 }
 
-// A logfmt value's escapes must be decoded, exactly as the JSON arm decodes
-// them: the same logical value has to read the same whichever format the line
-// used. In the tailer a record attribute lifted here is consulted BEFORE the
-// raw line, so a divergence here silently changes what a logMetrics label or a
-// logs.rules selector matches.
+// A value must read the same from logfmt as from JSON: lifted attributes are consulted
+// before the raw line by logMetrics labels and logs.rules selectors.
 func TestLogfmtValuesAreUnescaped(t *testing.T) {
 	t.Parallel()
 	e, err := New(&Config{Rules: []Rule{{Key: "msg", Attribute: "msg"}}})
@@ -412,11 +386,8 @@ func TestLogfmtValuesAreUnescaped(t *testing.T) {
 	}
 }
 
-// A BARE logfmt key yields the sentinel "true", which is prose, not a field:
-// `weight=10 disk error` must not lift error="true" onto every record carrying
-// that sentence. Whether the words are scanned at all depends on an unrelated
-// '=' elsewhere on the line (the no-'=' fast path), so admitting them makes an
-// attribute appear and disappear with the rest of the sentence.
+// `weight=10 disk error` is prose: lifting error="true" would make the attribute depend on
+// an unrelated '=' elsewhere on the line.
 func TestBareLogfmtKeysLiftNothing(t *testing.T) {
 	t.Parallel()
 	e := mustExtractor(t, Rule{Key: "error"}, Rule{Key: "disk"}, Rule{Key: "weight"})
@@ -434,11 +405,8 @@ func TestBareLogfmtKeysLiftNothing(t *testing.T) {
 	}
 }
 
-// Duplicate keys resolve FIRST-wins in JSON (lightning's GetPaths contract) and
-// LAST-wins in logfmt (the scan overwrites the slot). Both inputs are
-// malformed and neither reader dictates an answer, so the asymmetry is
-// documented rather than papered over — this pins what the documentation says,
-// here and in the twin extractor in internal/logline.
+// JSON keeps the first duplicate and logfmt the last. Both inputs are malformed, so the
+// difference is documented rather than fixed, here and in internal/logline.
 func TestDuplicateKeyResolutionIsAsDocumented(t *testing.T) {
 	t.Parallel()
 	e := mustExtractor(t, Rule{Key: "level"})
@@ -453,8 +421,8 @@ func TestDuplicateKeyResolutionIsAsDocumented(t *testing.T) {
 	}
 }
 
-// FloatString is the ONE float rendering shared with the metric-label and
-// record-attribute paths: pcommon's ES6 algorithm, not FormatFloat('f').
+// Metric labels and record attributes share this rendering: pcommon's, not
+// FormatFloat('f').
 func TestFloatStringMatchesPcommon(t *testing.T) {
 	t.Parallel()
 	for _, f := range []float64{5e-7, 1e21, 2.5e22, 1e-6, 42.5, 0, -3e21, -0.125} {

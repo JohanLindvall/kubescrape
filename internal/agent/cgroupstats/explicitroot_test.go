@@ -10,15 +10,10 @@ import (
 	"testing"
 )
 
-// The chart mounts the node's hierarchy at /host/sys/fs/cgroup and renders
-// -cgroup-stats-root pointing at it BY DEFAULT — mounting it over the
-// container's own /sys/fs/cgroup hid the container's memory limit from
-// internal/cli, so a capped agent ran without GOMEMLIMIT. An explicit root is
-// fatal when it is wrong, so a cgroup v1 node would then CrashLoop the whole
-// DaemonSet, logs included, for a metric: exactly what ErrUnsupportedNode
-// exists to prevent. A root holding a GENUINE v1 hierarchy is not an operator
-// error — it proves the operator pointed at the node's cgroup mount — so it
-// must take the node-property path at any root.
+// The chart renders an explicit -cgroup-stats-root (/host/sys/fs/cgroup) BY
+// DEFAULT, and a wrong explicit root is fatal. A GENUINE v1 hierarchy there is not
+// an operator error, so it must report ErrUnsupportedNode at any root, or every v1
+// node CrashLoops the DaemonSet, logs included, for a metric.
 func TestAnExplicitRootOnACgroupV1NodeDisablesThePipelineInsteadOfFailing(t *testing.T) {
 	quiet := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	const root = "/host/sys/fs/cgroup"
@@ -37,8 +32,8 @@ func TestAnExplicitRootOnACgroupV1NodeDisablesThePipelineInsteadOfFailing(t *tes
 		}
 	}
 
-	// What stays fatal at an explicit root is a path that is not a usable
-	// cgroup hierarchy at all — the operator's typo, identical on every node.
+	// A path that is not a cgroup hierarchy at all stays fatal: it is the operator's
+	// typo, identical on every node.
 	notMounted := func(string) error { return errors.New("/host/sys/fs/cgorup is not a cgroup v2 hierarchy") }
 	_, err := New(Config{Root: root, Resolver: &fakeResolver{}, Logger: quiet, check: notMounted})
 	if err == nil || errors.Is(err, ErrUnsupportedNode) {
@@ -46,10 +41,9 @@ func TestAnExplicitRootOnACgroupV1NodeDisablesThePipelineInsteadOfFailing(t *tes
 	}
 }
 
-// A directory merely NAMED `memory` is not evidence of a v1 node: the tmpfs
-// probe must read the controller's filesystem, or an operator's typo landing on
-// any tree with such a directory would silently disable the pipeline instead of
-// refusing the value.
+// A directory merely NAMED `memory` is not evidence of a v1 node: the tmpfs probe
+// must read the controller's filesystem, or a typo landing on such a tree would
+// silently disable the pipeline instead of being refused.
 func TestADirectoryNamedMemoryIsNotACgroupV1Hierarchy(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root+"/memory/placeholder", "")

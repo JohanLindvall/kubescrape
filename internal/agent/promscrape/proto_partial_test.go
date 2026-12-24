@@ -13,13 +13,9 @@ import (
 	dto "github.com/prometheus/client_model/go"
 )
 
-// An aborted scrape must still export what was converted before the abort —
-// every kind here is cumulative, so a partial scrape costs only the missing
-// series, while discarding it loses a whole scrape's worth silently. The text
-// path already salvaged (TestPartialScrapeExportedOnSampleLimit); the protobuf
-// path returned on error without running the converter's finish or exporting
-// the pending chunk, so with -scrape-native-histograms enabled every point
-// parsed before the abort was thrown away.
+// An aborted scrape must still export what was converted before the abort, as on the text
+// path (TestPartialScrapeExportedOnSampleLimit): discarding it silently loses the whole
+// scrape.
 func TestProtoPartialScrapeExportedOnSampleLimit(t *testing.T) {
 	var fams []*dto.MetricFamily
 	for i := range 50 {
@@ -54,8 +50,7 @@ func TestProtoPartialScrapeExportedOnSampleLimit(t *testing.T) {
 	}
 }
 
-// Same contract for a body that dies mid-message: the families already parsed
-// must still be exported.
+// The same for a body that dies mid-message.
 func TestProtoPartialScrapeExportedOnTruncatedBody(t *testing.T) {
 	var fams []*dto.MetricFamily
 	for i := range 20 {

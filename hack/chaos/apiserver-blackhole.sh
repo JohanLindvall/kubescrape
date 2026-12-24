@@ -94,11 +94,11 @@ AGENT_RESTARTS=$(restart_snapshot app=kubescrape-agent) || fail "could not take 
 
 # The pause MUST be checked. This script has no `set -e`, so a failed pause
 # (a CLUSTER_NAME override, a podman cluster, a multi-control-plane node named
-# ...-control-plane2, an already-stopped container) previously let it sleep with
+# ...-control-plane2, an already-stopped container) would let it sleep with
 # nothing paused, record a prober log of pure OK, and print "CHAOS PASS:
 # readiness latched" — certifying an invariant it never exercised. That is the
-# same vacuous-pass class log-rotation.sh already guards against by asserting
-# the rotation happened.
+# same vacuous-pass class log-rotation.sh already guards against by asserting the
+# rotation happened.
 say "PAUSING $CP (kubectl is unusable until it is unpaused)"
 "$CRI" pause "$CP" >/dev/null || fail "could not pause $CP — no outage was created, so this run would prove nothing"
 paused=$("$CRI" inspect -f '{{.State.Paused}}' "$CP" 2>/dev/null)
@@ -129,9 +129,9 @@ info "service log transitions:"
 # The reachability probe is the ONLY signal for a HANGING outage: client-go's
 # watch-error counter stays flat because the reflector never returns, and the
 # store gauges DECAY (the sweeper keeps expiring tombstones) rather than
-# freezing. So this counter moving is the invariant, not a printout — a
-# regression that disabled the probe used to leave `counters apiserver` empty
-# and still print CHAOS PASS.
+# freezing. So this counter moving is the invariant, not a printout: a
+# regression that disabled the probe leaves `counters apiserver` empty, and
+# that must not print CHAOS PASS.
 FAILS_AFTER=$(counter_total "$PROBE_METRIC" "$AFTER_CAP") || \
   fail "could not total $PROBE_METRIC from the metrics capture after the outage"
 info "$PROBE_METRIC after the outage: $FAILS_AFTER (was $FAILS_BEFORE)"

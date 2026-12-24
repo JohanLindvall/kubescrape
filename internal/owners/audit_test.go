@@ -8,12 +8,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// audit_test.go: targeted tests from the 2026-07 audit.
-
 // A malformed ownerRef cycle (RS -> Deployment -> RS) must terminate and not
-// duplicate owners. The resolver only follows one hop (parents are added with
-// follow=false) and dedups by UID, so this holds by construction — this test
-// pins it.
+// duplicate owners.
 func TestResolveOwnerCycleTerminates(t *testing.T) {
 	ctrl := true
 	r := fakeResolver(map[string]*metav1.PartialObjectMetadata{
@@ -57,8 +53,7 @@ func TestResolveDuplicateRefs(t *testing.T) {
 	}
 }
 
-// An unparseable apiVersion in an owner ref must not panic and keeps the
-// reference's own identity.
+// An unparseable apiVersion must not panic, and keeps the reference's own identity.
 func TestResolveGarbageAPIVersion(t *testing.T) {
 	got, _ := fakeResolver(nil).Resolve("default", []metav1.OwnerReference{{
 		APIVersion: "a/b/c", Kind: "ReplicaSet", Name: "x", UID: "u",
@@ -68,12 +63,9 @@ func TestResolveGarbageAPIVersion(t *testing.T) {
 	}
 }
 
-// Missing intermediate: the ReplicaSet is GC'd while the Deployment lives (or
-// the pod is a tombstone outliving its RS). The chain then degrades to the bare
-// RS reference — the Deployment is unreachable, since only the RS's own
-// ownerRefs name it. Unavoidable with metadata-only informers, but it has a
-// visible consequence: attrs.ServiceName ignores ReplicaSet owners, so such a
-// pod's service.name silently falls back to the POD name.
+// With the ReplicaSet gone from the cache the Deployment is unreachable, since only
+// the RS names it. The visible consequence is that service.name falls back to the
+// pod name.
 func TestResolveMissingIntermediateDropsGrandparent(t *testing.T) {
 	ctrl := true
 	r := fakeResolver(map[string]*metav1.PartialObjectMetadata{
@@ -88,8 +80,7 @@ func TestResolveMissingIntermediateDropsGrandparent(t *testing.T) {
 	}
 }
 
-// A namespace missing from the cache (deleted mid-request) yields nil metadata,
-// not a panic or an empty-but-present object.
+// A namespace missing from the cache yields nil, not an empty-but-present object.
 func TestNamespaceMissingIsNil(t *testing.T) {
 	if m := fakeResolver(nil).Namespace("gone"); m != nil {
 		t.Fatalf("Namespace(gone) = %+v; want nil", m)

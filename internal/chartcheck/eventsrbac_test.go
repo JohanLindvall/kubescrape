@@ -15,35 +15,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// The singleton's Role used to grant get/create/update on ALL ConfigMaps and
-// ALL Leases in the release namespace, while the code names exactly one of
-// each: events.ConfigMapStore only ever asks for -events-position-configmap and
-// leader.Run only for -events-lease (a single-named resourcelock.LeaseLock).
-// The gap is WRITE-ONLY lateral movement — an unscoped `update` reaches the
-// <release>-agent-config ConfigMap this same chart renders into that same
-// namespace, so rewriting its `export:`/`routing:` redirects every agent's logs
-// on their next start (and instantly, if the operator also mounted a
-// hot-reloaded -transforms-file ConfigMap there).
-//
-// The golden files pin the rendered bytes and so would notice the rules
-// changing, but they cannot say WHICH shape is correct — a future edit that
-// widens the grant back regenerates the golden and stays green. This test pins
-// the intent instead, and pins it as a RELATION rather than a spelling: the
-// resourceNames on the scoped rules must equal the names the SAME manifest
-// passes to the flags. A name changed in one place and not the other is a pod
-// that starts and then cannot read its own position, which is exactly the
-// failure a hardcoded expectation here would not catch.
-//
-// `create` is deliberately exempt: RBAC ignores resourceNames on create (the
-// object has no name until the request is admitted), and create alone cannot
-// touch an object that already exists, so leaving it unscoped costs nothing.
-//
-// A manifest that passes neither flag — deploy/events.yaml — relies on the
-// binary's DEFAULTS, and those are read from the generated docs/FLAGS.md
-// (flagDefaultFromDocs) rather than copied here: a hand copy is exactly the
-// hardcoded expectation the paragraph above rules out, and it stayed green
-// when a default changed in main.go while deploy/'s Role went on naming the
-// old object.
+// The singleton uses one ConfigMap and one Lease, so every verb but `create` must
+// be scoped to those names. An unscoped `update` would reach the agent-config
+// ConfigMap in the same namespace, and with it where every agent sends its logs.
+// The names must equal those the same manifest passes in flags, or the binary's
+// defaults. `create` is exempt because RBAC ignores resourceNames on it, and create
+// alone cannot change an object that exists.
 var scopedEventsResources = []struct {
 	resource string // the RBAC resource whose get/update must be name-scoped
 	flag     string // the flag naming the ONE object the code touches
@@ -52,7 +29,6 @@ var scopedEventsResources = []struct {
 	{resource: "leases", flag: "events-lease"},
 }
 
-// rbacRule is the subset of a PolicyRule this test judges.
 type rbacRule struct {
 	APIGroups     []string `json:"apiGroups"`
 	Resources     []string `json:"resources"`
@@ -65,14 +41,9 @@ type rbacDoc struct {
 	Rules []rbacRule `json:"rules"`
 }
 
-// eventsFlagValue returns the value the manifest passes to -<flag>, or the
-// binary's registered default (flagDefaultFromDocs) when it passes the flag
-// nowhere. Both dash spellings are accepted because Go's flag package accepts
-// both, and so is a quoted list item (`- "-events-lease=x"`), because YAML
-// strips the quotes: skipping it would fall back to the DEFAULT and judge the
-// Role against a name the manifest does not use, and keeping the closing quote
-// in the value would judge it against `x"`. Neither quote may appear in the
-// value itself — an object name cannot contain one.
+// eventsFlagValue returns the value the manifest passes to -flag, in either dash
+// spelling and quoted or not, or else the documented default. Missing a spelling
+// would judge the Role against a name the manifest does not use.
 func eventsFlagValue(t *testing.T, manifest, flag string) string {
 	t.Helper()
 	re := regexp.MustCompile(`(?m)^\s*-\s+["']?--?` + regexp.QuoteMeta(flag) + `=([^\s"']+)["']?\s*$`)
@@ -82,10 +53,6 @@ func eventsFlagValue(t *testing.T, manifest, flag string) string {
 	return flagDefaultFromDocs(t, flag)
 }
 
-// The name the Role is judged against is the one the manifest PASSES, in every
-// spelling that passes it. A quoted list item used to miss entirely — the
-// check then fell back to the binary default and judged a Role scoped to a
-// custom name as wrong, or one still scoped to the default as right.
 func TestEventsFlagValueReadsEverySpelling(t *testing.T) {
 	for _, line := range []string{
 		"            - -events-lease=custom-lease",
@@ -99,10 +66,8 @@ func TestEventsFlagValueReadsEverySpelling(t *testing.T) {
 	}
 }
 
-// assertEventsRBACIsScoped is the whole invariant, applied to one rendered
-// manifest stream: for each of the two singleton-owned objects, every Role rule
-// granting a verb other than `create` on that resource must carry exactly the
-// resourceNames the manifest's own flags name.
+// assertEventsRBACIsScoped requires every Role rule with a verb beyond `create` on
+// the two resources to carry exactly the name the manifest's flags give.
 func assertEventsRBACIsScoped(t *testing.T, where, manifest string) {
 	t.Helper()
 	checked := 0
@@ -126,7 +91,7 @@ func assertEventsRBACIsScoped(t *testing.T, where, manifest string) {
 					}
 				}
 				if !beyondCreate {
-					continue // the unscoped create rule, which is the correct shape
+					continue // the unscoped create rule
 				}
 				checked++
 				name := eventsFlagValue(t, manifest, want.flag)
@@ -139,28 +104,16 @@ func assertEventsRBACIsScoped(t *testing.T, where, manifest string) {
 			}
 		}
 	}
-	// Zero rules checked means the scan stopped matching — a green test that
-	// asserts nothing, which is how the unscoped grant survived the goldens.
+	// Zero rules checked would be a green test that asserts nothing.
 	if checked != len(scopedEventsResources) {
 		t.Errorf("%s: checked %d name-scoped rules, want %d (one per resource in scopedEventsResources); "+
 			"the Role's shape has changed and this guard no longer sees it", where, checked, len(scopedEventsResources))
 	}
 }
 
-// assertEventsClusterRoleReadsOnlyWhatTheReaderReads is the other half of the
-// same argument, applied to the ONE cluster-wide grant this workload gets.
-//
-// internal/agent/events is core/v1 only and does exactly two things with
-// events: the initial LIST (which the relist path re-runs, paginated) and one
-// WATCH — `CoreV1().Events(ns).List` and `.Watch`. There is no single-object
-// Get in the package and no `EventsV1()` call anywhere, so `get` and an
-// `events.k8s.io` mirror rule grant reads nothing exercises. Neither is a
-// runtime hazard (both representations are read-only views of the same
-// objects); what they cost is that an operator hand-managing RBAC — the
-// audience deploy/events.yaml's comments are written for — is told to grant
-// more than the code uses, and a least-privilege review cannot tell from the
-// manifest which representation the reader actually takes. The goldens pin the
-// bytes but cannot say which shape is CORRECT, so the intent is pinned here.
+// The events reader only lists and watches core/v1 Events. `get` or an
+// events.k8s.io rule would be a grant nothing uses, which misleads an operator who
+// manages RBAC by hand.
 func assertEventsClusterRoleReadsOnlyWhatTheReaderReads(t *testing.T, where, manifest string) {
 	t.Helper()
 	seen := 0
@@ -191,15 +144,14 @@ func assertEventsClusterRoleReadsOnlyWhatTheReaderReads(t *testing.T, where, man
 			}
 		}
 	}
-	// Exactly one rule, or the scan is describing a shape that has moved.
+	// More or fewer rules means the scan no longer sees the grant.
 	if seen != 1 {
 		t.Errorf("%s: found %d ClusterRole rules granting `events`, want 1; the events singleton's "+
 			"one cluster-wide grant has changed shape and this guard no longer sees it", where, seen)
 	}
 }
 
-// equalSets reports whether two verb lists hold the same members, order and
-// duplicates aside.
+// equalSets compares two verb lists, ignoring order.
 func equalSets(got, want []string) bool {
 	if len(got) != len(want) {
 		return false
@@ -212,9 +164,7 @@ func equalSets(got, want []string) bool {
 	return true
 }
 
-// TestEventsRoleScopesWritesToTheObjectsTheFlagsName covers the CHART half,
-// rendered with NON-DEFAULT names so a hardcoded resourceNames would fail: the
-// scope has to follow the values that render the flags, not a constant.
+// Non-default names, so that a hardcoded resourceNames fails.
 func TestEventsRoleScopesWritesToTheObjectsTheFlagsName(t *testing.T) {
 	helm := helmBin(t)
 	out, err := helmTemplate(helm, "monitoring",
@@ -229,10 +179,8 @@ func TestEventsRoleScopesWritesToTheObjectsTheFlagsName(t *testing.T) {
 	assertEventsClusterRoleReadsOnlyWhatTheReaderReads(t, "rendered chart (events.enabled)", string(out))
 }
 
-// TestDeployEventsRoleScopesWritesLikeTheChart covers the OTHER install path.
-// deploy/events.yaml is the copy the docs tell you to `kubectl apply -f` and
-// the one no rendering test would otherwise reach; it passes neither flag, so
-// the expectation falls back to the binary defaults.
+// deploy/events.yaml passes neither flag, so it is judged against the binary's
+// defaults.
 func TestDeployEventsRoleScopesWritesLikeTheChart(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join("..", "..", "deploy", "events.yaml")
@@ -242,9 +190,7 @@ func TestDeployEventsRoleScopesWritesLikeTheChart(t *testing.T) {
 	}
 	assertEventsRBACIsScoped(t, path, string(b))
 	assertEventsClusterRoleReadsOnlyWhatTheReaderReads(t, path, string(b))
-	// The two install paths must agree on the names as well as the shape: the
-	// chart's values and the binary's flag defaults are separate copies of the
-	// same two strings, and deploy/ silently relies on them being equal.
+	// The chart's values and the flag defaults are separate copies of the same names.
 	values, err := os.ReadFile(filepath.Join(chartDir, "values.yaml"))
 	if err != nil {
 		t.Fatalf("reading values.yaml: %v", err)

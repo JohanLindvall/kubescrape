@@ -13,12 +13,8 @@ import (
 	"time"
 )
 
-// gateWriter is a log destination that BLOCKS on the one record naming needle
-// and passes everything else through. It is the container's stderr pipe with
-// nothing draining it: a full log disk, a stalled collector, a 64 KiB pipe
-// whose reader died. slog writes are ordinary blocking io.Writer writes, so
-// this is what a log write costs on an unhealthy node — which is exactly the
-// node whose Secret projection is also failing to re-read.
+// gateWriter blocks on the record containing needle and passes everything else
+// through, like a stderr pipe that nothing drains.
 type gateWriter struct {
 	needle  string
 	started chan struct{}
@@ -49,36 +45,20 @@ func (w *gateWriter) String() string {
 	return w.buf.String()
 }
 
-// Tokens() drops r.mu across the file read precisely so a wedged Secret mount
-// cannot serialise every authenticated request. Reporting the OUTCOME of that
-// read under the lock re-opens the same hole through a different blocking
-// syscall: r.log.Warn/Info is a handler call plus a write to stderr, and on a
-// node whose log writer has stalled that write does not return. Every
-// concurrent auth check — every agent's /v1/scrape-auth fetch, every sibling
-// shard's internal span push on the trace tier, where the spans in flight are
-// terminal and in memory — would park behind it.
+// Reporting a re-read's outcome under r.mu would park every concurrent auth check
+// behind a stalled log write. All three records a re-read can produce are covered.
 //
-// All three records the re-read can produce are covered, because closing one
-// and leaving its siblings is how this defect got re-introduced.
-//
-// Reverse-patch check: moving any of the three log calls in Rotating.refresh
-// back before its r.mu.Unlock() makes the matching subtest fail: the second
-// caller blocks behind the parked write.
-//
-// The records are written by the refresh's own goroutine (await), which is
-// why the test polls for the record after releasing the writer instead of
-// reading the buffer the moment the triggering Tokens() returns — that call
-// now returns within refreshWait whether or not its read's report is stuck.
+// The refresh's own goroutine writes them, so the test polls for the record after
+// releasing the writer.
 func TestTokensDoesNotHoldTheLockAcrossALogWrite(t *testing.T) {
 	cases := []struct {
 		name   string
 		needle string
-		// arm puts the Rotating in the state whose NEXT Tokens() emits the
-		// gated record, and returns nothing: the test calls Tokens() itself.
+		// arm puts the Rotating in the state whose next Tokens() emits the gated
+		// record.
 		arm func(t *testing.T, r *Rotating, c *clock, path string)
 	}{
 		{
-			// The rotation Info: the file changed under us.
 			name:   "rotation",
 			needle: "rotated",
 			arm: func(t *testing.T, r *Rotating, c *clock, path string) {
@@ -89,8 +69,6 @@ func TestTokensDoesNotHoldTheLockAcrossALogWrite(t *testing.T) {
 			},
 		},
 		{
-			// The read-failure Warn — the branch that fires when the mount is
-			// ALREADY unhealthy, which is when this stall would land.
 			name:   "read failure",
 			needle: "failed",
 			arm: func(t *testing.T, r *Rotating, c *clock, path string) {
@@ -101,7 +79,6 @@ func TestTokensDoesNotHoldTheLockAcrossALogWrite(t *testing.T) {
 			},
 		},
 		{
-			// The recovery Info, reached only after a failure.
 			name:   "recovery",
 			needle: "succeeded again",
 			arm: func(t *testing.T, r *Rotating, c *clock, path string) {
@@ -146,8 +123,7 @@ func TestTokensDoesNotHoldTheLockAcrossALogWrite(t *testing.T) {
 				t.Fatal("the gated log record was never written; the arm did not reach it")
 			}
 
-			// The attack: with the log write parked, any other caller's auth
-			// check must still be answered.
+			// With the log write parked, any other caller must still be answered.
 			answered := make(chan []string, 1)
 			go func() { answered <- r.Tokens() }()
 			select {
@@ -160,8 +136,7 @@ func TestTokensDoesNotHoldTheLockAcrossALogWrite(t *testing.T) {
 					"so every authenticated request serialises behind the node's log writer")
 			}
 
-			// Releasing the writer must still yield the record: the fix moves
-			// the reporting out of the critical section, it does not drop it.
+			// The record must still be written, only outside the critical section.
 			close(gate.release)
 			select {
 			case <-stuck:

@@ -8,10 +8,8 @@ import (
 	"testing"
 )
 
-// The vocabulary lives in ONE table (kvKeywords/kvSuffixes) and everything
-// else renders from it. This pins the rendering byte-for-byte against the
-// hand-written regex source the table replaced: the derivation must be a pure
-// de-duplication, never a semantic change.
+// The regex renders from kvKeywords and kvSuffixes; this pins the result so that a table
+// change shows its effect on the pattern.
 func TestSecretKVRegexSourceIsPinned(t *testing.T) {
 	handSuffix := `(?:[_-]?(?:` +
 		asciiFold("key") + `|` + asciiFold("value") + `|` + asciiFold("token") +
@@ -36,10 +34,7 @@ func TestSecretKVRegexSourceIsPinned(t *testing.T) {
 	}
 }
 
-// The dispatch is built at init from the same table. This pins the grouping:
-// every keyword spelling under its lowercased first byte, in table order, and
-// nothing under any other byte — a spelling that fell out of the dispatch
-// would make the prefilter narrower than the regex.
+// A spelling missing from the dispatch makes the prefilter narrower than the regex.
 func TestSecretKVDispatchDerivation(t *testing.T) {
 	want := map[byte][]string{
 		'a': {"apikey", "api_key", "api-key", "accesskey", "access_key", "access-key"},
@@ -54,8 +49,7 @@ func TestSecretKVDispatchDerivation(t *testing.T) {
 	}
 }
 
-// The prefix form must redact the SECRET spellings without eating the
-// everyday Kubernetes vocabulary built on the same words.
+// The prefix form must not eat the Kubernetes vocabulary built on the same words.
 func TestKeyPrefixDoesNotEatOrdinaryFields(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, in := range []string{
@@ -87,9 +81,8 @@ func TestKeyPrefixDoesNotEatOrdinaryFields(t *testing.T) {
 	}
 }
 
-// A structured body's key is judged by isSecretKey and a line's by the regex. A
-// key only one of them knows is a secret that ships from one source and not the
-// other.
+// Structured keys are judged by isSecretKey and lines by the regex. A key only one of them
+// knows ships in clear from the other source.
 func TestSecretKeyAgreesWithTheRegex(t *testing.T) {
 	tails := []string{"", "s", "_", "Name", "_count", " ", `"`, `\"`, "'", `" `, ` "`, `""`, `\`, "é"}
 	for _, suffix := range kvSuffixes {

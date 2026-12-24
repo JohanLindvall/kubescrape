@@ -2,11 +2,8 @@
 
 package main
 
-// These tests ARE the attack: a neighbour pod on the cluster network opening a
-// plain GET against the agent's -listen port and reading the node's exported
-// log records. It succeeded before debugauth.go existed, and the first test
-// here fails the moment the gate is removed from either the handler or the
-// guard.
+// These tests act as a neighbour pod reading the node's exported telemetry from
+// the agent's -listen port.
 
 import (
 	"bufio"
@@ -33,8 +30,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/peerip"
 )
 
-// victimLine is what a workload on this node printed. It must never leave the
-// process through an unauthenticated read.
+// victimLine must never leave the process through an unauthenticated read.
 const victimLine = "victim-tenant: db_password=hunter2 for finance"
 
 type nopExporter struct{}
@@ -51,10 +47,9 @@ func victimLogs() plog.Logs {
 	return ld
 }
 
-// remoteConn reports a pod IP as the connection's peer, which is what a
-// neighbour pod's connection actually looks like to net/http. The address of an
-// accepted TCP connection is not the sender's to choose, which is exactly why
-// the local exemption is safe — and why a test has to fake it at the listener.
+// remoteConn reports a pod IP as the peer. A sender cannot choose its TCP peer
+// address, which is why the loopback exemption is safe and why the test fakes it
+// at the listener.
 type remoteConn struct{ net.Conn }
 
 func (c remoteConn) RemoteAddr() net.Addr {
@@ -71,10 +66,8 @@ func (l remoteListener) Accept() (net.Conn, error) {
 	return remoteConn{c}, nil
 }
 
-// tapServer serves the agent's REAL debug routing table (p.debugMux), not a
-// hand-wrapped handler: the gate is only as good as its registration. fromPod
-// makes every connection look like it came from another pod rather than from
-// loopback.
+// tapServer serves the real debugMux, since the gate is only as good as its
+// registration. fromPod makes connections appear to come from another pod.
 func tapServer(t *testing.T, tokenFile string, fromPod bool) (*httptest.Server, *debugtap.Tap) {
 	t.Helper()
 	tap := debugtap.New(nopExporter{})
@@ -93,13 +86,8 @@ func tapServer(t *testing.T, tokenFile string, fromPod bool) (*httptest.Server, 
 	return srv, tap
 }
 
-// streamRequest is a GET for a /debug/otlp STREAM, bounded by its own
-// deadline. The stream never ends on its own (debugtap clears the server's
-// deadlines; only the client's disconnect ends it), so without one a
-// regression in delivery left streamCarriesTheVictimLine blocked in Scan until
-// go test's ten-minute default timeout panicked the whole package, instead of
-// reporting the named failure. At the deadline the body read fails, Scan
-// returns false, and the caller's t.Error fires.
+// streamRequest bounds the stream with a deadline. Only a client disconnect ends
+// it, so without one a delivery regression would block until go test's timeout.
 func streamRequest(t *testing.T, url string) *http.Request {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -111,9 +99,8 @@ func streamRequest(t *testing.T, url string) *http.Request {
 	return req
 }
 
-// streamCarriesTheVictimLine drives the tap until a payload line arrives, or
-// fails. It is the "did the attacker get the data" half. resp must come from a
-// streamRequest, whose deadline is what lets the false return be reached.
+// streamCarriesTheVictimLine drives the tap until the payload arrives. resp must
+// come from streamRequest, or a false return is never reached.
 func streamCarriesTheVictimLine(t *testing.T, resp *http.Response, tap *debugtap.Tap) bool {
 	t.Helper()
 	sc := bufio.NewScanner(resp.Body)
@@ -121,8 +108,7 @@ func streamCarriesTheVictimLine(t *testing.T, resp *http.Response, tap *debugtap
 	if !sc.Scan() || !strings.HasPrefix(sc.Text(), "#") {
 		t.Fatalf("no banner line: %q", sc.Text())
 	}
-	// The subscriber is registered before the banner goes out (ServeHTTP
-	// subscribes before the response header), so exporting now cannot race it.
+	// The subscriber is registered before the banner, so exporting cannot race it.
 	deadline := time.Now().Add(5 * time.Second)
 	go func() {
 		for time.Now().Before(deadline) {
@@ -138,10 +124,8 @@ func streamCarriesTheVictimLine(t *testing.T, resp *http.Response, tap *debugtap
 	return false
 }
 
-// THE ATTACK. Attacker A — any pod in the cluster — opens an unauthenticated
-// GET against the agent's -listen port and asks for the node's log stream. With
-// no -debug-token-file configured it must be refused, and the refusal must not
-// carry a byte of what it asked for.
+// With no -debug-token-file, a request from another pod is refused, and the
+// refusal carries none of the data.
 func TestNeighbourPodCannotReadTheOtlpStream(t *testing.T) {
 	before := obs.DebugRefused.WithLabelValues("no_token").Value()
 	srv, _ := tapServer(t, "", true)
@@ -168,8 +152,7 @@ func TestNeighbourPodCannotReadTheOtlpStream(t *testing.T) {
 	}
 }
 
-// A configured token means a credential exists to present, so a request without
-// one is 401 (with a challenge), not 403 — and still no data.
+// With a token configured the refusal is a 401 challenge, not a 403.
 func TestNeighbourPodWithoutTheTokenIsChallenged(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "token")
@@ -201,8 +184,7 @@ func TestNeighbourPodWithoutTheTokenIsChallenged(t *testing.T) {
 	}
 }
 
-// The other half of the fix: the operator's own access must survive it. A
-// central debug pod holding the token reads the stream from anywhere.
+// A pod holding the token may read the stream from anywhere.
 func TestTheTokenGrantsTheStreamFromAnotherPod(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "token")
@@ -226,9 +208,8 @@ func TestTheTokenGrantsTheStreamFromAnotherPod(t *testing.T) {
 	}
 }
 
-// kubectl port-forward is how every doc in this repo reaches these surfaces:
-// the kubelet dials 127.0.0.1 inside the pod, so it arrives as loopback and
-// must keep working with no flag set. hack/e2e.sh asserts exactly this shape.
+// The kubelet dials 127.0.0.1 inside the pod for a port-forward, so it arrives
+// as loopback and must work with no flag set.
 func TestPortForwardStillReadsTheStreamWithNoToken(t *testing.T) {
 	srv, tap := tapServer(t, "", false)
 
@@ -245,12 +226,9 @@ func TestPortForwardStillReadsTheStreamWithNoToken(t *testing.T) {
 	}
 }
 
-// A loopback address that arrived through a relay proves nothing about the
-// caller — the same evidence, by PRESENCE, that /v1/self refuses on. Every name
-// in peerip's shared list is driven through the real guard (Via included: it is
-// the one RFC 9110 REQUIRES a relay to add, so a spec-following proxy on the
-// pod's loopback may send nothing else), plus an EMPTY header, which is still a
-// hop declaring itself.
+// A forwarding header, even an empty one, means the loopback peer is a relay and
+// proves nothing about the caller. Via matters most: RFC 9110 requires it, and a
+// proxy may send nothing else.
 func TestALocalButForwardedRequestIsRefused(t *testing.T) {
 	before := obs.DebugRefused.WithLabelValues("forwarded").Value()
 	srv, _ := tapServer(t, "", false)
@@ -283,9 +261,8 @@ func TestALocalButForwardedRequestIsRefused(t *testing.T) {
 	}
 }
 
-// A named token file that cannot be read must stop the process rather than
-// silently downgrading to local-only: an operator who asked for a token has to
-// learn their mount is wrong.
+// Falling back to local-only would hide a wrong mount from an operator who asked
+// for a token.
 func TestAnUnreadableDebugTokenFileIsFatal(t *testing.T) {
 	_, err := newDebugGuard(context.Background(), filepath.Join(t.TempDir(), "absent"),
 		slog.New(cli.NewLogfmtHandler(os.Stderr, slog.LevelError)))
@@ -294,10 +271,8 @@ func TestAnUnreadableDebugTokenFileIsFatal(t *testing.T) {
 	}
 }
 
-// The gate covers /debug/tailer (which enumerates every log file, and so every
-// namespace/pod/container, on the node) and covers NOTHING ELSE: the kubelet's
-// probes and the homepage must keep answering an unauthenticated caller, or a
-// security fix becomes a broken rollout.
+// /debug/tailer enumerates every log file on the node and is gated. Kubelet
+// probes and the homepage must keep answering unauthenticated callers.
 func TestOnlyTheDataBearingSurfacesAreGated(t *testing.T) {
 	tap := debugtap.New(nopExporter{})
 	log := slog.New(cli.NewLogfmtHandler(os.Stderr, slog.LevelError))
@@ -330,9 +305,8 @@ func TestOnlyTheDataBearingSurfacesAreGated(t *testing.T) {
 	}
 }
 
-// "Who may read this node's telemetry feed" is a property of the deployment,
-// so it has to be answerable BEFORE the rollout (-check-config prints this
-// summary) and off a running agent's log, not by diffing flags.
+// Who may read the telemetry feed must be answerable from -check-config and the
+// startup log.
 func TestTheStartupSummaryNamesWhoMayReadTheDebugStream(t *testing.T) {
 	restoreSummaryFlags(t)
 	tok := *debugToken
@@ -346,9 +320,7 @@ func TestTheStartupSummaryNamesWhoMayReadTheDebugStream(t *testing.T) {
 	if got := summaryLines(t, agentConfig{})["effective listeners"]["debugAccess"]; got != "token" {
 		t.Errorf("debugAccess = %q with a token file, want token", got)
 	}
-	// No -listen means no debug server and no read of the token file (run()
-	// builds the guard only with -listen set), so "token" would name an access
-	// mode for a surface that is not served.
+	// Without -listen there is no debug server and the token file is not read.
 	addr := *listen
 	t.Cleanup(func() { *listen = addr })
 	*listen = ""
@@ -357,24 +329,17 @@ func TestTheStartupSummaryNamesWhoMayReadTheDebugStream(t *testing.T) {
 	}
 }
 
-// THE SECOND ATTACK, on the local exemption itself. The operator is running
-// `kubectl port-forward` and, in the same browser, visits a page whose DNS name
-// is rebound to 127.0.0.1. The browser then opens a genuinely LOCAL connection
-// to the forwarded port and, being same-origin with the page, hands the
-// response back to the attacker's script — every log line on the node. The one
-// thing rebinding cannot launder is the Host header: the browser keeps sending
-// the name the page was loaded from. Reverse the debugLocalHost check in
-// refuse() and this test hands over victimLine.
+// DNS rebinding: during a port-forward, a web page whose name resolves to
+// 127.0.0.1 opens a genuinely local connection and could read every log line.
+// Only the Host header still carries the page's name, so refuse() checks it.
 func TestARebindingBrowserPageCannotReadTheStream(t *testing.T) {
 	before := obs.DebugRefused.WithLabelValues("host").Value()
-	// fromPod=false: the connection really is loopback, exactly as the
-	// kubelet's port-forward delivers it.
+	// Loopback, as the kubelet's port-forward delivers it.
 	srv, _ := tapServer(t, "", false)
 
 	for _, host := range []string{"evil.example.com", "evil.example.com:8081", "attacker.test"} {
 		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/debug/otlp?signal=logs&sample=100", nil)
-		// http.Request.Host overrides the URL's authority on the wire, which is
-		// precisely what a rebound DNS name does.
+		// Request.Host overrides the URL's authority on the wire, as rebinding does.
 		req.Host = host
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -396,8 +361,7 @@ func TestARebindingBrowserPageCannotReadTheStream(t *testing.T) {
 	}
 }
 
-// The Host check must not cost the operator anything: every shape a client that
-// dialled the port directly can send still reads the stream with no flag set.
+// Every Host a direct loopback client can send must still work with no token.
 func TestEveryLoopbackHostFormStillReadsTheStream(t *testing.T) {
 	srv, tap := tapServer(t, "", false)
 	_, port, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
@@ -409,7 +373,7 @@ func TestEveryLoopbackHostFormStillReadsTheStream(t *testing.T) {
 		"localhost:" + port,
 		"127.0.0.1:" + port,
 		"[::1]:" + port,
-		"127.0.0.7:" + port, // the whole 127/8, which is what a stray bind uses
+		"127.0.0.7:" + port, // the whole 127/8
 		"localhost",         // a client that omits the port
 		"localhost.",        // fully qualified
 	} {
@@ -424,14 +388,12 @@ func TestEveryLoopbackHostFormStillReadsTheStream(t *testing.T) {
 			t.Errorf("Host %q got %d, want 200: the rebinding fix broke a legitimate port-forward", host,
 				resp.StatusCode)
 		}
-		// Six streams against a subscriber cap of four: the server notices a
-		// closed client body asynchronously, so the next request must not race
-		// the previous stream's detach into a 503 (it did, under Go 1.27).
+		// More streams than the subscriber cap: the server detaches a closed client
+		// asynchronously, so wait or the next request may get a 503.
 		waitForStreams(t, tap, 0)
 	}
 }
 
-// waitForStreams waits for the tap's attached-stream count to reach n.
 func waitForStreams(t *testing.T, tap *debugtap.Tap, n int) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -443,8 +405,8 @@ func waitForStreams(t *testing.T, tap *debugtap.Tap, n int) {
 	}
 }
 
-// A Host header absent altogether (HTTP/1.0) claims no name, so there is
-// nothing to have been rebound. Unit-level because Go's client always sends one.
+// HTTP/1.0 may omit Host, which claims no name. Unit-level because Go's client
+// always sends one.
 func TestDebugLocalHostAcceptsOnlyLoopbackNames(t *testing.T) {
 	for host, want := range map[string]bool{
 		"":                    true,
@@ -467,9 +429,7 @@ func TestDebugLocalHostAcceptsOnlyLoopbackNames(t *testing.T) {
 	}
 }
 
-// The credential answers the question the Host was standing in for, so a
-// token-bearing read is unaffected by it: a proxied UI legitimately rewrites
-// Host, and refusing that would push operators back to no token at all.
+// The token replaces the Host check: a proxied UI legitimately rewrites Host.
 func TestTheTokenIsUnaffectedByTheHostCheck(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(tokenFile, []byte("s3cret-debug-token\n"), 0o600); err != nil {
@@ -493,24 +453,12 @@ func TestTheTokenIsUnaffectedByTheHostCheck(t *testing.T) {
 	}
 }
 
-// debugSurfaces is the INVENTORY of this port: every route debugMux registers,
-// and whether it goes through the gate. It is the deliberate half of "verify
-// the gate covers every data-bearing surface" — a new /debug endpoint has to be
-// classified here, with a reason, before this test will pass, and a gate lost
-// from an existing registration fails it too.
-//
-// The open ones are open for stated reasons, not by omission:
-//   - /healthz and /readyz are the kubelet's probes. Gating them turns a
-//     security fix into a fleet-wide failed rollout, and they carry no data
-//     beyond the pending readiness gates' NAMES.
-//   - /debug/targets is scrape-target state (URLs, namespace/pod names, the
-//     last scrape's error): the same class the metadata service's /v1 routes
-//     already serve to any caller by design. It carries no telemetry BODIES and
-//     no credential — the resolved auth material never reaches it.
-//   - /debug/transforms is one content hash of the operator's own script.
-//   - /debug, /debug/{$} and / are the homepage and its redirect: a static link
-//     list with no data in it, which is also where a refused reader is told
-//     which key opens the rest.
+// debugSurfaces classifies every route debugMux registers. The open ones are:
+//   - /healthz and /readyz: kubelet probes, exposing only gate names.
+//   - /debug/targets: scrape-target state, the class the metadata service's /v1
+//     routes already serve. No telemetry bodies and no credentials.
+//   - /debug/transforms: a content hash of the operator's script.
+//   - /debug, /debug/{$} and /: the homepage and its redirect, static links.
 var debugSurfaces = map[string]bool{ // pattern -> must be behind guard.protect
 	"/healthz":          false,
 	"/readyz":           false,
@@ -524,9 +472,8 @@ var debugSurfaces = map[string]bool{ // pattern -> must be behind guard.protect
 	"/{$}":              false,
 }
 
-// TestEveryDebugRouteIsClassified reads the REAL routing table's source. A
-// runtime probe can only ask about paths the test already knows; this fails on
-// a surface nobody thought to ask about, which is how an ungated one gets added.
+// Reads the routing table's source, since a runtime probe can only ask about
+// paths the test already knows.
 func TestEveryDebugRouteIsClassified(t *testing.T) {
 	src, err := os.ReadFile("debugserver.go")
 	if err != nil {
@@ -565,9 +512,8 @@ func TestEveryDebugRouteIsClassified(t *testing.T) {
 	}
 }
 
-// The refused caller chooses the Host, so it is cut before it reaches the log.
-// (Quoting is internal/cli's: TextHandler escapes a value holding spaces, '='
-// or newlines, which logfmt_test.go pins. Length is what is left.)
+// The refused caller chooses the Host, so its length is bounded before logging.
+// Quoting is internal/cli's.
 func TestARefusedHostIsCutBeforeItIsLogged(t *testing.T) {
 	hostile := strings.Repeat("a", 64*1024) + ".evil.test"
 	got := debugLogHost(hostile)

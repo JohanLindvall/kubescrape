@@ -8,10 +8,8 @@ import (
 	"testing"
 )
 
-// retainedTypeBytes is what the TYPE table actually holds alive: the parser is
-// still ours after Parse, so this is the heap a scrape left behind, measured
-// the way a heap profile would — not the parser's own accounting, which a
-// broken charge could make agree with itself.
+// retainedTypeBytes is what the TYPE table actually holds alive, counted off the
+// table: the parser's own accounting could agree with itself while wrong.
 func retainedTypeBytes(p *Parser) int {
 	n := 0
 	for k := range p.types {
@@ -20,8 +18,7 @@ func retainedTypeBytes(p *Parser) int {
 	return n
 }
 
-// retainedNameBytes is what the name intern table holds alive, counted off the
-// table rather than off nameBytes.
+// retainedNameBytes is what the name intern table holds alive, counted off the table.
 func retainedNameBytes(p *Parser) int {
 	n := 0
 	for k := range p.names {
@@ -30,13 +27,9 @@ func retainedNameBytes(p *Parser) int {
 	return n
 }
 
-// The name intern table had a count cap (MaxTrackedFamilies) and a per-entry
-// length cap (256 B) and no byte budget, so one scrape of 99,990 distinct
-// 256-byte metric names left 29.5 MiB retained — and a POOLED parser keeps the
-// table warm on purpose, clearing it only past half a bound, so up to ~15 MiB
-// of one target's names could sit in every pooled parser between scrapes. Every
-// other per-exposition table here is held to 1 MiB; so is this one now, and a
-// recycled parser keeps at most half of that.
+// The name intern table needs a byte budget besides its count and per-entry caps: a
+// POOLED parser keeps it warm between scrapes, so one target's names would sit in
+// every pooled parser. A recycled parser keeps at most half the budget.
 func TestNameInternTableIsBoundedByBytes(t *testing.T) {
 	const (
 		names   = 20_000
@@ -72,8 +65,7 @@ func TestNameInternTableIsBoundedByBytes(t *testing.T) {
 		t.Fatalf("only %d names interned: the byte bound must stop the table GROWING, not disable it", len(pp.p.names))
 	}
 
-	// What a recycled parser carries into its next scrape: the pool round trip,
-	// on this same parser (see Pooled.reset).
+	// The pool round trip, on this same parser.
 	pp.release()
 	pp.reset(Options{})
 	if got := retainedNameBytes(pp.p); got >= maxInternedNameBytes/2 || got != pp.p.nameBytes {
@@ -82,12 +74,9 @@ func TestNameInternTableIsBoundedByBytes(t *testing.T) {
 	}
 }
 
-// A count cap is not a memory cap: the TYPE table's KEYS are names the target
-// chooses. The reported production shape is one annotated pod serving a ~2 MiB
-// gzip body of 100k `# TYPE <16 KiB name> counter` lines and no samples at all,
-// which retained >1.5 GB of live heap in the node's agent — an OOMKill reported
-// as a scrape with outcome "ok". Scaled down here to 4 MB of attempted
-// retention, which is still 4x the budget and cheap to run.
+// A count cap is not a memory cap: the TYPE table's KEYS are names the target chooses,
+// so many long `# TYPE` lines with no samples could OOM the agent. This attempts 4 MB,
+// 4x the budget.
 func TestTypeTableRetentionIsBoundedByBytes(t *testing.T) {
 	const (
 		names   = 4000
@@ -100,9 +89,8 @@ func TestTypeTableRetentionIsBoundedByBytes(t *testing.T) {
 		sb.WriteString(pad8(i))
 		sb.WriteString(" counter\n")
 	}
-	// One early family also carries a sample, so the test can tell a bound that
-	// degrades (families past the budget lose their type) from one that breaks
-	// (nothing is typed at all).
+	// One early family also carries a sample, to tell a bound that degrades (families
+	// past the budget lose their type) from one that breaks (nothing is typed).
 	first := strings.Repeat("a", nameLen-8) + pad8(0)
 	sb.WriteString(first + " 1\n")
 
@@ -132,8 +120,7 @@ func TestTypeTableRetentionIsBoundedByBytes(t *testing.T) {
 	}
 }
 
-// pad8 renders a fixed-width suffix so every generated family name is exactly
-// nameLen bytes (a varying length would make the retention arithmetic fuzzy).
+// pad8 renders a fixed-width suffix so every family name is exactly nameLen bytes.
 func pad8(i int) string {
 	const digits = "0123456789"
 	var b [8]byte
@@ -144,10 +131,9 @@ func pad8(i int) string {
 	return string(b[:])
 }
 
-// A single absurd family token must not be able to spend the whole table
-// budget, so it is refused before it is retained — and refused LOUDLY, on the
-// malformed path a broken TYPE line already takes, because a silent cap here
-// would leave every later family of the exposition untyped with nothing moving.
+// One absurd family token must not spend the whole table budget, so it is refused
+// before it is retained, and counted malformed rather than silently leaving the family
+// untyped.
 func TestOverLongFamilyTokenIsRefusedAndCounted(t *testing.T) {
 	long := strings.Repeat("f", maxFamilyNameBytes+1)
 	in := "# TYPE " + long + " counter\n" + long + " 7\n"
@@ -176,9 +162,7 @@ func TestOverLongFamilyTokenIsRefusedAndCounted(t *testing.T) {
 	}
 }
 
-// The boundary, spelled out: maxFamilyNameBytes is accepted and one byte more
-// is not. An off-by-one here is a silently untyped family on one side and a
-// counted-malformed valid line on the other.
+// The boundary: maxFamilyNameBytes is accepted and one byte more is not.
 func TestFamilyTokenBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		n             int
@@ -203,9 +187,7 @@ func TestFamilyTokenBoundary(t *testing.T) {
 	}
 }
 
-// The quoted (Prometheus 3 UTF-8) form goes through the same token, so it must
-// take the same bound — otherwise the cap is one quote character away from
-// being no cap at all.
+// The quoted (Prometheus 3 UTF-8) form must take the same bound.
 func TestQuotedFamilyTokenTakesTheSameBound(t *testing.T) {
 	long := strings.Repeat("q", maxFamilyNameBytes+1)
 	p := New(Options{})
@@ -218,9 +200,8 @@ func TestQuotedFamilyTokenTakesTheSameBound(t *testing.T) {
 	}
 }
 
-// A family whose TYPE is repeated — exporters that re-declare it before every
-// sample exist — must be charged ONCE. Charging per line would spend the whole
-// budget on one legitimate family and leave the rest of the exposition untyped.
+// A family whose TYPE is repeated before every sample must be charged ONCE, or it
+// spends the whole budget and leaves the rest of the exposition untyped.
 func TestRepeatedTypeDeclarationIsChargedOnce(t *testing.T) {
 	const repeats = 2000
 	name := strings.Repeat("r", 1000) // 2 MB if every repeat were charged
@@ -247,11 +228,8 @@ func TestRepeatedTypeDeclarationIsChargedOnce(t *testing.T) {
 	}
 }
 
-// An UNCHANGED redeclaration — the exporters that repeat TYPE before every
-// sample repeat HELP too — changes no classification, so it must not invalidate
-// the per-name memo that spares every sample classify's map probe and suffix
-// walks. A real type change still must, or the family's later samples keep the
-// role they had under the old type.
+// An UNCHANGED TYPE or HELP redeclaration must not invalidate the per-name classify
+// memo. A real type change must, or later samples keep the old role.
 func TestUnchangedTypeRedeclarationKeepsTheClassifyMemo(t *testing.T) {
 	p := New(Options{})
 	body := "# TYPE x counter\n# HELP x h\nx_total 1\n# TYPE x counter\n# HELP x h\n"
@@ -285,14 +263,12 @@ func TestUnchangedTypeRedeclarationKeepsTheClassifyMemo(t *testing.T) {
 	}
 }
 
-// The budget is per EXPOSITION, like the table it bounds. A charge left
-// standing over a cleared table would silently untype the next scrape's
-// families — on both entry points, since the pooled path and Parse clear the
-// table separately.
+// The budget is per EXPOSITION: a charge left over a cleared table would silently
+// untype the next scrape's families. Both entry points, since the pooled path and
+// Parse clear the table separately.
 func TestTypeBudgetResetsBetweenExpositions(t *testing.T) {
-	// Names of exactly maxFamilyNameBytes, so the budget is spent to the byte and
-	// even an 11-byte family cannot be admitted afterwards — a leak of any size
-	// would otherwise hide in the headroom a rounder number leaves behind.
+	// Names of exactly maxFamilyNameBytes, so the budget is spent to the byte and a
+	// leak of any size cannot hide in headroom.
 	var sb strings.Builder
 	for i := range maxTypeBytes/maxFamilyNameBytes + 16 {
 		sb.WriteString("# TYPE " + strings.Repeat("a", maxFamilyNameBytes-8) + pad8(i) + " counter\n")
@@ -316,9 +292,8 @@ func TestTypeBudgetResetsBetweenExpositions(t *testing.T) {
 		}
 	})
 
-	// The pooled entry point gets its own round trip, on ONE parser: a Put
-	// followed by a Get may hand back a fresh parser (and under -race the pool
-	// drops one Put in four on purpose), which would pass vacuously.
+	// On ONE parser: a Put followed by a Get may hand back a fresh parser (under
+	// -race the pool drops one Put in four on purpose), which would pass vacuously.
 	t.Run("Pooled", func(t *testing.T) {
 		pp := Get(Options{})
 		defer Put(pp)
@@ -340,15 +315,10 @@ func TestTypeBudgetResetsBetweenExpositions(t *testing.T) {
 	})
 }
 
-// The HELP/UNIT budget must be charged per RETAINED family, exactly as the TYPE
-// table's is charged per NEW key — not once per DECLARATION. Exporters that
-// repeat a family's `# HELP` before every one of its samples exist (they are the
-// same ones that repeat its `# TYPE`, which the table above already accounts
-// for): at ~100 bytes a repetition the 1 MiB budget was spent after ~10k lines,
-// and from there every family declared LATER in the same exposition silently
-// lost its OTLP Description and Unit — nothing counted, nothing logged, and a
-// missing unit changes what the downstream OTLP→Prometheus rewrite names the
-// series.
+// The HELP/UNIT budget must be charged per RETAINED family, not per DECLARATION: an
+// exporter repeating `# HELP` before every sample would spend it, and every LATER
+// family would silently lose its Description and Unit, which changes the name the
+// OTLP→Prometheus rewrite gives the series.
 func TestMetaBudgetIsChargedPerFamilyNotPerDeclaration(t *testing.T) {
 	t.Parallel()
 	const (
@@ -383,15 +353,13 @@ func TestMetaBudgetIsChargedPerFamilyNotPerDeclaration(t *testing.T) {
 	if late.Unit != "seconds" {
 		t.Errorf("late family's Unit = %q, want \"seconds\"", late.Unit)
 	}
-	// And the accounting must reflect what is RETAINED, not what was declared:
-	// two families' worth, not 40k.
+	// The accounting must reflect what is RETAINED: two families' worth, not 40k.
 	if got, want := p.metaBytes, len(help)+len("noisy_total")+len("the late family's help")+len("seconds")+len("late_total"); got != want {
 		t.Errorf("metaBytes = %d, want %d (one charge per retained family)", got, want)
 	}
 }
 
-// A family REDECLARING different HELP is charged the growth and nothing more,
-// so the budget still tracks retention when the text really does change.
+// A family REDECLARING different HELP is charged the growth and nothing more.
 func TestMetaBudgetTracksRetentionAcrossRedeclaration(t *testing.T) {
 	t.Parallel()
 	p := New(Options{})
@@ -404,10 +372,9 @@ func TestMetaBudgetTracksRetentionAcrossRedeclaration(t *testing.T) {
 	}
 }
 
-// retainedLineBytes is the text the per-LINE reuse state holds alive after a
-// parse: every string in the two positional caches and the two label buffers,
-// read across their whole backing arrays — a [:0] reslice hides an entry from
-// len() and not from the GC, which is the bug this measures.
+// retainedLineBytes is the text the per-LINE reuse state holds alive after a parse,
+// read across the whole backing arrays: a [:0] reslice hides an entry from len() and
+// not from the GC.
 func retainedLineBytes(p *Parser) (caches, labelTails int) {
 	for _, c := range [][]lastKV{p.lastKV, p.exLastKV} {
 		for _, kv := range c[:cap(c)] {
@@ -422,13 +389,11 @@ func retainedLineBytes(p *Parser) (caches, labelTails int) {
 	return caches, labelTails
 }
 
-// decreasingLabelBody is the shape that pinned one long value per label
-// POSITION: line k carries k labels and its LAST one is long, so the next line
-// (one label fewer) never reaches that position again and neither the
-// positional cache nor the label buffer's tail is ever overwritten. Every line
-// is malformed (the value does not parse), so no sample, budget or counter
-// other than the malformed total ever sees it. With exemplar=true the long
-// labels ride on an OpenMetrics exemplar instead, whose cache is separate.
+// decreasingLabelBody gives line k k labels, the LAST one long, so no later line
+// reaches that position again and neither the positional cache nor the label buffer's
+// tail is overwritten. Every line is malformed, so nothing but the malformed total
+// sees it. With exemplar=true the labels ride on an OpenMetrics exemplar, whose cache
+// is separate.
 func decreasingLabelBody(positions, longLen int, exemplar bool) string {
 	long := strings.Repeat("x", longLen)
 	var sb strings.Builder
@@ -462,12 +427,9 @@ func decreasingLabelBody(positions, longLen int, exemplar bool) string {
 	return sb.String()
 }
 
-// The positional last-seen caches and the reused label buffers must hold a
-// BOUNDED amount of text whatever the exposition does. Measured before the
-// bound: 128 lines of decreasing label count and one ~1 MiB value each left
-// 127 MiB retained with the parser alive — one value per position, up to
-// MaxLabelsPerSample x MaxLineBytes in principle — from a scrape recording
-// nothing but malformed lines. Scaled down to 64 x 256 KiB (16 MiB attempted).
+// The positional last-seen caches and the reused label buffers must hold a BOUNDED
+// amount of text whatever the exposition does: unbounded, they keep one value per
+// position, up to MaxLabelsPerSample x MaxLineBytes. This attempts 64 x 256 KiB.
 func TestPositionalCachesRetainBoundedText(t *testing.T) {
 	const positions, longLen = 64, 256 << 10
 	for _, tc := range []struct {
@@ -496,14 +458,10 @@ func TestPositionalCachesRetainBoundedText(t *testing.T) {
 	}
 }
 
-// And a pooled parser, which can sit in the pool indefinitely, gives back every
-// string of its last parse when it is returned (only the intern tables are
-// meant to stay warm): the per-line state, the classification memo — whose name
-// aliases the last line's metric name, never interned past maxInternedNameLen —
-// and the per-exposition TYPE and HELP/UNIT tables. The body therefore declares
-// a family and ENDS on a long un-interned name. Not parallel: another test's Get
-// could otherwise take the parser out of the pool between the Put and the
-// inspection.
+// A pooled parser gives back every string of its last parse when it is returned: only
+// the intern tables stay warm. The body declares a family and ENDS on a long
+// un-interned name, which the classification memo aliases. Not parallel: another
+// test's Get could take the parser out of the pool before the inspection.
 func TestPutReleasesLineReferences(t *testing.T) {
 	fam := strings.Repeat("f", maxFamilyNameBytes) // declarable, and too long to intern
 	long := strings.Repeat("m", 64<<10)

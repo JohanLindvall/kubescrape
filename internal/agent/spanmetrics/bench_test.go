@@ -34,9 +34,8 @@ func BenchmarkConsume(b *testing.B) {
 	}
 }
 
-// BenchmarkConsumeBatch pins the per-batch cost model: the staleness clock is
-// read once per Consume (per exported payload), not per span, so a realistic
-// multi-span batch pays it only once. Per-span work must stay 0 allocs.
+// The staleness clock is read once per Consume, not per span, so only a multi-span
+// batch shows the real cost.
 func BenchmarkConsumeBatch(b *testing.B) {
 	g := New(Config{})
 	specs := make([]spanSpec, 100)
@@ -54,13 +53,9 @@ func BenchmarkConsumeBatch(b *testing.B) {
 	}
 }
 
-// The benchmarks above REPORT the budget; a benchmark cannot fail a build, so
-// this is what holds it. Consume runs on the trace tier's receiver goroutines
-// for every span the cluster emits: observe builds its series key on a stack
-// buffer and looks it up with map[string(key)], which the compiler only elides
-// while nothing forces the key onto the heap. A fmt call, a []string built per
-// span, or reading the clock per span instead of per batch each cost one
-// allocation and nothing else would notice.
+// Consume runs on the receiver goroutines for every span the cluster emits. A fmt
+// call, a []string per span, or a series key forced onto the heap would each cost
+// an allocation.
 func TestConsumeAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -70,19 +65,15 @@ func TestConsumeAllocationBudget(t *testing.T) {
 		cfg  Config
 		td   ptrace.Traces
 	}{
-		// The warm path: one span against an admitted series.
 		{"single-span", Config{}, benchTraces("checkout", map[string]string{
 			"http.route": "/api/v1/orders", "http.method": "GET",
 		})},
-		// Configured extra dimensions read span-then-resource attributes; the
-		// key grows but must still be built on the stack.
+		// Extra dimensions grow the key, which must still be built on the stack.
 		{"dimensions", Config{Dimensions: []string{"http.route", "http.method"}}, benchTraces("checkout", map[string]string{
 			"http.route": "/api/v1/orders", "http.method": "GET",
 		})},
-		// An INT dimension — the status code every HTTP span carries. Rendering
-		// it to a string first (pdata's AsString, strconv.FormatInt) allocated
-		// for every value outside 0-99; the key now appends the value itself,
-		// so neither the common code nor a port-sized one may cost anything.
+		// Rendering an int to a string first allocates for values outside 0-99,
+		// so the key must append the value itself.
 		{"int-dimension", Config{Dimensions: []string{"http.response.status_code", "server.port"}}, func() ptrace.Traces {
 			td := benchTraces("checkout", nil)
 			a := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Attributes()
@@ -90,17 +81,13 @@ func TestConsumeAllocationBudget(t *testing.T) {
 			a.PutInt("server.port", 8080)
 			return td
 		}()},
-		// The tier's exemplar predicate (the head sampler's per-span decision)
-		// runs once per span: a bound method value, called, allocates nothing.
+		// The exemplar predicate runs once per span.
 		{"exemplar-keep", Config{ExemplarKeep: func(sp ptrace.Span) bool {
 			return tracehash.Keep(sp.TraceID(), tracehash.Threshold(0.5))
 		}}, benchTraces("checkout", nil)},
-		// Names AT the truncation limit, and past it: the series key is built
-		// on a per-call stack buffer, so a key that outgrew it allocated on
-		// EVERY span — one 256-byte span name was enough while the buffer was
-		// 256 bytes, and some database instrumentations name a span after its
-		// statement text. Both built-in strings at the cut are the largest key
-		// the built-ins can make (keyScratchBytes).
+		// Both built-in strings at the truncation cut are the largest key the
+		// built-ins can make (keyScratchBytes). A key that outgrows the stack
+		// buffer allocates on every span.
 		{"names-at-the-cut", Config{}, traces(strings.Repeat("s", cumagg.MaxLabelBytes), spanSpec{
 			name: strings.Repeat("n", cumagg.MaxLabelBytes), kind: ptrace.SpanKindServer, status: ptrace.StatusCodeOk,
 			dur: 0.012, traceID: tid1, spanID: sid1,
@@ -119,8 +106,6 @@ func TestConsumeAllocationBudget(t *testing.T) {
 			}
 			return traces("checkout", specs...)
 		}()},
-		// A realistic batch: the staleness clock is read once per Consume, not
-		// per span, so 100 spans must still cost nothing.
 		{"batch", Config{}, func() ptrace.Traces {
 			specs := make([]spanSpec, 100)
 			for i := range specs {
@@ -143,31 +128,22 @@ func TestConsumeAllocationBudget(t *testing.T) {
 	}
 }
 
-// --- at the cardinality cap, and under the concurrency the tier receives with ---
-//
-// The benchmarks above measure ONE warm series in an otherwise empty map, which
-// is the shape of a test and not of a tier: the cap is 20000, the map lookup is
-// a hash plus a compare against a key that is longer than a cache line, and the
-// series a batch touches are scattered across it. And Consume runs on the
-// receiver goroutines — up to -ingest-max-in-flight of them — every one of which
-// takes the SAME series mutex once per span, so a serial measurement cannot see
-// what the lock costs.
+// The benchmarks above measure one warm series in an otherwise empty map. The
+// ones below run at the cardinality cap, and with several goroutines taking the
+// series mutex once per span as the tier's receivers do.
 
-// cardinalityTraces builds a batch of `n` spans whose series are spread over
-// `card` distinct span names, i.e. `card` distinct series in the map.
+// cardinalityTraces builds a batch of `n` spans spread over `card` series.
 func cardinalityTraces(card, n int) ptrace.Traces {
 	specs := make([]spanSpec, n)
 	for i := range specs {
 		specs[i] = spanSpec{
-			// The stride keeps consecutive spans of one batch from landing in
-			// one map bucket, which is what a real batch does and what makes
-			// the lookup pay for the map's size.
+			// The stride scatters a batch's spans over the map, so the lookup pays
+			// for the map's size.
 			name:   "GET /api/v1/orders/" + strconv.Itoa((i*7919)%card),
 			kind:   ptrace.SpanKindServer,
 			status: ptrace.StatusCodeOk,
 			dur:    0.012,
-			// Distinct ids, so the exemplar path is exercised as it is in
-			// production rather than short-circuited by an empty trace id.
+			// Distinct, non-empty ids, so the exemplar path runs.
 			traceID: pcommon.TraceID{byte(i), byte(i >> 8), 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1},
 			spanID:  pcommon.SpanID{byte(i), 2, 3, 4, 5, 6, 7, 8},
 		}
@@ -175,7 +151,6 @@ func cardinalityTraces(card, n int) ptrace.Traces {
 	return traces("checkout", specs...)
 }
 
-// warmAtCardinality admits `card` series and returns a generator holding them.
 func warmAtCardinality(card int) *Generator {
 	g := New(Config{MaxCardinality: card * 2})
 	for i := 0; i < card; i += 500 {
@@ -207,9 +182,8 @@ func BenchmarkConsumeAtCardinality(b *testing.B) {
 	}
 }
 
-// BenchmarkConsumeParallel is the shape that matters: several receiver
-// goroutines folding spans into one series map. Every span takes the store
-// mutex, so this is where lock hand-off shows up and a serial benchmark cannot.
+// Several goroutines folding into one series map show the mutex hand-off that a
+// serial benchmark cannot.
 func BenchmarkConsumeParallel(b *testing.B) {
 	g := warmAtCardinality(20000)
 	td := cardinalityTraces(20000, 200)
@@ -222,10 +196,9 @@ func BenchmarkConsumeParallel(b *testing.B) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/200, "ns/span")
 }
 
-// BenchmarkExportAtCardinality prices one export interval's whole render at the
-// cap. It runs once a minute, so its wall clock is not the point — the point is
-// what it allocates, because that garbage is charged to the tier's heap between
-// two collections.
+// BenchmarkExportAtCardinality is about what a render at the cap allocates: that
+// garbage is charged to the tier's heap. It runs once a minute, so its wall clock
+// matters little.
 func BenchmarkExportAtCardinality(b *testing.B) {
 	g := warmAtCardinality(20000)
 	exp := &nopMetricsExporter{}

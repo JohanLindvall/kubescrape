@@ -15,13 +15,10 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// A render larger than the stream's WHOLE queue budget can never be delivered,
-// however fast the reader. The stream used to report drops only after a later
-// DELIVERY and to label every one "(slow reader)", so a stream whose every
-// payload was over the budget — a whole ingest push, rendered as JSON —
-// showed its banner and then nothing, which is exactly what "nothing matched
-// the filters" looks like. The drops are now reported on a timer too, and an
-// over-budget render is reported as what it is.
+// A render larger than the stream's whole queue budget can never be delivered.
+// It must be reported on a timer, without waiting for a delivery, and not
+// blamed on a slow reader; otherwise the stream looks like nothing matched its
+// filters.
 func TestOversizedRendersAreReportedWithoutADelivery(t *testing.T) {
 	tap := New(&fakeInner{})
 	tap.queueBudget = 1 << 10 // a 4 KiB body renders past it
@@ -59,8 +56,8 @@ func TestOversizedRendersAreReportedWithoutADelivery(t *testing.T) {
 		}
 	}
 
-	// Nothing more is exported: the report must arrive on its own. It may be
-	// split across ticks, so add the counts up.
+	// Nothing more is exported: the report must arrive on its own, possibly
+	// split across ticks.
 	reported := 0
 	timeout := time.After(5 * time.Second)
 	for reported < exports {

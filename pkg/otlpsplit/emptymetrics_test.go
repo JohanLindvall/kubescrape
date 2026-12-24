@@ -9,14 +9,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// emptyMetricNames names every metric in md carrying zero data points.
-//
-// Deliberately written out here rather than imported from the repo's shared
-// internal/pdatacheck helper: this is a pkg/ package, and an import of
-// internal/ — even from a _test file — is the first step of the mistake that
-// would drag internal/ into every external consumer's build (see
-// pkg/boundary_test.go for why that, not a compile error, is the cost). Ten
-// lines is a cheap boundary.
+// emptyMetricNames names every metric in md with zero data points. It does not
+// reuse internal/pdatacheck: packages under pkg/ must not import internal/,
+// even from a test (see pkg/boundary_test.go).
 func emptyMetricNames(md pmetric.Metrics) []string {
 	var out []string
 	rms := md.ResourceMetrics()
@@ -48,16 +43,11 @@ func emptyMetricNames(md pmetric.Metrics) []string {
 	return out
 }
 
-// Splitting is where an empty metric could be MANUFACTURED rather than merely
-// forwarded: an over-cap metric family is split further by DATA POINT, and the
-// shell is recreated in each part to carry the points assigned to it. A shell
-// emitted for a part that received no point would be a metric with no data
-// points that no producer ever built and nothing downstream would reject.
-//
-// The caps are chosen to land the split at every granularity the function has
-// — by resource, by metric, by data point, and a single leaf over the cap
-// going alone — because the by-point arm is only exercised by a cap tight
-// enough to cut inside one family.
+// An over-cap metric is split by data point, and its shell is recreated in
+// each part. A shell emitted for a part that got no point would be an empty
+// metric nothing downstream rejects. The caps land the split at every
+// granularity: by resource, by metric, by data point, and a single leaf going
+// alone.
 func TestSplittingNeverManufacturesAnEmptyMetric(t *testing.T) {
 	for _, shape := range []struct {
 		name string
@@ -85,8 +75,7 @@ func TestSplittingNeverManufacturesAnEmptyMetric(t *testing.T) {
 					}
 					points += p.DataPointCount()
 				}
-				// Nothing may be lost on the way either, or "no empties" could
-				// be satisfied by dropping data.
+				// Dropping data must not pass as "no empties".
 				if want := in.DataPointCount(); points != want {
 					t.Errorf("data points across parts = %d, want %d", points, want)
 				}
@@ -95,9 +84,9 @@ func TestSplittingNeverManufacturesAnEmptyMetric(t *testing.T) {
 	}
 }
 
-// manyPointMetrics builds two resources x two scopes x three metrics of the
-// given type, each carrying eight data points with attributes fat enough that
-// a tight cap has to cut inside a single family.
+// manyPointMetrics builds two resources x two scopes x three metrics, each
+// with eight data points wide enough that a tight cap has to cut inside a
+// metric.
 func manyPointMetrics(kind pmetric.MetricType) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	for r := range 2 {

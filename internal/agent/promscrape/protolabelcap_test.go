@@ -14,12 +14,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// The protobuf front runs the same O(n²) duplicate-name scan as the text front,
-// and it is the worse of the two: the whole message is resident before the
-// first comparison, so no interleaved socket read gives the scrape deadline a
-// place to land. Uncapped, 120k labels in one metric (1.38 MiB — well inside
-// maxProtoMessageBytes) measured 80s against a 1s timeout, and cycle() waits
-// for every scrape it starts.
+// The duplicate-name scan is O(n²), and here the whole message is resident before the first
+// comparison, so no socket read gives the scrape deadline a place to land. Without the cap
+// one in-cap message can hold cycle() for over a minute.
 func TestProtoLabelsAreCapped(t *testing.T) {
 	mk := func(n int) *dto.Metric {
 		m := &dto.Metric{Label: make([]*dto.LabelPair, 0, n)}
@@ -39,8 +36,7 @@ func TestProtoLabelsAreCapped(t *testing.T) {
 		t.Errorf("a metric with %d labels was accepted; it must be malformed past the cap", maxLabelsPerSample+1)
 	}
 
-	// And the refusal must be CHEAP — the whole point is that the quadratic
-	// scan never runs. 200k labels is ~1.5x the size that measured 80s.
+	// The refusal must be CHEAP: the quadratic scan never runs.
 	start := time.Now()
 	if _, ok := protoLabels(mk(200_000)); ok {
 		t.Fatal("a 200k-label metric was accepted")
@@ -61,24 +57,14 @@ func wideLabels(n int) []*dto.LabelPair {
 	return out
 }
 
-// The protobuf front must stop when the scrape's context does. The whole
-// message is resident before the first row is converted, so no socket read
-// gives the deadline a place to land, and the per-Metric label cap bounds one
-// metric, never a message. Before the context checks each of these in-cap
-// messages ran seconds to tens of seconds past its deadline and returned
-// err=nil — while cycle() waited on it, stalling the node's whole cadence:
-// one 4096-label histogram of ~280k buckets (35.8 s measured; ONE metric, so a
-// per-Metric check alone does not reach it), ~100 gauges at the label cap
-// (12.0 s), and one histogram whose buckets each carry a 4096-label exemplar
-// (9.6 s). The first two must now stop within about one row of the deadline
-// and be classified a timeout; the third no longer costs enough to reach it
-// (the exemplar rune bound refuses each exemplar before either scan runs), and
-// must simply finish inside it.
+// The protobuf front must stop when the scrape's context does. The whole message is
+// resident before the first row is converted, so no socket read observes the deadline, and
+// one in-cap message can convert for tens of seconds while cycle() waits. One histogram of
+// ~280k buckets needs a per-row check, not only a per-Metric one. The exemplar case is
+// refused cheaply by the rune bound and must simply finish in time.
 //
-// The deadline is a whole second so the DECODE of each 4 MiB fixture fits
-// inside it and the deadline lands in the conversion, which is the loop under
-// test (a deadline that expired during the decode would be caught by the first
-// per-Metric check and prove nothing about the per-row ones).
+// The deadline is a whole second so the DECODE of each 4 MiB fixture fits inside it and the
+// deadline lands in the conversion under test.
 func TestProtoFrontStopsAtTheScrapeDeadline(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -115,8 +101,7 @@ func TestProtoFrontStopsAtTheScrapeDeadline(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			body := protoBody(t, tc.fam())
-			// The shape must be one the size guards ADMIT, or this would be
-			// testing a refusal instead of the deadline.
+			// The size guards must ADMIT the shape, or this would test a refusal.
 			n, k := binary.Uvarint(body)
 			if n > maxProtoMessageBytes {
 				t.Fatalf("fixture is %d bytes, over the %d-byte message cap", n, maxProtoMessageBytes)

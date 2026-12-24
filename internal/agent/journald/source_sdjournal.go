@@ -35,7 +35,6 @@ type journal interface {
 	Close() error
 }
 
-// sdSource reads the systemd journal through libsystemd.
 type sdSource struct {
 	j journal
 	// skipCursor, when set, names the entry to resume after. It is skipped once,
@@ -46,11 +45,9 @@ type sdSource struct {
 
 // openJournal opens the journal at from. It is the default Reader.open.
 func openJournal(cfg Config, from position) (source, position, error) {
-	// A journal with no journal files under it opens FINE and then never
-	// yields an entry, so the only report of a missing mount is this one
-	// (journalfiles.go). It sits here rather than in New because this is the
-	// function that decides which directories are read — and because tests
-	// inject their own source and must not probe the host's journal.
+	// A journal without journal files opens fine and never yields an entry, so this is the
+	// only report of a missing mount (journalfiles.go). Not in New: tests inject their own
+	// source and must not probe the host's journal.
 	warnIfJournalUnreadable(cfg)
 	var (
 		j   *sdjournal.Journal
@@ -79,8 +76,7 @@ func newSource(j journal, cfg Config, from position) (source, position, error) {
 }
 
 func seekStart(j journal, units []string, from position) (position, error) {
-	// Matches on the same field are OR'd by systemd, so multiple units become a
-	// disjunction automatically.
+	// systemd ORs matches on the same field.
 	for _, unit := range units {
 		if err := j.AddMatch("_SYSTEMD_UNIT=" + unit); err != nil {
 			return position{}, fmt.Errorf("adding unit match %q: %w", unit, err)
@@ -139,12 +135,8 @@ func (s *sdSource) next(ctx context.Context) (rawEntry, bool, error) {
 			return rawEntry{}, false, err
 		}
 		if n == 0 {
-			// Caught up; block for new entries, then re-check. A failed Wait
-			// returns IMMEDIATELY — it only blocks on success — so ignoring
-			// its status spins this loop at full CPU with nothing surfaced
-			// while Next keeps returning 0 (realistically node-wide inotify
-			// watch/fd exhaustion; sd_journal_wait needs inotify descriptors).
-			// Surfacing it hands the failure to Run's close/reopen/backoff.
+			// Caught up: block for new entries. A failed Wait returns at once, so ignoring
+			// its status would spin this loop at full CPU.
 			if err := waitStatusErr(s.j.Wait(waitTimeout)); err != nil {
 				return rawEntry{}, false, err
 			}
@@ -155,18 +147,16 @@ func (s *sdSource) next(ctx context.Context) (rawEntry, bool, error) {
 			return rawEntry{}, false, err
 		}
 		if s.skipCursor != "" {
-			// TestCursor is the documented comparison: two distinct cursor
-			// strings can name the same entry, so a strcmp can miss the
-			// resume entry and duplicate one record per restart.
+			// Not a string comparison: two distinct cursors can name the same entry, which
+			// would then be exported twice.
 			skip := s.j.TestCursor(s.skipCursor) == nil
 			s.skipCursor = ""
 			if skip {
 				continue // the already-exported resume entry
 			}
 		}
-		// Read only the fields the converter consumes: GetEntry would copy
-		// EVERY field of the entry (typically 20-30) through cgo into a fresh
-		// map per entry. A missing field reads as "".
+		// Not GetEntry, which copies every field of the entry through cgo. A missing field
+		// reads as "".
 		re := rawEntry{cursor: cursor}
 		re.message, _ = s.j.GetDataValue("MESSAGE")
 		re.unit, _ = s.j.GetDataValue("_SYSTEMD_UNIT")
@@ -185,16 +175,9 @@ func (s *sdSource) next(ctx context.Context) (rawEntry, bool, error) {
 // sd_journal_wait (Journal.Wait returns a bare -1 for it, before any call).
 const errWaitSymbolLookup = -1
 
-// waitStatusErr classifies sd_journal_wait's return: non-negative statuses
-// (SD_JOURNAL_NOP/APPEND/INVALIDATE) mean the wait blocked and may have news,
-// negative is a failure spelled errno-style.
-//
-// -1 is NOT one of those. go-systemd returns it as its own sentinel when the
-// dlsym lookup for sd_journal_wait fails, and rendering it errno-style makes
-// it syscall.Errno(1) = EPERM, "operation not permitted" — which sends an
-// operator after a permissions problem while the reader reopens every 30s
-// forever against a symbol that will never appear. A real sd_journal_wait
-// never answers -EPERM either, so the sentinel owns the value.
+// waitStatusErr turns a failed sd_journal_wait status, a negative errno, into an error. -1
+// is go-systemd's sentinel instead: read as an errno it would be EPERM, which sends an
+// operator after a permissions problem.
 func waitStatusErr(status int) error {
 	if status == errWaitSymbolLookup {
 		return errors.New("journal wait: sd_journal_wait is unavailable (libsystemd symbol lookup failed); the linked libsystemd is too old or incomplete")

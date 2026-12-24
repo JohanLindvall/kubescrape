@@ -13,8 +13,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// Fixed test clock: every expiry decision is driven from it, never from sleeps
-// (the store takes `now` as an argument precisely so tests can do this).
+// The store takes `now` as an argument, so every expiry is driven from this clock.
 var t0 = time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 
 func traceID(n byte) pcommon.TraceID {
@@ -30,7 +29,7 @@ func spanID(n byte) pcommon.SpanID {
 }
 
 // newTestStore returns a store with cfg's defaults filled in and a slice
-// collecting everything that crosses the sink seam.
+// collecting every emitted edge.
 func newTestStore(t *testing.T, cfg Config) (*edgeStore, *[]Edge) {
 	t.Helper()
 	var got []Edge
@@ -42,19 +41,14 @@ func newTestStore(t *testing.T, cfg Config) (*edgeStore, *[]Edge) {
 	return st, &got
 }
 
-// cloneEdge copies the borrowed dimension slice out of an Edge so a test sink
-// may RETAIN it — which no production sink does (see Edge.Dimensions: the store
-// recycles the buffer the moment Record returns). Without this every retained
-// edge would read back with its dimensions zeroed, which is exactly the bug the
-// contract exists to make impossible to hit by accident.
+// cloneEdge lets a test sink retain an Edge: the store recycles its dimension
+// buffer as soon as Record returns.
 func cloneEdge(e Edge) Edge {
 	e.Dimensions = append([]EdgeDimension(nil), e.Dimensions...)
 	return e
 }
 
-// dimsOf is the assertion view: order is pinned separately (see
-// TestStoreDimensionOrderIsArrivalIndependent), and every other test cares only
-// about which pairs are present.
+// dimsOf ignores order, which TestStoreDimensionOrderIsArrivalIndependent pins.
 func dimsOf(e Edge) map[string]string {
 	if len(e.Dimensions) == 0 {
 		return nil
@@ -79,9 +73,8 @@ func TestStoreKeyIsTraceAndSpan(t *testing.T) {
 	}
 }
 
-// The two halves may arrive in either order — a server span reaching the shard
-// first is ordinary reordering, not an error — and the completed edge must be
-// identical either way.
+// A server span arriving first is ordinary reordering, and the completed edge must
+// be identical either way.
 func TestStorePairsInEitherOrder(t *testing.T) {
 	client := halfSpan{service: "checkout", seconds: 0.30}
 	server := halfSpan{service: "orders", seconds: 0.25}
@@ -119,8 +112,8 @@ func TestStorePairsInEitherOrder(t *testing.T) {
 			if e.Connection != ConnectionUnknown || e.VirtualNode != "" {
 				t.Fatalf("connection = %q, virtual node = %q, want a plain edge", e.Connection, e.VirtualNode)
 			}
-			// The entry must be gone: a completed edge that stays in the store
-			// would expire again later and emit a second, half-empty edge.
+			// An entry left behind would expire later and emit a second, half-empty
+			// edge.
 			if st.stats().Items != 0 {
 				t.Fatalf("items = %d after completion, want 0", st.stats().Items)
 			}
@@ -131,8 +124,7 @@ func TestStorePairsInEitherOrder(t *testing.T) {
 	}
 }
 
-// Independent requests must not interfere: the key is per (trace, span), so two
-// calls in one trace are two edges.
+// The key is per (trace, span), so two calls in one trace are two edges.
 func TestStorePairsIndependentKeys(t *testing.T) {
 	st, got := newTestStore(t, Config{})
 	k1 := makeEdgeKey(traceID(1), spanID(1))
@@ -177,11 +169,9 @@ func TestStoreFailedFromEitherSide(t *testing.T) {
 	}
 }
 
-// A plain server half must not clear the messaging/database type its partner
-// established, and database — the explicit statement — beats the kind-derived
-// messaging_system. Every case runs in BOTH arrival orders: a request's two
-// halves reach the shard in whatever order the network delivers them, and an
-// answer that depends on it splits one edge across two connection_type series.
+// A plain server half must not clear its partner's type, and database beats the
+// kind-derived messaging_system. Both arrival orders: an answer that depended on it
+// would split one edge across two connection_type series.
 func TestStoreConnectionTypeSticks(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -192,8 +182,7 @@ func TestStoreConnectionTypeSticks(t *testing.T) {
 		{"client classifies", ConnectionMessagingSystem, ConnectionUnknown, ConnectionMessagingSystem},
 		{"server classifies", ConnectionUnknown, ConnectionMessagingSystem, ConnectionMessagingSystem},
 		{"both classify", ConnectionDatabase, ConnectionDatabase, ConnectionDatabase},
-		// A producer carrying db.* (database, authoritative on the client side)
-		// paired with its consumer (messaging_system, from the kind alone).
+		// A producer carrying db.* paired with its consumer.
 		{"database beats messaging", ConnectionDatabase, ConnectionMessagingSystem, ConnectionDatabase},
 		{"database beats unknown", ConnectionDatabase, ConnectionUnknown, ConnectionDatabase},
 	} {
@@ -222,8 +211,7 @@ func TestStoreConnectionTypeSticks(t *testing.T) {
 	}
 }
 
-// Dimensions accumulate from whichever side carried them; the names arrive
-// already prefixed, so both sides' copies of one key coexist.
+// The names arrive already prefixed, so both sides' copies of one key coexist.
 func TestStoreDimensionsMergeFromBothSides(t *testing.T) {
 	st, got := newTestStore(t, Config{})
 	k := makeEdgeKey(traceID(1), spanID(1))
@@ -236,10 +224,8 @@ func TestStoreDimensionsMergeFromBothSides(t *testing.T) {
 	}
 }
 
-// The dimension SEQUENCE handed to the sink must depend on the dimension set
-// alone, never on which half arrived first: the metric layer keys a series on
-// it, so an arrival-ordered sequence gives one edge two keys — two series
-// rendering byte-identical label sets into one payload.
+// The metric layer keys a series on the dimension sequence, so an arrival-ordered
+// one would give an edge two series with identical label sets.
 func TestStoreDimensionOrderIsArrivalIndependent(t *testing.T) {
 	client := []EdgeDimension{{"client_http.method", "GET"}, {"client_http.route", "/orders"}}
 	server := []EdgeDimension{{"server_http.method", "GET"}}
@@ -263,17 +249,15 @@ func TestStoreDimensionOrderIsArrivalIndependent(t *testing.T) {
 	if !slices.Equal(orders[0], orders[1]) {
 		t.Fatalf("client-first order %v != server-first order %v", orders[0], orders[1])
 	}
-	// And the canonical order is the documented one: the client half's
-	// dimensions in their configured order, then the server half's.
+	// The client half's dimensions in configured order, then the server half's.
 	want := []EdgeDimension{{"client_http.method", "GET"}, {"client_http.route", "/orders"}, {"server_http.method", "GET"}}
 	if !slices.Equal(orders[0], want) {
 		t.Fatalf("order = %v, want %v", orders[0], want)
 	}
 }
 
-// The same half arriving twice REPLACES its dimensions. Appending would carry
-// each one twice and — the sequence being the series key — mint a second series
-// rendering the very same labels.
+// Appending a repeated half's dimensions would change the sequence, which is the
+// series key, and mint a second series with the same labels.
 func TestStoreDuplicateHalfReplacesDimensions(t *testing.T) {
 	st, got := newTestStore(t, Config{})
 	k := makeEdgeKey(traceID(1), spanID(1))
@@ -286,9 +270,8 @@ func TestStoreDuplicateHalfReplacesDimensions(t *testing.T) {
 	if !slices.Equal(e.Dimensions, dims) {
 		t.Fatalf("dimensions = %v, want %v (the repeat replaced, not appended)", e.Dimensions, dims)
 	}
-	// A SHORTER replacement must not leave the dropped pairs' strings reachable
-	// from the entry: they point into an OTLP payload the entry could otherwise
-	// pin for a whole Wait.
+	// A shorter replacement must not leave the dropped strings reachable: they
+	// point into an OTLP payload the entry would pin for a whole Wait.
 	st2, _ := newTestStore(t, Config{})
 	st2.upsert(t0, k, sideClient, halfSpan{service: "a"}, dims)
 	st2.upsert(t0, k, sideClient, halfSpan{service: "a"}, dims[:1])
@@ -303,17 +286,14 @@ func TestStoreDimensionlessEdgeCarriesNoSlice(t *testing.T) {
 	k := makeEdgeKey(traceID(1), spanID(1))
 	st.upsert(t0, k, sideClient, halfSpan{service: "a"}, nil)
 	st.upsert(t0, k, sideServer, halfSpan{service: "b"}, nil)
-	// Not merely cosmetic: the default config configures no dimensions, so the
-	// join must not even touch its scratch on the path every edge takes.
+	// No dimensions is the default, so the join must not touch its scratch.
 	if (*got)[0].Dimensions != nil {
 		t.Fatalf("Dimensions = %v, want nil when no dimensions were carried", (*got)[0].Dimensions)
 	}
 }
 
-// The Edge's dimensions BORROW the store's buffers, so the sink must see them
-// intact — the retirement that clears them runs after Record returns, not
-// before. (The test sinks clone for that reason; this one deliberately does
-// not.)
+// The Edge borrows the store's buffers, so they may only be cleared after Record
+// returns. This sink deliberately does not clone the Edge.
 func TestStoreDimensionsAreLiveDuringRecord(t *testing.T) {
 	var seen []EdgeDimension
 	st := newEdgeStore(Config{}.withDefaults().MaxItems, time.Second, func(e Edge, _ time.Time) {
@@ -323,7 +303,7 @@ func TestStoreDimensionsAreLiveDuringRecord(t *testing.T) {
 	st.upsert(t0, k, sideClient, halfSpan{service: "a"}, []EdgeDimension{{"client_http.method", "GET"}})
 	st.upsert(t0, k, sideServer, halfSpan{service: "b"}, []EdgeDimension{{"server_http.route", "/orders"}})
 
-	// And the promotion path, whose Edge borrows the ENTRY's own buffer.
+	// The promotion path's Edge borrows the entry's own buffer.
 	k2 := makeEdgeKey(traceID(2), spanID(2))
 	st.upsert(t0, k2, sideClient, halfSpan{service: "a", peer: "db"}, []EdgeDimension{{"client_db.system", "postgresql"}})
 	st.expire(t0.Add(time.Second), 10)
@@ -334,8 +314,7 @@ func TestStoreDimensionsAreLiveDuringRecord(t *testing.T) {
 	}
 }
 
-// The scratch the completing pair is joined into must not keep the payload's
-// strings alive after the sink has copied what it wants.
+// The join scratch must not keep the payload's strings alive after the sink returns.
 func TestStoreJoinScratchIsCleared(t *testing.T) {
 	st, _ := newTestStore(t, Config{})
 	k := makeEdgeKey(traceID(1), spanID(1))
@@ -357,14 +336,12 @@ func TestStoreExpiryUnpaired(t *testing.T) {
 	k := makeEdgeKey(traceID(1), spanID(1))
 	st.upsert(t0, k, sideClient, halfSpan{service: "checkout"}, nil)
 
-	// Not yet due.
 	if n := st.expire(t0.Add(9*time.Second), 10); n != 0 {
 		t.Fatalf("expired %d before Wait elapsed", n)
 	}
 	if st.stats().Items != 1 {
 		t.Fatalf("items = %d, want the half still pending", st.stats().Items)
 	}
-	// Due at exactly Wait.
 	if n := st.expire(t0.Add(10*time.Second), 10); n != 1 {
 		t.Fatalf("expired %d at Wait, want 1", n)
 	}
@@ -393,17 +370,15 @@ func TestStoreExpiryPromotesVirtualNode(t *testing.T) {
 			wantConn: ConnectionVirtualNode,
 		},
 		{
-			// The observed half is the SERVER (payments-api); the peer names
-			// the caller that never arrived.
+			// The observed half is the server; the peer names the missing caller.
 			name: "server half names the caller", side: sideServer, conn: ConnectionUnknown,
 			wantClient: "checkout", wantServer: "payments-api", wantVirt: virtualNodeClient,
 			wantConn: ConnectionVirtualNode,
 		},
 		{
-			// A database edge is virtual BY NATURE (the datastore emits no
-			// span), so promotion must not overwrite the classification the
-			// span carried — that is the deviation from Tempo documented in
-			// promote().
+			// A database edge is virtual by nature, since the datastore emits no
+			// span, so promotion keeps the classification the span carried. Tempo
+			// overwrites it.
 			name: "database classification survives promotion", side: sideClient, conn: ConnectionDatabase,
 			wantClient: "checkout", wantServer: "payments-api", wantVirt: virtualNodeServer,
 			wantConn: ConnectionDatabase,
@@ -436,9 +411,8 @@ func TestStoreExpiryPromotesVirtualNode(t *testing.T) {
 			if e.Connection != tc.wantConn {
 				t.Fatalf("Connection = %q, want %q", e.Connection, tc.wantConn)
 			}
-			// Only the observed side has a duration: the synthesized node
-			// measured nothing, and a zero observation would drag its
-			// histogram down.
+			// The synthesized node measured nothing, and a zero observation would
+			// drag its histogram down.
 			if tc.side == sideClient && (!e.HaveClient || e.HaveServer) {
 				t.Fatalf("have flags = %v/%v, want client only", e.HaveClient, e.HaveServer)
 			}
@@ -452,15 +426,12 @@ func TestStoreExpiryPromotesVirtualNode(t *testing.T) {
 	}
 }
 
-// Expiry order is insertion order (one Wait for all), so an entry inserted
-// later must not retire before an earlier one.
 func TestStoreExpiresInInsertionOrder(t *testing.T) {
 	st, got := newTestStore(t, Config{Wait: "10s"})
 	for i := byte(1); i <= 3; i++ {
 		st.upsert(t0.Add(time.Duration(i)*time.Second), makeEdgeKey(traceID(1), spanID(i)),
 			sideClient, halfSpan{service: "a", peer: string(rune('a' + i - 1))}, nil)
 	}
-	// At t0+11s only the first (inserted at t0+1s) is due.
 	if n := st.expire(t0.Add(11*time.Second), 10); n != 1 {
 		t.Fatalf("expired %d, want 1", n)
 	}
@@ -472,7 +443,6 @@ func TestStoreExpiresInInsertionOrder(t *testing.T) {
 	}
 }
 
-// The sweep must be bounded: it holds the mutex every concurrent Consume needs.
 func TestStoreExpireIsBounded(t *testing.T) {
 	st, got := newTestStore(t, Config{Wait: "1s", MaxItems: 1000})
 	for i := range 100 {
@@ -496,9 +466,8 @@ func TestStoreExpireIsBounded(t *testing.T) {
 	}
 }
 
-// At MaxItems a new key is refused and counted; an existing half must still be
-// able to COMPLETE, or the cap would convert a full store into permanent loss
-// rather than back-pressure.
+// At MaxItems an existing half must still be able to complete, or a full store
+// becomes permanent loss rather than back-pressure.
 func TestStoreMaxItemsRefusesNewKeysOnly(t *testing.T) {
 	st, got := newTestStore(t, Config{MaxItems: 2})
 	k1 := makeEdgeKey(traceID(1), spanID(1))
@@ -511,7 +480,6 @@ func TestStoreMaxItemsRefusesNewKeysOnly(t *testing.T) {
 	if s := st.stats(); s.Dropped != 1 || s.Items != 2 {
 		t.Fatalf("stats = %+v, want the third refused and counted", s)
 	}
-	// The refusal must not have evicted a live half.
 	if _, ok := st.items[k1]; !ok {
 		t.Fatal("k1 was evicted to make room; a half about to complete must never be sacrificed")
 	}
@@ -519,15 +487,14 @@ func TestStoreMaxItemsRefusesNewKeysOnly(t *testing.T) {
 	if len(*got) != 1 || (*got)[0].ServerService != "a2" {
 		t.Fatalf("edges = %+v, want k1 to complete while at the cap", *got)
 	}
-	// The freed slot is usable again.
 	st.upsert(t0, k3, sideClient, halfSpan{service: "c"}, nil)
 	if s := st.stats(); s.Dropped != 1 || s.Items != 2 {
 		t.Fatalf("stats = %+v, want k3 admitted after k1 retired", s)
 	}
 }
 
-// Retired entries are recycled, and the recycled entry must be CLEAN — a
-// leaked field would attribute one request's service or dimensions to the next.
+// A field leaked through a recycled entry would attribute one request's service or
+// dimensions to the next.
 func TestStoreRecyclesEntries(t *testing.T) {
 	st, got := newTestStore(t, Config{})
 	k1 := makeEdgeKey(traceID(1), spanID(1))
@@ -540,8 +507,7 @@ func TestStoreRecyclesEntries(t *testing.T) {
 	if st.free != first {
 		t.Fatal("completed entry was not recycled")
 	}
-	// The recycled entry must not pin the strings it carried: they point into
-	// an OTLP payload that is otherwise free to be collected.
+	// Nor may it pin the strings it carried: they point into an OTLP payload.
 	if cap(first.dims) > 0 && first.dims[:1][0] != (EdgeDimension{}) {
 		t.Fatalf("recycled entry still references %v", first.dims[:1][0])
 	}
@@ -557,10 +523,8 @@ func TestStoreRecyclesEntries(t *testing.T) {
 	}
 }
 
-// The two operator-facing counters must actually move: docs/METRICS.md
-// documents them as the signal for "the graph is incomplete, and which bound
-// caused it", and a counter that is registered but never bumped reads as a
-// healthy shard.
+// These counters are how an operator learns the graph is incomplete and which
+// bound caused it.
 func TestStoreCountersReachObs(t *testing.T) {
 	fullBefore := obs.ServiceGraphStoreFull.Value()
 	expiredBefore := obs.ServiceGraphExpired.Value()
@@ -572,7 +536,7 @@ func TestStoreCountersReachObs(t *testing.T) {
 		t.Fatalf("store-full counter moved by %v, want 1", got)
 	}
 
-	// Both shapes of expiry count: promoted (virtual node) and not.
+	// Both kinds of expiry count: promoted and not.
 	st.expire(t0.Add(time.Second), 10)
 	st.upsert(t0.Add(time.Second), makeEdgeKey(traceID(1), spanID(3)), sideClient,
 		halfSpan{service: "c", peer: "stripe-api"}, nil)

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for file discovery (discover.go, watch.go): scanning, watching,
-// source claiming and initial checkpoint state.
 package tailer
 
 import (
@@ -17,6 +15,7 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestPreexistingFileStartsAtEnd(t *testing.T) {
@@ -29,7 +28,7 @@ func TestPreexistingFileStartsAtEnd(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F fresh")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "fresh record")
+	testsupport.WaitFor(t, "fresh record", func() bool { return len(exp.get()) == 1 })
 	if exp.get()[0] != "fresh" {
 		t.Fatalf("records = %v", exp.get())
 	}
@@ -45,10 +44,10 @@ func TestWatchDeliversWithoutPolling(t *testing.T) {
 	defer stop()
 
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F via-events")
-	waitFor(t, func() bool { return len(exp.get()) == 1 }, "event-driven record")
+	testsupport.WaitFor(t, "event-driven record", func() bool { return len(exp.get()) == 1 })
 
 	writeLog(t, dir, "2026-07-05T10:00:01Z stdout F more-events")
-	waitFor(t, func() bool { return len(exp.get()) == 2 }, "second event-driven record")
+	testsupport.WaitFor(t, "second event-driven record", func() bool { return len(exp.get()) == 2 })
 }
 
 func TestParseFileName(t *testing.T) {
@@ -63,11 +62,8 @@ func TestParseFileName(t *testing.T) {
 	}
 }
 
-// TestExcludeNamespaces: a file in an excluded namespace is never tracked or
-// read, and the decision is counted. Driven synchronously, with a sibling file
-// in a NON-excluded namespace as the positive control: this used to sleep 3s
-// and assert only that nothing was exported, which a dead read path or a scan
-// that never ran would have passed too.
+// A file in an excluded namespace is never tracked, and the decision is counted. The
+// sibling file proves that the scan and the read ran.
 func TestExcludeNamespaces(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -98,45 +94,38 @@ func TestExcludeNamespaces(t *testing.T) {
 	}
 }
 
-// TestUnknownFileAutoReadsFromStart pins the "auto" unknown-files semantics:
-// when the checkpoint store already has entries (the agent ran before), a
-// file present at startup without an entry appeared while the agent was down
-// — its content is unshipped, not history, and must be read from the start.
+// "auto": with entries in the checkpoint store, a file unknown at startup appeared while
+// the agent was down, so it is read from the start.
 func TestUnknownFileAutoReadsFromStart(t *testing.T) {
 	dir := t.TempDir()
 	chk := filepath.Join(t.TempDir(), "chk")
 
-	// First run: establish a checkpoint entry for one file.
+	// The first run stores an entry for one file.
 	exp1 := &fakeExporter{}
 	tl1 := newTestTailer(dir, chk, exp1)
 	stop1 := startTailer(t, tl1)
 	writeLog(t, dir, timeNowCRI()+" stdout F first-run")
-	waitFor(t, func() bool { return len(exp1.get()) >= 1 }, "first run exported")
+	testsupport.WaitFor(t, "first run exported", func() bool { return len(exp1.get()) >= 1 })
 	stop1()
 
-	// While "down": a NEW file appears with content.
+	// While the agent is down a new file appears.
 	otherName := "pod2_ns1_app-fedcba9876543210.log"
 	other := filepath.Join(dir, otherName)
 	if err := os.WriteFile(other, []byte(timeNowCRI()+" stdout F while-down\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Second run (auto default): the unknown file must be read from offset 0.
 	exp2 := &fakeExporter{}
 	tl2 := newTestTailer(dir, chk, exp2)
 	stop2 := startTailer(t, tl2)
 	defer stop2()
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "content written while down is shipped", func() bool {
 		return slices.Contains(exp2.get(), "while-down")
-	}, "content written while down is shipped")
+	})
 }
 
-// TestListingDuringRotationDoesNotDropFile reproduces a directory listing
-// racing a rename+recreate rotation: scanDir runs in the instant the path is
-// absent (between the rename and the recreate) and marks the live file gone.
-// A later listing sees the recreated path and must unmark it — otherwise the
-// next sweep drops the file with its state and checkpoint, losing every
-// inode rotated away before rediscovery.
+// A listing between a rotation's rename and recreate marks the live file gone. The next
+// listing must unmark it, or the sweep drops the file with its state and checkpoint.
 func TestListingDuringRotationDoesNotDropFile(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -167,10 +156,8 @@ func TestListingDuringRotationDoesNotDropFile(t *testing.T) {
 	}
 }
 
-// TestGoneFileBackBeforeSweepSurvives covers the sweep-side guard: the file
-// is marked gone by a listing that raced the rotation and NO further listing
-// runs before the sweep. The sweep must re-stat the path and, finding it
-// alive, keep the file instead of dropping it.
+// As above, but no listing runs before the sweep: the sweep must stat the path itself and
+// keep the file.
 func TestGoneFileBackBeforeSweepSurvives(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -192,14 +179,14 @@ func TestGoneFileBackBeforeSweepSurvives(t *testing.T) {
 	if _, ok := tl.files[path]; !ok {
 		t.Fatal("sweep dropped a file whose path was alive again")
 	}
-	tl.sweep(ctx, true) // reopen marked the file dirty; read the new inode
+	tl.sweep(ctx, true) // reads the new inode
 	tl.flush(ctx)
 	got := exp.get()
 	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
 		t.Fatalf("expected [one two] across the rotation, got %v", got)
 	}
 
-	// A genuinely deleted file must still be dropped.
+	// A deleted file is still dropped.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -210,10 +197,9 @@ func TestGoneFileBackBeforeSweepSurvives(t *testing.T) {
 	}
 }
 
-// unwatchTarget's refcounting and the scan-dir invariant: dropping one of two
-// files sharing a target dir keeps the watch; dropping both removes it — unless
-// the dir is a DISCOVERY dir, whose OS watch must never be removed (a rotation
-// storm would otherwise silence events and cascade into lost segments).
+// Dropping one of two files sharing a target dir keeps the watch, dropping both removes
+// it. A discovery dir's watch is never removed: without events a rotation storm loses
+// segments.
 func TestUnwatchTargetRefcountAndScanDirInvariant(t *testing.T) {
 	dir := t.TempDir()
 	targetDir := filepath.Join(dir, "pods")
@@ -240,7 +226,7 @@ func TestUnwatchTargetRefcountAndScanDirInvariant(t *testing.T) {
 	fb := &file{path: filepath.Join(targetDir, "b.log")}
 	tl.watchTarget(fa)
 	tl.watchTarget(fb)
-	resolved := fa.targetDir // EvalSymlinks may canonicalize (e.g. /tmp symlinks)
+	resolved := fa.targetDir // EvalSymlinks may canonicalize
 	if resolved == "" || tl.watchRefs[resolved] != 2 {
 		t.Fatalf("refs = %v, want 2 on %q", tl.watchRefs, resolved)
 	}
@@ -263,7 +249,7 @@ func TestUnwatchTargetRefcountAndScanDirInvariant(t *testing.T) {
 		t.Fatalf("byTargetDir not cleaned: %v", tl.byTargetDir)
 	}
 
-	// A target dir that IS a discovery dir keeps its OS watch at refcount 0.
+	// A discovery dir keeps its watch at refcount 0.
 	tl.scanDirs[resolved] = struct{}{}
 	tl.watchTarget(fa)
 	tl.unwatchTarget(fa)
@@ -272,8 +258,7 @@ func TestUnwatchTargetRefcountAndScanDirInvariant(t *testing.T) {
 	}
 }
 
-// A FIFO matched by a source's glob must never be tracked: open(2)/read(2) on
-// it block indefinitely and would wedge the single sweep goroutine.
+// Opening or reading a FIFO blocks, which would wedge the one sweep goroutine.
 func TestFIFOIsNeverTracked(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -292,7 +277,7 @@ func TestFIFOIsNeverTracked(t *testing.T) {
 	tl.scanDir(nil, false)
 	done := make(chan struct{})
 	go func() {
-		tl.sweep(ctx, true) // would block forever on the FIFO without the guard
+		tl.sweep(ctx, true) // would block on a tracked FIFO
 		tl.flush(ctx)
 		close(done)
 	}()
@@ -309,9 +294,8 @@ func TestFIFOIsNeverTracked(t *testing.T) {
 	}
 }
 
-// An excluded-namespace containerd file is CLAIMED by the containerd source
-// even though it is skipped: a later catch-all source must not resurrect it
-// (ExcludeNamespaces is the observability feedback-loop guard).
+// The containerd source claims an excluded file, so a later catch-all source cannot tail
+// it into a feedback loop.
 func TestExcludedNamespaceNotResurrectedByLaterSource(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -336,12 +320,8 @@ func TestExcludedNamespaceNotResurrectedByLaterSource(t *testing.T) {
 	}
 }
 
-// A SOURCE's own excludeNamespaces is a prohibition, not a routing selector:
-// the file it denies is claimed-and-skipped, so a later catch-all source can
-// never resurrect it. Testing a merged predicate (the deny and allow halves
-// together) instead of the deny alone lost this guard, and the consequence is
-// the observability feedback loop — the agent tails the collector's namespace
-// and amplifies exactly when the collector is struggling.
+// A source's own excludeNamespaces is a prohibition too: the denied file is claimed and
+// skipped.
 func TestSourceExcludedNamespaceNotResurrectedByLaterSource(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -370,9 +350,8 @@ func TestSourceExcludedNamespaceNotResurrectedByLaterSource(t *testing.T) {
 	}
 }
 
-// The mirror image: an allowlist MISS is routing, not prohibition, so the file
-// is deliberately left UNCLAIMED for a later source ("prod through source A,
-// the rest through source B"). The deny fix above must not take this with it.
+// An allowlist miss is routing, not prohibition: the file stays unclaimed for a later
+// source.
 func TestSourceAllowlistMissFallsThroughToLaterSource(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -399,8 +378,7 @@ func TestSourceAllowlistMissFallsThroughToLaterSource(t *testing.T) {
 	}
 }
 
-// A file matched by two sources is claimed by the FIRST (config order), and
-// keeps that source's attributes.
+// The first matching source claims the file and supplies its attributes.
 func TestFirstMatchingSourceClaimsFile(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -435,11 +413,8 @@ func TestFirstMatchingSourceClaimsFile(t *testing.T) {
 	}
 }
 
-// The production layout: the watched dir holds SYMLINKS to files in other
-// directories (as /var/log/containers → /var/log/pods/...). Events fire in
-// the TARGET dir; delivery and the watch handover on retarget both depend on
-// byTargetDir/watchRefs, which files-directly-in-the-watched-dir tests never
-// touch.
+// The production layout: the watched dir holds symlinks into other directories. Events
+// fire in the target dir, and a retarget must hand the watch over.
 func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 	linkDir := t.TempDir()
 	dirB := t.TempDir()
@@ -456,6 +431,7 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 		Exporter:      exp,
 	})
 	tl.retryBackoff = 10 * time.Millisecond
+	tl.statusEvery = 0 // publish every sweep: the test waits on ReadPos
 	stop := startTailer(t, tl)
 	defer stop()
 
@@ -466,14 +442,16 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// (a) an append in the TARGET dir must deliver via its watch.
-	time.Sleep(200 * time.Millisecond) // let discovery + watch registration land
+	// (a) an append in the target dir, once it is watched: opening the file registers
+	// the watch before the first read.
+	testsupport.WaitFor(t, "the linked file read to its end", func() bool {
+		fs := tl.Status()
+		return len(fs) == 1 && fs[0].ReadPos == int64(len("\n"))
+	})
 	writeLines(t, target, "2026-07-05T10:00:00Z stdout F via-target-watch")
-	waitFor(t, func() bool { return slices.Contains(exp.get(), "via-target-watch") },
-		"append in the symlink target dir delivered by watch")
+	testsupport.WaitFor(t, "append in the symlink target dir delivered by watch", func() bool { return slices.Contains(exp.get(), "via-target-watch") })
 
-	// (b) retarget: the old target rotates away and the symlink points into a
-	// NEW directory; the watch must hand over and deliver from there.
+	// (b) the symlink is pointed into a new directory.
 	if err := os.Rename(target, target+".1"); err != nil {
 		t.Fatal(err)
 	}
@@ -485,9 +463,8 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 	if err := os.Symlink(newTarget, link); err != nil {
 		t.Fatal(err)
 	}
-	// The retarget takes several sweeps (detect -> reopen -> read), and with
-	// polling disabled only EVENTS schedule sweeps: nudge with discovery
-	// events in the watched dir, as real pod churn constantly does.
+	// The retarget takes several sweeps and only events schedule them, so nudge with
+	// events in the watched dir.
 	deadline := time.Now().Add(5 * time.Second)
 	for i := 0; time.Now().Before(deadline); i++ {
 		if slices.Contains(exp.get(), "via-new-dir") {
@@ -503,10 +480,8 @@ func TestSymlinkTargetDirEventsAndRetarget(t *testing.T) {
 	t.Fatalf("retargeted symlink never delivered from the new target dir: %v", exp.get())
 }
 
-// A transient stat failure on a tracked file must not mark it gone —
-// gone→drop would delete its checkpoint and a rediscovery would re-ingest
-// the whole file. A symlink loop makes stat fail with ELOOP (not ENOENT)
-// while the glob still lists the name: exactly the transient-error shape.
+// A transient stat failure must not mark a tracked file gone: its checkpoint would be
+// deleted and the whole file read again.
 func TestScanDirTransientStatFailureKeepsFile(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -528,8 +503,7 @@ func TestScanDirTransientStatFailureKeepsFile(t *testing.T) {
 	}
 	committed := f.committed
 
-	// The path transiently resolves to a symlink loop: stat fails, but the
-	// failure proves nothing about the file being gone.
+	// A symlink loop fails stat with ELOOP while the glob still lists the name.
 	if err := os.Rename(path, path+".save"); err != nil {
 		t.Fatal(err)
 	}
@@ -546,8 +520,8 @@ func TestScanDirTransientStatFailureKeepsFile(t *testing.T) {
 	}
 }
 
-// A failing glob disables gone-detection for that scan (an errored pattern
-// proves nothing about absent files) and warns once, not per sweep.
+// A failed glob proves nothing about absent files, so that scan detects no gone files. It
+// warns once, not per sweep.
 func TestGlobFailureSuppressesGoneDetection(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -568,7 +542,6 @@ func TestGlobFailureSuppressesGoneDetection(t *testing.T) {
 		t.Fatal("file not tracked")
 	}
 
-	// Swap in a source whose glob errors (bad pattern).
 	good := tl.sources
 	tl.sources = []*compiledSource{{name: "broken", include: []string{"/tmp/["}}}
 	tl.scanDir(nil, false)
@@ -579,7 +552,7 @@ func TestGlobFailureSuppressesGoneDetection(t *testing.T) {
 		t.Fatal("glob failure not flagged for the warn-once")
 	}
 
-	// A later good listing resets the warn-once and gone-detection works again.
+	// A good listing resets the warning and detects gone files again.
 	tl.sources = good
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -593,12 +566,8 @@ func TestGlobFailureSuppressesGoneDetection(t *testing.T) {
 	}
 }
 
-// claimPath's non-regular guard covers DISCOVERY only: a TRACKED path
-// replaced by a FIFO used to resurrect through the sweep's bare os.Stat, and
-// the readFile that followed drained the old fd, saw a new inode, and
-// re-opened the path — an open(2) O_RDONLY that blocks forever on a
-// writer-less FIFO, wedging the single sweep goroutine (log collection stops
-// node-wide with /readyz green and no counter moving).
+// A tracked path replaced by a FIFO must not be reopened: the open blocks until there is a
+// writer and wedges the one sweep goroutine.
 func TestTrackedPathReplacedByFifoDoesNotWedgeSweep(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -607,7 +576,7 @@ func TestTrackedPathReplacedByFifoDoesNotWedgeSweep(t *testing.T) {
 	tl.scanDir(tl.loadCheckpoints(), true)
 	writeLog(t, dir, timeNowCRI()+" stdout F before-fifo")
 	tl.scanDir(nil, false)
-	tl.sweep(ctx, true) // tracked, fd held
+	tl.sweep(ctx, true) // fd held
 
 	path := filepath.Join(dir, logName)
 	if err := os.Rename(path, path+".1"); err != nil {
@@ -639,13 +608,9 @@ func TestTrackedPathReplacedByFifoDoesNotWedgeSweep(t *testing.T) {
 	}
 }
 
-// The kernel auto-removes an inotify watch when the watched directory itself
-// is deleted or moved, and fsnotify drops it from its bookkeeping without an
-// event this side can key an invalidation on (the event's Name is the dir, so
-// handleEvent attributes it to the parent). A skip list over watchedScan
-// therefore never re-added it: a recreated discovery dir was permanently
-// degraded to poll cadence, under which sub-poll-interval rename rotations
-// lose segments. retryScanWatches must re-register unconditionally.
+// The kernel drops a watch when its directory is deleted, with no event to key on. So
+// retryScanWatches must re-register unconditionally, or a recreated dir falls back to
+// polling.
 func TestScanWatchRecoveredAfterDirRecreation(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "logs")
@@ -677,8 +642,7 @@ func TestScanWatchRecoveredAfterDirRecreation(t *testing.T) {
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, func() bool { return !slices.Contains(w.WatchList(), dir) },
-		"fsnotify dropping the deleted dir's watch")
+	testsupport.WaitFor(t, "fsnotify dropping the deleted dir's watch", func() bool { return !slices.Contains(w.WatchList(), dir) })
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -689,12 +653,9 @@ func TestScanWatchRecoveredAfterDirRecreation(t *testing.T) {
 	}
 }
 
-// A path the glob just listed can vanish before claimPath's stat — a rename
-// rotation caught mid-scan. That ENOENT proves the file WAS there moments
-// ago, not that it is stably absent: counted as proven absence, the same
-// (successful) listing pruned its not-yet-consumed checkpoint entry, so a
-// recreated path read from zero and the Pending prefixes — initFile's only
-// route back to the rotated inode's unshipped tail — were destroyed with it.
+// A path the glob listed can vanish before the stat when a rotation is caught mid-scan.
+// That ENOENT does not prove absence: pruning the checkpoint entry would lose the offset
+// and the Pending segments.
 func TestGlobListedButVanishedPathIsUnprovenAbsence(t *testing.T) {
 	dir := t.TempDir()
 	tl := driveTailer(dir, &fakeExporter{})
@@ -713,15 +674,9 @@ func TestGlobListedButVanishedPathIsUnprovenAbsence(t *testing.T) {
 	}
 }
 
-// /var/log/containers/*.log are SYMLINKS, and a readdir-based glob lists a
-// DANGLING one forever while os.Stat follows it and returns ENOENT forever. So
-// "the stat failed" is not evidence that this path is about to come back, and
-// treating it as such — to spare the stored checkpoint, which genuinely needs
-// that grace — suppressed gone-marking with it: the file was never released,
-// pinning its fd, its unlinked inode's disk space, its files-map entry and its
-// checkpoint entry for the process lifetime, with nothing logged and no counter
-// moving. The two proofs are separate (scanSets), and this pins both halves at
-// once: the tracked file goes, the un-consumed checkpoint entry stays.
+// The glob lists a dangling symlink forever, so sparing its checkpoint must not also
+// suppress gone-marking: the file would hold its fd and the unlinked inode's disk space
+// for the process lifetime. The tracked file goes; the unconsumed entry stays.
 func TestDanglingSymlinkGoesWhileItsCheckpointStays(t *testing.T) {
 	dir := t.TempDir()
 	targets := t.TempDir()
@@ -743,8 +698,7 @@ func TestDanglingSymlinkGoesWhileItsCheckpointStays(t *testing.T) {
 		t.Fatal("setup: this fixture never sweeps, so discovery must be the only gone-detector")
 	}
 
-	// A second dangling symlink, this one NOT tracked but carrying a stored
-	// offset — the rename-rotation-caught-mid-scan shape the grace exists for.
+	// Dangling too, but untracked and with a stored offset.
 	ghostTarget := filepath.Join(targets, "1.log")
 	ghost := filepath.Join(dir, "other_ns1_app-ffffffffffffffff.log")
 	writeLines(t, ghostTarget, "x")
@@ -753,7 +707,7 @@ func TestDanglingSymlinkGoesWhileItsCheckpointStays(t *testing.T) {
 	}
 	tl.checkpoints = map[string]checkpoint{ghost: {Offset: 7, Inode: 42}}
 
-	// Both targets go; the symlinks stay, so the glob keeps listing both paths.
+	// The symlinks stay, so the glob keeps listing both paths.
 	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
 	}
@@ -772,11 +726,8 @@ func TestDanglingSymlinkGoesWhileItsCheckpointStays(t *testing.T) {
 	}
 }
 
-// Discovery skips its stat for a tracked, open file (claimPath / file.swept),
-// because the sweep stats that same path itself once per sweep. That skip is
-// only sound while the sweep's own ENOENT marks the file gone — otherwise it
-// restores exactly the dangling-symlink leak, one layer down and for the files
-// that matter most (the open ones).
+// Discovery skips the stat of an open tracked file because the sweep does it. That is only
+// sound while the sweep's own ENOENT marks the file gone.
 func TestVanishedPathOfAnOpenFileIsReleased(t *testing.T) {
 	dir := t.TempDir()
 	targets := t.TempDir()
@@ -806,12 +757,8 @@ func TestVanishedPathOfAnOpenFileIsReleased(t *testing.T) {
 		"the file whose path stopped resolving being drained and released")
 }
 
-// Segments belong to the incremental path: readArchive never calls
-// feedSegments, so a Pending entry restored onto a COMPRESSED file is owed
-// forever — settledGone can never fire and saveCheckpoints rewrites the stale
-// list on every save for the life of the process. (Reachable when a path with
-// Pending entries is later matched by a `compressed: true` source.) The
-// open-ended synthesis right below it was already gated this way.
+// Archives never replay segments, so a Pending entry restored onto one would be owed
+// forever. This happens when a path is later matched by a `compressed: true` source.
 func TestCompressedFileRestoresNoPendingSegments(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -843,19 +790,13 @@ func TestCompressedFileRestoresNoPendingSegments(t *testing.T) {
 		"the archive still being read")
 }
 
-// A gone verdict is withdrawn by TWO paths — a listing that finds the path
-// again (claimPath) and the sweep's own stat of a gone file — and withdrawing
-// it is ONE decision: gone, goneEnd and goneStalledSince die together
-// (file.resurrect). They were written twice and had already diverged, the
-// discovery half leaving goneEnd pinned at the previous incarnation's EOF: a
-// completion check then measures the new stream against the old one's end, so
-// the file either never settles (entry, fd and checkpoint pinned for the
-// process lifetime, nothing counted) or reports a remainder it never owed.
+// A listing and the sweep's own stat can both withdraw a gone verdict, and both must clear
+// all of it (file.resurrect). A leftover goneEnd measures the new stream against the old
+// one's end.
 func TestBothResurrectPathsWithdrawTheWholeGoneVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// withdraw drives the path that must clear the verdict, with the
-		// file's path present on disk.
+		// withdraw drives the path that must clear the verdict; the file is on disk.
 		withdraw func(tl *Tailer, f *file)
 	}{
 		{"listing (claimPath)", func(tl *Tailer, _ *file) { tl.scanDir(nil, false) }},
@@ -893,16 +834,9 @@ func TestBothResurrectPathsWithdrawTheWholeGoneVerdict(t *testing.T) {
 	}
 }
 
-// initFile CONSUMES the stored position: from the moment a file is discovered
-// the tailer's own offset is authoritative. The scan-time prune covers a path
-// a LISTING proved absent, but a dangling symlink is listed forever and is
-// deliberately spared as "unproven" — so this is the one thing standing
-// between a recreated path and its predecessor's offset. Applied a second
-// time, that offset either skips the new file's first bytes as if they had
-// shipped (the runtime reused the inode, and nothing catches it) or
-// synthesizes an open-ended segment for an incarnation that no longer exists,
-// counting a loss (obs.LogPrefixLost) that never happened. Which of the two
-// depends only on whether the inode was reused, so neither may occur.
+// Discovery consumes the stored position. A dangling symlink's entry is spared by the
+// scan-time prune, so applying it a second time would skip the new file's first bytes
+// (inode reused) or count a loss that never happened.
 func TestDiscoveryConsumesTheStoredCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	targets := t.TempDir()
@@ -910,12 +844,10 @@ func TestDiscoveryConsumesTheStoredCheckpoint(t *testing.T) {
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
 	link := filepath.Join(dir, logName)
 
-	// The first incarnation, fully shipped before this run started. The
-	// /var/log/containers shape: a symlink the glob keeps listing even once
-	// its target is gone.
+	// Fully shipped before this run started.
 	target := filepath.Join(targets, "0.log")
-	// Fixed, equal-length timestamps: the stale offset must land exactly on a
-	// line boundary of the REPLACEMENT for the skip to be unambiguous.
+	// Equal-length timestamps, so the stale offset lands on a line boundary of the
+	// replacement.
 	writeLines(t, target, "2026-07-05T10:00:00Z stdout F old-one", "2026-07-05T10:00:01Z stdout F old-two")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
@@ -940,16 +872,14 @@ func TestDiscoveryConsumesTheStoredCheckpoint(t *testing.T) {
 		t.Fatalf("setup: a fully shipped file re-delivered %v", got)
 	}
 
-	// The target goes; the symlink stays, so the glob keeps listing the path
-	// and the scan-time prune spares its (already consumed) entry.
+	// The symlink stays, so the prune spares its consumed entry.
 	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
 	}
 	driveUntil(t, ctx, tl, func() bool { _, tracked := tl.files[link]; return !tracked },
 		"the file whose path stopped resolving being released")
 
-	// A NEW incarnation takes the path — same name, same line lengths, so the
-	// predecessor's offset would land exactly past its first two lines.
+	// The same line lengths: the old offset would land just past the first two lines.
 	prefixBefore := obs.LogPrefixLost.Value()
 	writeLines(t, target,
 		"2026-07-05T11:00:00Z stdout F new-one",

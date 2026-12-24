@@ -12,8 +12,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The empty target list is the most common first-run failure and it moves no
-// other counter at all: no scrape runs, so no scrape fails.
+// An empty target list moves no other counter: no scrape runs, so none fails.
 func TestEmptyTargetListWarnsOnceAndRecovers(t *testing.T) {
 	var buf strings.Builder
 	s := debugScraper(Config{Node: "node1", Exporter: &captureExporter{}, Targets: staticTargets{}}, &buf)
@@ -40,17 +39,16 @@ func TestEmptyTargetListWarnsOnceAndRecovers(t *testing.T) {
 	if obs.ScrapeTargets.Value() != 1 {
 		t.Errorf("gauge = %v, want 1", obs.ScrapeTargets.Value())
 	}
-	// A SECOND outage says so again: the throttle is armed by the transition,
-	// not by the clock, or an incident an hour after the last one is silent.
+	// The throttle is re-armed by recovery, not by the clock, so a second outage is
+	// reported.
 	s.reportTargetSet(nil)
 	if n := strings.Count(buf.String(), "NO scrape targets"); n != 2 {
 		t.Errorf("warned %d times, want 2 (a fresh outage re-warns)", n)
 	}
 }
 
-// A failed FETCH must not be read as "this node has no targets": it has its own
-// Error line, and blaming discovery for a metadata-service outage sends an
-// operator to the wrong place.
+// A failed FETCH must not be read as "this node has no targets", which would blame
+// discovery for a metadata-service outage.
 func TestAFailedTargetFetchIsNotAnEmptyTargetSet(t *testing.T) {
 	var buf strings.Builder
 	s := debugScraper(Config{
@@ -66,9 +64,8 @@ func TestAFailedTargetFetchIsNotAnEmptyTargetSet(t *testing.T) {
 	}
 }
 
-// A target dropped by the transforms file's hook is indistinguishable from one
-// discovery never returned — same empty list, same silence — so the hook says
-// what it took.
+// A target dropped by the transforms file's hook looks like one discovery never returned,
+// so the hook must report what it took.
 func TestTargetHookDropsAreReported(t *testing.T) {
 	var buf strings.Builder
 	s := debugScraper(Config{
@@ -83,8 +80,7 @@ func TestTargetHookDropsAreReported(t *testing.T) {
 	}
 }
 
-// The by-source census is most of the diagnosis when the list is not what an
-// operator expected: three different mechanisms produce targets.
+// Three different mechanisms produce targets, so the line counts them by source.
 func TestTargetSourcesCensus(t *testing.T) {
 	pod := testTarget("http://a:1")
 	pod.Source = "pod"

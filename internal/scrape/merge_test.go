@@ -10,15 +10,13 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// mergeHeld builds the target the URL's first monitor produced, as the server
-// holds it (stampEndpoint already ran).
+// mergeHeld builds the target the URL's first monitor produced.
 func mergeHeld(monitor string, ep servicemonitors.Endpoint) kubemeta.ScrapeTarget {
 	t := kubemeta.ScrapeTarget{Monitor: monitor, Source: "servicemonitor"}
 	stampEndpoint(&t, ep)
 	return t
 }
 
-// bearerEndpoint is an endpoint whose only declaration is a bearer-token ref.
 func bearerEndpoint(ref string) *servicemonitors.Endpoint {
 	return &servicemonitors.Endpoint{ScrapeAuth: kubemeta.ScrapeAuth{AuthSecret: ref}}
 }
@@ -26,8 +24,7 @@ func bearerEndpoint(ref string) *servicemonitors.Endpoint {
 var dropRule = kubemeta.RelabelRule{Action: "drop", SourceLabels: []string{"__name__"}, Regex: "a_.*"}
 var keepRule = kubemeta.RelabelRule{Action: "keep", SourceLabels: []string{"job"}, Regex: "api"}
 
-// A bare endpoint has nothing to merge and nothing to report: the target is
-// already everything both monitors declared.
+// A bare endpoint has nothing to merge and nothing to report.
 func TestMergeBareEndpointIsANoOp(t *testing.T) {
 	held := mergeHeld("ns/a", servicemonitors.Endpoint{
 		ScrapeAuth:        kubemeta.ScrapeAuth{AuthSecret: "ns/tok/token"},
@@ -45,8 +42,7 @@ func TestMergeBareEndpointIsANoOp(t *testing.T) {
 	}
 }
 
-// The loser's relabel chain runs AFTER the winner's — the union of the two
-// keep/drop chains applied to the one scrape.
+// The later monitor's relabel chain runs after the holder's.
 func TestMergeConcatenatesRelabelingsAfterWinners(t *testing.T) {
 	held := mergeHeld("ns/a", servicemonitors.Endpoint{
 		MetricRelabelings: costed(dropRule),
@@ -66,9 +62,8 @@ func TestMergeConcatenatesRelabelingsAfterWinners(t *testing.T) {
 	}
 }
 
-// A chain identical to the holder's whole current chain is the same
-// declaration arriving twice (one monitor through two Services); appending it
-// would serve every rule doubled.
+// A chain identical to the holder's is the same declaration arriving twice, for
+// example through two Services; appending it would double every rule.
 func TestMergeSkipsIdenticalRelabelChain(t *testing.T) {
 	held := mergeHeld("ns/a", servicemonitors.Endpoint{
 		MetricRelabelings: costed(dropRule, keepRule),
@@ -84,9 +79,8 @@ func TestMergeSkipsIdenticalRelabelChain(t *testing.T) {
 	}
 }
 
-// Cadence: an explicit interval beats an empty one, two explicit intervals
-// resolve to the finer, and the timeout always travels with the interval that
-// won — including an EMPTY timeout replacing a set one.
+// An explicit interval beats an empty one, the finer of two wins, and the
+// timeout travels with the winning interval, even when empty.
 func TestMergeCadence(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -120,9 +114,8 @@ func TestMergeCadence(t *testing.T) {
 	}
 }
 
-// Auth/TLS is one group, adopted whole when exactly one side carries any of
-// it: the endpoint's CA, cert, serverName and skip-verify describe ONE TLS
-// client, and mixing two monitors' halves would build one neither CR asked for.
+// Auth/TLS is adopted whole when only one side has any: mixing two monitors'
+// halves would build a client neither asked for.
 func TestMergeAdoptsOneSidedAuthWhole(t *testing.T) {
 	held := mergeHeld("ns/a", servicemonitors.Endpoint{
 		MetricRelabelings: costed(dropRule),
@@ -142,9 +135,8 @@ func TestMergeAdoptsOneSidedAuthWhole(t *testing.T) {
 	}
 }
 
-// Identical auth on both sides is what each CR asked for; differing auth keeps
-// the holder's and reports the conflict — the one merge outcome that loses a
-// declaration.
+// Identical auth merges; differing auth keeps the holder's and reports the
+// conflict.
 func TestMergeAuthIdenticalKeepsConflictingReports(t *testing.T) {
 	held := mergeHeld("ns/a", *bearerEndpoint("ns/tok/token"))
 	if rep := MergeMonitorEndpoint(&held, "ns/b", bearerEndpoint("ns/tok/token"), 0); rep.AuthConflict {
@@ -160,9 +152,7 @@ func TestMergeAuthIdenticalKeepsConflictingReports(t *testing.T) {
 	if held.AuthSecret != "ns/tok/token" {
 		t.Errorf("the holder's auth was replaced: %q", held.AuthSecret)
 	}
-	// InsecureSkipVerify alone is auth material too: it selects the trust
-	// decision, and a monitor that verifies must conflict with one that does
-	// not.
+	// InsecureSkipVerify alone is auth material too, and must conflict.
 	held2 := mergeHeld("ns/a", servicemonitors.Endpoint{ScrapeAuth: kubemeta.ScrapeAuth{InsecureSkipVerify: true}})
 	if rep := MergeMonitorEndpoint(&held2, "ns/b", bearerEndpoint("ns/tok/token"), 0); !rep.AuthConflict {
 		t.Error("skip-verify vs bearer not reported as a conflict")
@@ -172,9 +162,8 @@ func TestMergeAuthIdenticalKeepsConflictingReports(t *testing.T) {
 	}
 }
 
-// A loser can contribute relabelings AND conflict on auth in one merge; the
-// chain still concatenates and the monitor is still listed — only its auth is
-// refused.
+// An auth conflict refuses only the auth: relabelings still merge and the
+// monitor is still listed.
 func TestMergeConflictStillMergesTheRest(t *testing.T) {
 	held := mergeHeld("ns/a", *bearerEndpoint("ns/tok/token"))
 	if rep := MergeMonitorEndpoint(&held, "ns/b", &servicemonitors.Endpoint{
@@ -195,13 +184,9 @@ func TestMergeConflictStillMergesTheRest(t *testing.T) {
 	}
 }
 
-// A monitor contributing through a SECOND of its own endpoints is still one
-// monitor: the `monitors` list is documented as absent whenever Monitor alone
-// describes the target, so a consumer reading a non-empty list as "more than
-// one monitor resolved to this URL" reads it wrong. The server walks every
-// endpoint of one CR against one pod, so two endpoints colliding on one URL —
-// here the second carrying an interval the first lacks — reach the merge with
-// monitor == t.Monitor.
+// The monitors list must be absent when Monitor alone describes the target. Two
+// endpoints of one CR can collide on one URL, so the merge can see monitor ==
+// t.Monitor.
 func TestMergeSameMonitorSecondEndpointIsNotAContributor(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -222,8 +207,8 @@ func TestMergeSameMonitorSecondEndpointIsNotAContributor(t *testing.T) {
 		})
 	}
 
-	// A genuinely second monitor arriving AFTER the holder's own extra endpoint
-	// still lists both — the holder first.
+	// A second monitor arriving after the holder's own extra endpoint lists
+	// both, the holder first.
 	held := mergeHeld("ns/pm", servicemonitors.Endpoint{})
 	_ = MergeMonitorEndpoint(&held, "ns/pm", &servicemonitors.Endpoint{Interval: "15s"}, 0)
 	_ = MergeMonitorEndpoint(&held, "ns/other", &servicemonitors.Endpoint{
@@ -234,14 +219,9 @@ func TestMergeSameMonitorSecondEndpointIsNotAContributor(t *testing.T) {
 	}
 }
 
-// The multi-Service fold — the same monitor endpoint offered once per matched
-// Service, which is where the union broke — is pinned in internal/server
-// (monitorunion_test.go), against the REAL nodeTargets loop. It was pinned
-// here first, against a hand-copied miniature of that loop, and a miniature
-// proves nothing about the caller: the exactness that keeps the fold a union
-// is the caller's offer dedup (see MergeMonitorEndpoint's caller contract), so
-// a re-implementation here would have passed while the server served the
-// chain twice.
+// The fold of one monitor endpoint over several Services is tested in
+// internal/server/monitorunion_test.go, because the caller's offer dedup is
+// what keeps it a union.
 
 func TestPromDurationComparison(t *testing.T) {
 	for _, tc := range []struct {
@@ -276,7 +256,6 @@ func TestPromDurationComparison(t *testing.T) {
 	}
 }
 
-// costed measures rules the way the parser does.
 func costed(rules ...kubemeta.RelabelRule) []servicemonitors.CostedRule {
 	var out []servicemonitors.CostedRule
 	for _, r := range rules {

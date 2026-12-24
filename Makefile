@@ -15,7 +15,7 @@ GOFLAGS := -trimpath
 #   azure     the Azure diagnostics consumer; links franz-go.
 #   events    the Kubernetes events reader and its leader election: the only
 #             reason the agent links client-go, more than half the stripped
-#             binary (measurement in cmd/kubescrape-agent/buildtags.go).
+#             binary.
 #
 #   make build TAGS=azure,events    # no journald: CGO_ENABLED=0, static agent
 #   make build TAGS=                # none of them
@@ -124,7 +124,7 @@ bench-compare:
 vet:
 	go vet $(TAGFLAGS) ./...
 
-# The reachable-advisory scan behind go.mod's toolchain floor (AGENTS.md), over
+# The reachable-advisory scan behind go.mod's toolchain floor (its `go` line), over
 # the TAGS set — the shipped pipelines' dependencies, not the stubs'. It needs
 # the network (it fetches govulncheck and the vulnerability database), so it is
 # a daily workflow and a pre-bump check rather than part of `make check`.

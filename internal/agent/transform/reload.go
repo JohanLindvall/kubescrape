@@ -2,13 +2,9 @@
 
 package transform
 
-// Hot reload: the transforms file lives in its OWN ConfigMap (mounted as a
-// directory, never subPath — subPath mounts never update) and is watched for
-// changes. Kubernetes updates ConfigMap volumes atomically by swapping the
-// ..data symlink, so the watch covers the DIRECTORY and any event triggers a
-// re-read. Reloads compile-then-commit: a broken edit keeps the last good
-// program running, counted and warned; convergence is observable via the
-// program hash on /debug/transforms.
+// Hot reload of the transforms file, which lives in its OWN ConfigMap mounted as a
+// directory (never subPath: those mounts never update). A broken edit keeps the last
+// good program running, counted and warned.
 
 import (
 	"context"
@@ -24,38 +20,30 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// debounce is how long a fsnotify burst is coalesced before the file is
-// re-read: a ConfigMap update replaces several directory entries around the
-// ..data symlink swap, and re-reading on the first of them can catch the
-// half-swapped state.
+// debounce coalesces an fsnotify burst: re-reading on the first event of a ConfigMap
+// update can catch the half-swapped state.
 const debounce = 100 * time.Millisecond
 
-// reloadsFailing counts the watched files whose CURRENT content does not
-// compile (or cannot be read), published as kubescrape_transform_reload_failing
-// — the state the per-edit counter cannot carry: the failed counter is deduped
-// by content hash, so it moves once per broken edit and an alert on its rate
-// resolves while the file on disk is still broken. That matters beyond the
-// edit, because the startup compile is fatal: a node restarted while this is
-// nonzero CrashLoops. A count rather than a flag so that more than one reloader
-// in a process (tests) cannot clear each other's state; the agent runs one.
+// reloadsFailing counts the watched files whose CURRENT content does not compile or
+// cannot be read. The failed counter moves once per broken edit, so an alert on it
+// resolves while the file is still broken, and a node restarted then crash-loops
+// because the startup compile is fatal.
 var reloadsFailing atomic.Int64
 
-// registerReloadGauge registers the gauge the first time a reloader RUNS, so a
-// process without -transforms-file publishes nothing and a 0 means "watching,
-// and the file compiles".
+// registerReloadGauge registers the gauge when a reloader first RUNS, so a process
+// without -transforms-file publishes nothing.
 var registerReloadGauge sync.Once
 
-// Reload watches path and swaps recompiled programs into w until ctx ends.
-// The poll interval is a fallback for filesystems without inotify (and for
-// missed events); 0 defaults to 30s.
+// Reload watches path and swaps recompiled programs into w until ctx ends. The poll
+// interval covers filesystems without inotify and missed events; 0 defaults to 30s.
 func Reload(ctx context.Context, w *Wrapper, path string, poll time.Duration, log *slog.Logger) {
 	if poll <= 0 {
 		poll = 30 * time.Second
 	}
 	watcher, err := fsnotify.NewWatcher()
 	if err == nil {
-		// Watch the directory: ConfigMap updates replace the file via the
-		// ..data symlink swap, which never fires a Write on the file itself.
+		// Watch the directory: ConfigMap updates swap the ..data symlink, which never
+		// fires a Write on the file itself.
 		if err := watcher.Add(filepath.Dir(path)); err != nil {
 			log.Warn("watching transforms dir; falling back to polling", "error", err)
 		}
@@ -70,7 +58,6 @@ func Reload(ctx context.Context, w *Wrapper, path string, poll time.Duration, lo
 		obs.RegisterTransformReloadFailing(func() float64 { return float64(reloadsFailing.Load()) })
 	})
 	r := &reloader{w: w, path: path, log: log}
-	// A watcher that stops watching stops vouching for the file either way.
 	defer r.setFailing(false)
 	if current := w.Active(); current != nil {
 		r.currentHash = current.Hash
@@ -78,11 +65,8 @@ func Reload(ctx context.Context, w *Wrapper, path string, poll time.Duration, lo
 	apply := r.apply
 
 	var events chan fsnotify.Event
-	// errs must be drained too. fsnotify's reader goroutine SENDS on Errors,
-	// so an undrained channel wedges it and file events stop arriving
-	// altogether — silently, because the poll fallback keeps reloading and
-	// nothing distinguishes "watch is dead" from "nothing changed". The tailer
-	// already drains its watcher's errors for the same reason.
+	// errs must be drained too: fsnotify's reader goroutine SENDS on Errors, so an
+	// undrained channel silently stops file events.
 	var errs chan error
 	if watcher != nil {
 		events, errs = watcher.Events, watcher.Errors
@@ -98,18 +82,14 @@ func Reload(ctx context.Context, w *Wrapper, path string, poll time.Duration, lo
 				errs = nil
 				continue
 			}
-			// The poll ticker is the fallback, so a watch error degrades the
-			// reload latency rather than stopping reloads.
 			log.Warn("transforms watch error; falling back to polling", "path", path, "error", err)
 		case _, ok := <-events:
 			if !ok {
 				events = nil
 				continue
 			}
-			// Debounce the symlink-swap event burst. Selectable, not a bare
-			// Sleep: this loop holds a live ctx, and a shutdown arriving inside
-			// the window would otherwise wait it out and then reload the file
-			// on the way to returning.
+			// Debounce selectably, so a shutdown inside the window does not wait it out
+			// and reload.
 			t := time.NewTimer(debounce)
 			select {
 			case <-ctx.Done():
@@ -123,33 +103,22 @@ func Reload(ctx context.Context, w *Wrapper, path string, poll time.Duration, lo
 	}
 }
 
-// reloader is Reload's per-file state. It is a value rather than a pair of
-// closures so the dedupe below can be driven directly by a test: the property
-// is "one report per distinct file", which a goroutine woken by a ticker can
-// only ever be asked about with a sleep.
+// reloader is Reload's per-file state, separate so a test can drive the dedupe.
 type reloader struct {
 	w    *Wrapper
 	path string
 	log  *slog.Logger
-	// currentHash is the active program's content hash, and failedHash the
-	// content hash of the last file that would NOT compile. Both exist for the
-	// same reason: a re-read of unchanged bytes must be silent. A broken
-	// transforms file is a PERSISTING CONDITION — this runs every poll period
-	// on every node, and the agent's own log stream is itself collected, so an
-	// unthrottled complaint feeds the pipeline it complains about. Keyed by
-	// CONTENT rather than throttled by time, so a new broken edit is reported
-	// (and counted) immediately while the thousandth re-read of the same
-	// broken bytes is not, and the counter reads as distinct broken edits
-	// rather than as the poll rate.
+	// currentHash is the active program's content hash, and failedHash that of the last
+	// file that would NOT compile. Failures are deduped by CONTENT: re-reading the same
+	// broken bytes every poll must be silent, while a new broken edit is reported at
+	// once.
 	currentHash string
 	failedHash  string
-	// failing is whether the file as last read is broken — this reloader's
-	// share of reloadsFailing. Unlike the report, it is not deduped: it is set
-	// on every failed read and cleared by every compiling one.
+	// failing is this reloader's share of reloadsFailing. Unlike the report it is not
+	// deduped.
 	failing bool
 }
 
-// setFailing moves this reloader's share of the failing gauge on a change.
 func (r *reloader) setFailing(broken bool) {
 	if broken == r.failing {
 		return
@@ -162,8 +131,8 @@ func (r *reloader) setFailing(broken bool) {
 	}
 }
 
-// fail reports a reload failure once per distinct cause, and marks the file
-// broken every time.
+// fail reports a reload failure once per distinct cause, and marks the file broken
+// every time.
 func (r *reloader) fail(hash, msg string, err error) {
 	r.setFailing(true)
 	if hash == r.failedHash {
@@ -177,24 +146,18 @@ func (r *reloader) fail(hash, msg string, err error) {
 func (r *reloader) apply() {
 	raw, err := os.ReadFile(r.path)
 	if err != nil {
-		// An unreadable file is the same persisting condition; with no bytes
-		// to hash, the error text is the identity.
+		// With no bytes to hash, the error text is the identity.
 		r.fail(contentHash([]byte("read:"+err.Error())), "transforms file unreadable; keeping the last good program", err)
 		return
 	}
-	// Hash FIRST. Unchanged content (a duplicate event, every poll tick) is
-	// the active program's own source, compiled already, so there is nothing
-	// to compile — and compiling is not free of effects: it runs every
-	// section's module top level again, under its own wall-clock budget, so a
-	// module-level print() logged a line on every node every poll period and
-	// the fresh program was then thrown away. A hash equal to failedHash is
-	// still recompiled: a module can fail on the clock alone on a CPU-starved
-	// node, and re-reading the same bytes is the only retry it gets (fail()
-	// keeps that silent).
+	// Hash FIRST: compiling runs each section's module top level, so recompiling
+	// unchanged content would repeat its print() on every poll. A hash equal to
+	// failedHash is still recompiled, because a module can fail on the clock alone on a
+	// starved node and this is its only retry.
 	h := contentHash(raw)
 	if h == r.currentHash {
 		r.failedHash = ""
-		r.setFailing(false) // the file on disk is the active program: it compiles
+		r.setFailing(false) // the active program compiles
 		return
 	}
 	p, err := Compile(raw)

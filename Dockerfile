@@ -18,12 +18,11 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 # Optional pipelines ride POSITIVE build tags and the default here is the full
-# set, so this image is exactly what it has always been (see the Makefile's
-# TAGS). Dropping `journald` from TAGS builds a cgo-free agent — but then build
-# Dockerfile.static, which puts it on a smaller base instead of shipping
-# libsystemd for nothing. `make image` does that by itself for a TAGS without
-# journald (and `make image-static` is that case); only a direct `docker build`
-# of this file needs telling.
+# set (see the Makefile's TAGS). Dropping `journald` from TAGS builds a
+# cgo-free agent — but then build Dockerfile.static, which puts it on a smaller
+# base instead of shipping libsystemd for nothing. `make image` does that by
+# itself for a TAGS without journald (and `make image-static` is that case);
+# only a direct `docker build` of this file needs telling.
 ARG TAGS=journald,azure,events
 # The version both binaries report (internal/obs.Version: the startup line's
 # version= and the service.version resource attribute). .dockerignore keeps
@@ -47,7 +46,7 @@ RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache
 
 # Stage libsystemd and its runtime dependencies under a MIRRORED tree instead of
 # COPYing /usr/lib/x86_64-linux-gnu/* straight across: Debian's multiarch path is
-# architecture-specific on both ends, so the hardcoded triplet made this image
+# architecture-specific on both ends, so a hardcoded triplet makes this image
 # unbuildable on an arm64 host ("not found" at the COPY, hence no `make image`
 # and no `make e2e` there) — the architecture hack/cluster-up.sh and
 # hack/ensure-helm.sh both go out of their way to support. The directory is

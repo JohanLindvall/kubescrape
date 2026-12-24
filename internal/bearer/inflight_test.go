@@ -15,22 +15,15 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// A refresh read that never returns must not accumulate, and must not take its
-// callers with it. The claim is a FLAG, not a deadline: a deadline EXPIRES
-// while the read is still blocked, so every interval would start another
-// blocking read, and each one parks a goroutine in a file syscall — which pins
-// an OS thread (regular files are not pollable), walking the process into the
-// runtime's fatal 10000-thread limit in hours. And the caller that CLAIMS the
-// read waits for it at most refreshWait: on the trace tier's internal hop that
-// caller used to be grpc-go's InTapHandle, run with the transport's mutex held,
-// so a claimer parked in the read froze the sibling's whole connection.
+// A refresh read that never returns must neither accumulate nor park its callers.
+// Each blocked read pins an OS thread, so the claim is a flag, not a deadline that
+// expires mid-read, and the claimer waits at most refreshWait.
 //
-// The block is a FIFO with no writer, which makes open(2) itself hang — the
-// same shape as the wedged CSI/NFS projection the lock-drop exists for, and it
-// needs no test seam in the production path. wedge's cleanup opens the FIFO for
-// writing, which releases the parked read so it cannot leak into later tests.
+// The block is a FIFO with no writer, which makes open(2) itself hang.
 
 // wedge makes a FIFO whose open(2) blocks until the test ends.
 func wedge(t *testing.T) string {
@@ -40,12 +33,10 @@ func wedge(t *testing.T) string {
 		t.Skipf("mkfifo unsupported here: %v", err)
 	}
 	t.Cleanup(func() {
-		// A reader parked in open(O_RDONLY) is released by a writer's open.
-		// Hand it a token rather than EOF: a FAILED read would move
-		// kubescrape_bearer_token_read_errors_total from a goroutine that
-		// outlives this test, under whichever test runs next and asserts a
-		// delta on it. Then wait for it to leave readFile, so the next test's
-		// readsInFlight baseline is not moved by this one's straggler.
+		// A writer's open releases the parked reader. Hand it a token rather than
+		// EOF, since a failed read moves an error counter another test may assert
+		// on, and wait for it to leave readFile so the next test's readsInFlight
+		// baseline holds.
 		if f, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			_, _ = f.WriteString("first")
 			_ = f.Close()
@@ -57,8 +48,7 @@ func wedge(t *testing.T) string {
 	return fifo
 }
 
-// readsInFlight counts goroutines currently inside this package's readFile —
-// the black-box answer to "how many reads is the wedge pinning?".
+// readsInFlight counts goroutines currently inside this package's readFile.
 func readsInFlight() int {
 	buf := make([]byte, 1<<20)
 	for {
@@ -78,28 +68,8 @@ func readsInFlight() int {
 	return count
 }
 
-// syncBuffer is a log destination safe for the stall report's own goroutine to
-// write while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// hammer issues rounds x per concurrent calls of call, advancing the clock past
-// any interval before each round, and waits for them all to RETURN — which is
-// itself the assertion that no caller is parked with the read.
+// hammer issues rounds x per concurrent calls, advancing the clock past any interval
+// before each round. Waiting for all to return asserts that no caller is parked.
 func hammer(t *testing.T, advance func(time.Duration), rounds, per int, call func()) {
 	t.Helper()
 	var returned atomic.Int64
@@ -133,10 +103,10 @@ func TestOnlyOneRefreshReadIsEverInFlight(t *testing.T) {
 	}
 	fifo := wedge(t)
 	c := newClock()
-	logs := &syncBuffer{}
+	logs := &testsupport.LogBuffer{}
 
-	// Construct against the readable file so the initial fatal read succeeds,
-	// then point it at the FIFO so every REFRESH wedges.
+	// Construct against the readable file, since the initial read is fatal, then
+	// point it at the FIFO so every refresh wedges.
 	r, err := NewRotating(real, slog.New(slog.NewTextHandler(logs, nil)), WithClock(c.now))
 	if err != nil {
 		t.Fatal(err)
@@ -144,10 +114,8 @@ func TestOnlyOneRefreshReadIsEverInFlight(t *testing.T) {
 	r.path = fifo
 	before := readsInFlight()
 
-	// Many callers across many EXPIRED refresh windows. With a deadline claim
-	// each expired window admits another blocking read; with the flag exactly
-	// one is ever in flight. EVERY caller returns — the claimer included — and
-	// every one gets the last good set.
+	// Across many expired refresh windows exactly one read is in flight, and every
+	// caller, the claimer included, gets the last good set.
 	hammer(t, c.advance, 20, 5, func() {
 		if got := r.Tokens(); len(got) == 0 || got[0] != "first" {
 			t.Errorf("Tokens() = %v while a refresh is wedged; want the last good value", got)
@@ -157,17 +125,15 @@ func TestOnlyOneRefreshReadIsEverInFlight(t *testing.T) {
 		t.Errorf("%d token reads are parked on the wedged mount; want exactly 1 "+
 			"(a wedged mount must pin ONE thread, not one per refresh interval)", n)
 	}
-	// The wedge is not silent: the claimer that stopped waiting says so, once.
-	waitForLog(t, logs, "has not returned")
+	// The claimer that stopped waiting reports the wedge, once.
+	logs.WaitFor(t, "the stall report", func(out string) bool { return strings.Contains(out, "has not returned") })
 	if n := strings.Count(logs.String(), "has not returned"); n != 1 {
 		t.Errorf("the stall was reported %d times, want once per wedge:\n%s", n, logs.String())
 	}
 }
 
-// The client half had no claim at all: every caller that found the cache stale
-// ran its own read, so on a wedged mount EVERY export and kubelet scrape parked
-// in open(2) — one pinned OS thread each — while the last good token sat in
-// f.token. Measured before the fix: 20 of 20 concurrent callers stuck.
+// On a wedged mount every export and kubelet scrape would otherwise park in open(2),
+// one pinned OS thread each, while the last good token sits unused.
 func TestFileOnlyOneReadIsEverInFlight(t *testing.T) {
 	dir := t.TempDir()
 	real := filepath.Join(dir, "real")
@@ -176,7 +142,7 @@ func TestFileOnlyOneReadIsEverInFlight(t *testing.T) {
 	}
 	fifo := wedge(t)
 	c := newClock()
-	logs := &syncBuffer{}
+	logs := &testsupport.LogBuffer{}
 	f := NewFile(real, slog.New(slog.NewTextHandler(logs, nil)), WithClock(c.now))
 	if _, err := f.Read(); err != nil {
 		t.Fatal(err)
@@ -192,14 +158,11 @@ func TestFileOnlyOneReadIsEverInFlight(t *testing.T) {
 	if n := readsInFlight() - before; n != 1 {
 		t.Errorf("%d token reads are parked on the wedged mount; want exactly 1", n)
 	}
-	waitForLog(t, logs, "has not returned")
+	logs.WaitFor(t, "the stall report", func(out string) bool { return strings.Contains(out, "has not returned") })
 }
 
-// With NOTHING ever read there is no last good token to hand out. The claimer
-// gives up after refreshWait and every other caller waits for the in-flight
-// read no longer than that either — on a channel, never in the syscall — and
-// then answers with an error, which is the honest outcome; still only one
-// read is in flight.
+// With nothing ever read there is no last good token, so after refreshWait every
+// caller gets an error, waiting on a channel and never in the syscall.
 func TestFileWithNothingReadDoesNotParkItsCallers(t *testing.T) {
 	fifo := wedge(t)
 	c := newClock()
@@ -216,8 +179,8 @@ func TestFileWithNothingReadDoesNotParkItsCallers(t *testing.T) {
 	}
 }
 
-// unwedge releases the read parked in wedge's FIFO, handing it content (empty
-// content makes the read fail as an empty token file).
+// unwedge releases the read parked in wedge's FIFO, handing it content; empty
+// content makes the read fail as an empty token file.
 func unwedge(t *testing.T, fifo, content string) {
 	t.Helper()
 	w, err := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0)
@@ -233,11 +196,9 @@ type tokenResult struct {
 	err error
 }
 
-// firstUseRace forces the interleaving of two concurrent FIRST uses of f: the
-// claimer's read is parked on the FIFO, a second caller enters Token while it
-// is, and only then is the read released with content. It returns what each
-// caller got. f.set.wait is raised so the release lands inside the bounded
-// wait however loaded the machine is.
+// firstUseRace runs two concurrent first uses of f: the second enters Token while
+// the claimer's read is parked, and only then is the read released with content.
+// f.set.wait is raised so that the release always lands inside the bounded wait.
 func firstUseRace(t *testing.T, f *File, fifo, content string) (claimer, second tokenResult) {
 	t.Helper()
 	f.set.wait = 10 * time.Second
@@ -263,12 +224,9 @@ func firstUseRace(t *testing.T, f *File, fifo, content string) (claimer, second 
 	return <-claimerC, second
 }
 
-// Concurrent FIRST uses on a HEALTHY mount all get the token. A caller that
-// found the first read already in flight answered errReadPending at once,
-// without waiting the microseconds the read takes: promscrape spawns the
-// cadvisor, /metrics and summary scrapes back to back, so the first cycle on
-// every node failed all but one of them — and spent the once-per-process
-// kubelet-token warn on a false alarm that then hid any real failure.
+// A caller that finds the first read in flight must wait for it: scrapes start back
+// to back, so failing at once would fail most of a node's first cycle and spend the
+// once-per-process token warning on a false alarm.
 func TestFileConcurrentFirstUsesAllGetTheToken(t *testing.T) {
 	fifo := wedge(t)
 	f := NewFile(fifo, discard())
@@ -282,8 +240,7 @@ func TestFileConcurrentFirstUsesAllGetTheToken(t *testing.T) {
 	}
 }
 
-// A caller that waited for a first read which FAILED reports that read's own
-// error, not "the read has not returned" — by then it has.
+// The waiter reports the read's own error, not "the read has not returned".
 func TestFileWaiterForAFailedFirstReadGetsItsError(t *testing.T) {
 	fifo := wedge(t)
 	f := NewFile(fifo, discard())
@@ -296,10 +253,8 @@ func TestFileWaiterForAFailedFirstReadGetsItsError(t *testing.T) {
 	}
 }
 
-// The bound must not cost the healthy path its synchronous pickup: the call
-// that TRIGGERS a due re-read still returns what that read found. This is what
-// the claim-and-bounded-wait shape exists to keep (an async refresh answering
-// every claimer from the old value would 401 a client that rotated first).
+// The bounded wait must keep the synchronous pickup: answering the claimer from the
+// old value would 401 a client that rotated first.
 func TestClaimerStillGetsTheValueItsReadFound(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	write(t, path, "first")
@@ -319,18 +274,5 @@ func TestClaimerStillGetsTheValueItsReadFound(t *testing.T) {
 	}
 	if got := r.Tokens(); len(got) != 2 || got[0] != "second" {
 		t.Errorf("Rotating.Tokens = %v; the triggering call must accept what its read found", got)
-	}
-}
-
-// waitForLog polls for a record written by a goroutine this test does not
-// join (the stall report runs off the claimer's goroutine by design).
-func waitForLog(t *testing.T, logs *syncBuffer, needle string) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !strings.Contains(logs.String(), needle) {
-		if time.Now().After(deadline) {
-			t.Fatalf("no %q record; got:\n%s", needle, logs.String())
-		}
-		time.Sleep(time.Millisecond)
 	}
 }

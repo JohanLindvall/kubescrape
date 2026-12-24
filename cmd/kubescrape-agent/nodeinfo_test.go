@@ -2,10 +2,8 @@
 
 package main
 
-// startNodeInfo carries the readiness gate a DaemonSet rolling update advances
-// on, and had no test at all — the gate release moved into selfmeta.Poll's
-// OnFirst hook, where dropping it would leave every agent NotReady with the
-// suite green.
+// startNodeInfo releases the metadata readiness gate through selfmeta.Poll's
+// OnFirst hook; dropping it would leave every agent NotReady.
 
 import (
 	"encoding/json"
@@ -14,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
@@ -22,11 +21,9 @@ import (
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func nodeMetaServer(t *testing.T, labels map[string]string) (*metaclient.Client, func() int) {
+func nodeMetaServer(t *testing.T, labels map[string]string) *metaclient.Client {
 	t.Helper()
-	var hits int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
 		if r.URL.Path != "/v1/nodes/node1/metadata" {
 			http.Error(w, "unexpected path "+r.URL.Path, http.StatusNotFound)
 			return
@@ -37,14 +34,13 @@ func nodeMetaServer(t *testing.T, labels map[string]string) (*metaclient.Client,
 		})
 	}))
 	t.Cleanup(srv.Close)
-	return metaclient.New(metaclient.Config{Base: srv.URL, Timeout: 5 * time.Second}), func() int { return hits }
+	return metaclient.New(metaclient.Config{Base: srv.URL, Timeout: 5 * time.Second})
 }
 
-// The provider never yields nil — the node's NAME is known without the lookup,
-// and attribute templates dereference .Node — and the readiness gate clears
-// once the first fetch lands.
+// The provider never yields nil: attribute templates dereference .Node. The gate
+// clears once the first fetch lands.
 func TestStartNodeInfoResolvesAndClearsTheGate(t *testing.T) {
-	meta, _ := nodeMetaServer(t, map[string]string{"topology.kubernetes.io/zone": "eu-1a"})
+	meta := nodeMetaServer(t, map[string]string{"topology.kubernetes.io/zone": "eu-1a"})
 	ready := newReadiness()
 	ctx := t.Context()
 
@@ -53,12 +49,8 @@ func TestStartNodeInfoResolvesAndClearsTheGate(t *testing.T) {
 		t.Fatalf("provider = %+v before the first fetch; want the bare node name", n)
 	}
 
-	// Wait for BOTH, because they do not land together: selfmeta.Poll publishes
-	// the value inside fetch() and calls OnFirst — which is what releases the
-	// gate — only after fetch returns. Breaking on the value alone and then
-	// asserting the gate is a race the test loses whenever the scheduler puts
-	// those two statements either side of a preemption, which under `go test
-	// -race ./...` on a loaded machine it does.
+	// Wait for both: selfmeta.Poll publishes the value before it calls OnFirst,
+	// which releases the gate.
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		n := info()
@@ -75,19 +67,21 @@ func TestStartNodeInfoResolvesAndClearsTheGate(t *testing.T) {
 	}
 }
 
-// -node-metadata-refresh=0 disables the lookup: nothing is fetched, the
-// provider still yields the bare name, and the gate is never registered (run()
-// only requires it when the refresh is positive).
+// -node-metadata-refresh=0 disables the lookup; the provider still yields the
+// bare name.
 func TestStartNodeInfoZeroRefreshMakesNoRequest(t *testing.T) {
-	meta, hits := nodeMetaServer(t, nil)
-	ctx := t.Context()
+	synctest.Test(t, func(t *testing.T) {
+		// In memory: a socket would keep the bubble from settling.
+		transport := &countingTransport{next: http.NewFileTransport(http.Dir(t.TempDir()))}
+		meta := metaclient.New(metaclient.Config{Base: "http://metadata", Timeout: 5 * time.Second, Transport: transport})
 
-	info := startNodeInfo(ctx, meta, "node1", 0, discardLogger(), nil)
-	time.Sleep(30 * time.Millisecond)
-	if n := info(); n == nil || n.Name != "node1" || len(n.Labels) != 0 {
-		t.Fatalf("provider = %+v; want the bare node name", n)
-	}
-	if hits() != 0 {
-		t.Fatalf("%d requests with the lookup disabled", hits())
-	}
+		info := startNodeInfo(t.Context(), meta, "node1", 0, discardLogger(), nil)
+		synctest.Wait()
+		if n := info(); n == nil || n.Name != "node1" || len(n.Labels) != 0 {
+			t.Fatalf("provider = %+v; want the bare node name", n)
+		}
+		if n := transport.n.Load(); n != 0 {
+			t.Fatalf("%d requests with the lookup disabled", n)
+		}
+	})
 }

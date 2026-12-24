@@ -2,22 +2,14 @@
 
 package otlpingest
 
-// A REPEATED attribute key must not survive the receipt-time strip.
+// A repeated attribute key must not survive the receipt-time strip. OTLP
+// attributes are a repeated field and pdata keeps every copy, but
+// pcommon.Map.Remove stops at the first match and Get reads the first entry
+// left, so a survivor would steer an unauthenticated push to another tenant's
+// route.
 //
-// An OTLP attribute list is a protobuf `repeated KeyValue`, not a map: nothing
-// on the wire forbids the same key twice and pdata's decoder keeps both copies.
-// pcommon.Map.Remove, however, returns at the FIRST match — so the strip used to
-// leave a survivor, and every consumer downstream reads through Get, which is
-// FIRST-wins. Sending the attribute twice therefore walked straight through the
-// one guard that stands between an unauthenticated listener and another tenant's
-// endpoint, while the counter and the warn fired once and made it look handled.
-//
-// Unlike reserved_test.go, which deliberately uses TEST-LOCAL key names because
-// which keys are reserved is the caller's wiring, this file reaches for the REAL
-// spellings (route.ScriptMarker, k8s.namespace.name) and the REAL router — the
-// same reason namespaceforgery_test.go does. The property is not "the map lost a
-// key" but "the forged route was not taken", and only the thing that reads the
-// attribute can say so.
+// This file uses the real key spellings and the real router, because the
+// property is that the forged route is not taken.
 
 import (
 	"bytes"
@@ -42,20 +34,16 @@ import (
 )
 
 // forgedNamespace is the tenant an attacker wants its payload routed to;
-// victimRoute is the route an operator configured for that tenant.
+// victimRoute is that tenant's configured route.
 const (
 	forgedNamespace = "payments"
 	victimRoute     = "payments-route"
 )
 
-// dupLogs builds a one-resource, one-record logs payload from an ORDERED list of
-// key/value pairs, so a key may appear more than once.
-//
-// It goes through OTLP/JSON because that is the only encoder reachable from here
-// that can EXPRESS a duplicate — every pcommon.Map setter resolves through Get
-// and overwrites — and OTLP/JSON models attributes as the array they are on the
-// wire. The result round-trips through protobuf so the fixture is exactly what a
-// hand-rolled sender would put on the wire, duplicates and all.
+// dupLogs builds a one-resource, one-record payload from an ordered list of
+// pairs, so a key may repeat. It goes through OTLP/JSON because every
+// pcommon.Map setter overwrites an existing key, then round-trips through
+// protobuf to match what a sender puts on the wire.
 func dupLogs(t *testing.T, resAttrs, recAttrs [][2]string) plog.Logs {
 	t.Helper()
 	doc := `{"resourceLogs":[{"resource":{"attributes":[` + jsonAttrList(resAttrs) +
@@ -81,8 +69,8 @@ func dupLogs(t *testing.T, resAttrs, recAttrs [][2]string) plog.Logs {
 	return ld
 }
 
-// jsonAttrList renders an ORDERED key/value list as an OTLP/JSON attribute
-// array, so a key may appear more than once.
+// jsonAttrList renders an ordered key/value list as an OTLP/JSON attribute
+// array.
 func jsonAttrList(pairs [][2]string) string {
 	var b strings.Builder
 	for i, kv := range pairs {
@@ -94,10 +82,8 @@ func jsonAttrList(pairs [][2]string) string {
 	return b.String()
 }
 
-// dupMetrics is dupLogs' metrics sibling: one resource carrying resAttrs in
-// order (duplicates kept), one gauge with one data point per entry of points,
-// each carrying its own ordered attribute list. OTLP/JSON, then a protobuf
-// round trip, for the reason dupLogs gives.
+// dupMetrics is dupLogs for metrics: one resource, and one gauge with a data
+// point per entry of points.
 func dupMetrics(t *testing.T, resAttrs [][2]string, points [][][2]string) pmetric.Metrics {
 	t.Helper()
 	var dps strings.Builder
@@ -130,12 +116,10 @@ func dupMetrics(t *testing.T, resAttrs [][2]string, points [][][2]string) pmetri
 	return md
 }
 
-// wireLogs builds a one-resource logs push straight from protobuf wire bytes:
-// the resource carries every attribute resAttrs emits, IN ORDER and duplicates
-// included, and `records` one-line records follow. It exists for the WIDE
-// fixtures, where dupLogs' JSON would be the slow part and pcommon's Put —
-// which scans for an existing key — would make building the fixture as
-// quadratic as the defect under test.
+// wireLogs builds a one-resource logs push from protobuf wire bytes, keeping
+// attribute order and duplicates, followed by `records` one-line records. It
+// is for wide fixtures: pcommon's Put scans for an existing key, so building
+// them that way is quadratic.
 func wireLogs(t testing.TB, resAttrs func(add func(k, v string)), records int) plog.Logs {
 	t.Helper()
 	var res []byte
@@ -156,8 +140,7 @@ func wireLogs(t testing.TB, resAttrs func(add func(k, v string)), records int) p
 	return req.Logs()
 }
 
-// countKey reports how many entries of m are keyed k. Get cannot: it is
-// first-wins, which is exactly why a survivor was invisible.
+// countKey reports how many entries of m are keyed k. Get sees only the first.
 func countKey(m pcommon.Map, k string) int {
 	n := 0
 	for key := range m.All() {
@@ -168,12 +151,8 @@ func countKey(m pcommon.Map, k string) int {
 	return n
 }
 
-// The end-to-end property, on the transport an attacker would use: a sender that
-// repeats its forged identity and the router's own script marker gets NEITHER
-// honoured, and the payload the router then sees takes the default chain.
-//
-// Before the fix the router assertion below read payments-route=1 for a pod that
-// had done nothing cleverer than write k8s.namespace.name twice.
+// End to end: a sender that repeats its forged identity and the router's
+// script marker gets neither honoured, and the router takes the default chain.
 func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing.T) {
 	exp := &captureExporter{}
 	enr := newEnricher(newMeta(), MetricsAuto)
@@ -181,8 +160,8 @@ func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing
 		Enricher: enr,
 		Exporter: exp,
 		// The shape cmd/kubescrape-agent wires onto the DaemonSet's
-		// unauthenticated listeners (ingestReservedAttrs); the element key stays
-		// test-local, per this package's rule about transform's spelling.
+		// unauthenticated listeners (ingestReservedAttrs), with a test-local
+		// element key.
 		ReservedAttrs: ReservedAttrs{
 			Resource: []string{route.ScriptMarker},
 			Element:  []string{testElemKey},
@@ -198,9 +177,8 @@ func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing
 	routeBefore := obs.IngestReservedStripped.WithLabelValues(route.ScriptMarker).Value()
 	elemBefore := obs.IngestReservedStripped.WithLabelValues(testElemKey).Value()
 
-	// Interleaved with honest attributes, and three copies rather than two: a
-	// fix that drained only adjacent duplicates, or only one extra, would still
-	// leave a survivor for route.match to read.
+	// Three copies, interleaved with honest attributes: draining only adjacent
+	// duplicates, or only one extra, would leave a survivor.
 	ld := dupLogs(t,
 		[][2]string{
 			{"k8s.namespace.name", forgedNamespace},
@@ -212,8 +190,8 @@ func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing
 			{"k8s.namespace.name", forgedNamespace},
 			{route.ScriptMarker, victimRoute},
 		},
-		// No resolvable id anywhere: this is the case the strip exists for,
-		// where enrichment has nothing to overwrite the claim with.
+		// No resolvable id, so enrichment has nothing to overwrite the claim
+		// with.
 		[][2]string{{testElemKey, "1"}, {"rec.attr", "v"}, {testElemKey, "1"}, {testElemKey, "1"}},
 	)
 
@@ -251,10 +229,7 @@ func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing
 		}
 	}
 
-	// Every occurrence is counted, which is what both metrics' help already
-	// promised ("attribute OCCURRENCES removed"). A sender repeating a key is
-	// doing precisely the thing the strip exists to stop, so a count of one for
-	// it would understate exactly the case worth finding.
+	// Both metrics count attribute occurrences removed.
 	const times = 3
 	if got := obs.IngestIdentityStripped.WithLabelValues("k8s.namespace.name").Value() - nsBefore; got != times {
 		t.Errorf("identity strips counted = %v, want %d (one per occurrence)", got, times)
@@ -266,8 +241,7 @@ func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing
 		t.Errorf("element-marker strips counted = %v, want %d (one per occurrence)", got, times)
 	}
 
-	// And the reason all of that matters: the REAL router, offered the payload
-	// this receiver forwarded, must not take the destination the sender named.
+	// The real router must not take the destination the sender named.
 	def, tenant := &routeCapture{}, &routeCapture{}
 	r := route.New(def, []route.Destination{
 		{Name: victimRoute, Namespaces: []string{forgedNamespace}, Exporter: tenant},
@@ -284,10 +258,8 @@ func TestRepeatedForgedAttributesDoNotSurviveTheStripOrSteerTheRouter(t *testing
 	}
 }
 
-// The same property one level down, on the map itself. The end-to-end test can
-// only observe what a payload carries, so a strip helper that drained the
-// resource but not a data point's attributes — or that counted one removal for
-// three — would still pass it.
+// The same property on the maps themselves: the end-to-end test cannot see a
+// data point left undrained or a miscounted removal.
 func TestStripDrainsEveryOccurrenceOfAKey(t *testing.T) {
 	s := NewServer(ServerConfig{Enricher: newEnricher(newMeta(), MetricsAuto)})
 	ld := dupLogs(t, [][2]string{
@@ -318,14 +290,8 @@ func TestStripDrainsEveryOccurrenceOfAKey(t *testing.T) {
 	}
 }
 
-// The strip is ONE pass per key, however many copies a sender repeats. It used
-// to loop pcommon.Map.Remove, which rescans from index 0 on every call, so a
-// resource of F filler attributes followed by C copies of a stripped key cost
-// F x C comparisons — on the default config (the identity strip is always
-// wired), on an unauthenticated listener, before any width bound. This shape
-// is ~120k attributes and a couple of KiB gzipped; measured before the fix at
-// ~4.7 s of one core holding an in-flight slot, quadratically more per
-// doubling. After it, a couple of milliseconds.
+// The strip must be one pass per key: rescanning from the start for each copy
+// costs fillers x copies comparisons, which an unauthenticated sender chooses.
 func TestStripIsLinearInRepeatedKeyCopies(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's slowdown makes a wall-clock ceiling meaningless")
@@ -356,23 +322,19 @@ func TestStripIsLinearInRepeatedKeyCopies(t *testing.T) {
 	if got := obs.IngestIdentityStripped.WithLabelValues("k8s.namespace.name").Value() - before; got != copies {
 		t.Errorf("counted %v removals, want %d (one per occurrence)", got, copies)
 	}
-	// Generous: the quadratic loop took seconds on this shape, the single pass
-	// takes milliseconds, so a loaded machine cannot put the two on the same
-	// side of the line.
+	// Generous: a quadratic strip takes seconds on this shape, the single pass
+	// milliseconds.
 	if limit := 500 * time.Millisecond; took > limit {
 		t.Errorf("stripping %d copies behind %d fillers took %v, want < %v: the strip is quadratic in the "+
 			"copies a sender repeats", copies, fillers, took, limit)
 	}
 }
 
-// The split path's strips drain EVERY copy too. stripSenderIdentity runs before
-// overwriteAttrs re-labels the copied sender resource as the DESCRIBED object's,
-// and overwriteAttrs Puts into the FIRST entry: a surviving copy of the
-// exporter's own service.name would ride the wire beside the described pod's —
-// the sender's identity on an object it merely reports on. The service triple is
-// the reachable duplicate on production listeners: the receipt strip removes
-// every k8s.pod.name copy, but it deliberately exempts the service triple
-// (senderControlledIdentity) and the lookup keys.
+// stripSenderIdentity runs before overwriteAttrs relabels the copied resource
+// as the described object's, and that writes only the first entry, so a
+// surviving copy would put the sender's identity on an object it merely
+// reports on. The receipt strip exempts the service triple
+// (senderControlledIdentity), so its duplicates reach this code.
 func TestSplitDrainsRepeatedSenderIdentity(t *testing.T) {
 	triple := []string{"service.name", "service.namespace", "service.instance.id"}
 	var res [][2]string
@@ -413,11 +375,9 @@ func TestSplitDrainsRepeatedSenderIdentity(t *testing.T) {
 	}
 }
 
-// The OVERFLOW group (a point the split budgets refused) and every admitted
-// described-object group strip the sender's lookup keys through stripIDAttrs —
-// EVERY copy, because putIDAttr / the overwrite re-stamp only the first entry,
-// and a survivor leaves one resource naming two different objects, the second
-// being the exporter itself.
+// The overflow group and every described-object group must lose every copy of
+// the sender's lookup keys: only the first entry is re-stamped, so a survivor
+// makes one resource name two objects.
 func TestSplitDrainsRepeatedLookupKeysFromDescribedGroups(t *testing.T) {
 	capped := obs.Ingested.WithLabelValues("split_capped").Value()
 	meta := &fakeMeta{pods: map[string]*kubemeta.Pod{
@@ -432,8 +392,8 @@ func TestSplitDrainsRepeatedLookupKeysFromDescribedGroups(t *testing.T) {
 		{"k8s.pod.uid", "ksm-uid"},
 		{"container.id", "ksm-container"},
 	}
-	// The sender's own resource, over the byte budget's per-group seam, so the
-	// later objects are refused into the overflow group (splitoverflow_test.go).
+	// Large enough that the byte budget refuses the later objects into the
+	// overflow group.
 	pad := strings.Repeat("x", 2<<10)
 	for i := range 42 {
 		res = append(res, [2]string{fmt.Sprintf("sender.attr.%02d", i), pad})
@@ -452,8 +412,7 @@ func TestSplitDrainsRepeatedLookupKeysFromDescribedGroups(t *testing.T) {
 	if obs.Ingested.WithLabelValues("split_capped").Value() == capped {
 		t.Fatal("nothing was refused: the payload no longer reaches the overflow group")
 	}
-	// Tallied rather than reported per resource: one defect here fails every
-	// one of ~190 groups the same way.
+	// Tallied, because one defect fails all ~190 groups the same way.
 	var overflow, withContainerID, overflowWithUID, describedWrongUID int
 	rms := out.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {

@@ -1,35 +1,18 @@
 // SPDX-License-Identifier: MIT
 
-// Package docscheck keeps the configuration documentation and the code it
-// documents from drifting apart. Two of its guards are about FLAGS, in both
-// directions; the third is about the agent's -config file:
+// Package docscheck keeps the configuration documentation and the code in step:
 //
-//   - docs/FLAGS.md is GENERATED from each binary's registered flags
-//     (FlagTable + ReplaceSection, driven by flagsdoc_test.go in each cmd
-//     package with an -update-flags-doc flag — the METRICS.md pattern).
-//   - Every flag named in a markdown TABLE ROW of the hand-written docs must
-//     exist in one of the binaries (TableFlags over the docs vs TableFlags over
-//     the generated docs/FLAGS.md, asserted by this package's own test). That
-//     is how a renamed or deleted flag stops being quietly documented — the
-//     prose sibling of internal/manifestcheck, which does the same for the
-//     shipped manifests.
-//   - docs/agent-config.schema.json is GENERATED from the agent's config
-//     structs (ConfigSchema, jsonschema.go, driven by cmd/kubescrape-agent's
-//     configschema_test.go with an -update-config-schema flag). It lives here
-//     rather than in a package of its own for FlagTable's reason: both render
-//     a documentation artefact from the code it describes, so neither can
-//     drift from it.
+//   - docs/FLAGS.md is generated from each binary's registered flags (FlagTable
+//     and ReplaceSection, run by flagsdoc_test.go in each cmd package with
+//     -update-flags-doc).
+//   - Every flag in a table row of the hand-written docs must exist in
+//     docs/FLAGS.md (TableFlags, asserted by this package's test).
+//   - docs/agent-config.schema.json is generated from the agent's config structs
+//     (ConfigSchema, run by cmd/kubescrape-agent's configschema_test.go with
+//     -update-config-schema).
 //
-// Everything is read as TEXT, so the test needs neither build tags nor a
-// running binary and covers both binaries from one package. The registered set
-// is docs/FLAGS.md itself: it is generated from the flag sets the binaries
-// actually parse, TestFlagsDocIsCurrent holds it current in every build variant
-// CI runs, and the optional-pipeline flags are registered on every variant, so
-// it lists exactly what is registered. (It used to be re-derived by a regular
-// expression over the cmd SOURCE, comments included — a second derivation of
-// the same set that had already missed the flag.XxxVar spellings once, and
-// could fail OPEN: a comment quoting a removed registration kept its stale doc
-// row green.)
+// The docs are read as text, so the test needs no build tags and covers both
+// binaries.
 package docscheck
 
 import (
@@ -46,9 +29,7 @@ import (
 //
 //	| `-scrape-interval` | `30s` | ... |
 //
-// Only the FIRST cell is read: flags mentioned in description cells are
-// cross-references, not inventory, and prose mentions are deliberately out of
-// scope (bounded-word matching over prose is what FlagMentioned is for).
+// Only the first cell is read: flags in description cells are cross-references.
 var tableFlagPattern = regexp.MustCompile("(?m)^\\|\\s*\\(?`--?([A-Za-z0-9][A-Za-z0-9-]*)")
 
 // TableFlags returns the flag names documented in markdown table rows of the
@@ -76,19 +57,16 @@ func TableFlags(paths ...string) (map[string]string, error) {
 	return out, nil
 }
 
-// FlagMentioned reports whether doc names the flag anywhere, as a whole word
-// preceded by a dash — `-scrape-interval` matches, `-scrape-interval-x` and
-// `-logs-scrape-interval` do not. This is the "every registered flag appears
-// in the configuration guide" direction, where a table row is not required (some
-// flags are documented in prose).
+// FlagMentioned reports whether doc names the flag anywhere, as a whole word after
+// a dash: `-scrape-interval` matches, `-scrape-interval-x` and
+// `-logs-scrape-interval` do not.
 func FlagMentioned(doc, name string) bool {
 	re := regexp.MustCompile(`(^|[^A-Za-z0-9-])--?` + regexp.QuoteMeta(name) + `($|[^A-Za-z0-9-])`)
 	return re.MatchString(doc)
 }
 
-// ConfigurationGuide returns the text of the narrative configuration guide:
-// docs/CONFIGURATION.md and every docs/CONFIGURATION-*.md page beside it. The
-// pages are found by glob, so a new one is covered without being listed.
+// ConfigurationGuide returns the text of docs/CONFIGURATION.md and every
+// docs/CONFIGURATION-*.md page.
 func ConfigurationGuide(docsDir string) (string, error) {
 	pages, err := filepath.Glob(filepath.Join(docsDir, "CONFIGURATION*.md"))
 	if err != nil {
@@ -110,12 +88,9 @@ func ConfigurationGuide(docsDir string) (string, error) {
 }
 
 // DocumentedFlags returns the flags of fs that the documentation covers, in
-// lexical order: every flag except those named in skip (the test binary's own
-// harness flags, like -update-flags-doc) and everything under the "test."
-// prefix that `go test` registers. It is the ONE statement of that rule, read
-// by FlagTable and by each binary's every-flag-is-mentioned test alike, so the
-// generated inventory and the mention check cannot disagree about which flags
-// exist.
+// lexical order: all but those named in skip and the "test." flags `go test`
+// registers. FlagTable and each binary's mention test both use it, so they cannot
+// disagree about which flags exist.
 func DocumentedFlags(fs *flag.FlagSet, skip ...string) []*flag.Flag {
 	var out []*flag.Flag
 	fs.VisitAll(func(f *flag.Flag) {
@@ -133,8 +108,7 @@ func FlagTable(fs *flag.FlagSet, skip ...string) string {
 	var rows []string
 	for _, f := range DocumentedFlags(fs, skip...) {
 		def := "—"
-		// "map[]" is what a flag.Var over a map renders as its zero value —
-		// an implementation artifact, not a default worth documenting.
+		// "map[]" is how a flag.Var over a map renders its zero value.
 		if f.DefValue != "" && f.DefValue != "map[]" {
 			def = "`" + escapeCell(f.DefValue) + "`"
 		}
@@ -150,8 +124,7 @@ func escapeCell(s string) string {
 	return strings.ReplaceAll(s, "|", "\\|")
 }
 
-// FlagRow is the part of one FlagTable row a consumer reads back: the flag's
-// name and its documented default.
+// FlagRow is the name and documented default of one FlagTable row.
 type FlagRow struct {
 	Name string
 	// Default is the default cell unescaped, or "" for the `—` placeholder
@@ -162,11 +135,8 @@ type FlagRow struct {
 // flagRowPattern matches one row as FlagTable renders it.
 var flagRowPattern = regexp.MustCompile("^\\|\\s*`-([A-Za-z0-9][A-Za-z0-9-]*)`\\s*\\|\\s*(?:`([^`]*)`|—)\\s*\\|")
 
-// ParseFlagRow reads one line of docs/FLAGS.md back as the row FlagTable
-// rendered, and reports whether it is one. It is FlagTable's inverse for the
-// name and default cells, so a reader of the generated inventory (the chart
-// guards in internal/chartcheck take their defaults from it) follows the
-// format from the one package that writes it rather than from a copy.
+// ParseFlagRow reads one line of docs/FLAGS.md back as the row FlagTable rendered,
+// and reports whether it is one.
 func ParseFlagRow(line string) (FlagRow, bool) {
 	m := flagRowPattern.FindStringSubmatch(line)
 	if m == nil {
@@ -187,10 +157,9 @@ func ParseFlagTable(doc string) []FlagRow {
 	return out
 }
 
-// ReplaceSection substitutes the region between the begin and end marker lines
-// (exclusive) with content, and errors if either marker is missing — a doc
-// edit that loses a marker must fail the generator loudly, not regenerate the
-// whole file around it.
+// ReplaceSection substitutes the region between the begin and end markers
+// (exclusive) with content. A missing marker is an error, so that a lost one
+// cannot make the generator overwrite the rest of the file.
 func ReplaceSection(doc, begin, end, content string) (string, error) {
 	bi := strings.Index(doc, begin)
 	if bi < 0 {

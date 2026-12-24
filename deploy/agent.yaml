@@ -59,10 +59,10 @@ spec:
     metadata:
       labels:
         app: kubescrape-agent
-      # The chart stamps these (metrics.scrapeAnnotations); these manifests did
-      # not, so a raw `kubectl apply -f deploy/` install opened :9090 and
-      # nothing ever scraped it. kubescrape's own annotation discovery picks
-      # them up, so the agents scrape this workload's runtime metrics.
+      # The same annotations the chart stamps (metrics.scrapeAnnotations).
+      # Without them nothing scrapes :9090. kubescrape's own annotation
+      # discovery picks them up, so the agents scrape this workload's runtime
+      # metrics.
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"
@@ -349,9 +349,7 @@ spec:
           # this path: pods are Ready the moment the container starts, so a
           # rolling update marches across every node regardless of whether the
           # new agent can reach the metadata service — which is precisely what
-          # /readyz's gates were written to prevent. The chart has them; the
-          # raw manifests, which the docs tell you to `kubectl apply -f`, did
-          # not.
+          # /readyz's gates exist to prevent.
           readinessProbe:
             httpGet: {path: /readyz, port: http}
           livenessProbe:
@@ -360,10 +358,9 @@ spec:
             # Container log files under /var/log/pods are root-readable only,
             # so this one workload runs as UID 0 — but reading files needs no
             # CAPABILITIES, and the default set (CHOWN, DAC_OVERRIDE, SETUID,
-            # NET_RAW, ...) was being carried on the one pod that is on every
-            # node in the cluster. Dropping ALL and refusing privilege
-            # escalation matches what the metadata service, the events
-            # singleton and the trace tier already set.
+            # NET_RAW, ...) would be carried on the one pod that is on every node in
+            # the cluster. Dropping ALL and refusing privilege escalation matches what
+            # the metadata service, the events singleton and the trace tier set.
             runAsUser: 0
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false

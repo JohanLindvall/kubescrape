@@ -21,10 +21,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
-// withServiceGraph turns the trace tier on for the duration of a test: the
-// combination below only matters where traces are actually received, and
-// the config summary's tierOnlySections line already says so for every other
-// workload.
+// withServiceGraph turns the trace tier on, where these compositions matter.
 func withServiceGraph(t *testing.T) {
 	t.Helper()
 	old := *serviceGraphOn
@@ -38,13 +35,8 @@ func tailOnly() *tailbuffer.Config {
 	}}}
 }
 
-// warnText joins the warnings for cfg with the process in the shipped
-// manifests' shape for the FLAGS these tests do not exercise: every manifest
-// renders -positions-file and -kubelet-endpoint, and each has a warning of its
-// own (persistence off; kubelet scrapes that are never scheduled) that would
-// otherwise land in every "this composition must be silent" assertion here.
-// Both have their own tests — TestPositionsWarningCoversJournald and
-// TestKubeletScrapeWithoutEndpointWarns.
+// warnText sets -positions-file and -kubelet-endpoint, as every manifest does,
+// so their own warnings stay out of the "must be silent" assertions.
 func warnText(cfg agentConfig) string {
 	pos, endpoint := *positionsFile, *kubeletEndpoint
 	*positionsFile = "/var/lib/kubescrape/positions.json"
@@ -53,10 +45,9 @@ func warnText(cfg agentConfig) string {
 	return strings.Join(configWarnings(cfg), "\n")
 }
 
-// The footgun: the head sampler's guard rails are decided PER SPAN, so below a
-// whole-trace tail sampler they hand it fragments. keepErrors defaults to on, so
-// the plainest possible head-sampler config trips it — which is exactly why this
-// warns instead of refusing, and why it must name the field.
+// The head sampler's guard rails are per span, so below a whole-trace tail
+// sampler they hand it fragments. keepErrors defaults to on, so the plainest
+// config trips it and the warning must name the field.
 func TestHeadSamplerGuardRailsBelowTailSamplingWarn(t *testing.T) {
 	withServiceGraph(t)
 	got := warnText(agentConfig{
@@ -80,9 +71,8 @@ func TestHeadSamplerGuardRailsBelowTailSamplingWarn(t *testing.T) {
 	}
 }
 
-// The SUPPORTED combination: probability nests exactly with a tail probabilistic
-// policy, and maxSpansPerSecond is an overload valve. Neither is warned about,
-// or the warning becomes noise an operator learns to skip past.
+// Probability nests with a tail probabilistic policy and maxSpansPerSecond is an
+// overload valve, so neither may warn.
 func TestSupportedHeadTailCombinationIsSilent(t *testing.T) {
 	withServiceGraph(t)
 	no := false
@@ -94,9 +84,8 @@ func TestSupportedHeadTailCombinationIsSilent(t *testing.T) {
 	}); got != "" {
 		t.Fatalf("probability + maxSpansPerSecond below a tail sampler is supported and must be silent, got: %q", got)
 	}
-	// A cap-only section keeps every trace, so its (defaulted-on) guard rails
-	// have no dropped trace to rescue fragments of: naming keepErrors here
-	// would tell the operator to change a field with no effect.
+	// A cap-only section keeps every trace, so its guard rails have no effect and
+	// naming keepErrors would mislead.
 	if got := warnText(agentConfig{
 		TailSampling:  tailOnly(),
 		TraceSampling: &tracesample.Config{MaxSpansPerSecond: 5000}, // keepErrors UNSET
@@ -105,9 +94,8 @@ func TestSupportedHeadTailCombinationIsSilent(t *testing.T) {
 	}
 }
 
-// A tier dimension list the aggregators will shorten must say so from
-// -check-config, not only from the start that shortens it: the constructors
-// were the only thing that warned, and they never run in a dry run.
+// -check-config must report dimensions the aggregators will drop, although it
+// never runs their constructors.
 func TestDroppedTierDimensionsWarnFromADryRun(t *testing.T) {
 	withServiceGraph(t)
 	old := *spanMetrics
@@ -129,9 +117,8 @@ func TestDroppedTierDimensionsWarnFromADryRun(t *testing.T) {
 		}
 	}
 
-	// Off the tier the sections are inert (and warned about as such); with
-	// -ingest-span-metrics off the generator is never built, so its list is
-	// not judged either.
+	// With -ingest-span-metrics off the generator is never built, so its list is not
+	// judged.
 	*spanMetrics = false
 	if got := warnText(agentConfig{TraceMetrics: &spanmetrics.Config{Dimensions: []string{""}}}); strings.Contains(got, "traceMetrics.dimensions") {
 		t.Errorf("a traceMetrics list nothing will read was judged: %q", got)
@@ -141,7 +128,6 @@ func TestDroppedTierDimensionsWarnFromADryRun(t *testing.T) {
 	}
 }
 
-// Either section alone is fine.
 func TestEitherSamplerAloneIsSilent(t *testing.T) {
 	withServiceGraph(t)
 	if got := warnText(agentConfig{TailSampling: tailOnly()}); got != "" {
@@ -152,12 +138,9 @@ func TestEitherSamplerAloneIsSilent(t *testing.T) {
 	}
 }
 
-// The one bound still NORMALISED rather than refused: a token bucket DERIVED
-// from a sub-0.5 -logs-rate-limit. The operator typed the rate and gets the
-// rate — only the bucket they did not type moves — so it is named rather than
-// refused, and everything TYPED is refused instead
-// (TestValidateConfigRefusesTypedFlagNonsense). A silent lift would leave the
-// flags reading like one thing and the process doing another.
+// A bucket derived from a sub-0.5 -logs-rate-limit is raised to 1, since the
+// operator did not type it; typed nonsense is refused instead
+// (TestValidateConfigRefusesTypedFlagNonsense).
 func TestDerivedRateBurstWarns(t *testing.T) {
 	defer func(limit, burst float64) {
 		*logsRateLimit, *logsRateBurst = limit, burst
@@ -171,9 +154,8 @@ func TestDerivedRateBurstWarns(t *testing.T) {
 		}
 	}
 
-	// Silent shapes, or the warning becomes noise an operator learns to skip:
-	// rate limiting off, a rate whose derived bucket already holds a token, and
-	// a bucket the operator chose (no derivation happens at all).
+	// Silent: limiting off, a derived bucket that already holds a token, and a
+	// bucket the operator chose.
 	for _, tc := range []struct {
 		name         string
 		limit, burst float64
@@ -191,9 +173,7 @@ func TestDerivedRateBurstWarns(t *testing.T) {
 	}
 }
 
-// Off the trace tier both sections are ignored outright — each says so once —
-// so repeating the COMPOSITION warning on top of that would be a second line
-// about config that does nothing.
+// Off the tier both sections are ignored, so the composition does not matter.
 func TestNoCompositionWarningOffTheTraceTier(t *testing.T) {
 	old := *serviceGraphOn
 	*serviceGraphOn = false
@@ -205,23 +185,14 @@ func TestNoCompositionWarningOffTheTraceTier(t *testing.T) {
 	if strings.Contains(got, "PER SPAN") {
 		t.Fatalf("a DaemonSet agent warned about composing two samplers it never runs: %q", got)
 	}
-	// What it DOES say is that each section is inert here, which is the report
-	// an operator running -check-config against the shared ConfigMap needs —
-	// once, at Info, in the config summary (TestTierOnlySectionsAreReportedIgnoredOffTheTier).
 	if got := tierOnlySections(agentConfig{TailSampling: tailOnly(), TraceSampling: &tracesample.Config{Probability: 0.1}}); strings.Join(got, ",") != "traceSampling,tailSampling" {
 		t.Errorf("tierOnlySections = %v, want both samplers reported inert", got)
 	}
 }
 
-// The tier-only sections and -ingest-span-metrics are inert off the tier,
-// and the dry run has to say so: these reports used to live in
-// startServiceGraph, which -check-config returns before reaching, so CI read
-// `config is valid` for a ConfigMap whose sections this workload ignores.
-//
-// The SECTIONS are reported once at INFO in the config summary, never as
-// warnings: the chart documents putting them into the one ConfigMap all three
-// workloads mount, so a correct deployment used to log four WARN lines per node
-// per start. The FLAG is on this workload's own command line, so it still warns.
+// Tier-only sections are reported once at Info, not as warnings: all workloads
+// mount one ConfigMap, so their presence is correct. The flag is on this
+// workload's own command line, so it warns.
 func TestTierOnlySectionsAreReportedIgnoredOffTheTier(t *testing.T) {
 	restoreSummaryFlags(t)
 	old, oldSM := *serviceGraphOn, *spanMetrics
@@ -253,7 +224,6 @@ func TestTierOnlySectionsAreReportedIgnoredOffTheTier(t *testing.T) {
 	}
 }
 
-// On the tier they are all being applied, so none of them is reported ignored.
 func TestTierOnlySectionsAreSilentOnTheTier(t *testing.T) {
 	withServiceGraph(t)
 	oldSM := *spanMetrics
@@ -272,10 +242,8 @@ func TestTierOnlySectionsAreSilentOnTheTier(t *testing.T) {
 	}
 }
 
-// traceMetrics is read by the span-metrics generator alone, which the tier
-// builds only under -ingest-span-metrics. On the tier WITHOUT that flag the
-// section derives nothing, and nothing said so — the one tier-only section
-// the reports above forgot.
+// Only the span-metrics generator reads traceMetrics, so without
+// -ingest-span-metrics the section does nothing even on the tier.
 func TestTraceMetricsOnATierWithoutSpanMetricsWarns(t *testing.T) {
 	withServiceGraph(t)
 	oldSM := *spanMetrics
@@ -288,16 +256,13 @@ func TestTraceMetricsOnATierWithoutSpanMetricsWarns(t *testing.T) {
 			t.Fatalf("warning %q does not name %q", got, want)
 		}
 	}
-	// No section, nothing to say.
 	if got := warnText(agentConfig{}); strings.Contains(got, "traceMetrics") {
 		t.Fatalf("warned about a traceMetrics section that is not configured: %q", got)
 	}
 }
 
-// Every config section is classified as tier-only or not, in ONE list the
-// report reads (tierOnly) — so a new section cannot be forgotten the way
-// traceMetrics was. Adding a section to agentConfig fails this test until it
-// is placed on one side, with a reason if it is tier-only.
+// A new config section must be classified as tier-only or not, or the report
+// would omit it.
 func TestEveryConfigSectionIsClassified(t *testing.T) {
 	everywhere := map[string]bool{
 		"resourceAttributes": true, "logs": true, "logAttributes": true, "logMetrics": true,
@@ -307,12 +272,8 @@ func TestEveryConfigSectionIsClassified(t *testing.T) {
 	for _, sec := range tierOnly {
 		tier[sec.name] = true
 	}
-	var sections []string
-	for _, name := range sectionNames() {
-		if name == "" {
-			continue
-		}
-		sections = append(sections, name)
+	sections := sectionNames()
+	for _, name := range sections {
 		switch {
 		case tier[name] && everywhere[name]:
 			t.Errorf("section %q is classified both ways", name)
@@ -325,9 +286,8 @@ func TestEveryConfigSectionIsClassified(t *testing.T) {
 			t.Errorf("tierOnly names %q, which is not an agentConfig section", name)
 		}
 	}
-	// And each tier-only entry's predicate recognises its own section, or the
-	// report silently skips it: a config carrying ALL of them must report all
-	// of them off the tier.
+	// Each tier-only entry's predicate must recognise its own section, or the report
+	// silently skips it.
 	old := *serviceGraphOn
 	*serviceGraphOn = false
 	t.Cleanup(func() { *serviceGraphOn = old })
@@ -343,8 +303,8 @@ func TestEveryConfigSectionIsClassified(t *testing.T) {
 	}
 }
 
-// withPeerIP sets the peer-IP fallback and the self-metadata knobs it silently
-// depends on, restoring all three.
+// withPeerIP sets the peer-IP fallback and the self-metadata flags its veto
+// depends on.
 func withPeerIP(t *testing.T, peerIP, selfAttrs bool, refresh time.Duration) {
 	t.Helper()
 	oldP, oldS, oldR := *ingestPeerIP, *selfAttrsOn, *selfAttrsRefresh
@@ -352,12 +312,9 @@ func withPeerIP(t *testing.T, peerIP, selfAttrs bool, refresh time.Duration) {
 	t.Cleanup(func() { *ingestPeerIP, *selfAttrsOn, *selfAttrsRefresh = oldP, oldS, oldR })
 }
 
-// The tier's veto on a peer-IP attribution resolving to its OWN workload reads
-// the pod -self-attributes resolved. With that lookup off there is no pod, and
-// peerIsOurOwnWorkload's honest "we do not know yet" becomes permanent: a
-// rewritten source address labels application spans with a kubescrape pod, and
-// the counter documented as the signal for that (peer_ip_rejected) stays flat
-// either way, so nothing distinguishes it from success.
+// The veto on a peer IP resolving to the tier's own workload needs the pod that
+// -self-attributes resolves. Without it, a rewritten source address labels
+// application spans with a kubescrape pod and peer_ip_rejected stays flat.
 func TestPeerIPFallbackWithoutSelfAttributesWarns(t *testing.T) {
 	withServiceGraph(t)
 
@@ -383,10 +340,8 @@ func TestPeerIPFallbackWithoutSelfAttributesWarns(t *testing.T) {
 	}
 }
 
-// The shapes that must stay silent: the veto works (self-attributes on with a
-// positive refresh), the fallback is off, or this is not the tier at all — the
-// DaemonSet's ingest receiver takes a hop from its own node and has no such
-// workload to confuse itself with.
+// Silent: the veto works, the fallback is off, or this is a DaemonSet agent,
+// whose ingest hop comes from its own node.
 func TestPeerIPFallbackWarningIsScoped(t *testing.T) {
 	withServiceGraph(t)
 	withPeerIP(t, true, true, time.Minute)
@@ -407,11 +362,8 @@ func TestPeerIPFallbackWarningIsScoped(t *testing.T) {
 	}
 }
 
-// `probability: 0` reads as "ship nothing" and ships everything: Probability is
-// a plain float64, so 0 is indistinguishable from unset, Enabled() is false, the
-// sampler is never wired and no line, warning or counter says so. The operator's
-// only symptom is the egress bill — which is the one shape this repo refuses to
-// leave silent.
+// Probability 0 is indistinguishable from unset, so it reads as "ship nothing"
+// but keeps everything.
 func TestInertTraceSamplingSectionWarns(t *testing.T) {
 	withServiceGraph(t)
 
@@ -419,23 +371,20 @@ func TestInertTraceSamplingSectionWarns(t *testing.T) {
 	if !strings.Contains(got, "samples nothing") || !strings.Contains(got, "keeps EVERY trace") {
 		t.Fatalf("an inert traceSampling section was not named: %q", got)
 	}
-	// It must say what a sampling value looks like, or the operator repeats the
-	// mistake with 0.0 and then with 50.
+	// Without an example the operator tries 0.0 and then 50.
 	if !strings.Contains(got, "BETWEEN 0 and 1") {
 		t.Fatalf("the warning does not say what to write instead: %q", got)
 	}
 
-	// The guard rails do not make it live: they only rescue spans a probability
-	// decision dropped, and there is no such decision here.
+	// Guard rails only rescue spans a probability decision dropped, so they do not
+	// make the section live.
 	no := false
 	if got := warnText(agentConfig{TraceSampling: &tracesample.Config{KeepErrors: &no, KeepSlowerThan: "2s"}}); !strings.Contains(got, "samples nothing") {
 		t.Fatalf("a section of nothing but guard rails is still inert: %q", got)
 	}
 
-	// Silent shapes. A rate cap alone IS sampling (an overload valve), a
-	// fraction is the whole point, `probability: 1` is an honest explicit
-	// keep-everything, and off the tier the section is ignored wholesale — with
-	// the config summary's tierOnlySections line saying so once, at Info.
+	// Silent: a rate cap is sampling, probability 1 is an explicit keep-everything,
+	// and off the tier the section is reported inert elsewhere.
 	for _, tc := range []struct {
 		name string
 		cfg  agentConfig
@@ -458,23 +407,17 @@ func TestInertTraceSamplingSectionWarns(t *testing.T) {
 	}
 }
 
-// attrRules builds a logAttributes section of one rule.
 func attrRules(key, attr string, tgt logattrs.Target) agentConfig {
 	return agentConfig{LogAttributes: &logattrs.Config{
 		Rules: []logattrs.Rule{{Key: key, Attribute: attr, Target: tgt}},
 	}}
 }
 
-// The two plumbing markers are NOT honoured in the same place, so a single
-// `target: resource` gate could only ever be right for one of them: the router
-// reads route.ScriptMarker off a RESOURCE, while the transform prune reads
-// transform.DropMarker off the log RECORD — which is logattrs' DEFAULT target.
-// The old gate warned exactly where the drop marker is inert (asserting a
-// deletion no prune can perform there) and was silent on the placement that
-// deletes records.
+// The router reads route.ScriptMarker off a resource, but the transform prune
+// reads transform.DropMarker off the log record, so one target gate cannot serve
+// both.
 func TestLogAttributesPlumbingWarningFollowsWhereTheMarkerIsHonoured(t *testing.T) {
-	// The default target — what an operator writing no `target:` gets, and
-	// where every matching record is deleted once any logs: script is loaded.
+	// The default target is the record, where the prune deletes every match.
 	got := warnText(attrRules("dbg", transform.DropMarker, ""))
 	if !strings.Contains(got, transform.DropMarker) || !strings.Contains(got, "DELETES") {
 		t.Fatalf("a default-target lift into the drop marker must warn that records are deleted: %q", got)
@@ -482,13 +425,11 @@ func TestLogAttributesPlumbingWarningFollowsWhereTheMarkerIsHonoured(t *testing.
 	if !strings.Contains(got, "kubescrape_transform_dropped_total") {
 		t.Fatalf("the warning must name the counter the loss is charged to: %q", got)
 	}
-	// Spelled out, the same thing must warn identically.
 	if same := warnText(attrRules("dbg", transform.DropMarker, logattrs.TargetLog)); same != got {
 		t.Fatalf("an explicit `target: log` must warn exactly as the default does:\n%q\n%q", same, got)
 	}
 
-	// On a resource the prune never looks, so the warning must NOT claim the
-	// deletion — that clause was the false half of the old message.
+	// The prune never looks at a resource, so the warning must not claim deletion.
 	res := warnText(attrRules("dbg", transform.DropMarker, logattrs.TargetResource))
 	if strings.Contains(res, "DELETES") {
 		t.Fatalf("no prune reads the drop marker off a resource; the warning must not assert it: %q", res)
@@ -497,7 +438,7 @@ func TestLogAttributesPlumbingWarningFollowsWhereTheMarkerIsHonoured(t *testing.
 		t.Fatalf("a reserved marker where nothing reads it should still be named, as inert: %q", res)
 	}
 
-	// The route marker is the mirror image: honoured on the resource only.
+	// The route marker is the reverse: honoured on the resource only.
 	rt := warnText(attrRules("tenant", route.ScriptMarker, logattrs.TargetResource))
 	if !strings.Contains(rt, "route marker") || !strings.Contains(rt, "tenant headers") {
 		t.Fatalf("a resource lift into the route marker must warn about the destination it chooses: %q", rt)
@@ -506,7 +447,6 @@ func TestLogAttributesPlumbingWarningFollowsWhereTheMarkerIsHonoured(t *testing.
 		t.Fatalf("the router never reads its marker off a record; that warning must not claim routing: %q", lg)
 	}
 
-	// And an ordinary attribute stays silent whatever the target.
 	for _, tgt := range []logattrs.Target{"", logattrs.TargetLog, logattrs.TargetScope, logattrs.TargetResource} {
 		if q := warnText(attrRules("level", "log.level", tgt)); strings.Contains(q, "log.level") {
 			t.Fatalf("target %q: an ordinary lift must not warn: %q", tgt, q)
@@ -514,9 +454,8 @@ func TestLogAttributesPlumbingWarningFollowsWhereTheMarkerIsHonoured(t *testing.
 	}
 }
 
-// The identity half keeps its resource-only scope: routing keys on the
-// RESOURCE's k8s.namespace.name and series identity is the resource's, so the
-// same key lifted onto a record forges nothing.
+// Routing and series identity key on the resource, so the same key on a record
+// forges nothing.
 func TestLogAttributesIdentityWarningStaysResourceScoped(t *testing.T) {
 	got := warnText(attrRules("ns", "k8s.namespace.name", logattrs.TargetResource))
 	if !strings.Contains(got, "RESOLVED-IDENTITY") {
@@ -527,14 +466,9 @@ func TestLogAttributesIdentityWarningStaysResourceScoped(t *testing.T) {
 	}
 }
 
-// A plain source that opts into the parse: hook while no hook is loaded ships
-// every line UNPARSED: startLogs wires the hook only when a transforms program
-// exists, and the wrapper answers "not parsed" when it defines no parse:. It
-// used to be silent everywhere — validateConfig accepted it, configWarnings
-// said nothing and a start logged nothing — while the sibling `type: script`
-// tail policy was cross-checked against HasSample. Driven through the real
-// compileConfig, so the program the report reads is the one a start compiles,
-// not a stand-in.
+// startLogs wires the parse: hook only when a transforms program defines one;
+// otherwise a parseScript source ships every line unparsed. Uses compileConfig,
+// so the report reads the program a start would compile.
 func TestParseScriptSourceWithoutAParseHookWarns(t *testing.T) {
 	oldLogs := *logsOn
 	*logsOn = true
@@ -590,10 +524,8 @@ func TestParseScriptSourceWithoutAParseHookWarns(t *testing.T) {
 	}
 }
 
-// The no-persistence warning describes journald as much as the tailer —
-// journald has no cursor file of its own, so it resumes at the journal TAIL —
-// and it used to live inside startLogs, behind -logs, where a journald-only
-// agent could never be told.
+// Without a positions file journald resumes at the journal tail, so a
+// journald-only agent must be warned too.
 func TestPositionsWarningCoversJournald(t *testing.T) {
 	logs, journald, pos := *logsOn, *journaldOn, *positionsFile
 	t.Cleanup(func() { *logsOn, *journaldOn, *positionsFile = logs, journald, pos })
@@ -604,13 +536,12 @@ func TestPositionsWarningCoversJournald(t *testing.T) {
 		t.Fatalf("a journald-only agent with no positions file was not told it starts at the tail: %q", got)
 	}
 
-	// The tailer's half still warns...
 	*logsOn, *journaldOn = true, false
 	if got := strings.Join(configWarnings(agentConfig{}), "\n"); !strings.Contains(got, "-positions-file") {
 		t.Fatalf("a tailing agent with no positions file was not warned: %q", got)
 	}
 
-	// ...and neither pipeline has offsets to lose, or the file is configured.
+	// Neither pipeline runs, or the file is configured.
 	*logsOn, *journaldOn = false, false
 	if got := strings.Join(configWarnings(agentConfig{}), "\n"); strings.Contains(got, "-positions-file") {
 		t.Fatalf("warned about persistence with nothing that persists offsets: %q", got)

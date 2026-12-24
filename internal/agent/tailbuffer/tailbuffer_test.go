@@ -21,10 +21,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// --- helpers ----------------------------------------------------------------
-
-// capture is the downstream exporter: it records what the buffer forwards, and
-// can be made to fail.
+// capture records what the buffer forwards, and can be made to fail.
 type capture struct {
 	mu      sync.Mutex
 	batches []ptrace.Traces
@@ -49,8 +46,8 @@ func (c *capture) fail(err error) {
 	c.err = err
 }
 
-// spans returns every exported span's (trace id, span id) pair, so a test can
-// assert both completeness and the absence of duplicates.
+// spans counts every exported (trace id, span id) pair, so a test can assert
+// both completeness and the absence of duplicates.
 func (c *capture) spans() map[[2]string]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -74,7 +71,7 @@ func (c *capture) spans() map[[2]string]int {
 
 func (c *capture) count() int { return len(c.spans()) }
 
-// traces returns the distinct trace ids exported.
+// traces counts the exported spans per trace id.
 func (c *capture) traces() map[pcommon.TraceID]int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -154,8 +151,7 @@ func payload(svc string, specs ...spanSpec) ptrace.Traces {
 	return td
 }
 
-// clock is the injectable test clock; every test drives it explicitly rather
-// than sleeping (the store tests' pattern).
+// clock is the injectable test clock.
 type clock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -175,16 +171,15 @@ func (c *clock) advance(d time.Duration) {
 	c.t = c.t.Add(d)
 }
 
-// alwaysCfg is a policy list that keeps everything, for the tests that are about
-// the BUFFER rather than the policies.
+// alwaysCfg keeps everything, for tests about the buffer rather than the
+// policies.
 func alwaysCfg() tailsample.Config {
 	return tailsample.Config{Policies: []tailsample.PolicyConfig{
 		{Name: "all", Type: tailsample.TypeAlwaysSample},
 	}}
 }
 
-// errorsCfg keeps only traces with an ERROR span — the smallest policy list that
-// makes the two verdicts distinguishable.
+// errorsCfg keeps only traces with an ERROR span.
 func errorsCfg() tailsample.Config {
 	return tailsample.Config{Policies: []tailsample.PolicyConfig{
 		{Name: "errors", Type: tailsample.TypeStatusCode,
@@ -203,15 +198,11 @@ func newTestBuffer(t testing.TB, cfg Config, next TracesExporter) (*Buffer, *clo
 	return b, c
 }
 
-// counter reads one obs counter's current value, so a test can assert a DELTA
-// (the registry is process-global and every test in this package shares it).
+// counter reads one obs counter. Assert deltas: the registry is process-global.
 func counter(v interface{ Value() float64 }) float64 { return v.Value() }
 
-// --- the window -------------------------------------------------------------
-
-// The core guarantee: nothing leaves before the window closes, and when it does
-// the whole trace leaves together — including the spans that arrived in
-// different pushes. Without the buffer each push would be forwarded on arrival.
+// Nothing leaves before the window closes, and then the whole trace leaves
+// together, including spans that arrived in different pushes.
 func TestTraceIsHeldUntilTheWindowThenExportedWhole(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "5s"}, cap)
@@ -230,7 +221,7 @@ func TestTraceIsHeldUntilTheWindowThenExportedWhole(t *testing.T) {
 		t.Fatalf("Stats = %+v, want %+v", b.Stats(), got)
 	}
 
-	// Two seconds in — the first span is 3s old, still inside the window.
+	// The first span is 3s old, still inside the window.
 	b.Sweep(ctx)
 	if cap.sends() != 0 {
 		t.Fatalf("a trace was decided %v after its first span, before the 5s window", 3*time.Second)
@@ -249,8 +240,7 @@ func TestTraceIsHeldUntilTheWindowThenExportedWhole(t *testing.T) {
 	}
 }
 
-// The other verdict: a trace nothing matches is dropped whole, and its spans are
-// counted as the cost of that decision.
+// A trace no policy matches is dropped whole and its spans are counted.
 func TestUnsampledTraceIsDroppedWhole(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "5s"}, cap)
@@ -277,8 +267,7 @@ func TestUnsampledTraceIsDroppedWhole(t *testing.T) {
 	}
 }
 
-// The deciding policy is a label, not a footnote: an operator has to be able to
-// answer "why was this kept".
+// An operator must be able to see which policy kept a trace.
 func TestDecisionIsAttributedToItsPolicy(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "1s"}, cap)
@@ -299,10 +288,6 @@ func TestDecisionIsAttributedToItsPolicy(t *testing.T) {
 	}
 }
 
-// --- late spans -------------------------------------------------------------
-
-// A span arriving after its trace was KEPT rides out immediately: it belongs to
-// a trace the collector has already been told about.
 func TestLateSpanFollowsAKeep(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1s"}, cap)
@@ -329,8 +314,8 @@ func TestLateSpanFollowsAKeep(t *testing.T) {
 	}
 }
 
-// And after a DROP it is dropped, rather than starting a second window that
-// could reach the opposite verdict for the same trace.
+// Otherwise a second window could reach the opposite verdict for the same
+// trace.
 func TestLateSpanFollowsADrop(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "1s"}, cap)
@@ -343,8 +328,8 @@ func TestLateSpanFollowsADrop(t *testing.T) {
 	b.Sweep(ctx)
 
 	before := counter(obs.TailSampleLate.WithLabelValues("dropped"))
-	// An ERROR span this time: it WOULD have been kept on its own, which is what
-	// makes this a test of the cache rather than of the policy.
+	// An ERROR span, which would be kept on its own, so this tests the cache
+	// and not the policy.
 	if err := b.ExportTraces(ctx, payload("checkout",
 		spanSpec{trace: 22, span: 2, end: 5, status: ptrace.StatusCodeError})); err != nil {
 		t.Fatal(err)
@@ -360,18 +345,13 @@ func TestLateSpanFollowsADrop(t *testing.T) {
 	}
 }
 
-// Both late tallies wait for the push's ACK. A late KEEP rides out in the
-// forwarded payload, so a failed forward means the sender retries and
-// re-presents it; a late DROP is not in the payload, but its finality rides
-// the same ack — only a NACKed push is retransmitted. Counting the drop at
-// receive time (as take once did) tallied the same spans once per retry
-// attempt, asymmetric with the keep side's deliberate deferral.
+// Both late tallies wait for the push's ack: a NACKed push is retransmitted, so
+// counting earlier would tally the same spans once per attempt.
 func TestLateSpanTalliesWaitForTheAck(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "1s"}, cap)
 	ctx := context.Background()
 
-	// Trace 41 (an ERROR span) decides KEEP; trace 42 decides DROP.
 	if err := b.ExportTraces(ctx, payload("checkout",
 		spanSpec{trace: 41, span: 1, end: 5, status: ptrace.StatusCodeError},
 		spanSpec{trace: 42, span: 1, end: 5})); err != nil {
@@ -383,7 +363,6 @@ func TestLateSpanTalliesWaitForTheAck(t *testing.T) {
 	beforeKept := counter(obs.TailSampleLate.WithLabelValues("kept"))
 	beforeDrop := counter(obs.TailSampleLate.WithLabelValues("dropped"))
 
-	// One payload carrying a late span for each verdict.
 	late := payload("checkout",
 		spanSpec{trace: 41, span: 2, end: 5},
 		spanSpec{trace: 42, span: 2, end: 5})
@@ -398,7 +377,6 @@ func TestLateSpanTalliesWaitForTheAck(t *testing.T) {
 		t.Fatalf("late{dropped} counted %v on a NACKed push, want 0 (the sender's retry re-presents the same spans)", got)
 	}
 
-	// The sender's retry, this time acked.
 	cap.fail(nil)
 	if err := b.ExportTraces(ctx, late); err != nil {
 		t.Fatal(err)
@@ -411,8 +389,8 @@ func TestLateSpanTalliesWaitForTheAck(t *testing.T) {
 	}
 }
 
-// Past the cache the trace is simply unknown again, and a span for it starts a
-// fresh window — the documented cost of bounding the cache.
+// Past the cache the trace is unknown again, and a span for it starts a fresh
+// window.
 func TestVerdictExpiresAndTheTraceStartsAFreshWindow(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1s", DecisionCacheTTL: "10s"}, cap)
@@ -433,8 +411,8 @@ func TestVerdictExpiresAndTheTraceStartsAFreshWindow(t *testing.T) {
 	}
 }
 
-// The cache's SIZE bound: the oldest verdict is evicted and counted, because a
-// span for it will now be judged a second time.
+// The oldest verdict is evicted and counted, because a span for it will now be
+// judged a second time.
 func TestDecisionCacheEvictsUnderItsSizeCap(t *testing.T) {
 	c := newDecisionCache(2, time.Minute)
 	now := time.Unix(1, 0)
@@ -461,7 +439,7 @@ func TestDecisionCacheEvictsUnderItsSizeCap(t *testing.T) {
 	}
 }
 
-// Re-deciding a trace must not let its OLD slot evict the new verdict when the
+// Re-deciding a trace must not let its old slot evict the new verdict when the
 // FIFO reaches it.
 func TestDecisionCacheHandlesARedecidedTrace(t *testing.T) {
 	c := newDecisionCache(4, time.Minute)
@@ -476,13 +454,9 @@ func TestDecisionCacheHandlesARedecidedTrace(t *testing.T) {
 	}
 }
 
-// Spans with the all-zero (OTLP-invalid) trace id name no trace. The resharder
-// keeps them local rather than hashing them, so they do reach this buffer — and
-// keyed by the zero id like any other, unrelated senders' id-less spans merged
-// into ONE pseudo-trace, were judged once, and the verdict was cached under the
-// zero id for decisionCacheTTL: every id-less span from any sender in that
-// window then followed a stranger's verdict. Each push's id-less spans are now
-// judged on arrival, on their own, and nothing about them is cached.
+// Spans with the all-zero trace id name no trace. Keyed by it, spans from
+// unrelated senders would merge into one trace and share one cached verdict, so
+// each push's are judged on arrival, on their own, and never cached.
 func TestIdlessSpansAreJudgedPerPushAndNeverCached(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "1s"}, cap)
@@ -490,7 +464,6 @@ func TestIdlessSpansAreJudgedPerPushAndNeverCached(t *testing.T) {
 	lateDrop0 := counter(obs.TailSampleLate.WithLabelValues("dropped"))
 	dropped0 := counter(obs.TailSampleSpans.WithLabelValues("dropped"))
 
-	// Sender A: an id-less span that no policy keeps. Decided on arrival.
 	if err := b.ExportTraces(ctx, payload("a", spanSpec{trace: 0, span: 1, end: 5})); err != nil {
 		t.Fatal(err)
 	}
@@ -503,8 +476,8 @@ func TestIdlessSpansAreJudgedPerPushAndNeverCached(t *testing.T) {
 	clk.advance(10 * time.Second)
 	b.Sweep(ctx)
 
-	// Sender B, inside what would have been the cached verdict's lifetime: an
-	// id-less ERROR span. Judged on its own merits, it is kept.
+	// Sender B, while a cached verdict would still be live: its ERROR span must
+	// be judged on its own and kept.
 	if err := b.ExportTraces(ctx, payload("b", spanSpec{trace: 0, span: 2, end: 5, status: ptrace.StatusCodeError})); err != nil {
 		t.Fatal(err)
 	}
@@ -515,8 +488,8 @@ func TestIdlessSpansAreJudgedPerPushAndNeverCached(t *testing.T) {
 		t.Fatalf("late{dropped} counted %v: an id-less span was treated as late for a trace it has nothing to do with", got)
 	}
 
-	// One push carrying an id-less span beside a real trace: the real one is
-	// buffered as usual, the id-less one is decided now.
+	// Beside a real trace, which is buffered as usual, the id-less span is
+	// decided now.
 	if err := b.ExportTraces(ctx, payload("c",
 		spanSpec{trace: 0, span: 3, end: 5, status: ptrace.StatusCodeError},
 		spanSpec{trace: 130, span: 4, end: 5})); err != nil {
@@ -530,10 +503,8 @@ func TestIdlessSpansAreJudgedPerPushAndNeverCached(t *testing.T) {
 	}
 }
 
-// --- the memory bounds ------------------------------------------------------
-
-// maxSpansPerTrace: the trace is decided on what it has, and the rest of it
-// follows through the cache rather than being buffered or lost.
+// maxSpansPerTrace: the trace is decided on what it has, and the rest follows
+// the cached verdict.
 func TestMaxSpansPerTraceDecidesEarly(t *testing.T) {
 	cap := &capture{}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxSpansPerTrace: 3}, cap)
@@ -558,8 +529,8 @@ func TestMaxSpansPerTraceDecidesEarly(t *testing.T) {
 	}
 }
 
-// maxTraces: the OLDEST trace is decided, not the new one, and never more than
-// the cap is held.
+// maxTraces: the oldest trace is decided, not the new one, and the cap is never
+// exceeded.
 func TestMaxTracesDecidesTheOldestEarly(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxTraces: 2}, cap)
@@ -583,15 +554,13 @@ func TestMaxTracesDecidesTheOldestEarly(t *testing.T) {
 	}
 }
 
-// maxSpans: the ceiling that actually bounds the process, enforced whichever
-// trace the spans belong to.
+// maxSpans bounds the process, whichever traces the spans belong to.
 func TestMaxSpansDecidesOldestUntilUnderTheCeiling(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxSpans: 6, MaxSpansPerTrace: 6}, cap)
 	ctx := context.Background()
 
 	before := counter(obs.TailSampleEarly.WithLabelValues(reasonMaxSpans.String()))
-	// Three traces of three spans each: 9 spans against a ceiling of 6.
 	for tr := uint64(1); tr <= 3; tr++ {
 		specs := make([]spanSpec, 3)
 		for i := range specs {
@@ -613,12 +582,9 @@ func TestMaxSpansDecidesOldestUntilUnderTheCeiling(t *testing.T) {
 	}
 }
 
-// A bound that catches a trace whose window has ALREADY closed — it was only
-// waiting for the next sweep tick — is not an early decision: that trace was
-// judged on its full window. Counting it inflated
-// kubescrape_tail_sampling_early_decisions_total and the "slow traces can be
-// missed" warning in exactly the band where maxSpans sits between R*decisionWait
-// and R*(decisionWait+tick), and during a chunked drain's backlog.
+// A trace whose window has closed and that only waits for the next sweep was
+// judged on its full window, so a bound that catches it must not count an early
+// decision.
 func TestABoundCatchingADueTraceIsNotAnEarlyDecision(t *testing.T) {
 	ctx := context.Background()
 
@@ -642,11 +608,11 @@ func TestABoundCatchingADueTraceIsNotAnEarlyDecision(t *testing.T) {
 			t.Fatalf("early{max_traces} counted %v for a trace judged AFTER its window closed, want 0", got)
 		}
 
-		// The control: the same bound on a trace still inside its window IS early.
+		// The control: on a trace still inside its window, it is early.
 		if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 114, span: 4, end: 5})); err != nil {
 			t.Fatal(err)
 		}
-		// 112 is due too; 113 is not, and it is next once 112 goes.
+		// 112 is due too and goes first; 113 is not due.
 		if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 115, span: 5, end: 5})); err != nil {
 			t.Fatal(err)
 		}
@@ -675,8 +641,8 @@ func TestABoundCatchingADueTraceIsNotAnEarlyDecision(t *testing.T) {
 	})
 }
 
-// The ceiling holds even when a single push is larger than the whole buffer:
-// nothing is dropped unjudged, and the buffer does not end up over its bound.
+// Even when one push is larger than the whole buffer, nothing is dropped
+// unjudged and the bound holds.
 func TestOversizedPushStaysUnderTheCeiling(t *testing.T) {
 	cap := &capture{}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m", MaxSpans: 4, MaxSpansPerTrace: 4}, cap)
@@ -692,16 +658,12 @@ func TestOversizedPushStaysUnderTheCeiling(t *testing.T) {
 	if got := b.Stats().Spans; got > 4 {
 		t.Fatalf("the buffer holds %d spans, above the ceiling of 4", got)
 	}
-	// Everything that left was judged (alwaysSample keeps), so nothing was lost.
 	if got, want := cap.count()+b.Stats().Spans, 20; got != want {
 		t.Fatalf("%d spans accounted for, want %d — the rest were dropped unjudged", got, want)
 	}
 }
 
-// --- shutdown ---------------------------------------------------------------
-
-// The bound on the contract's exposure: a graceful stop decides everything, so
-// only a hard kill loses spans.
+// A graceful stop decides everything, so only a hard kill loses spans.
 func TestFlushDecidesEveryBufferedTrace(t *testing.T) {
 	cap := &capture{}
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1m"}, cap)
@@ -728,10 +690,7 @@ func TestFlushDecidesEveryBufferedTrace(t *testing.T) {
 	}
 }
 
-// --- failures ---------------------------------------------------------------
-
-// A decided trace whose export fails is LOST, and says so: the sender was acked
-// when the spans were buffered, so nothing else is holding them.
+// The sender was acked when the spans were buffered, so nobody else holds them.
 func TestFailedDecisionExportCountsLost(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1s"}, cap)
@@ -745,10 +704,9 @@ func TestFailedDecisionExportCountsLost(t *testing.T) {
 	before := counter(obs.TailSampleSpans.WithLabelValues("lost"))
 	clk.advance(2 * time.Second)
 
-	// A spent BUDGET: the retry must not sit here for the whole backoff, and the
-	// shutdown path passes a budgeted context for exactly this reason. A merely
-	// cancelled one would not do it — drain detaches the send from the caller's
-	// cancellation, because by then nobody else holds these spans (sendContext).
+	// A spent deadline, so the retry does not wait out its backoff. Cancelling
+	// would not do: drain detaches the send from the caller's cancellation
+	// (sendContext).
 	cctx, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
 	defer cancel()
 	b.Sweep(cctx)
@@ -758,8 +716,8 @@ func TestFailedDecisionExportCountsLost(t *testing.T) {
 	}
 }
 
-// A failed forward of ALREADY-DECIDED spans fails the push instead: those spans
-// are in the payload the sender still holds, so its retry recovers them.
+// The sender still holds late spans, so a failed forward must fail the push for
+// its retry to recover them.
 func TestFailedLateForwardFailsThePush(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "1s"}, cap)
@@ -776,19 +734,16 @@ func TestFailedLateForwardFailsThePush(t *testing.T) {
 	if err == nil {
 		t.Fatal("a failed forward of a late span was acked to the sender; its retry is the only thing that can recover it")
 	}
-	// A push whose traces are all still assembling is acked regardless: there is
-	// nothing to forward and so nothing that can fail.
+	// A push that only buffers has nothing to forward, so it is acked
+	// regardless.
 	if err := b.ExportTraces(ctx, payload("checkout", spanSpec{trace: 83, span: 3, end: 5})); err != nil {
 		t.Fatalf("a buffering-only push failed: %v", err)
 	}
 }
 
-// --- composition ------------------------------------------------------------
-
-// The head sampler runs ABOVE this layer and the two must NEST: a tail
-// probabilistic policy at 50% keeps everything a head sampler at probability 0.5
-// already kept, rather than halving it again. Both hash the trace id, unsalted,
-// with the same threshold arithmetic — if either side changes that, this fails.
+// The head sampler runs above this layer and the two must nest: a 50% tail
+// policy keeps everything a 0.5 head sampler kept, rather than halving it
+// again. That needs both to hash the trace id the same way.
 func TestNestsWithTheHeadSampler(t *testing.T) {
 	const n = 500
 	cap := &capture{}
@@ -821,9 +776,8 @@ func TestNestsWithTheHeadSampler(t *testing.T) {
 	}
 }
 
-// Spans of one trace arriving concurrently (the receiver's handler goroutines)
-// must all land in the same buffered trace and leave together, exactly once.
-// Run with -race.
+// Spans of one trace arriving concurrently must land in the same buffered trace
+// and leave together, exactly once. Run with -race.
 func TestConcurrentReceive(t *testing.T) {
 	const goroutines, per = 8, 50
 	cap := &capture{}
@@ -837,8 +791,8 @@ func TestConcurrentReceive(t *testing.T) {
 			defer wg.Done()
 			for i := range per {
 				id := uint64(g*per + i)
-				// Two traces: one shared by every goroutine, one per span, so the
-				// test exercises both the contended entry and map growth.
+				// One trace shared by every goroutine and one per span, for
+				// both the contended entry and map growth.
 				err := b.ExportTraces(ctx, payload("checkout",
 					spanSpec{trace: 999, span: 1000 + id, end: 5},
 					spanSpec{trace: 100000 + id, span: id, end: 5}))
@@ -874,13 +828,8 @@ func TestConcurrentReceive(t *testing.T) {
 	}
 }
 
-// --- config -----------------------------------------------------------------
-
-// The section as an operator writes it. The agent config is UnmarshalStrict'ed,
-// so a field spelled differently here than in the documentation rejects the
-// WHOLE file and the workload does not start — and a duration typed as
-// time.Duration would reject "5s" outright, which is the bug this repo has
-// already shipped once.
+// The section as an operator writes it. The config is decoded strictly, so a
+// field spelled differently from the documentation rejects the whole file.
 const documentedYAML = `
 decisionWait: 5s
 maxTraces: 50000
@@ -955,8 +904,8 @@ func TestConfigValidation(t *testing.T) {
 		{"per-trace above the ceiling", Config{Config: alwaysCfg(), MaxSpans: 10, MaxSpansPerTrace: 100}, "could never fit"},
 		{"bad cache ttl", Config{Config: alwaysCfg(), DecisionCacheTTL: "always"}, "decisionCacheTTL"},
 		{"knobs without policies", Config{DecisionWait: "5s"}, "no policies"},
-		// The cache knobs are settings too: cache-only with no policies is the
-		// same silently-samples-nothing misconfiguration as the bound knobs.
+		// The cache settings without policies are the same mistake: nothing is
+		// sampled.
 		{"cache size without policies", Config{DecisionCacheSize: 50000}, "no policies"},
 		{"cache ttl without policies", Config{DecisionCacheTTL: "1m"}, "no policies"},
 		{"a bad policy", Config{Config: tailsample.Config{Policies: []tailsample.PolicyConfig{
@@ -971,8 +920,8 @@ func TestConfigValidation(t *testing.T) {
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error %q does not mention %q", err, tc.want)
 			}
-			// Whatever Validate refuses, New must refuse too — the dry run and
-			// the real start must not disagree.
+			// New must refuse whatever Validate does, or the dry run and the
+			// real start disagree.
 			if tc.cfg.Enabled() {
 				if _, nerr := New(tc.cfg, &capture{}, nil); nerr == nil {
 					t.Fatal("New accepted a config Validate refused")
@@ -980,8 +929,8 @@ func TestConfigValidation(t *testing.T) {
 			}
 		})
 	}
-	// The empty section is not an error: a chart that renders it unconditionally
-	// must not fail startup.
+	// A chart may render the section unconditionally, so an empty one is not an
+	// error.
 	var empty Config
 	if err := empty.Validate(); err != nil {
 		t.Fatalf("an empty section is an error: %v", err)
@@ -991,7 +940,6 @@ func TestConfigValidation(t *testing.T) {
 	}
 }
 
-// The decision cadence follows the window, so the two cannot drift.
 func TestTickFollowsTheWindow(t *testing.T) {
 	for _, tc := range []struct{ wait, tick time.Duration }{
 		{5 * time.Second, time.Second},
@@ -1005,7 +953,6 @@ func TestTickFollowsTheWindow(t *testing.T) {
 	}
 }
 
-// Run decides on its own cadence, without anyone calling Sweep.
 func TestRunDecidesOnItsTicker(t *testing.T) {
 	cap := &capture{}
 	b, clk := newTestBuffer(t, Config{Config: alwaysCfg(), DecisionWait: "100ms"}, cap)
@@ -1029,23 +976,15 @@ func TestRunDecidesOnItsTicker(t *testing.T) {
 	}
 }
 
-// One sweep must not hold the buffer mutex across its whole decision batch.
-//
-// Deciding happens under the mutex by design — the evaluator reads the shared
-// scratch, and removing a trace edits the map and the FIFO — but a decision is
-// not cheap: a `type: script` policy is a Starlark decide(trace) per trace, and
-// the receive path takes the SAME mutex for every push. Holding it for a
-// backlog's worth of decisions once per tick stalls every sender on the shard
-// and holds their -ingest-max-in-flight slots for the duration; the drain is
-// therefore chunked, exactly as internal/agent/servicegraph and
-// internal/agent/spanmetrics chunk their renders (TestRenderDoesNotStallRecord,
-// TestRenderDoesNotStallConsume).
+// Decisions run under the mutex every push takes, and a script policy makes
+// them slow, so the sweep must release it between chunks or it stalls every
+// sender on the shard.
 func TestSweepDoesNotStallReceive(t *testing.T) {
 	if runtime.GOMAXPROCS(0) < 2 {
 		t.Skip("needs a second core: the measurement is a concurrent push against a running sweep")
 	}
 	const due = 8192 // 64 chunks of decideChunk
-	// Stand in for a Starlark policy body: a decision that costs real time.
+	// Stand in for a Starlark policy.
 	slow := func(tailsample.Trace) (bool, bool) {
 		t0 := time.Now()
 		for time.Since(t0) < 20*time.Microsecond {
@@ -1076,8 +1015,7 @@ func TestSweepDoesNotStallReceive(t *testing.T) {
 	var pushes atomic.Int64
 	go func() {
 		defer close(done)
-		// Distinct trace ids, far from the due set: each push buffers a trace
-		// that is NOT due, so the pusher measures the lock and nothing else.
+		// New trace ids that are not due, so the pusher measures only the lock.
 		for id := uint64(1_000_000); ; id++ {
 			select {
 			case <-stop:
@@ -1109,22 +1047,17 @@ func TestSweepDoesNotStallReceive(t *testing.T) {
 	}
 	stall := time.Duration(maxStall.Load())
 	t.Logf("a sweep of %d due traces took %v; the worst concurrent push took %v", due, sweep, stall)
-	// Relative, so a slow machine moves both numbers together; the absolute
-	// floor keeps an unlucky scheduler blip from failing a fast sweep.
+	// Relative, so a slow machine moves both numbers; the floor absorbs
+	// scheduler noise.
 	if stall > sweep/2 && stall > 2*time.Millisecond {
 		t.Errorf("a concurrent push blocked for %v during a %v sweep: the drain is holding the buffer mutex across its whole decision batch", stall, sweep)
 	}
 }
 
-// Between chunks the sweep must actually HAND the mutex to a waiting push, not
-// just release it. sync.Mutex in normal mode lets the unlocking goroutine
-// re-acquire ahead of the waiter it woke, so an Unlock immediately followed by
-// a Lock gave the next chunk straight back to the sweep, and a push got in only
-// once it had waited past the mutex's 1ms starvation threshold — or, on one
-// core, not before the scheduler's 10ms preemption. GOMAXPROCS=1 makes that
-// deterministic: with the yield the push lands at the FIRST chunk boundary;
-// without it, many chunks later (TestSweepDoesNotStallReceive's relative
-// threshold cannot see the difference).
+// Between chunks the sweep must hand the mutex to a waiting push, not just
+// release it: sync.Mutex lets the unlocking goroutine take it back ahead of the
+// waiter it woke. GOMAXPROCS=1 makes that deterministic, so the push must land
+// at the first chunk boundary.
 func TestSweepHandsTheMutexToAWaitingPushBetweenChunks(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	const due = 16 * decideChunk
@@ -1173,13 +1106,8 @@ func TestSweepHandsTheMutexToAWaitingPushBetweenChunks(t *testing.T) {
 	}
 }
 
-// --- the arrival FIFO's memory -----------------------------------------------
-
-// The arrival FIFO is a slice behind a bounded map: remove() leaves a decided
-// trace's slot in place to be skipped at the front, and compact() is the only
-// thing that ever gives those slots back. A shard runs for months, so without it
-// `order` grows by one slot per trace ever buffered while the live set stays at
-// one.
+// A decided trace leaves its slot in the arrival FIFO, and only compact() gives
+// slots back. Without it the FIFO grows by one slot per trace ever buffered.
 func TestArrivalFIFOStaysBounded(t *testing.T) {
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "5s"}, &capture{})
 	ctx := context.Background()
@@ -1198,15 +1126,10 @@ func TestArrivalFIFOStaysBounded(t *testing.T) {
 	}
 }
 
-// A DROPPED trace's payload must be released when it is decided, not when its
-// FIFO slot is finally compacted away: until then the slot still points at the
-// entry, and dropping is the NORMAL verdict of a tail sampler, so a retained
-// payload per slot was up to ~2x the live heap maxSpans promises.
-//
-// The setup keeps the decided slots in the FIFO on purpose: 4 due traces
-// behind 21 that are not, so the head (4) stays below half the slice and
-// compact() does not run — otherwise every gone slot is cleared and there is
-// nothing left to inspect.
+// A dropped trace's payload must be released when it is decided, not when its
+// FIFO slot is compacted: dropping is the usual verdict, so retained payloads
+// could double the heap. Only 4 of 25 traces are due, so compact() does not run
+// and the slots stay to be inspected.
 func TestDroppedTraceReleasesItsPayload(t *testing.T) {
 	b, clk := newTestBuffer(t, Config{Config: errorsCfg(), DecisionWait: "5s"}, &capture{})
 	ctx := context.Background()
@@ -1241,10 +1164,8 @@ func TestDroppedTraceReleasesItsPayload(t *testing.T) {
 	}
 }
 
-// Every early-decision reason must have a metric label and a counter: the
-// per-reason tables are arrays indexed by the reason, so a reason added to the
-// const block without an entry here would count into an empty label. The
-// line's half is TestEveryEarlyReasonIsReportedOnTheLine.
+// The per-reason tables are arrays, so a reason added to the const block
+// without an entry would count into an empty label.
 func TestEveryEarlyReasonHasALabelAndACounter(t *testing.T) {
 	b, _ := newTestBuffer(t, Config{Config: alwaysCfg()}, &capture{})
 	seen := map[string]earlyReason{}
@@ -1263,12 +1184,9 @@ func TestEveryEarlyReasonHasALabelAndACounter(t *testing.T) {
 	}
 }
 
-// The chunked sweep drops and re-takes the mutex between chunks, and a push
-// landing in a gap may buffer a trace AND force the oldest out early (maxTraces
-// is set just above the due set here) — which removes, and may compact, the very
-// FIFO the sweep is walking. Whatever interleaving the scheduler picks, every
-// due trace must be decided by the sweep itself, and every span must leave
-// exactly once.
+// A push landing between chunks may force the oldest trace out early, and so
+// change the FIFO the sweep is walking. Every due trace must still be decided
+// by the sweep, and every span must leave exactly once.
 func TestChunkedSweepDecidesEveryTraceExactlyOnce(t *testing.T) {
 	const due = 16 * decideChunk
 	slow := func(tailsample.Trace) (bool, bool) {

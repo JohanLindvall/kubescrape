@@ -12,39 +12,19 @@ import (
 	"strings"
 )
 
-// The startup probe for "this reader has nothing to read".
+// The startup probe for a reader with nothing to read. sd_journal_open succeeds on a
+// journal without journal files, and the reader then waits with no counter moving, so a
+// missing mount looks like a quiet node.
 //
-// sd_journal_open succeeds against a journal holding NO journal files: the
-// reader logs that it started, Next returns 0 forever, sd_journal_wait blocks,
-// /readyz stays 200 and not one counter moves — an untouched counter is never
-// exported at all, so the fleet-wide symptom of a missing mount is a complete
-// absence of signal, indistinguishable from quiet nodes. That is what this
-// probe exists to turn into one line. The shipped DaemonSet is exactly where it
-// bites, in TWO different ways: /var/log carries the PERSISTENT journal, and a
-// node whose journal is volatile (systemd Storage=volatile, or auto with no
-// /var/log/journal) keeps it only under /run/log/journal, which is a separate
-// hostPath — while a node whose journal IS persistent needs the container's own
-// /etc/machine-id as well, or libsystemd refuses every directory under
-// /var/log/journal without a word (machineGate, below). The two have different
-// remedies, so the warning names them apart.
-//
-// It WARNS rather than refusing, deliberately, and the asymmetry with the
-// build-tag refusal (buildtags.go: -journald on a binary without the reader
-// fails startup, naming the tag) is the point. That one is a fact about the
-// BINARY — identical on every node, decidable before anything runs, so
-// -check-config catches it. This one is a guess about the NODE, from outside
-// libsystemd, about paths it may not be the only judge of; and a node
-// legitimately running Storage=none has no journal files, where a refusal
-// would CrashLoop the DaemonSet forever and take that node's logs, metrics and
-// cadvisor pipelines down with the one pipeline that has nothing to do.
+// It warns and does not refuse: it guesses from outside libsystemd, and a node with
+// Storage=none has no journal files. A refusal there would CrashLoop the agent and stop its
+// other pipelines.
 
-// defaultJournalRoots are the directories sd_journal_open reads when no
-// directory is configured: the volatile journal and the persistent one. They
-// live here so the warning names exactly what openJournal is about to read.
+// defaultJournalRoots are the directories sd_journal_open reads when none is configured:
+// the volatile journal and the persistent one.
 var defaultJournalRoots = []string{"/run/log/journal", "/var/log/journal"}
 
-// journalRoots mirrors openJournal's choice: an explicit Dir is opened ALONE
-// (sd_journal_open_directory), otherwise the system journal's two locations.
+// journalRoots mirrors openJournal: an explicit directory is opened alone.
 func journalRoots(dir string) []string {
 	if dir != "" {
 		return []string{dir}
@@ -62,12 +42,8 @@ func isJournalFile(name string) bool {
 // machine id. A var so the probe's tests can point it at a fixture.
 var machineIDPath = "/etc/machine-id"
 
-// readMachineID returns the container's own machine id in the 32-hex form
-// systemd names journal directories with, or "" when there is none to read.
-// Absent is the interesting case and it is the SHIPPED one: the agent image
-// carries no /etc/machine-id, so unless the node's is mounted in,
-// sd_id128_get_machine() fails and every /var/log/journal/<id> directory is
-// refused (see machineGate).
+// readMachineID returns the container's own machine id as 32 lowercase hex digits, or ""
+// when none is readable. The agent image has none unless the node's is mounted.
 func readMachineID() string {
 	b, err := os.ReadFile(machineIDPath)
 	if err != nil {
@@ -87,23 +63,13 @@ func readMachineID() string {
 	return id
 }
 
-// journalSubdirID reports whether sd_journal descends into a subdirectory of a
-// root named `name`, and the 128-bit id it names, normalised (lowercase, no
-// dashes). It mirrors the two sd-journal rules that apply before any machine
-// id is consulted, in EVERY root and with an explicit -journald-dir alike:
+// journalSubdirID returns the machine id that a journal root's subdirectory is named after,
+// lowercase and without dashes. ok is false for a name sd_journal never opens, in any root:
+// it reads only a bare 128-bit id, in plain or dashed form, so neither `remote` nor
+// `<id>.<namespace>`.
 //
-//   - directory_enumerate descends only into dirent_is_journal_subdir names: a
-//     128-bit id (id128_is_valid — 32 hex digits in either case, or the
-//     36-character dashed UUID form), optionally followed by `.<namespace>`.
-//     `remote/` (systemd-journal-remote) and every other name is never opened.
-//   - add_directory then drops a `.<namespace>` directory unless a namespace
-//     was requested, and this reader requests none (go-systemd passes no
-//     namespace to either open call).
-//
-// So only a BARE id is ever read, and ok is false for everything else: neither
-// found nor refused, because no machine id — mounted or not — makes libsystemd
-// open it, and counting it toward the machine-id remedy sends the operator to
-// fix a mount that is already right.
+// Such a directory counts as neither found nor refused: no machine id makes libsystemd open
+// it, so the machine-id remedy would mislead.
 func journalSubdirID(name string) (id string, ok bool) {
 	switch len(name) {
 	case 32:
@@ -128,8 +94,7 @@ func journalSubdirID(name string) (id string, ok bool) {
 		}
 		return strings.ToLower(strings.ReplaceAll(name, "-", "")), true
 	}
-	// Any other length, a `.<namespace>` suffix included (the suffix makes the
-	// name longer than either id form).
+	// Any other length, which includes a `.<namespace>` suffix.
 	return "", false
 }
 
@@ -137,23 +102,12 @@ func isHex(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
-// machineGate is libsystemd's LOCAL_ONLY rule for a root's SUBDIRECTORIES, and
-// it is the reason this probe cannot just count files.
+// machineGate is libsystemd's rule for a root's subdirectories under SD_JOURNAL_LOCAL_ONLY,
+// which go-systemd sets: outside /run, only the one named after this process's own machine
+// id is opened. Without the node's /etc/machine-id the persistent journal is therefore
+// silently not read.
 //
-// go-systemd's sd_journal_open passes SD_JOURNAL_LOCAL_ONLY, under which
-// sd-journal's add_directory() considers a subdirectory local — and therefore
-// opens it — only when the root lives under /run or the subdirectory's name is
-// this process's OWN machine id. The persistent journal is /var/log/journal/
-// <machine-id>/, and it is the default on Debian, Ubuntu and RHEL; so an agent
-// with the node's /var/log mounted but no /etc/machine-id of its own reads
-// exactly nothing from it, silently, while the volatile /run/log/journal path
-// (which the rule exempts) works. Counting the files libsystemd is refusing to
-// open is what let this probe stay quiet through precisely that failure.
-//
-// An explicit -journald-dir does NOT take the gate: sd_journal_open_directory
-// is called with no flags, so it reads every id-named subdirectory whatever id
-// it names. The subdirectory-NAME rules come before this gate and apply to
-// every root (journalSubdirID).
+// An explicit -journald-dir is opened without that flag, so it is not gated.
 type machineGate struct {
 	on bool   // SD_JOURNAL_LOCAL_ONLY applies (i.e. no explicit Dir)
 	id string // this container's machine id; "" when none is readable
@@ -177,23 +131,13 @@ func underRun(root string) bool {
 	return root == "/run" || strings.HasPrefix(root, "/run/")
 }
 
-// countJournalFiles counts the journal files under root — in root itself and
-// one level down, in the <machine-id> directories sd_journal searches (a
-// subdirectory it never opens, journalSubdirID, is skipped outright). A
-// subdirectory that cannot be listed contributes nothing: what this process
-// cannot read, the libsystemd inside it cannot read either.
+// countJournalFiles counts the journal files in root and in the id directories below it. A
+// directory that cannot be listed counts as nothing: libsystemd cannot read it either.
 //
-// `refused` counts the files in id-named subdirectories the gate rules out,
-// which are NOT part of `found`: they exist, and the reader will never see one,
-// which is a different remedy from a missing mount and has to be said so — but
-// only when the machine id is the reason. Once the node's OWN id directory is
-// present — by NAME, whether or not it can be listed — every other id beside it
-// is a FOREIGN journal (a machine id regenerated on a node cloned from a
-// template leaves the template's directory behind): LOCAL_ONLY skips it by
-// design, no mount changes that, and the -journald-dir fallback the remedy
-// offers would read another machine's journal as this node's. Those are counted
-// as neither — even when the own directory is unlistable, since counting them
-// `refused` would name the machine-id remedy for ids that already match.
+// refused counts the files that only the machine id keeps closed. Once the node's own id
+// directory is present, listable or not, the others are foreign journals, as on a node
+// cloned from a template. They count as neither: no mount opens them, and the -journald-dir
+// remedy would export another machine's journal as this node's.
 func countJournalFiles(root string, gate machineGate) (found, refused int, err error) {
 	ents, err := os.ReadDir(root)
 	if err != nil {
@@ -240,11 +184,8 @@ func countJournalFiles(root string, gate machineGate) (found, refused int, err e
 	return found, refused, nil
 }
 
-// probeJournalFiles reports how many journal files the configured journal
-// holds, plus one phrase per root for the warning — the operator has to be told
-// WHICH path was searched and why it yielded nothing, or the message sends them
-// looking at the wrong one. `refused` is the count libsystemd's LOCAL_ONLY rule
-// rules out (machineGate), which selects the remedy the warning names.
+// probeJournalFiles counts the configured journal's files, and describes for the warning
+// what each root yielded.
 func probeJournalFiles(dir string) (found, refused int, detail []string) {
 	gate := machineGate{on: dir == "", id: readMachineID()}
 	for _, root := range journalRoots(dir) {
@@ -282,35 +223,22 @@ func rootProblem(err error) string {
 	return err.Error()
 }
 
-// warnIfJournalUnreadable logs the one signal there is when the journal about to
-// be opened holds nothing the reader can see (see the block at the top of this
-// file). It fires in TWO shapes, and the second is why it is not called
-// warnIfJournalEmpty any more: NOTHING readable, and something readable beside
-// journal files libsystemd is refusing. The second is a partial, and a partial
-// is worth a line precisely because the pipeline looks healthy — records flow,
-// every counter moves, and what is missing is the half a node keeps its
-// persistent history in.
-//
-// It stays silent on the shape a correctly mounted agent has (files found,
-// none refused), which is the property that makes it worth reading at all.
+// warnIfJournalUnreadable warns when nothing is readable, and when libsystemd refuses part
+// of the journal: then records flow and every counter looks healthy. It must stay silent on
+// a correctly mounted agent.
 func warnIfJournalUnreadable(cfg Config) {
 	found, refused, detail := probeJournalFiles(cfg.Dir)
 	if found > 0 && refused == 0 {
 		return
 	}
-	// New fills Logger, but a nil one here would panic in the code path whose
-	// whole job is to report a misconfiguration — and this package has no
-	// recover() anywhere, by design.
 	log := cfg.Logger
 	if log == nil {
 		log = slog.Default()
 	}
 	msg := "-journald is enabled but the journal holds no readable journal files: this reader will export nothing"
 	if found > 0 {
-		// systemd writes to ONE of the two locations, so this is normally a
-		// node whose live journal is the persistent one and whose readable
-		// /run/log/journal holds only pre-mount early-boot entries: the reader
-		// runs, exports, and covers almost nothing.
+		// systemd writes to one of the two locations, so this is normally a persistent
+		// journal beside a /run/log/journal that holds only early-boot entries.
 		msg = "-journald is reading part of this node's journal and libsystemd is refusing the rest: records will flow and most of the node's history will be missing, with every counter looking healthy"
 	}
 	log.Warn(msg,
@@ -318,9 +246,8 @@ func warnIfJournalUnreadable(cfg Config) {
 		"note", emptyJournalNote(refused))
 }
 
-// emptyJournalNote names the remedy, and the two are not alike: journal files
-// that are THERE and refused is a missing /etc/machine-id, which no amount of
-// mounting the journal itself fixes, while no files at all is a missing mount.
+// emptyJournalNote names the remedy: refused files need the node's /etc/machine-id, and no
+// files at all need the journal itself mounted.
 func emptyJournalNote(refused int) string {
 	if refused > 0 {
 		return "the journal IS mounted and libsystemd is refusing it: under SD_JOURNAL_LOCAL_ONLY a /var/log/journal/<id> directory is opened only when <id> is this container's OWN machine id, so mount the node's /etc/machine-id read-only at /etc/machine-id (the Helm chart does when agent.journald.enabled is set, and deploy/agent.yaml carries it commented out beside the flag) — or set -journald-dir=/var/log/journal, which opens the directory outright at the cost of the volatile journal"

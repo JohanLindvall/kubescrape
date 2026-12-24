@@ -28,13 +28,8 @@ var (
 		"Containers dropped from the sampled set because every read of all three of their cgroup files failed for several consecutive export windows: the cgroup is still listed but no longer readable. It is what a CRI-O container whose own scope was removed while its conmon scope lingers looks like, and what a stale directory listing looks like anywhere. Their descriptors are released and they stop being counted in kubescrape_cgroup_containers; without the retirement they held three file descriptors and issued three failing reads per sampling period for the life of the process. A sustained rate means containers are disappearing in a way discovery cannot see.")
 )
 
-// RegisterCgroupStats publishes the tracked-container gauge, registered exactly
-// when the sampler RUNS — the RegisterSelfMetadata rule, for the same reason. A
-// published 0 then always means "enabled and finding nothing", which is the
-// whole failure this pipeline had to be built not to hide: an agent with no
-// /sys/fs/cgroup mount starts cleanly, answers /readyz 200 and exports no
-// container at all, and an absent metric family is indistinguishable from a
-// feature nobody turned on.
+// RegisterCgroupStats publishes the tracked-container gauges. Call it only when the
+// sampler runs, so that a published 0 means "enabled and finding nothing".
 func RegisterCgroupStats(containers, unresolved func() int) {
 	Registry.GaugeFunc("kubescrape_cgroup_containers",
 		"Container cgroups currently sampled by -cgroup-stats. Registered whenever the sampler runs, so 0 means it is running and finding nothing (typically a missing read-only /sys/fs/cgroup mount) rather than disabled.",

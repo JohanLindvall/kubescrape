@@ -2,36 +2,14 @@
 
 package server
 
-// The byte-for-byte contract of GET /v1/nodes/{node}/targets.
+// The byte-for-byte contract of the targets route: the ETag is the digest of
+// the whole document, so any changed byte, order included, fails here.
+// Regenerate it only for a deliberate wire change, and say so in the commit.
 //
-// Every optimisation on this route — the per-pod Service pre-filter, the
-// per-request enrichment memo, the PodMonitor snapshot memo, the monitor cross
-// product's namespace snapshots — is an argument that some work was REPEATED
-// rather than that some work was NEEDED. An argument like that is only worth
-// what its evidence is, and the evidence is this: the whole response, hashed.
-//
-// The fixture is deliberately awkward rather than typical. It carries the
-// shapes each of those arguments turns on:
-//
-//   - a Service that SELECTS a pod while opting into nothing (neither the
-//     scrape annotation nor a ServiceMonitor). It is the one the pre-filter
-//     drops, and the whole claim is that dropping it is invisible here.
-//   - a Service that opts in only through a ServiceMonitor, so the filter's
-//     second arm is load-bearing.
-//   - a pod annotation and a Service annotation resolving to ONE url, which is
-//     where the dedup's carryForward donates the Service view — the field a
-//     reordered or shortened match list would silently drop.
-//   - two namespaces, so a per-namespace snapshot cannot be confused with a
-//     global one, and one pod per namespace sharing an owner chain with the
-//     others, so an enrichment memo keyed too loosely shows up as a wrong
-//     owner rather than as a missing one.
-//   - a terminating pod, a Succeeded pod and a hostNetwork pod, so the
-//     scrapeable gate stays where it is.
-//
-// The recorded tag is the ETag the route serves, which IS the body digest
-// (entityTag over the marshalled document), so any difference in any byte of
-// any target — order included — fails this test. Regenerate it only with a
-// deliberate wire change, and say so in the commit.
+// The fixture holds the shapes the route's memos and pre-filters could get
+// wrong: Services that opt in by annotation, by monitor or not at all, one URL
+// reached through two doors, two namespaces, and pods the scrapeable gate
+// excludes.
 
 import (
 	"encoding/json"
@@ -50,12 +28,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// goldenTargetsETag is the digest of the whole node-targets document the
-// fixture below produces. See the file comment before changing it.
+// goldenTargetsETag is the digest of the fixture's document; see the file
+// comment before changing it.
 const goldenTargetsETag = `"c680f9a97c2cfbeb83121039db23d0e5"`
 
-// goldenTargetsCount is carried beside the tag purely so a failure says
-// something before the digest does.
+// goldenTargetsCount makes a failure say something before the digest does.
 const goldenTargetsCount = 8
 
 func goldenTargetsServer(t testing.TB) *Server {
@@ -91,15 +68,12 @@ func goldenTargetsServer(t testing.TB) *Server {
 	}
 	scrapeAnn := map[string]string{"prometheus.io/scrape": "true", "prometheus.io/port": "9090"}
 
-	// prod: an annotated pod that a scrape-annotated Service ALSO reaches on the
-	// same url (the carryForward donation), plus an unannotated pod reachable
-	// only through a monitor-selected Service.
+	// prod: web-a is also reached by an annotated Service on the same URL,
+	// which donates its view; web-b opts in only through its Services.
 	pod("prod", "web-a", "10.1.0.1", map[string]string{"app": "web"}, scrapeAnn, nil)
 	pod("prod", "web-b", "10.1.0.2", map[string]string{"app": "web"}, nil, nil)
-	// A pod nothing opts in: the pre-filter's whole point is that this one costs
-	// a map lookup and not a scan.
+	// A pod nothing opts in.
 	pod("prod", "idle", "10.1.0.3", map[string]string{"app": "idle"}, nil, nil)
-	// Excluded by the scrapeable gate, three ways.
 	pod("prod", "draining", "10.1.0.4", map[string]string{"app": "web"}, scrapeAnn, func(p *corev1.Pod) {
 		now := metav1.NewTime(time.Unix(1700000000, 0))
 		p.DeletionTimestamp = &now
@@ -110,8 +84,8 @@ func goldenTargetsServer(t testing.TB) *Server {
 	pod("prod", "hostnet", "10.9.9.9", map[string]string{"app": "web"}, scrapeAnn, func(p *corev1.Pod) {
 		p.Spec.HostNetwork = true
 	})
-	// staging: one pod a PodMonitor selects directly, sharing nothing with prod
-	// but the owner KIND.
+	// staging: a pod a PodMonitor selects directly. It shares only the owner
+	// kind with prod, so a too loosely keyed owner memo gives a wrong owner.
 	pod("staging", "api", "10.2.0.1", map[string]string{"app": "api"}, scrapeAnn, nil)
 
 	svcs := services.NewIndex()
@@ -127,14 +101,12 @@ func goldenTargetsServer(t testing.TB) *Server {
 			}},
 		})
 	}
-	// Opts in by annotation, and resolves to the same url as the pod annotation.
+	// Resolves to the same URL as the pod annotation.
 	svc("prod", "a-annotated", map[string]string{"app": "web"},
 		map[string]string{"prometheus.io/scrape": "true", "prometheus.io/port": "80"}, nil)
-	// Opts into NOTHING and selects the same pods: the one the filter drops.
+	// Selects the same pods but opts into nothing: the one the filter drops.
 	svc("prod", "b-plain", map[string]string{"app": "web"}, nil, map[string]string{"team": "other"})
-	// Opts in only through the ServiceMonitor below.
 	svc("prod", "c-monitored", map[string]string{"app": "web"}, nil, map[string]string{"team": "obs"})
-	// Annotated but selects nobody on this node.
 	svc("prod", "d-elsewhere", map[string]string{"app": "nobody"},
 		map[string]string{"prometheus.io/scrape": "true"}, nil)
 	svc("staging", "e-plain", map[string]string{"app": "api"}, nil, nil)

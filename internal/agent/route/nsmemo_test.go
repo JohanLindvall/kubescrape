@@ -2,12 +2,8 @@
 
 package route
 
-// match used to glob every pattern of every route against every resource's
-// namespace on every export: linear in the route count, re-done per resource,
-// and for a namespace no route claims (the commonest answer) a walk of EVERY
-// pattern. The memo in front of it answers the repeats; these pin that it
-// answers exactly what the scan would, stays bounded, and is never consulted
-// by a Router that has nothing to route to.
+// The memo in front of the namespace globs must answer exactly what the scan
+// would, stay bounded, and not be consulted by a Router with no destinations.
 
 import (
 	"context"
@@ -50,14 +46,14 @@ func TestNamespaceMemoStopsLearningAtItsBound(t *testing.T) {
 	if n := len(*r.nsMemo.m.Load()); n != maxNamespaceMemo {
 		t.Errorf("memo holds %d entries, want exactly the %d bound", n, maxNamespaceMemo)
 	}
-	// Past the bound a name is still answered — by the scan.
+	// Past the bound the scan still answers.
 	if got := r.namespaceDest("team-a-late"); got != 0 {
 		t.Errorf("a namespace seen past the bound resolved to %d, want route 0", got)
 	}
 }
 
-// A name longer than a Kubernetes namespace can be is matched, not remembered,
-// and a remembered name must not share memory with the payload it came from.
+// A name longer than a Kubernetes namespace is matched but not remembered, and
+// a remembered name must not share memory with its payload.
 func TestNamespaceMemoKeepsOnlyNamespaceShapedCopies(t *testing.T) {
 	r := memoRouter()
 	long := "team-a-" + strings.Repeat("x", maxMemoNamespaceBytes)
@@ -78,8 +74,7 @@ func TestNamespaceMemoKeepsOnlyNamespaceShapedCopies(t *testing.T) {
 	}
 }
 
-// The destination-less Router exists only to strip the script marker, and must
-// not pay for a namespace nothing can route on.
+// A Router without destinations must not pay for a namespace lookup.
 func TestDestinationlessRouterNeverReadsTheNamespace(t *testing.T) {
 	r := New(&capDest{}, nil)
 	if err := r.ExportLogs(context.Background(), nsLogs("team-a", "team-b")); err != nil {
@@ -90,8 +85,7 @@ func TestDestinationlessRouterNeverReadsTheNamespace(t *testing.T) {
 	}
 }
 
-// Learning races with reading on the concurrent export paths (ingest handlers,
-// scrape goroutines, the tailer's sweep). Run under -race.
+// Exports are concurrent, so learning races with reading. Run under -race.
 func TestNamespaceMemoConcurrentLearning(t *testing.T) {
 	r := memoRouter()
 	var wg sync.WaitGroup

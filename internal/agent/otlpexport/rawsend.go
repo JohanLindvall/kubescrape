@@ -4,27 +4,14 @@ package otlpexport
 
 // Sending a payload that is ALREADY the wire bytes.
 //
-// The disk buffer spools each batch as plog/pmetric/ptrace ProtoMarshaler
-// output, and that encoding is byte-identical to the OTLP ExportRequest body:
-// LogsData and ExportLogsServiceRequest are both `repeated ResourceLogs
-// resource_logs = 1`, and likewise for the other two signals
-// (TestSpooledBytesAreTheWireBytes pins it). So the drain's decode-then-let-
-// the-client-re-encode round trip produced exactly the bytes it started from,
-// at ~24x the cost of the marshal that produced them: measured for one
-// 1024-record / 183 KB logs batch, marshal at enqueue was 662µs / 188 KB / 1
-// alloc and the unmarshal at drain was 3.71ms / 522 KB / 11,297 allocs.
+// The disk buffer spools ProtoMarshaler output, which is byte-identical to the OTLP
+// ExportRequest body (TestSpooledBytesAreTheWireBytes pins it), so the drain can skip
+// decoding and re-encoding it. A foreign Exporter cannot promise this equivalence, so
+// the seam is unexported.
 //
-// These are the sends that skip it. They are unexported and reached through
-// the rawSingleAttempt seam for the same reason singleAttempt is: a foreign
-// Exporter has no way to promise this equivalence, so it simply does not get
-// the fast path.
-//
-// OWNERSHIP: the bytes handed here must not be the queue reader's buffer.
-// Both transports can still be referencing a request body after a FAILED
-// attempt returns (net/http's writeLoop, grpc's loopyWriter), and the drain's
-// very next queue operation reuses that buffer — Requeue clobbers it. The
-// caller therefore copies once per batch (sink.go's drainLoop), which is one
-// allocation against the ~10,000 the decode cost.
+// OWNERSHIP: the bytes must not be the queue reader's buffer. Both transports can still
+// reference a request body after a FAILED attempt returns, and the drain's next queue
+// operation reuses that buffer. The caller copies once per batch.
 
 import (
 	"context"
@@ -39,43 +26,32 @@ import (
 	"google.golang.org/grpc/mem"
 )
 
-// errNoRawCodec is the belt-and-braces refusal for a gRPC client with no proto
-// codec to borrow. rawSingleAttemptSends already withholds the path in that
-// case, so the drain never reaches this.
+// errNoRawCodec refuses a gRPC client with no proto codec to borrow;
+// rawSingleAttemptSends already withholds the path then.
 var errNoRawCodec = errors.New("no proto codec registered for the raw send path")
 
-// protoCodecName is the codec whose registration rawCodec borrows for
-// RESPONSE decoding — the request half is the caller's bytes verbatim.
+// protoCodecName is the codec rawCodec borrows for RESPONSE decoding.
 const protoCodecName = "proto"
 
-// rawSingleAttempt is the seam for handing pre-marshaled bytes to the wire.
-// maxBytes is the client's MaxSendBytes: a payload over it needs otlpsplit and
-// therefore pdata, so the drain decodes that one (<= 0 means splitting is
-// disabled and every payload may go raw). All three send funcs are nil when
-// the client cannot offer the path at all.
+// rawSingleAttempt is the seam for handing pre-marshaled bytes to the wire. A payload
+// over maxBytes must be decoded and split (<= 0 = splitting disabled). All three funcs
+// are nil when the client cannot offer the path.
 type rawSingleAttempt interface {
 	rawSingleAttemptSends() (logs, metrics, traces func(context.Context, []byte) error, maxBytes int)
 }
 
-// rawCodec sends one pre-marshaled request body verbatim and delegates the
-// response to the registered proto codec, so the caller still gets a real
-// ExportResponse (partial_success included). One per call: it carries that
-// call's payload.
-//
-// Name() reports the inner codec's, which keeps the content-subtype — and
-// hence the request's content-type header — exactly what an ordinary call
-// sends.
+// rawCodec sends one pre-marshaled request body verbatim and delegates the response to
+// the registered proto codec, so partial_success is still decoded. One per call: it
+// carries that call's payload. Name() is the inner codec's, which keeps the
+// content-type header unchanged.
 type rawCodec struct {
 	payload []byte
 	inner   encoding.CodecV2
 }
 
 func (c *rawCodec) Marshal(any) (mem.BufferSlice, error) {
-	// mem.SliceBuffer's Free is a no-op, so grpc never pools or mutates these
-	// bytes. It does NOT make them safe to reuse once Invoke returns: after a
-	// FAILED attempt grpc's loopyWriter can still hold a reference (see
-	// OWNERSHIP above), and what makes that lingering reference harmless is
-	// the caller's per-batch copy, never the timing of Invoke.
+	// SliceBuffer's Free is a no-op, so grpc never pools or mutates these bytes. It can
+	// still reference them after a failed Invoke (see OWNERSHIP above).
 	return mem.BufferSlice{mem.SliceBuffer(c.payload)}, nil
 }
 
@@ -83,9 +59,8 @@ func (c *rawCodec) Unmarshal(data mem.BufferSlice, v any) error { return c.inner
 
 func (c *rawCodec) Name() string { return c.inner.Name() }
 
-// rawCall builds the per-call codec option, or reports false when this client
-// has no proto codec to borrow (grpc registers one in its own init, so this is
-// belt and braces; the drain then decodes as it always did).
+// rawCall builds the per-call codec option, or reports false when this client has no
+// proto codec to borrow.
 func (c *Client) rawCall(data []byte) (grpc.CallOption, bool) {
 	if c.protoCodec == nil {
 		return nil, false
@@ -93,7 +68,6 @@ func (c *Client) rawCall(data []byte) (grpc.CallOption, bool) {
 	return grpc.ForceCodecV2(&rawCodec{payload: data, inner: c.protoCodec}), true
 }
 
-// rawSingleAttemptSends implements the seam for one destination.
 func (c *Client) rawSingleAttemptSends() (func(context.Context, []byte) error, func(context.Context, []byte) error, func(context.Context, []byte) error, int) {
 	if c.conn != nil && c.protoCodec == nil {
 		return nil, nil, nil, 0
@@ -101,11 +75,8 @@ func (c *Client) rawSingleAttemptSends() (func(context.Context, []byte) error, f
 	return c.exportRawLogsCounted, c.exportRawMetricsCounted, c.exportRawTracesCounted, c.cfg.MaxSendBytes
 }
 
-// The counted wrappers mirror exportLogsCounted and friends: the outcome
-// counter AND the destination-health report (noteSend) must carry wire-send
-// outcomes whether or not the drain took the raw path — the spooled
-// configuration is the one an operator is told to alert on, and it is the one
-// where every send goes through here.
+// The counted wrappers mirror exportLogsCounted and friends: the raw path must feed the
+// same outcome counter and health report.
 
 func (c *Client) exportRawLogsCounted(ctx context.Context, data []byte) error {
 	started := time.Now()
@@ -137,9 +108,7 @@ func (c *Client) sendRawLogsOnce(ctx context.Context, data []byte) error {
 		if err != nil {
 			return err
 		}
-		// The request VALUE is ignored — rawCodec marshals the payload instead —
-		// but the response comes back typed, so partial_success is handled
-		// exactly as on the pdata path.
+		// The request VALUE is ignored: rawCodec marshals the payload instead.
 		resp, err := c.logs.Export(ctx, plogotlp.NewExportRequest(), opt)
 		if err == nil {
 			c.notePartial("logs", resp.PartialSuccess().RejectedLogRecords(), resp.PartialSuccess().ErrorMessage())
@@ -191,10 +160,8 @@ func (c *Client) sendRawTracesOnce(ctx context.Context, data []byte) error {
 	return c.httpExport(ctx, "traces", c.tracesURL, data, tracesPartialSuccess)
 }
 
-// rawSingleAttemptSends resolves each signal to ITS destination, like the
-// pdata seam. maxBytes is the smallest of the participating destinations':
-// they are all derived from one transport config today, and the smallest is
-// the only value that is safe for every one of them.
+// rawSingleAttemptSends resolves each signal to its destination. maxBytes is the
+// smallest of theirs, the only value safe for all of them.
 func (p *PerSignal) rawSingleAttemptSends() (func(context.Context, []byte) error, func(context.Context, []byte) error, func(context.Context, []byte) error, int) {
 	logs, metrics, traces := p.logsClient(), p.metricsClient(), p.tracesClient()
 	maxBytes := 0

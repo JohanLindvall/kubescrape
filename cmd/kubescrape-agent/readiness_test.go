@@ -14,9 +14,8 @@ import (
 	"time"
 )
 
-// /readyz gates a DaemonSet rolling update, so it must report NOT ready until
-// the agent can do its job. It used to be the same static "ok" handler as
-// /healthz, which let a broken rollout march across every node.
+// /readyz gates the DaemonSet's rolling update, so it must stay not ready until
+// the agent can work, or a broken rollout reaches every node.
 func TestReadinessGates(t *testing.T) {
 	r := newReadiness()
 	if got := r.pending(); len(got) != 0 {
@@ -28,14 +27,13 @@ func TestReadinessGates(t *testing.T) {
 		t.Fatalf("pending = %v, want [%s]", got, gateMetadata)
 	}
 
-	// require is idempotent: it must not clear a satisfied gate.
+	// require must not clear a satisfied gate.
 	r.done(gateMetadata)
 	r.require(gateMetadata)
 	if got := r.pending(); len(got) != 0 {
 		t.Fatalf("pending = %v after the gate was satisfied, want none", got)
 	}
 
-	// Pending gates are sorted, so the probe body is stable.
 	r.require("b")
 	r.require("a")
 	if got := strings.Join(r.pending(), ","); got != "a,b" {
@@ -43,10 +41,8 @@ func TestReadinessGates(t *testing.T) {
 	}
 }
 
-// The ingest listeners are what applications on the node push into, so they
-// gate readiness exactly like the trace tier's do: an update that advanced
-// before they bound rolled across the fleet while every node's receiver was a
-// void, and /readyz said 200 throughout.
+// Applications push to the ingest listeners, so a rolling update must not advance
+// before they are bound.
 func TestIngestGatesReadinessOnItsListeners(t *testing.T) {
 	defer func(on bool, g, h string) {
 		*ingestOn, *ingestGRPC, *ingestHTTP = on, g, h
@@ -73,16 +69,9 @@ func TestIngestGatesReadinessOnItsListeners(t *testing.T) {
 		return p, func() { cancel(); wg.Wait() }
 	}
 
-	// An address that cannot be bound: the gate must hold /readyz down rather
-	// than let the rollout proceed.
-	//
-	// A REAL EADDRINUSE (a port this test holds), and the assertion only once
-	// the bind has demonstrably FAILED — p.fatal recorded the listener's error.
-	// Asserting straight after startIngest returned read the gate before the
-	// spawned goroutine had tried to bind at all, so it held on every run
-	// however Ready was ordered against the bind: a listener that fired Ready
-	// BEFORE binding passed this test, and nothing else in the repo pins "a
-	// failed bind never marks the agent ready".
+	// The gate must stay pending after a failed bind. The address is really held and
+	// the assertion waits for p.fatal to record the bind error; asserting earlier
+	// would also pass for a listener that fires Ready before binding.
 	held, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -103,7 +92,6 @@ func TestIngestGatesReadinessOnItsListeners(t *testing.T) {
 	}
 	stop()
 
-	// And it clears once the listener is bound.
 	p, stop = start(t, freeAddr(t), "")
 	defer stop()
 	for deadline := time.Now().Add(5 * time.Second); slices.Contains(p.ready.pending(), gateIngest); {

@@ -2,10 +2,8 @@
 
 package tracesample
 
-// The spans/second cap, seen from the operator's side. The probability decision
-// is the feature working and is deliberately never logged; the rate cap is a
-// safety valve, and when it bites the sampling is no longer what was configured
-// AND traces ship in halves (the cap is per span, not per trace).
+// The rate cap is a safety valve that must be logged when it bites: sampling is no
+// longer what was configured, and traces ship in halves, since the cap is per span.
 
 import (
 	"bytes"
@@ -31,7 +29,6 @@ func (s *sink) ExportTraces(_ context.Context, td ptrace.Traces) error {
 	return nil
 }
 
-// batch builds n spans of distinct traces.
 func batch(n int) ptrace.Traces {
 	td := ptrace.NewTraces()
 	ss := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty()
@@ -65,8 +62,7 @@ func TestRateCapIsWarnedOnceWithTheKnob(t *testing.T) {
 	}
 }
 
-// Probability drops are the configured behaviour and must never produce a line:
-// at probability 0.1 that would be nine lines in ten, forever.
+// Probability drops are the configured behaviour: a line each would never stop.
 func TestProbabilityDropsAreSilent(t *testing.T) {
 	log, dump := capturedLog()
 	s := New(Config{Probability: 0.0001, Logger: log}, &sink{})
@@ -78,9 +74,8 @@ func TestProbabilityDropsAreSilent(t *testing.T) {
 	}
 }
 
-// Config.Validate refuses a percent-vs-fraction probability, so a start that
-// reaches New with one has got past validation — and what New then does is ship
-// 100% of spans. That is the expensive direction to be silent about.
+// New ships 100% of spans on an out-of-range probability, the expensive direction to
+// be silent about.
 func TestOutOfRangeProbabilityIsWarned(t *testing.T) {
 	log, dump := capturedLog()
 	New(Config{Probability: 50, Logger: log}, &sink{})
@@ -89,7 +84,7 @@ func TestOutOfRangeProbabilityIsWarned(t *testing.T) {
 	}
 }
 
-// The zero value means "unset", not "out of range": it must not warn.
+// The zero value means "unset", not "out of range".
 func TestUnsetProbabilityIsSilent(t *testing.T) {
 	log, dump := capturedLog()
 	New(Config{Logger: log}, &sink{})

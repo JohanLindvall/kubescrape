@@ -9,9 +9,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// TestSweepIsTheHeartbeat pins that every completed sweep moves
-// kubescrape_log_sweeps_total, files or no files: the counter exists to say the
-// sweep goroutine is alive when nothing else in the tailer moves.
+// Every completed sweep moves kubescrape_log_sweeps_total, files or not: it shows that the
+// sweep goroutine is alive.
 func TestSweepIsTheHeartbeat(t *testing.T) {
 	tl := driveTailer(t.TempDir(), &fakeExporter{})
 	before := obs.LogSweeps.Value()

@@ -179,8 +179,7 @@ spec:
             - -pprof-listen={{ . }}
             {{- end }}
             {{- /* toYaml, not `- {{ . }}`: a bare plain scalar turns "-x=a: b" into a
-                   MAP and silently truncates "-x=y #z" at the comment marker.
-                   The two singletons already rendered it this way. */}}
+                   MAP and silently truncates "-x=y #z" at the comment marker. */}}
             {{- with .Values.service.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

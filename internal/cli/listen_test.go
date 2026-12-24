@@ -7,19 +7,17 @@ import (
 	"testing"
 )
 
-// The address comparison decides whether a refusal fires, so its edges are
-// pinned: a wildcard host contends with every address on its port, one port
-// spelled two ways is one port, and two DIFFERENT hosts on one port do not
-// contend at all (refusing those would make the dry run stricter than a start
-// that binds them happily).
+// A wildcard host contends with every address on its port, but two different hosts
+// on one port do not: refusing those would make the dry run stricter than a real
+// start.
 func TestSameListenAddr(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string
 		want bool
 	}{
 		{":4317", ":4317", true},
-		{":4317", "0.0.0.0:4317", true},     // "" and 0.0.0.0 are one wildcard
-		{":9090", "0.0.0.0:9090", true},     // the service compared raw strings and passed this
+		{":4317", "0.0.0.0:4317", true}, // "" and 0.0.0.0 are one wildcard
+		{":9090", "0.0.0.0:9090", true},
 		{"0.0.0.0:4317", "[::]:4317", true}, // both wildcards
 		{"127.0.0.1:4317", ":4317", true},   // the wildcard covers loopback
 		{":04317", ":4317", true},           // one port, two spellings
@@ -39,9 +37,8 @@ func TestSameListenAddr(t *testing.T) {
 	}
 }
 
-// Both binaries' dry runs refuse through CheckListeners, so its two refusals
-// must each name the flag an operator would change: net.Listen's own error
-// names the value and never the flag.
+// The refusal must name the flags, because net.Listen's own error names only the
+// address.
 func TestCheckListenersRefusesByFlagName(t *testing.T) {
 	for _, tc := range []struct {
 		name string

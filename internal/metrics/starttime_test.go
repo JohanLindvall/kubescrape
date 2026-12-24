@@ -2,10 +2,8 @@
 
 package metrics
 
-// The start timestamp of a cumulative point, and the instrumentation scope it
-// ships under. Both are wire contracts that nothing in this package used to
-// assert, and both were wrong in a way no test could see: the values were
-// right, so every test that checked values passed.
+// The start timestamp of a cumulative point, and the instrumentation scope it ships
+// under: wire contracts that tests of the values alone do not see.
 
 import (
 	"context"
@@ -45,19 +43,10 @@ func forEachNumberPoint(exp *capExporter, fn func(m pmetric.Metric, dp pmetric.N
 	}
 }
 
-// TestCumulativeStartIsNotTheExportTime is the load-bearing assertion for the
-// whole fix: StartTimeUnixNano == TimeUnixNano is the OTLP encoding for a point
-// that RESET at that instant, and snapshot() does not reset counters — the
-// value is cumulative since the sample was admitted. Stamping the export time
-// on both made every log-derived counter (and every one of the ~92
-// kubescrape_* self-metrics, which render through the same code) declare
-// itself a reset on every single push.
-//
-// What that costs downstream: a cumulative-to-delta consumer (Datadog,
-// Dynatrace, AWS EMF) reads each point as a fresh series and reports the whole
-// running total as that interval's delta — an unbounded over-count that grows
-// with uptime — and Google Cloud Monitoring rejects a cumulative point whose
-// start is not strictly before its end outright.
+// StartTimeUnixNano == TimeUnixNano encodes a point that RESET at that instant, and
+// snapshot() does not reset counters. Stamping the export time on both would make a
+// cumulative-to-delta consumer report the whole running total every interval, and
+// Google Cloud Monitoring rejects such a point.
 func TestCumulativeStartIsNotTheExportTime(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)
@@ -92,9 +81,7 @@ func TestCumulativeStartIsNotTheExportTime(t *testing.T) {
 	}
 }
 
-// The stream's start must be STABLE across exports: it identifies one
-// accumulation run, so a start that walks forward with each push is the same
-// "this is a new series" claim spelled a slower way.
+// The start identifies one accumulation run, so it must be STABLE across exports.
 func TestCumulativeStartIsStableAcrossExports(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)
@@ -109,8 +96,7 @@ func TestCumulativeStartIsStableAcrossExports(t *testing.T) {
 
 	starts := map[pcommon.Timestamp]bool{}
 	for round := range 3 {
-		// A later export at a later wall clock, with another observation in
-		// between — nothing here is a reset.
+		// A later export with another observation in between: nothing here is a reset.
 		setTimeForTest(time.Unix(1_700_700_000+int64(round)*60, 0))
 		set.Add(nil, labelsFrom(map[string]string{"m": "1"}), noRes(), "")
 		exp := &capExporter{}
@@ -128,16 +114,10 @@ func TestCumulativeStartIsStableAcrossExports(t *testing.T) {
 	}
 }
 
-// An idle CUMULATIVE series is not reset: it stops being exported past maxAge
-// and keeps its value, its count and its start through the grace window, so a
-// re-appearance inside it continues the SAME stream. It used to be zeroed with
-// the start moved — and the zero never sent — so the wire went from the old
-// total straight to the new small one: a reset to a start-aware consumer, a
-// counter running backwards to the Prometheus-lineage backends that discard
-// StartTimeUnixNano, and increase()/rate() undercounted by the whole old
-// total. The moved start was also BACKDATED (streamStart's three minutes, which
-// exist only for the baseline zeros a reset stream never renders), so it landed
-// before the old stream's last point — OTLP's overlap signature.
+// An idle CUMULATIVE series is not reset: past maxAge it stops being exported but
+// keeps its value, count and start through the grace window, so a re-appearance
+// continues the SAME stream. Zeroing it would show a counter running backwards and
+// make increase()/rate() undercount by the old total.
 func TestIdleCumulativeSeriesContinuesItsStreamThroughTheGraceWindow(t *testing.T) {
 	base := int64(1_700_700_000)
 	setTimeForTest(time.Unix(base, 0))
@@ -166,8 +146,8 @@ func TestIdleCumulativeSeriesContinuesItsStreamThroughTheGraceWindow(t *testing.
 		t.Fatal("no counter point in the first export")
 	}
 
-	// Idle past MaxAge, inside the grace window: nothing to send. Then observe
-	// again, which must CONTINUE the stream.
+	// Idle past MaxAge, inside the grace window: nothing to send. Observing again
+	// must CONTINUE the stream.
 	setTimeForTest(time.Unix(base+60, 0))
 	idle := &capExporter{}
 	if err := set.Export(context.Background(), idle, 0); err != nil {
@@ -200,9 +180,8 @@ func TestIdleCumulativeSeriesContinuesItsStreamThroughTheGraceWindow(t *testing.
 	}
 }
 
-// A GAUGE is still zeroed when it idles, and that is the one reset left — so
-// its new start is NOW, never backdated: streamStart's backdate exists for a
-// counter's baseline zeros, which a gauge never renders.
+// A GAUGE is zeroed when it idles, and its new start is NOW: streamStart's backdate
+// exists for a counter's baseline zeros, which a gauge never renders.
 func TestIdleGaugeResetStartsItsNewStreamNow(t *testing.T) {
 	t0 := int64(1_700_700_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -226,12 +205,9 @@ func TestIdleGaugeResetStartsItsNewStreamNow(t *testing.T) {
 	}
 }
 
-// The two synthetic baseline zeros a counter's first export emits are kept
-// (they give rate() a real second sample, which a start timestamp cannot be),
-// but they must carry the STREAM's start, not their own timestamp. Stamping
-// their own put the reset encoding back on exactly the points that exist to be
-// a baseline, so a delta consumer discarded the baseline and Google Cloud
-// rejected it.
+// The two synthetic baseline zeros of a counter's first export give rate() a real
+// second sample. They must carry the STREAM's start: their own timestamp would encode
+// a reset, and a delta consumer would discard the baseline.
 func TestSyntheticBaselineZerosCarryTheStreamStart(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)
@@ -271,18 +247,12 @@ func TestSyntheticBaselineZerosCarryTheStreamStart(t *testing.T) {
 	}
 }
 
-// A counter's backdated start and its synthetic baseline zeros claim the
-// counter was zero for minutes before its first observation — which is only
-// true of time THIS process was there to see. The series identity survives a
-// restart (a self-metric's instance is the node, a log-derived counter is keyed
-// by the pod it describes) and a rolling update replaces a pod in well under a
-// minute, so a new process's zeros, and the start they carry, used to land
-// BEFORE the old process's final samples of the same series: refused by a
-// backend with no out-of-order window, a fake reset that double counts
-// increase() by one with it. Nothing may be stamped before the series existed.
+// Nothing may be stamped before the series existed. The identity survives a restart,
+// so a new process's backdated start and baseline zeros could land BEFORE the old
+// process's final samples: refused by a backend with no out-of-order window, or a
+// fake reset that double counts increase().
 func TestCounterBaselineNeverPrecedesTheSeriesCreation(t *testing.T) {
-	// The series clock starts 30s before the wall clock the export reads: a
-	// process that started, observed, and exported half a minute later.
+	// The series clock starts 30s before the wall clock the export reads.
 	born := time.Now().Add(-30 * time.Second).Unix()
 	setTimeForTest(time.Unix(born, 0))
 	defer testEpoch.Store(0)
@@ -327,8 +297,8 @@ func TestCounterBaselineNeverPrecedesTheSeriesCreation(t *testing.T) {
 	t.Run("self-metric", func(t *testing.T) {
 		r := NewRegistry()
 		c := r.Counter("kubescrape_test_restart_total", "help")
-		// A Registry series takes the coarse clock; pin it (and the
-		// construction instant it floors against) to the injected one.
+		// A Registry series takes the coarse clock; pin it, and the construction
+		// instant it floors against.
 		for _, s := range r.series {
 			s.now, s.created = testNow, born
 		}
@@ -341,9 +311,8 @@ func TestCounterBaselineNeverPrecedesTheSeriesCreation(t *testing.T) {
 	})
 }
 
-// The floor binds only in a series' first minutes: a counter first observed
-// long after its series was built keeps the full three-minute backdate and
-// BOTH baseline zeros, exactly as before.
+// The floor binds only in a series' first minutes: a counter first observed long
+// after its series was built keeps the full backdate and BOTH baseline zeros.
 func TestCounterBaselineKeepsBothZerosAwayFromTheFloor(t *testing.T) {
 	now := time.Now()
 	setTimeForTest(now.Add(-time.Hour))
@@ -373,10 +342,8 @@ func TestCounterBaselineKeepsBothZerosAwayFromTheFloor(t *testing.T) {
 	}
 }
 
-// TestExportedScopeIsNamed: log-derived metrics shipped under an EMPTY
-// instrumentation scope while every other producer in the repo named its own,
-// so they were the only series a consumer could not attribute to the code that
-// produced them.
+// Log-derived metrics must ship under a NAMED instrumentation scope, or a consumer
+// cannot attribute them to the code that produced them.
 func TestExportedScopeIsNamed(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)
@@ -417,8 +384,8 @@ func TestExportedScopeIsNamed(t *testing.T) {
 	}
 }
 
-// The self-metrics Registry renders through the same code, so it gets the same
-// two guarantees: a versioned scope and a start that is not the export time.
+// The self-metrics Registry gives the same two guarantees: a versioned scope and a
+// start that is not the export time.
 func TestRegistryScopeAndStart(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_700_000, 0))
 	defer testEpoch.Store(0)

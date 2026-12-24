@@ -12,32 +12,25 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// Filter selects which resource attributes are exported. An attribute key
-// is kept when it matches the enable set (or no enable set is configured)
-// and does not match the disable set (or no disable set is configured).
-// Patterns are regular expressions matched against the full key
-// ("k8s.pod.label.app" matches `k8s\.pod\.label\..*` but not `k8s\.pod`).
+// Filter selects which resource attributes are exported. A key is kept when it
+// matches the enable set (or there is none) and does not match the disable set.
+// Patterns match the full key ("k8s.pod.label.app" matches `k8s\.pod\.label\..*`
+// but not `k8s\.pod`).
 //
 // A nil *Filter keeps everything.
 type Filter struct {
 	enable  *regexp.Regexp
 	disable *regexp.Regexp
-	// keep memoizes the verdict per KEY. The decision is a pure function of the
-	// key, and the key set of a resource is closed and tiny (~25 names) while
-	// the filter runs on every attribute of every resource built — 300k anchored
-	// regex evaluations per scrape on a 12k-object split path. Bounded and
-	// evicting (genCache), because label keys reach it and those are data.
+	// keep memoizes the verdict per key, since the filter runs on every attribute
+	// of every resource. It is bounded because label keys, which are data, reach
+	// it.
 	keep *genCache[bool]
 }
 
 // maxFilterKeys bounds the memoized verdicts (two generations of it).
 const maxFilterKeys = 4096
 
-// NewFilterFromLists compiles a filter from regex LISTS — the only config
-// form. The comma-separated flag form it replaced could not express a pattern
-// containing a comma at all: `.{1,3}` split into two fragments that RE2 still
-// compiled, as literal braces, so the filter silently dropped every attribute
-// it was meant to keep.
+// NewFilterFromLists compiles a filter from regex lists.
 func NewFilterFromLists(enable, disable []string) (*Filter, error) {
 	f := &Filter{}
 	var err error
@@ -69,14 +62,9 @@ func compileList(patterns []string) (*regexp.Regexp, error) {
 
 // Keep reports whether an attribute key survives the filter.
 //
-// A REFUSED key is reported once, at Debug, on the memo MISS — the one place
-// the decision is actually taken, so the line costs nothing on the hot path
-// and cannot repeat per resource. It is the only explanation an operator gets
-// for an attribute that a correct config produced and this filter removed:
-// enable/disable are anchored whole-key regexes, and the commonest mistake
-// (`k8s.pod` for `k8s\.pod\..*`) matches nothing and silently strips
-// everything the enable list was supposed to keep. Debug rather than Warn
-// because dropping keys is exactly what a configured filter is for.
+// A refused key is reported at Debug on the memo miss, so rarely more than once. A
+// too-narrow enable list strips everything else silently, and this is the only
+// explanation an operator gets.
 func (f *Filter) Keep(key string) bool {
 	if f == nil {
 		return true
@@ -93,9 +81,7 @@ func (f *Filter) Keep(key string) bool {
 	return keep
 }
 
-// refusal says WHICH half of the filter refused the key — the two are
-// different mistakes (an enable list too narrow, a disable list too wide) and
-// a line that does not distinguish them sends the operator to the wrong one.
+// refusal says which half of the filter refused the key.
 func (f *Filter) refusal(key string) string {
 	if f.enable != nil && !f.enable.MatchString(key) {
 		return "no enable pattern matched"
@@ -103,8 +89,7 @@ func (f *Filter) refusal(key string) string {
 	return "a disable pattern matched"
 }
 
-// match is Keep's decision without the memo: kept when it matches the enable
-// set (or there is none) and does not match the disable set.
+// match is Keep's decision without the memo.
 func (f *Filter) match(key string) bool {
 	if f.enable != nil && !f.enable.MatchString(key) {
 		return false
@@ -115,7 +100,6 @@ func (f *Filter) match(key string) bool {
 	return true
 }
 
-// Apply removes filtered-out attributes from a resource.
 func (f *Filter) Apply(res pcommon.Resource) {
 	if f == nil {
 		return

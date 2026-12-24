@@ -7,7 +7,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,11 +16,11 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/store"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// summaryLines renders the startup dump through the PRODUCTION handler and maps
-// each line's pairs by its msg — the summary's job is to be greppable logfmt,
-// so it is checked as logfmt.
+// summaryLines renders the startup summary through the production handler and
+// maps each line's pairs by its msg.
 func summaryLines(t *testing.T, apiServer string) map[string]map[string]string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -46,10 +45,7 @@ func summaryLines(t *testing.T, apiServer string) map[string]map[string]string {
 	return out
 }
 
-// The dump is what an operator has on a first live run. The API server in
-// particular is the one destination nobody passes explicitly — it comes from
-// the in-cluster environment — so without it the commonest failure ("nothing is
-// in the store") cannot be diagnosed from the log at all.
+// Nobody passes the API server explicitly, so the summary must name it.
 func TestStartupSummaryNamesTheAPIServerListenersAndLimits(t *testing.T) {
 	lines := summaryLines(t, "https://10.96.0.1:443")
 	want := map[string][]string{
@@ -80,8 +76,8 @@ func TestStartupSummaryNamesTheAPIServerListenersAndLimits(t *testing.T) {
 	}
 }
 
-// The token file is a PATH, and -monitor-namespaces renders in a stable order:
-// a summary whose value reorders between restarts is a diff nobody can read.
+// The namespace list keeps the flag's order, so summaries can be compared across
+// restarts.
 func TestStartupSummaryReportsPathsAndAStableNamespaceList(t *testing.T) {
 	tokenFile, nss := *scrapeAuthTokenFile, *monitorNamespaces
 	t.Cleanup(func() { *scrapeAuthTokenFile, *monitorNamespaces = tokenFile, nss })
@@ -101,31 +97,8 @@ func TestStartupSummaryReportsPathsAndAStableNamespaceList(t *testing.T) {
 	}
 }
 
-// syncBuffer is a bytes.Buffer a watchdog goroutine writes while the test reads
-// it. The handler writes from another goroutine, so the buffer needs the lock —
-// the race detector is right about that, and a sleep-then-read test would only
-// hide it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// /readyz LATCHES on the cache sync, so a cache that never syncs is a 503 for
-// the process lifetime: no Service endpoints, and every agent in the fleet
-// blocked on a lookup. client-go can only report "not synced"; the gate NAME is
-// what tells an operator which RBAC rule is missing.
+// /readyz waits for every cache, so one that never syncs is a 503 for good. The
+// gate's name tells the operator which RBAC rule is missing.
 func TestWaitForCachesNamesTheCacheThatWillNotSync(t *testing.T) {
 	grace, rewarn := cacheSyncGrace, cacheSyncReWarn
 	cacheSyncGrace, cacheSyncReWarn = 10*time.Millisecond, 20*time.Millisecond
@@ -134,7 +107,7 @@ func TestWaitForCachesNamesTheCacheThatWillNotSync(t *testing.T) {
 	var pods, replicasets atomic.Bool
 	pods.Store(true)
 	gates := []syncGate{{"pods", pods.Load}, {"replicasets", replicasets.Load}}
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	ready := make(chan struct{})
 	ctx := t.Context()
 	go waitForCaches(ctx, gates, store.New(time.Minute), slog.New(cli.NewLogfmtHandler(&buf, slog.LevelInfo)), ready)
@@ -167,9 +140,7 @@ func TestWaitForCachesNamesTheCacheThatWillNotSync(t *testing.T) {
 	}
 }
 
-// The metric half: one gauge per cache, so a replica stuck unready — which by
-// construction has no Service endpoints and nobody to curl it — is still
-// visible to an alert.
+// A replica stuck unready has no Service endpoints, so only a metric shows why.
 func TestGateStatesReportEveryCache(t *testing.T) {
 	var synced atomic.Bool
 	states := gateStates([]syncGate{{"pods", synced.Load}, {"services", func() bool { return true }}})
@@ -183,11 +154,10 @@ func TestGateStatesReportEveryCache(t *testing.T) {
 	}
 }
 
-// The informer transform's "cannot happen" branch: an object whose metadata is
-// unreadable goes into the cache UNTRIMMED, and the only symptom is RSS
-// climbing with managedFields nothing can read. Silent before; throttled now.
+// An object with unreadable metadata is cached untrimmed, whose only other
+// symptom is growing memory.
 func TestUntrimmableInformerObjectIsReportedOnce(t *testing.T) {
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	old := slog.Default()
 	slog.SetDefault(slog.New(cli.NewLogfmtHandler(&buf, slog.LevelInfo)))
 	t.Cleanup(func() { slog.SetDefault(old) })
@@ -209,11 +179,9 @@ func TestUntrimmableInformerObjectIsReportedOnce(t *testing.T) {
 	}
 }
 
-// The self-pod lookup waits on the POD gate by name, and only on it: its first
-// lookup ran before the informers were even started, so it missed an empty
-// store — Warn, error-outcome lookup, recovery line — on every clean start. A
-// different gate still pending (a monitor informer 403-looping on RBAC) must
-// not hold it, and a context that ends first must not leave it waiting.
+// The self-pod lookup waits for the pod gate, or it misses an empty store on
+// every clean start. It must not wait for unrelated gates, nor outlive its
+// context.
 func TestSelfLookupWaitsOnlyForThePodGate(t *testing.T) {
 	var pods, monitors atomic.Bool
 	gates := []syncGate{

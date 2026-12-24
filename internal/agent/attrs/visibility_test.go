@@ -14,10 +14,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// debugLog installs a Debug-level default logger and returns the buffer it
-// writes to. Build and Keep both check slog.Default().Enabled before rendering
-// anything, so a test that leaves the default logger at Info observes silence
-// and proves nothing.
+// debugLog installs a Debug-level default logger and returns its buffer. Build and Keep
+// check slog.Default().Enabled first, so at Info a test observes silence and proves
+// nothing.
 func debugLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var logged bytes.Buffer
@@ -27,17 +26,12 @@ func debugLog(t *testing.T) *bytes.Buffer {
 	return &logged
 }
 
-// A template that renders against the synthetic validation Context but fails
-// against a real one is CONFIG that never refuses: construction accepts it
-// (the error is value-dependent, and legitimately so — a node-level resource
-// has no .Pod), and Build then omits the attribute from every resource with
-// nothing anywhere saying why. On a first live run that is indistinguishable
-// from a template nobody wired up.
+// A template can pass construction and still fail against a real Context, and Build then
+// omits its attribute from every resource, so the failure must be logged.
 func TestFailedTemplateRenderIsExplained(t *testing.T) {
 	logged := debugLog(t)
-	// Legal at construction: indexing an empty slice is value-dependent, so
-	// validateTemplate deliberately lets it through (it works for every owned
-	// pod). It fails for a pod with no owners.
+	// Legal at construction, since indexing an empty slice is value-dependent, but
+	// it fails for a pod with no owners.
 	b, err := NewBuilder(&Config{Attributes: map[string]string{
 		"owner": `{{ (index .Pod.Owners 0).Name }}`,
 	}}, nil)
@@ -59,10 +53,8 @@ func TestFailedTemplateRenderIsExplained(t *testing.T) {
 	}
 }
 
-// Build runs per RESOURCE — 12k of them per scrape cycle on a KSM split path —
-// so a failure that is a property of the TEMPLATE must be reported once per
-// template per window, never once per resource. Without the throttle this line
-// is a flood proportional to the cluster.
+// Build runs per resource, so a template's failure must be reported once per window,
+// not once per resource.
 func TestFailedTemplateRenderIsReportedOncePerTemplate(t *testing.T) {
 	logged := debugLog(t)
 	b, err := NewBuilder(&Config{Attributes: map[string]string{
@@ -80,8 +72,7 @@ func TestFailedTemplateRenderIsReportedOncePerTemplate(t *testing.T) {
 	}
 }
 
-// An EMPTY render is how `{{ with .Node }}…{{ end }}` spells "not applicable
-// here"; reporting it would bury the real failures under the intended ones.
+// An empty render is how `{{ with .Node }}…{{ end }}` spells "not applicable here".
 func TestEmptyTemplateRenderIsSilent(t *testing.T) {
 	logged := debugLog(t)
 	b, err := NewBuilder(&Config{Attributes: map[string]string{
@@ -96,12 +87,8 @@ func TestEmptyTemplateRenderIsSilent(t *testing.T) {
 	}
 }
 
-// enable/disable are anchored whole-key regexes, and the commonest mistake
-// (`k8s.pod` for `k8s\.pod\..*`) matches nothing — so an operator who meant to
-// keep a namespace of attributes strips it instead, and every downstream join
-// keyed on those attributes stops working with no error anywhere. The refusal
-// must name the key AND which half refused it: the two are different mistakes
-// and a line that conflates them sends the operator to the wrong list.
+// The commonest mistake (`k8s.pod` for `k8s\.pod\..*`) matches nothing and strips a
+// namespace of attributes. The line must name the key and which list refused it.
 func TestFilterRefusalsNameTheKeyAndTheHalfThatRefused(t *testing.T) {
 	logged := debugLog(t)
 	f, err := NewFilterFromLists([]string{`k8s\.pod\..*`}, []string{`k8s\.pod\.label\.internal\..*`})
@@ -124,10 +111,8 @@ func TestFilterRefusalsNameTheKeyAndTheHalfThatRefused(t *testing.T) {
 	}
 }
 
-// The verdict is memoized, and the report rides the memo MISS. That is what
-// keeps it off the hot path: Apply runs on every attribute of every resource
-// built (300k anchored evaluations per scrape on a split path), and a line per
-// removed attribute per resource would be the flood, not the diagnosis.
+// The report rides the memo miss: Apply runs on every attribute of every resource, so a
+// line per removal would be a flood.
 func TestFilterRefusalIsReportedOncePerKey(t *testing.T) {
 	logged := debugLog(t)
 	f, err := NewFilterFromLists(nil, []string{`drop\..*`})
@@ -142,9 +127,7 @@ func TestFilterRefusalIsReportedOncePerKey(t *testing.T) {
 	}
 }
 
-// Every dynamic attribute owns its throttle, so one template failing cannot
-// silence another's explanation — the shape logdedupe.Table exists for, spelled
-// per template because the key set is the config's and closed.
+// One template failing must not silence another's explanation.
 func TestEachTemplateHasItsOwnThrottle(t *testing.T) {
 	b, err := NewBuilder(&Config{Attributes: map[string]string{
 		"a": `{{ (index .Pod.Owners 0).Name }}`,

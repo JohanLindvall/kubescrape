@@ -2,13 +2,9 @@
 
 package otlpingest
 
-// Regression test for what maxSplitCopyBytes actually bounds. The estimators
-// are charged against a MEMORY ceiling, but they were shaped like WIRE-size
-// estimators: pcommon's CopyTo copies string HEADERS, so a copy's marginal cost
-// is a per-attribute constant the wire never names, while the string bytes it
-// charged are the ones a copy does not allocate. Estimating a 200-attribute
-// resource at a fifth of its real cost made the ceiling bind five times too
-// late — and the effective bound is that, times -ingest-max-in-flight.
+// maxSplitCopyBytes bounds memory, not wire size. pcommon's CopyTo copies
+// string headers, so a copy costs a constant per attribute, not the string
+// bytes.
 
 import (
 	"fmt"
@@ -20,7 +16,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// copyHeapBytes is what one CopyTo of a really costs, measured.
+// copyHeapBytes measures what one CopyTo of a costs.
 func copyHeapBytes(a pcommon.Map, n int) int {
 	dst := make([]pcommon.Map, n)
 	var before, after runtime.MemStats
@@ -67,9 +63,8 @@ func TestCopySizeEstimateBoundsRealMemory(t *testing.T) {
 			tc.fill(res.Attributes())
 			est := resourceCopySize(res, "")
 			got := copyHeapBytes(res.Attributes(), 4000)
-			// The estimate may overshoot freely (over-charging binds the ceiling
-			// early, which is the safe direction); what it must never do is
-			// UNDERSTATE the real cost by a factor.
+			// Overshooting is safe, since it binds the ceiling early; the
+			// estimate must not understate the real cost.
 			if got > 2*est {
 				t.Errorf("one copy allocates %d B against an estimate of %d B (%.2fx): maxSplitCopyBytes bounds memory, so the estimate must not trail it",
 					got, est, float64(got)/float64(est))

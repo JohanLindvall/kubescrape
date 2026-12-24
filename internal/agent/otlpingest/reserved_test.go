@@ -2,11 +2,9 @@
 
 package otlpingest
 
-// Wire-supplied copies of kubescrape's reserved plumbing keys die at first
-// receipt (ServerConfig.ReservedAttrs). The keys under test are TEST-LOCAL:
-// which keys are reserved is the caller's wiring — the real lists name
-// route.ScriptMarker and transform.DropMarker, and this package must not know
-// that (the RejectTraces rule; cmd/kubescrape-agent pins the real spellings).
+// Wire-supplied copies of kubescrape's reserved keys are stripped at receipt
+// (ServerConfig.ReservedAttrs). The keys here are test-local: which keys are
+// reserved is the caller's wiring, which cmd/kubescrape-agent pins.
 
 import (
 	"bytes"
@@ -39,7 +37,7 @@ func testReserved() ReservedAttrs {
 	return ReservedAttrs{Resource: []string{testResKey}, Element: []string{testElemKey}}
 }
 
-// stripDeltas snapshots the per-key strip counter and returns a delta reader.
+// stripDeltas returns a reader of the strip counters' movement since the call.
 func stripDeltas() func() (res, elem float64) {
 	r0 := obs.IngestReservedStripped.WithLabelValues(testResKey).Value()
 	e0 := obs.IngestReservedStripped.WithLabelValues(testElemKey).Value()
@@ -49,10 +47,8 @@ func stripDeltas() func() (res, elem float64) {
 	}
 }
 
-// The logs seam over HTTP: the resource-level key and the record-level key are
-// both gone from the forwarded payload, everything else — the sender's own
-// attributes AND the enrichment that runs after the strip — survives, and each
-// removed occurrence is counted under its key.
+// The resource key and the record key are both removed and counted, while the
+// sender's own attributes and the enrichment survive.
 func TestReservedKeysStrippedFromLogsHTTP(t *testing.T) {
 	exp := &captureExporter{}
 	s := NewServer(ServerConfig{
@@ -116,9 +112,9 @@ func TestReservedKeysStrippedFromLogsHTTP(t *testing.T) {
 	}
 }
 
-// reservedMetricsPush is one resource carrying the resource key and one metric
-// of EVERY pdata type, each with the element key in its Metadata and on one
-// data point — every place the transform prune reads its marker.
+// reservedMetricsPush is one resource with one metric of every type, each with
+// the element key in its Metadata and on one data point: every place the
+// transform prune reads its marker.
 func reservedMetricsPush() pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -146,14 +142,13 @@ func reservedMetricsPush() pmetric.Metrics {
 	}
 	for _, p := range points {
 		p.PutBool(testElemKey, true)
-		p.PutStr("le", "0.5") // a benign point attribute the strip must not touch
+		p.PutStr("le", "0.5") // benign: must survive
 	}
 	return md
 }
 
-// The metrics seam over gRPC: the marker is gone from the resource, from every
-// metric's Metadata and from every data point of all five types, counted once
-// per occurrence.
+// The marker is removed from the resource, every metric's Metadata and every
+// data point of all five types, counted once per occurrence.
 func TestReservedKeysStrippedFromMetricsEverywhere(t *testing.T) {
 	exp := &captureExporter{}
 	s := NewServer(ServerConfig{
@@ -201,10 +196,8 @@ func TestReservedKeysStrippedFromMetricsEverywhere(t *testing.T) {
 	}
 }
 
-// The traces seam, and its ORDER against the receive-path guard: a payload
-// RejectTraces refuses is never sanitized (nothing downstream will read it, so
-// the strip counter must not move for it), while an accepted push is stripped
-// before enrichment like the other signals.
+// A payload RejectTraces refuses is never sanitized, so the strip counter must
+// not move for it. An accepted push is stripped before enrichment.
 func TestReservedKeysStrippedFromSpansAfterTheRejectGuard(t *testing.T) {
 	texp := &captureTraces{}
 	s := NewServer(ServerConfig{
@@ -255,9 +248,7 @@ func TestReservedKeysStrippedFromSpansAfterTheRejectGuard(t *testing.T) {
 	}
 }
 
-// A payload carrying none of the reserved keys walks through clean: nothing
-// removed, nothing counted — the counter means "a sender shipped a reserved
-// key", never "the walk ran".
+// The counter means "a sender shipped a reserved key", never "the walk ran".
 func TestCleanPayloadMovesNoStripCounter(t *testing.T) {
 	s := NewServer(ServerConfig{ReservedAttrs: testReserved()})
 	delta := stripDeltas()
@@ -287,9 +278,8 @@ func TestCleanPayloadMovesNoStripCounter(t *testing.T) {
 	}
 }
 
-// The zero-value config strips NOTHING: only the two application-facing
-// receivers wire the lists, and every other construction (the tier's internal
-// receiver above all) must forward attribute-identical payloads.
+// Only the application-facing receivers wire the lists; every other one, above
+// all the trace tier's internal receiver, must forward attributes unchanged.
 func TestEmptyReservedConfigStripsNothing(t *testing.T) {
 	s := NewServer(ServerConfig{})
 	delta := stripDeltas()
@@ -312,10 +302,8 @@ func TestEmptyReservedConfigStripsNothing(t *testing.T) {
 	}
 }
 
-// The metrics sibling walks every metric's Metadata and every data point of
-// all five types through dataPointAttrs, the shared per-point iterator: the
-// clean case must stay free there too, so neither the iterator nor the loop
-// body may escape.
+// The metrics walk visits every metric's Metadata and every data point through
+// dataPointAttrs, so neither the iterator nor its closure may escape.
 func TestSanitizeCleanMetricsIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -340,16 +328,14 @@ func TestSanitizeCleanMetricsIsAllocationFree(t *testing.T) {
 	}
 }
 
-// The element walk runs per record on the request path of an unauthenticated
-// listener; the clean case — every payload from a well-behaved sender — must
-// stay free.
+// The element walk runs per record on an unauthenticated listener, so the
+// clean case must be free.
 func TestSanitizeCleanLogsIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
 	}
-	// The production shape has BOTH resource lists non-empty — the plumbing
-	// marker and the enricher's identity keys — so the clean walk probes each
-	// resource twice over.
+	// Both resource lists are non-empty in production, so a clean walk probes
+	// each resource twice.
 	ra := testReserved()
 	ra.Identity = NewEnricher(Config{}).SenderIdentityStrip()
 	s := NewServer(ServerConfig{ReservedAttrs: ra})
@@ -368,15 +354,10 @@ func TestSanitizeCleanLogsIsAllocationFree(t *testing.T) {
 	}
 }
 
-// The identity strip fires for HONEST senders on every push — an
-// OpenTelemetry-Operator-instrumented pod ships several of these keys on every
-// resource — so its throttle must not be consulted unless the Debug line it
-// gates would actually be written. logdedupe.Table.Allow is a process-wide
-// mutex plus a map lookup, and Table.Len is how "was it consulted?" is
-// observable: a consulted table holds the key.
-//
-// The plumbing sibling (stripReserved) deliberately keeps the opposite order —
-// its keys are ones no conformant sender sets, so it essentially never probes.
+// The identity strip fires for honest senders on every push, so its throttle
+// (a process-wide mutex and a map) must be consulted only when the Debug line
+// would be written. Table.Len shows whether it was: a consulted table holds
+// the key.
 func TestIdentityStripSkipsTheThrottleWhenDebugIsOff(t *testing.T) {
 	ra := ReservedAttrs{Identity: []string{"k8s.pod.name", "k8s.namespace.name"}}
 
@@ -388,8 +369,8 @@ func TestIdentityStripSkipsTheThrottleWhenDebugIsOff(t *testing.T) {
 		return ld
 	}
 
-	// Info: the line is discarded, so the throttle must never be touched — and
-	// the counter, which is the observable, must still move.
+	// At Info the line is discarded, so the throttle must stay untouched while
+	// the counter still moves.
 	s := NewServer(ServerConfig{
 		ReservedAttrs: ra,
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})),
@@ -403,8 +384,7 @@ func TestIdentityStripSkipsTheThrottleWhenDebugIsOff(t *testing.T) {
 		t.Errorf("kubescrape_ingest_identity_stripped_total moved %v, want 1: the counter is the observable and must not depend on the log level", got)
 	}
 
-	// Debug: the throttle is still what keeps one chatty sender from minting a
-	// line per push, so it must be consulted then.
+	// At Debug the throttle keeps a chatty sender from writing a line per push.
 	s = NewServer(ServerConfig{
 		ReservedAttrs: ra,
 		Logger:        slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelDebug})),

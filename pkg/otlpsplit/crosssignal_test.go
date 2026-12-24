@@ -2,27 +2,16 @@
 
 package otlpsplit
 
-// One table-driven test asserting the FIVE properties every splitter shares,
-// against all three of them. The three splitters' pdata halves are
-// deliberately not genericized — pdata's three type families would need an
-// adapter layer that costs more than the duplication — so the shared CONTRACT
-// is enforced here instead: a fix (or a regression) landing in one splitter
-// fails this test for the others. (Their pdata-FREE half — the chunk estimate,
-// the abandon latch, the cut rules and the over-cap accounting — is one type,
-// chunkBudget, which needs no adapter.)
+// The three splitters are not generic, since pdata's type families would need
+// an adapter layer costing more than the duplication, so this table enforces
+// their shared contract:
 //
-// The five properties:
-//
-//  1. flush-before-append at the cap: packing under-cap resources never
-//     produces an over-cap part (a resource that would overflow the current
-//     chunk flushes it first);
-//  2. a scope-less over-cap resource ships WHOLE (rejected and counted at the
-//     collector, never silently dropped);
-//  3. an empty scope's identity survives a big-resource split (it carries
-//     scope name/attributes the under-cap path preserves);
-//  4. a non-empty input never yields zero parts;
-//  5. every part's encoded size is <= the cap, EXCEPT a single leaf that alone
-//     exceeds it, which goes alone (nothing can shrink it).
+// 1. packing under-cap resources never produces an over-cap part;
+// 2. a scope-less over-cap resource ships whole, never silently dropped;
+// 3. an empty scope's identity survives a big-resource split;
+// 4. a non-empty input never yields zero parts;
+// 5. every part is within the cap, except a single leaf that alone exceeds it,
+//    which goes alone.
 
 import (
 	"strings"
@@ -35,31 +24,27 @@ import (
 )
 
 // crossSignal adapts one splitter to the shared contract. Payloads and parts
-// travel as `any`; each closure owns the type assertion for its signal.
+// travel as `any`; each closure asserts its signal's type.
 type crossSignal struct {
 	name string
-	// build returns a payload of `resources` resources, each with ONE scope of
-	// `itemsPer` leaf items carrying ~itemBytes of payload each.
+	// build returns `resources` resources, each with one scope of `itemsPer`
+	// leaf items of ~itemBytes.
 	build func(resources, itemsPer, itemBytes int) any
-	// buildScopeless returns ONE resource with NO scopes and ~attrBytes of
+	// buildScopeless returns one resource with no scopes and ~attrBytes of
 	// resource attributes.
 	buildScopeless func(attrBytes int) any
-	// buildEmptyScope returns ONE resource with two scopes: the FIRST empty
-	// but named "empty-scope", the SECOND with `itemsPer` items of ~itemBytes
-	// each (sized by the caller to exceed the cap, forcing the big split).
+	// buildEmptyScope returns one resource with two scopes: an empty one named
+	// "empty-scope", then one with `itemsPer` items of ~itemBytes. The caller
+	// sizes it past the cap to force the big split.
 	buildEmptyScope func(itemsPer, itemBytes int) any
-	// split runs the splitter.
-	split func(payload any, maxBytes int) []any
-	// splitReport runs the splitter's WithReport form, so a case can pin what
-	// the split reports as well as what it emits.
+	split           func(payload any, maxBytes int) []any
+	// splitReport also returns the split's Report.
 	splitReport func(payload any, maxBytes int) ([]any, Report)
 	// size is the exact encoded size of one payload or part.
 	size func(payload any) int
 	// leaves counts leaf items (records/data points/spans) in a payload/part.
-	leaves func(payload any) int
-	// resources counts resources in a payload/part.
-	resources func(payload any) int
-	// hasScopeNamed reports whether any scope in the part carries the name.
+	leaves        func(payload any) int
+	resources     func(payload any) int
 	hasScopeNamed func(payload any, name string) bool
 }
 
@@ -286,7 +271,7 @@ func TestCrossSignalSplitInvariants(t *testing.T) {
 		t.Run(sig.name, func(t *testing.T) {
 			t.Run("flush-before-append keeps every part within the cap", func(t *testing.T) {
 				// Many under-cap resources that together exceed the cap: the
-				// packer must flush before appending, never after.
+				// packer must flush before appending.
 				payload := sig.build(12, 3, 256)
 				if sig.size(payload) <= capBytes {
 					t.Fatalf("test payload (%d bytes) does not exceed the cap; grow it", sig.size(payload))
@@ -313,9 +298,8 @@ func TestCrossSignalSplitInvariants(t *testing.T) {
 				if len(parts) == 0 {
 					t.Fatal("a non-empty input yielded zero parts")
 				}
-				// It ships over the cap, so the collector rejects it: that is
-				// kubescrape_export_oversize_parts_total{reason="item"}, and a
-				// split that stopped counting it would hide the loss.
+				// The collector rejects this part, so a split that stopped
+				// counting it would hide the loss.
 				if rep != (Report{Oversize: 1}) {
 					t.Errorf("report = %+v, want exactly one Oversize part", rep)
 				}
@@ -329,8 +313,7 @@ func TestCrossSignalSplitInvariants(t *testing.T) {
 			})
 
 			t.Run("empty-scope identity survives a big-resource split", func(t *testing.T) {
-				// The resource exceeds the cap, so the big split runs; the empty
-				// scope carries identity the under-cap path would preserve.
+				// The resource exceeds the cap, so the big split runs.
 				payload := sig.buildEmptyScope(24, 512)
 				if sig.size(payload) <= capBytes {
 					t.Fatalf("test payload (%d bytes) does not exceed the cap; grow it", sig.size(payload))
@@ -363,7 +346,7 @@ func TestCrossSignalSplitInvariants(t *testing.T) {
 			})
 
 			t.Run("single leaf over the cap goes alone", func(t *testing.T) {
-				payload := sig.build(1, 3, 2*capBytes) // three leaves, each alone over the capBytes
+				payload := sig.build(1, 3, 2*capBytes) // three leaves, each alone over the cap
 				parts, rep := sig.splitReport(payload, capBytes)
 				if len(parts) != 3 {
 					t.Fatalf("3 over-cap leaves must yield 3 single-leaf parts, got %d", len(parts))
@@ -375,8 +358,6 @@ func TestCrossSignalSplitInvariants(t *testing.T) {
 					if got := sig.leaves(p); got != 1 {
 						t.Errorf("part %d carries %d leaves; an over-cap leaf must go alone", i, got)
 					}
-					// The one legitimate over-cap part shape: a single leaf
-					// nothing can shrink.
 					if sig.size(p) <= capBytes {
 						t.Errorf("part %d unexpectedly fits the cap; the fixture leaf is too small", i)
 					}

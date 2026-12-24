@@ -11,13 +11,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// A degenerate ServiceMonitor targetPort must resolve to NOTHING — not fall
-// through to name matching where an Int-typed value's empty StrVal (or an empty
-// String) matches an UNNAMED container port by "" == "" and fabricates a
-// phantom target prometheus-operator would never scrape.
+// A degenerate targetPort must resolve to nothing, not match an unnamed
+// container port by "" == "".
 func TestMonitorDegenerateTargetPortNoPhantom(t *testing.T) {
 	pod := basePod()
-	// An unnamed container port: the phantom-match target.
 	pod.Containers[0].Ports = append(pod.Containers[0].Ports,
 		kubemeta.ContainerPort{Name: "", Port: 6666})
 	svc := monitorService()
@@ -33,7 +30,6 @@ func TestMonitorDegenerateTargetPortNoPhantom(t *testing.T) {
 		}
 	}
 
-	// A real name still resolves (regression guard for the fix).
 	named := intstr.FromString("web")
 	ts := MonitorTargets(pod, svc, "m", servicemonitors.Endpoint{TargetPort: &named})
 	if len(ts) != 1 || ts[0].URL != "http://10.0.0.5:8080/metrics" {
@@ -41,8 +37,7 @@ func TestMonitorDegenerateTargetPortNoPhantom(t *testing.T) {
 	}
 }
 
-// When an endpoint sets BOTH port and targetPort, `port` wins — matching
-// prometheus-operator's precedence (targetPort is its deprecated fallback).
+// `port` wins over targetPort, as in prometheus-operator.
 func TestMonitorPortWinsOverTargetPort(t *testing.T) {
 	pod := basePod()
 	svc := monitorService()
@@ -53,7 +48,7 @@ func TestMonitorPortWinsOverTargetPort(t *testing.T) {
 	if len(ts) != 1 || ts[0].Port != 9090 {
 		t.Fatalf("port precedence broken: %+v (want the `port`-resolved 9090, not targetPort's 8080)", ts)
 	}
-	// An unresolvable `port` does NOT fall back to targetPort (operator parity).
+	// An unresolvable `port` does not fall back to targetPort.
 	if ts := MonitorTargets(pod, svc, "m", servicemonitors.Endpoint{
 		Port: "nope", TargetPort: &tp,
 	}); ts != nil {
@@ -61,11 +56,7 @@ func TestMonitorPortWinsOverTargetPort(t *testing.T) {
 	}
 }
 
-// The same degenerate targetPort values through the POD MONITOR path. Only the
-// ServiceMonitor arm was covered, so deleting containerPortByName's empty-name
-// guard passed the whole suite while making this path fabricate targets
-// against an unnamed container port — it reached containerPortByName without
-// monitorPodPort's Type check, which both kinds now share (targetPortOnPod).
+// The same values through the PodMonitor path.
 func TestPodMonitorDegenerateTargetPortNoPhantom(t *testing.T) {
 	pod := basePod()
 	pod.Containers[0].Ports = append(pod.Containers[0].Ports,
@@ -81,14 +72,11 @@ func TestPodMonitorDegenerateTargetPortNoPhantom(t *testing.T) {
 			t.Fatalf("%s targetPort fabricated a target: %+v", name, ts)
 		}
 	}
-	// Neither port nor targetPort: caught by PodMonitorTargets' OWN early
-	// guard, before containerPortByName is reached. Kept here to bracket the
-	// degenerate set, not because it exercises the empty-name guard above.
+	// Caught by PodMonitorTargets' own guard, before containerPortByName.
 	if ts := PodMonitorTargets(pod, "ns/pm", servicemonitors.Endpoint{}); ts != nil {
 		t.Fatalf("empty endpoint fabricated a target: %+v", ts)
 	}
 
-	// A real name still resolves, and a real number still resolves.
 	named := intstr.FromString("web")
 	if ts := PodMonitorTargets(pod, "ns/pm", servicemonitors.Endpoint{TargetPort: &named}); len(ts) != 1 {
 		t.Fatalf("named targetPort broke: %+v", ts)
@@ -99,13 +87,8 @@ func TestPodMonitorDegenerateTargetPortNoPhantom(t *testing.T) {
 	}
 }
 
-// Both monitor kinds resolve a targetPort through ONE function
-// (targetPortOnPod). They open-coded it twice, and the PodMonitor copy had no
-// Type check: it agreed with the ServiceMonitor one only because
-// containerPortByName happens to refuse an empty name. The last case is the
-// shape that contract left open — an Int-typed value carrying a StrVal, which
-// no JSON-decoded CR produces but a hand-built Endpoint can — where the
-// PodMonitor copy resolved the NAME and the ServiceMonitor copy refused it.
+// Both kinds must resolve a targetPort identically, including an Int-typed
+// value carrying a StrVal, which only a hand-built Endpoint can hold.
 func TestBothMonitorKindsResolveATargetPortIdentically(t *testing.T) {
 	pod := basePod()
 	pod.Containers[0].Ports = append(pod.Containers[0].Ports,

@@ -7,32 +7,14 @@ import (
 	"sync/atomic"
 )
 
-// genCache is a two-generation cache keyed by a string, for values whose
-// computation costs orders of magnitude more than the lookup: a compiled
-// regexp, a filter verdict, a prefixed label key. Every one of them is
-// evaluated once per RESOURCE BUILT, and a split path builds one resource per
-// described object.
+// genCache is a two-generation cache keyed by a string. A hit in the previous
+// generation is promoted, so entries in use survive a rotation, and memory stays
+// bounded at 2x the cap.
 //
-// The cap is an EVICTION, not an admission stop. Both bound memory; only one
-// bounds the work. Refusing to admit past the cap turns a working set LARGER
-// than the cap into a recompute on every single call — measured at ~30µs
-// against ~25ns for a cached pattern — on exactly the data-derived input the
-// cap exists for (a template composing a regex from a label value). At the cap
-// the current generation is retired to the previous one and a fresh generation
-// starts; a lookup checks both and PROMOTES a previous-generation hit, so
-// entries in continuous use survive a rotation and memory stays bounded at 2x
-// the cap.
+// At the cap it must evict, never refuse to admit: refusing would recompute on
+// every call once the working set exceeds the cap.
 //
-// A COUNT bounds memory only while entries are alike in size. Where one entry
-// can cost a million times another (a compiled regexp: a few hundred bytes for
-// a route pattern, tens of MB for a repeat-heavy one) the cache is also given a
-// WEIGHT budget (newWeightedGenCache): a generation rotates at whichever of the
-// two it reaches first, so memory is bounded at about 2x the weight budget
-// (plus one entry's weight per generation, the one that crossed it) however
-// the entries are sized.
-//
-// Hits are lock-free (one atomic pointer load plus a sync.Map read); the mutex
-// is taken only to admit an entry. A nil *genCache is a no-op cache.
+// Hits in the current generation are lock-free. A nil *genCache is a no-op cache.
 type genCache[V any] struct {
 	mu   sync.Mutex
 	cur  atomic.Pointer[sync.Map]
@@ -52,17 +34,15 @@ func newGenCache[V any](limit int) *genCache[V] {
 	return c
 }
 
-// newWeightedGenCache is newGenCache that also rotates once the weight
-// admitted into the current generation reaches maxWeight.
+// newWeightedGenCache is newGenCache that also rotates once the weight admitted into
+// the current generation reaches maxWeight, for entries that differ widely in size.
 func newWeightedGenCache[V any](limit, maxWeight int, weigh func(V) int) *genCache[V] {
 	c := newGenCache[V](limit)
 	c.weigh, c.maxWeight = weigh, maxWeight
 	return c
 }
 
-// load returns a cached value. A hit in the previous generation is promoted
-// into the current one, which is what keeps a hot entry cached across
-// rotations.
+// load returns a cached value, promoting a hit in the previous generation.
 func (c *genCache[V]) load(key string) (V, bool) {
 	var zero V
 	if c == nil {

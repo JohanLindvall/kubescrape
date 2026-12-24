@@ -2,17 +2,10 @@
 
 package server
 
-// The rotation of the shared /v1/scrape-auth token, end to end over the route
-// an agent actually calls — not just over the accept set.
-//
-// TestScrapeAuthAcceptsRotationSet pins the half that was always there (the
-// PREVIOUS token keeps working while a client catches up). This pins the other
-// half: the agent and the service read the SAME Secret through two
-// independently-cadenced readers, so about half the time it is the AGENT that
-// re-reads first and presents a token the service has not read yet. There is no
-// grace window for that direction — the service cannot accept a value it has
-// never seen — so it was a hard 401 until the service's own re-read came round,
-// up to a full minute later, on every agent whose copy led.
+// The agent and the service read the same Secret on independent cadences, so an
+// agent may present a rotated token before the service has read it. That must
+// not be a 401 until the service's next periodic read.
+// TestScrapeAuthAcceptsRotationSet covers the previous token's grace window.
 
 import (
 	"log/slog"
@@ -31,8 +24,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// testClock is mutex-guarded because the handler reads it on the server's
-// goroutine while the test advances it.
+// testClock is locked because the handler reads it on the server's goroutine.
 type testClock struct {
 	mu sync.Mutex
 	t  time.Time
@@ -91,13 +83,13 @@ func TestScrapeAuthAcceptsATokenTheAgentRotatedToFirst(t *testing.T) {
 		t.Fatalf("before the rotation: %d %s", code, body)
 	}
 
-	// A minute in, the service's own ticker re-reads (nothing has changed) —
-	// which is what puts its cadence AHEAD of the agent's inside the minute.
+	// The service re-reads on its own ticker, which puts it out of phase with
+	// the agent.
 	clk.advance(time.Minute)
 	rt.Tokens()
 
-	// The Secret is patched, and two seconds later an agent — whose own
-	// per-minute re-read happened to fall in between — presents the new token.
+	// The Secret changes, and an agent that has just re-read presents the new
+	// token.
 	clk.advance(time.Second)
 	if err := os.WriteFile(path, []byte("new-token"), 0o600); err != nil {
 		t.Fatal(err)
@@ -108,9 +100,7 @@ func TestScrapeAuthAcceptsATokenTheAgentRotatedToFirst(t *testing.T) {
 		t.Fatalf("GET /v1/scrape-auth with the rotated token = %d %q; an agent that re-read the "+
 			"shared Secret before the service did must not be 401'd for it", code, body)
 	}
-	// The agents that have NOT re-read yet keep working for the grace window:
-	// the two directions are covered by two different mechanisms and both have
-	// to hold at once.
+	// Agents that have not re-read yet keep working for the grace window.
 	if code, body := get(t, url, "Bearer old-token"); code != 200 {
 		t.Fatalf("GET /v1/scrape-auth with the predecessor = %d %q; the grace window covers every "+
 			"agent that has not re-read yet", code, body)

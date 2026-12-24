@@ -22,16 +22,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// This package had NO observability at all — no metric, no log line, at any
-// level — while every one of its failure paths answers by returning nil and
-// letting the caller serve a bare owner reference. That response is
-// well-formed, so a missing RBAC rule or an informer that never synced
-// degraded service.name (and half the Prometheus job) for every pod under the
-// owner, with nothing anywhere to say so.
+// A failed resolve still answers with a well-formed bare owner reference, so each
+// failure must be counted and logged or nothing says why service.name degraded.
 
-// errLister is a GenericLister whose Get always fails, standing in for a cache
-// that cannot answer (the shape a revoked RBAC rule takes: the informer's LIST
-// 403-loops and the lister errors).
+// errLister stands in for a cache that cannot answer, as after a revoked RBAC rule.
 type errLister struct{ err error }
 
 func (l errLister) List(labels.Selector) ([]runtime.Object, error) { return nil, l.err }
@@ -45,15 +39,13 @@ type errNSLister struct{ err error }
 func (l errNSLister) List(labels.Selector) ([]runtime.Object, error) { return nil, l.err }
 func (l errNSLister) Get(string) (runtime.Object, error)             { return nil, l.err }
 
-// capture builds a Debug-level logger over a buffer, so a test can assert on
-// the Debug lines too — the level most of these failures log at.
+// capture builds a Debug-level logger over a buffer.
 func capture(t *testing.T) (*slog.Logger, *bytes.Buffer) {
 	t.Helper()
 	buf := &bytes.Buffer{}
 	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})), buf
 }
 
-// withLister builds a Resolver over one fake lister, with the log captured.
 func withLister(t *testing.T, gvr schema.GroupVersionResource, l cache.GenericLister) (*Resolver, *bytes.Buffer) {
 	t.Helper()
 	r := NewFromListers(map[schema.GroupVersionResource]cache.GenericLister{gvr: l})
@@ -66,8 +58,7 @@ func counter(kind, reason string) float64 {
 	return obs.OwnerResolveFailures.WithLabelValues(kind, reason).Value()
 }
 
-// A cache that ERRORS (not "does not have it") is the RBAC-shaped case: it must
-// warn, not merely tick a Debug line, because nobody meant it to happen.
+// A cache that errors, unlike a miss, is never intended, so it must warn.
 func TestListerErrorIsCountedAndWarned(t *testing.T) {
 	before := counter("ReplicaSet", reasonListerError)
 	r, buf := withLister(t, ReplicaSetGVR, errLister{errors.New("forbidden: replicasets is forbidden")})
@@ -93,8 +84,8 @@ func TestListerErrorIsCountedAndWarned(t *testing.T) {
 	}
 }
 
-// NotFound is the one ordinary failure: counted under its own reason and logged
-// at Debug, so a cluster with tombstoned owners does not warn all day.
+// NotFound is ordinary: Debug, so a cluster with tombstoned owners does not warn all
+// day.
 func TestNotFoundIsCountedAtDebug(t *testing.T) {
 	before := counter("ReplicaSet", reasonNotFound)
 	notFound := apierrors.NewNotFound(ReplicaSetGVR.GroupResource(), "web-abc")
@@ -115,8 +106,8 @@ func TestNotFoundIsCountedAtDebug(t *testing.T) {
 	}
 }
 
-// A kind in AllGVRs with no informer wired for it is a wiring bug that strips
-// every pod of that owner's labels; it warns.
+// A kind in AllGVRs with no informer is a wiring bug that strips every pod of that
+// owner's labels, so it warns.
 func TestMissingInformerIsCountedAndWarned(t *testing.T) {
 	before := counter("Job", reasonNoInformer)
 	r, buf := withLister(t, ReplicaSetGVR, errLister{errors.New("unused")})
@@ -133,13 +124,11 @@ func TestMissingInformerIsCountedAndWarned(t *testing.T) {
 	}
 }
 
-// An informer built for the wrong type answers with an object this package
-// cannot read. Also a wiring bug, also a warning.
+// Also a wiring bug, so also a warning.
 func TestWrongCachedTypeIsCountedAndWarned(t *testing.T) {
 	before := counter("Namespace", reasonWrongType)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
-	// A Pod, not a PartialObjectMetadata: exactly what a metadata informer
-	// wired from the typed factory by mistake would cache.
+	// What a metadata informer wired from the typed factory would cache.
 	if err := indexer.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prod"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -156,10 +145,8 @@ func TestWrongCachedTypeIsCountedAndWarned(t *testing.T) {
 	}
 }
 
-// An unparseable apiVersion can never match a watched kind. It must be counted
-// exactly ONCE per reference: ownerKind is the silent shared helper and ownerRow
-// its one reporting caller, so a report moved into the helper — or a second
-// lookup of the same reference — would double every occurrence.
+// Counted exactly once per reference: ownerKind stays silent and ownerRow is its one
+// reporting caller.
 func TestBadAPIVersionIsCountedOnce(t *testing.T) {
 	before := counter("ReplicaSet", reasonBadAPIVersion)
 	r, buf := withLister(t, ReplicaSetGVR, errLister{errors.New("unused")})
@@ -179,9 +166,8 @@ func TestBadAPIVersionIsCountedOnce(t *testing.T) {
 	}
 }
 
-// A Kind nobody watches must not mint a label value: ownerReferences name
-// arbitrary CRDs, and the metric's cardinality has to stay a property of
-// ownerKinds.
+// ownerReferences can name arbitrary CRDs, so an unwatched Kind must not mint a
+// label value.
 func TestBadAPIVersionOfAnUnwatchedKindIsLabelledUnknown(t *testing.T) {
 	before := counter("unknown", reasonBadAPIVersion)
 	r, _ := withLister(t, ReplicaSetGVR, errLister{errors.New("unused")})
@@ -198,9 +184,8 @@ func TestBadAPIVersionOfAnUnwatchedKindIsLabelledUnknown(t *testing.T) {
 	}
 }
 
-// The UID cross-check REFUSES a read that succeeded — the owner was recreated
-// under its old name — and the pod loses its owner's labels either way. It is a
-// different story from a miss, so it has its own reason.
+// An owner recreated under its old name is a refused read, not a miss, so it has its
+// own reason.
 func TestUIDMismatchIsCounted(t *testing.T) {
 	before := counter("ReplicaSet", reasonUIDMismatch)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
@@ -227,8 +212,8 @@ func TestUIDMismatchIsCounted(t *testing.T) {
 	}
 }
 
-// A successful resolve reports nothing: this runs once per owner reference per
-// pod per targets request, on the route every agent polls each cycle.
+// This runs per owner reference per pod on every targets request, so success must
+// be silent.
 func TestSuccessfulResolveIsSilent(t *testing.T) {
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
 	rs := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{
@@ -248,8 +233,7 @@ func TestSuccessfulResolveIsSilent(t *testing.T) {
 	}
 }
 
-// The throttle is what keeps a fleet-wide condition to one line per object per
-// window; without it every agent's every poll re-logs the same failure.
+// Every agent's every poll would otherwise re-log the same failure.
 func TestRepeatedFailureLogsOnceButCountsEveryTime(t *testing.T) {
 	before := counter("ReplicaSet", reasonListerError)
 	r, buf := withLister(t, ReplicaSetGVR, errLister{errors.New("forbidden")})
@@ -269,8 +253,8 @@ func TestRepeatedFailureLogsOnceButCountsEveryTime(t *testing.T) {
 	}
 }
 
-// A Resolver built without the constructor (the tests' hand-written get) still
-// counts; it just cannot log. Nothing may panic on the nil table.
+// Without the constructor there is no throttle table; it still counts and must not
+// panic.
 func TestResolverWithoutThrottleStillCounts(t *testing.T) {
 	before := counter("Job", reasonNoInformer)
 	r := &Resolver{get: func(schema.GroupVersionResource, string, string) *metav1.PartialObjectMetadata { return nil }}
@@ -280,10 +264,8 @@ func TestResolverWithoutThrottleStillCounts(t *testing.T) {
 	}
 }
 
-// A Debug line the handler is going to DROP must not spend a throttle slot:
-// the table is bounded and saturation suppresses permanently, so slots burned
-// at Info would silently disable the reporting the moment someone raises the
-// level to look.
+// The throttle table is bounded and saturation suppresses permanently, so a Debug
+// line the handler will drop must not spend a slot.
 func TestInfoLevelDoesNotSpendADebugThrottleSlot(t *testing.T) {
 	notFound := apierrors.NewNotFound(ReplicaSetGVR.GroupResource(), "web-abc")
 	r, _ := withLister(t, ReplicaSetGVR, errLister{notFound})
@@ -308,16 +290,13 @@ func TestInfoLevelDoesNotSpendADebugThrottleSlot(t *testing.T) {
 	}
 }
 
-// The RBAC-shaped warning must not be starved by ordinary not_found chatter.
-// They are independent conditions, so they get independent tables: one shared
-// table plus logdedupe's suppress-never-clear rule would make the starvation
-// permanent, and silent.
+// The warning and the ordinary not_found lines need separate throttle tables: a
+// shared one that saturated would suppress the warning permanently.
 func TestOrdinaryMissesCannotStarveTheRBACWarning(t *testing.T) {
 	notFound := apierrors.NewNotFound(ReplicaSetGVR.GroupResource(), "x")
 	r, buf := withLister(t, ReplicaSetGVR, errLister{notFound})
 
 	ctrl := true
-	// Saturate the DEBUG table with distinct objects, well past its cap.
 	for i := range maxResolveWarnKeys + 10 {
 		r.Resolve("default", []metav1.OwnerReference{{
 			APIVersion: "apps/v1", Kind: "ReplicaSet",
@@ -325,7 +304,6 @@ func TestOrdinaryMissesCannotStarveTheRBACWarning(t *testing.T) {
 		}})
 	}
 
-	// Now the condition an operator actually needs to see.
 	r.get = func(schema.GroupVersionResource, string, string) *metav1.PartialObjectMetadata {
 		r.report(ReplicaSetGVR, "default", "critical", reasonListerError, errors.New("forbidden"))
 		return nil

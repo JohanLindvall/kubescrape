@@ -12,17 +12,10 @@ import (
 	"strings"
 )
 
-// Named templates. The chart hands one block of arguments to several workloads
-// through a `{{- define "name" }}` in _helpers.tpl, included where each
-// workload's args are — the -otlp-* flags of the three workloads that run the
-// agent binary are written ONCE that way, because as three hand-kept copies they
-// drifted three times. Read as text, though, an including template shows only
-// its include line: every flag the helper passes would be invisible to Flags,
-// which would then report "pass" for flags it never saw, on precisely the
-// blocks shared most widely, and internal/chartcheck's values-path scan could
-// not derive the values feeding them. ExpandIncludes puts a helper's body back
-// where helm renders it, so both scans read what the workload actually passes,
-// classified by the document that includes it.
+// The chart passes one block of arguments to several workloads through a named
+// template in _helpers.tpl. Read as text, an including template shows only its
+// include line, so the flags the helper passes would go unchecked. ExpandIncludes
+// puts the helper's body back where helm renders it.
 
 // Helper is one named template: its body, with template comments blanked, and
 // where the body starts.
@@ -32,9 +25,8 @@ type Helper struct {
 	Line  int      // 1-based line number of Lines[0] in File
 }
 
-// Line is one line of a template after ExpandIncludes, with the place it came
-// from: "<file>:<line>" of its own source, so a line an include brought in
-// names the helper's file and line, which is the text to edit.
+// Line is one line of a template after ExpandIncludes. Where is the "<file>:<line>"
+// of its own source, so a line from a helper names the helper's file.
 type Line struct {
 	Text  string
 	Where string
@@ -45,10 +37,9 @@ var (
 	defineLine = regexp.MustCompile(`^[ \t]*\{\{-?[ \t]*define[ \t]+"([^"]+)"[ \t]*-?\}\}[ \t]*$`)
 	// endLine is a line holding an end action and nothing else.
 	endLine = regexp.MustCompile(`^[ \t]*\{\{-?[ \t]*end[ \t]*-?\}\}[ \t]*$`)
-	// soleInclude is a line holding exactly one include action, which is how a
-	// template splices a helper's lines into a block (`| nindent N` or not).
-	// An include INSIDE a value (`image: {{ include "kubescrape.image" . }}`)
-	// renders one scalar, never lines, and is left alone.
+	// soleInclude is a line holding exactly one include action, which splices a
+	// helper's lines into a block. An include inside a value renders one scalar
+	// and is left alone.
 	soleInclude = regexp.MustCompile(`^[ \t]*\{\{-?[ \t]*include[ \t]+"([^"]+)"[^}]*\}\}[ \t]*$`)
 	// templateAction is any template action; its first group is the body.
 	templateAction = regexp.MustCompile(`\{\{-?\s*(.*?)\s*-?\}\}`)
@@ -68,13 +59,12 @@ func opensBlock(body string) bool {
 	return false
 }
 
-// Helpers reads every named template defined under dirs — in a .tpl file or a
-// manifest, since helm accepts a define in either — keyed by name.
+// Helpers reads every named template defined under dirs, in .tpl files and
+// manifests, keyed by name.
 //
-// It reads a template LINE BY LINE, so a define must sit alone on its line and
-// its end on another; a body sharing a line with either, an unterminated
-// define and a name defined twice are all errors rather than a guess, since a
-// helper read wrong is a set of flags checked wrong.
+// It reads line by line, so a define and its end must each be alone on a line. A
+// shared line, an unterminated define and a duplicate name are errors, since a
+// misread helper means flags checked wrong.
 func Helpers(dirs ...string) (map[string]Helper, error) {
 	var files []string
 	for _, dir := range dirs {
@@ -146,14 +136,12 @@ func readHelpers(file, src string, out map[string]Helper) error {
 	return nil
 }
 
-// ExpandIncludes returns src — one template file, named file — line by line
-// with its template comments blanked (helm never renders them) and every line
-// that is a sole include of a helper in helpers replaced by that helper's
-// body, recursively. An include naming no known helper is kept as it is.
+// ExpandIncludes returns the lines of src, a template file named file, with
+// template comments blanked and every sole include of a known helper replaced by
+// that helper's body, recursively. An unknown include is kept as is.
 //
-// The body is spliced in as written: its indentation is the helper's own, not
-// what a `| nindent N` would give it, which is fine for a line scanner (both
-// argument grammars allow any indentation) and would not be for YAML.
+// The body keeps its own indentation, which is fine for a line scanner but not for
+// YAML.
 func ExpandIncludes(file, src string, helpers map[string]Helper) ([]Line, error) {
 	var out []Line
 	err := expandLines(&out, filepath.Base(file), strings.Split(stripTemplateComments(src), "\n"), 1, helpers, 0)

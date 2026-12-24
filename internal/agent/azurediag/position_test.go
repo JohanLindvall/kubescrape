@@ -6,13 +6,11 @@ package azurediag
 // consumer group against kfake.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +21,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 const (
@@ -33,24 +32,11 @@ const (
 	testWait = 30 * time.Second
 )
 
-// syncLog is a log sink that the reader and kgo write to concurrently.
-type syncLog struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
+type syncLog struct{ testsupport.LogBuffer }
 
-func (l *syncLog) Write(p []byte) (int, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.buf.Write(p)
-}
-
-// linesWith returns the logged lines containing every one of wants.
 func (l *syncLog) linesWith(wants ...string) []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	var out []string
-	for line := range strings.Lines(l.buf.String()) {
+	for line := range strings.Lines(l.String()) {
 		if !slices.ContainsFunc(wants, func(w string) bool { return !strings.Contains(line, w) }) {
 			out = append(out, line)
 		}
@@ -160,19 +146,6 @@ func waitCommitted(t *testing.T, cluster *kfake.Cluster, group, hub string, want
 	}
 }
 
-// waitUntil polls for a state that nothing signals.
-func waitUntil(t *testing.T, what string, reached func() bool) {
-	t.Helper()
-	ctx := testContext(t)
-	for !reached() {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %s", what)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-}
-
 func waitDelivered(t *testing.T, exp *captureExporter, enough func([]string) bool) []string {
 	t.Helper()
 	var got []string
@@ -181,7 +154,7 @@ func waitDelivered(t *testing.T, exp *captureExporter, enough func([]string) boo
 			t.Logf("delivered %v", got)
 		}
 	})
-	waitUntil(t, "the records to be delivered", func() bool {
+	testsupport.WaitFor(t, "the records to be delivered", func() bool {
 		got = delivered(exp)
 		return enough(got)
 	})
@@ -454,7 +427,7 @@ func TestRetriableErrorOnOneHubLeavesTheOthersCommitted(t *testing.T) {
 func (rr *runningReader) waitDiscovered(t *testing.T, hub string) {
 	t.Helper()
 	cl := <-rr.clients
-	waitUntil(t, "the new hub assigned", func() bool {
+	testsupport.WaitFor(t, "the new hub assigned", func() bool {
 		cl.ForceMetadataRefresh() // stands in for the periodic refresh
 		return len(rr.log.linesWith("partitions assigned", "topics="+hub)) > 0
 	})

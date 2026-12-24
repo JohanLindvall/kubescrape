@@ -12,14 +12,8 @@ import (
 	"testing"
 )
 
-// TestGoneFileMidDrainExportFailureDoesNotSettle is the vanished-file path's
-// rule for a drain cut by a FAILED EXPORT rather than by the cap: the batch
-// fills mid-drain, its flush fails and rewinds the fd, and the drain reports
-// itself unfinished. goneEnd has not been stamped yet on a first cycle, so a
-// settle gate that reads "committed >= goneEnd" as "nothing owed" released the
-// fd — the ONLY handle to the unlinked inode — with every line past the rewind
-// still behind it, and no counter moved. A pod deleted during a collector
-// outage is exactly this shape, and it is the case the gone drain exists for.
+// A flush that fails mid-drain rewinds the fd before goneEnd is stamped. Settling then
+// would release the only handle to the unlinked inode with its lines unread and uncounted.
 func TestGoneFileMidDrainExportFailureDoesNotSettle(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -30,8 +24,7 @@ func TestGoneFileMidDrainExportFailureDoesNotSettle(t *testing.T) {
 
 	ts := timeNowCRI()
 	line := func(i int) string { return fmt.Sprintf("%s stdout F %04d %s", ts, i, strings.Repeat("y", 40)) }
-	// One line first, so the file is opened and its fd held before the rest
-	// arrives; then the backlog the drain will read from that fd.
+	// The first line gets the file opened; the drain reads the rest from that fd.
 	writeLog(t, dir, line(0))
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
@@ -52,8 +45,7 @@ func TestGoneFileMidDrainExportFailureDoesNotSettle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Unlink while the fd is held, and let the drain's first mid-way flush
-	// (three attempts) fail: the fd is rewound under the drain.
+	// The drain's first mid-way flush (three attempts) fails and rewinds the fd.
 	if err := os.Remove(filepath.Join(dir, logName)); err != nil {
 		t.Fatal(err)
 	}
@@ -79,13 +71,8 @@ func TestGoneFileMidDrainExportFailureDoesNotSettle(t *testing.T) {
 	}
 }
 
-// K pods deleted during a collector outage must not cost K export cycles per
-// sweep. The gone branch used to flush once PER FILE, so each vanished file
-// paid a whole exportWithRetry budget (three attempts plus backoff, or three
-// export timeouts against a blackholed collector) on the single sweep
-// goroutine, every sweep — each failure rewinds the gone fd and the next sweep
-// re-drains and re-fails — with no other file read and no rotation observed
-// for the duration.
+// Gone files share one flush per sweep: a flush each would cost every deleted pod a full
+// retry budget on the one sweep goroutine while the collector is down.
 func TestGoneFilesShareOneFlushPerSweep(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()

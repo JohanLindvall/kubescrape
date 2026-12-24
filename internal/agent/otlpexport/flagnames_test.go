@@ -2,13 +2,10 @@
 
 package otlpexport
 
-// A remediation hint is copied into DaemonSet args by the operator it helps, so
-// a flag it names that neither binary registers is worse than no hint: the
-// fleet exits 2 on `flag provided but not defined`. Diagnose named
-// -otlp-ca-file and -otlp-insecure-skip-verify (the flags are -otlp-tls-*) and
-// a test pinned the misspelling. The guard is over the package's SOURCE rather
-// than Diagnose's outputs, so a new hint arm, a warning's `flag=` value or a
-// comment naming a flag is covered the day it is written.
+// Operators copy a remediation hint into the DaemonSet args, and a flag that
+// neither binary registers makes the fleet exit 2. The guard scans the
+// package's source, comments included, rather than Diagnose's outputs, so new
+// hints are covered too.
 
 import (
 	"flag"
@@ -21,10 +18,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 )
 
-// perBinaryOTLPFlags are the -otlp-* flags ONE binary registers beside the
-// shared block. They live in the two mains, which this package cannot import;
-// each is covered there by TestFlagsAreMentionedInConfigurationDoc and the
-// generated docs/FLAGS.md, so a rename there fails that side.
+// perBinaryOTLPFlags are the -otlp-* flags one binary registers beside the
+// shared block, in mains this package cannot import.
+// TestFlagsAreMentionedInConfigurationDoc covers a rename there.
 var perBinaryOTLPFlags = map[string]string{
 	"otlp-retry-attempts": "kubescrape-agent",
 	"otlp-retry-backoff":  "kubescrape-agent",

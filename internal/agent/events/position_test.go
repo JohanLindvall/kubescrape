@@ -22,8 +22,8 @@ func store(t *testing.T) (*ConfigMapStore, *fake.Clientset) {
 	return &ConfigMapStore{Client: c, Namespace: "monitoring", Name: "kubescrape-events-position"}, c
 }
 
-// A missing ConfigMap is a cold start, not an error: the successor of a pod
-// that never checkpointed must apply the start policy rather than fail.
+// The successor of a pod that never checkpointed must apply the start policy rather than
+// fail.
 func TestPositionMissingIsColdStart(t *testing.T) {
 	s, _ := store(t)
 	pos, found, err := s.Load(context.Background())
@@ -32,7 +32,6 @@ func TestPositionMissingIsColdStart(t *testing.T) {
 	}
 }
 
-// Save creates the ConfigMap on first use, then updates it; Load round-trips.
 func TestPositionSaveCreatesThenUpdates(t *testing.T) {
 	s, c := store(t)
 	ctx := context.Background()
@@ -55,16 +54,14 @@ func TestPositionSaveCreatesThenUpdates(t *testing.T) {
 	if got, _, _ = s.Load(ctx); got.ResourceVersion != "20" {
 		t.Fatalf("after update = %q, want 20", got.ResourceVersion)
 	}
-	// One object, one key — a write is atomic.
+	// One object, one key: a write is atomic.
 	cms, _ := c.CoreV1().ConfigMaps("monitoring").List(ctx, metav1.ListOptions{})
 	if len(cms.Items) != 1 || len(cms.Items[0].Data) != 1 {
 		t.Fatalf("want exactly one ConfigMap with one key, got %d/%v", len(cms.Items), cms.Items)
 	}
 }
 
-// An unparseable position is reported as an ERROR (not silently as a cold
-// start): the caller counts it, so a corrupt checkpoint can never masquerade
-// as a first run the way an empty one does.
+// A corrupt position is an error, so it cannot pass for a first run.
 func TestPositionCorruptIsReported(t *testing.T) {
 	s, c := store(t)
 	ctx := context.Background()
@@ -80,9 +77,8 @@ func TestPositionCorruptIsReported(t *testing.T) {
 	}
 }
 
-// A conflicting write (a replica that has not noticed it lost the lease)
-// retries rather than failing. Either value is safe: the position is a lower
-// bound on what was delivered, so a stale write only replays.
+// A replica that has not noticed it lost the lease can cause a conflict. Retrying is
+// safe: the position is a lower bound, so a stale write only replays.
 func TestPositionRetriesOnConflict(t *testing.T) {
 	s, c := store(t)
 	ctx := context.Background()

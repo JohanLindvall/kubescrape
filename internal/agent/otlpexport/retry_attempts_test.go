@@ -13,8 +13,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/backoff"
 )
 
-// Retry with attempts <= 0 must still send exactly once: returning nil without
-// calling send would report a success for a send that never happened.
+// Returning nil without calling send would report success for a send that never
+// happened.
 func TestRetryAttemptsBelowOneStillSendsOnce(t *testing.T) {
 	for _, attempts := range []int{0, -1} {
 		calls := 0
@@ -31,9 +31,8 @@ func TestRetryAttemptsBelowOneStillSendsOnce(t *testing.T) {
 	}
 }
 
-// Retry's doubling stops at backoff.Cap: attempts is the operator's
-// -otlp-retry-attempts, which has no upper bound, and an uncapped doubling
-// made the tenth wait 256s.
+// -otlp-retry-attempts has no upper bound, so uncapped doubling would reach
+// waits of many minutes.
 func TestRetryBackoffNeverWaitsPastTheCap(t *testing.T) {
 	var waits []time.Duration
 	done, cancel := context.WithCancel(context.Background())
@@ -70,8 +69,8 @@ func TestRetryBackoffNeverWaitsPastTheCap(t *testing.T) {
 		t.Fatalf("last wait %v, want the doubling to have reached the %v cap", last, backoff.Cap)
 	}
 
-	// An -otlp-retry-backoff ABOVE the cap is clamped too, the first wait
-	// included, and the waits never shrink: it used to wait 1m, then 30s, 30s.
+	// An initial backoff above the cap is clamped too, and the waits never
+	// shrink.
 	waits = nil
 	_ = Retry(context.Background(), 4, time.Minute, func() error { return errors.New("collector down") })
 	for i, w := range waits {
@@ -84,9 +83,7 @@ func TestRetryBackoffNeverWaitsPastTheCap(t *testing.T) {
 	}
 }
 
-// The disk-buffer drain's per-cycle floor is the same flag, and it is clamped
-// the same way: a 1m -otlp-retry-backoff made every drain cycle wait 1m, then
-// 30s, and climb back to 1m at the next cycle's floor.
+// The drain's per-cycle floor is the same flag and is clamped the same way.
 func TestDrainBackoffFloorNeverExceedsTheCap(t *testing.T) {
 	s := &sink[plog.Logs]{
 		kind:    "logs",

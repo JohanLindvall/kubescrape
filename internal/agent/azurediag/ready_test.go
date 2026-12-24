@@ -2,8 +2,6 @@
 
 package azurediag
 
-// When the reader reports ready, over a real consumer group against kfake.
-
 import (
 	"context"
 	"fmt"
@@ -19,6 +17,7 @@ import (
 	"github.com/twmb/franz-go/pkg/sasl/plain"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func (rr *runningReader) waitReady(t *testing.T) {
@@ -39,10 +38,9 @@ func (rr *runningReader) wantNotReady(t *testing.T) {
 	}
 }
 
-// waitLogged waits for n lines containing every one of wants.
 func (rr *runningReader) waitLogged(t *testing.T, n int, wants ...string) {
 	t.Helper()
-	waitUntil(t, fmt.Sprintf("%d log lines with %q", n, wants), func() bool { return len(rr.log.linesWith(wants...)) >= n })
+	testsupport.WaitFor(t, fmt.Sprintf("%d log lines with %q", n, wants), func() bool { return len(rr.log.linesWith(wants...)) >= n })
 }
 
 func refuseCommits(cluster *kfake.Cluster, count int) *kfake.FaultHandle {
@@ -100,7 +98,7 @@ func TestReaderWithoutReadPermissionStaysNotReady(t *testing.T) {
 				r.cfg.Kafka.Mechanism = plain.Auth{User: "reader", Pass: "reader-pw"}.AsMechanism()
 			})
 			// The third attempt follows the evaluation of the first two.
-			waitUntil(t, "three refused attempts", func() bool { return obs.AzureCommitErrors.Value()-before >= 3 })
+			testsupport.WaitFor(t, "three refused attempts", func() bool { return obs.AzureCommitErrors.Value()-before >= 3 })
 			rr.wantNotReady(t)
 			if got := rr.log.linesWith("starting position", testHub, "TOPIC_AUTHORIZATION_FAILED"); len(got) != 1 {
 				t.Errorf("want one warning naming the hub and the refusal, got %q", got)

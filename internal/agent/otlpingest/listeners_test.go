@@ -15,20 +15,13 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-// The Close that follows an expired shutdown grace. http.Server.Shutdown waits
-// for active handlers but never interrupts them, and NewPushHTTPServer's
-// ReadTimeout gives a request body 60 seconds of trickle — far past the grace.
-// Before the Close, a handler still running when the grace expired kept its
-// connection and could answer 200 into it while the rest of the process had
-// already flushed its buffers; the tail-sampling buffer's post-Flush latch
-// makes such an ack honest at that layer, and this is the listener-side half:
-// past the grace the connection dies, the straggling sender sees a transport
-// error, and its retry lands on the replacement pod (at-least-once).
+// http.Server.Shutdown never interrupts an active handler, and ReadTimeout
+// allows 60 seconds of trickle, far past the grace. Close must follow, or the
+// handler could ack a push after the process has flushed its buffers; a
+// transport error makes the sender retry on the replacement pod.
 //
-// The grace is injected tiny (the production value is httpShutdownGrace);
-// nothing here races a clock — the handler is released only after Run returns,
-// so Shutdown deterministically times out and Close is deterministically what
-// unblocks the client.
+// The handler is released only after Run returns, so Shutdown always times out
+// and Close is what unblocks the client.
 func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -42,7 +35,7 @@ func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
 	defer close(release)
 	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		close(entered)
-		<-release // still "handling" long past any grace
+		<-release
 		w.WriteHeader(http.StatusOK)
 	})
 	ready := make(chan struct{})
@@ -64,7 +57,6 @@ func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
 		t.Fatal("listener never became ready")
 	}
 
-	// A request whose handler will still be running when the grace expires.
 	reqErr := make(chan error, 1)
 	go func() {
 		resp, err := http.Get("http://" + addr + "/v1/traces")
@@ -75,7 +67,7 @@ func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
 	}()
 	<-entered
 
-	cancel() // shutdown: Shutdown waits the grace for the active handler, then Close
+	cancel()
 	select {
 	case err := <-runDone:
 		if err != nil {
@@ -94,7 +86,6 @@ func TestHTTPCloseFollowsAnExpiredShutdownGrace(t *testing.T) {
 	}
 }
 
-// blockingLogsService parks every gRPC push until released.
 type blockingLogsService struct {
 	plogotlp.UnimplementedGRPCServer
 	entered chan struct{}
@@ -121,13 +112,10 @@ func freeAddr(t *testing.T) string {
 	return addr
 }
 
-// The two listeners stop TOGETHER. gRPC's GracefulStop used to run to
-// completion first — unbounded, for as long as one pushed RPC's forward took —
-// so the HTTP listener went on ACCEPTING and acking pushes well into a shutdown
-// whose final flushes no longer covered them (measured: an HTTP push acked 4.5 s
-// after the shutdown began). And a gRPC RPC that outlives the grace is now
-// force-stopped, as an HTTP handler already was, so Run returns on the grace
-// rather than on the slowest forward.
+// Both listeners stop together: if GracefulStop ran to completion first, the
+// HTTP listener would keep acking pushes that the final flushes no longer
+// cover. An RPC that outlives the grace is force-stopped, so Run returns on
+// the grace.
 func TestListenersStopBothDoorsTogetherUnderOneGrace(t *testing.T) {
 	grpcAddr, httpAddr := freeAddr(t), freeAddr(t)
 	svc := &blockingLogsService{entered: make(chan struct{}, 1), release: make(chan struct{})}
@@ -170,7 +158,7 @@ func TestListenersStopBothDoorsTogetherUnderOneGrace(t *testing.T) {
 		_, err := plogotlp.NewGRPCClient(conn).Export(context.Background(), plogotlp.NewExportRequestFromLogs(ld))
 		pushErr <- err
 	}()
-	<-svc.entered // a gRPC push is now in its forward, and will stay there
+	<-svc.entered // a gRPC push is now parked in its forward
 
 	start := time.Now()
 	cancel()

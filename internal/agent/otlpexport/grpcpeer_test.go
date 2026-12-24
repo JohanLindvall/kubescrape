@@ -2,11 +2,9 @@
 
 package otlpexport
 
-// What the gRPC client makes of peers that are not a healthy gRPC collector,
-// driven through REAL listeners rather than hand-built errors: the
-// classification and the hint both key on text grpc-go writes, so a grpc-go
-// upgrade that rewords it must fail here rather than silently change which
-// payloads are dropped.
+// The classification and the hints key on text grpc-go writes, so these tests
+// use real listeners: a grpc-go upgrade that rewords it must fail here rather
+// than change which payloads are dropped.
 
 import (
 	"context"
@@ -38,15 +36,10 @@ func grpcClientTo(t *testing.T, addr string) (*Client, func() string) {
 	return c, dump
 }
 
-// A proxy in front of the collector that is not gRPC-aware — the
-// ingress-nginx default backend, a host or path that does not match yet
-// during a Helm upgrade — answers a gRPC request with a plain HTTP 404, and
-// grpc-go spells that codes.Unimplemented (HTTPStatusConvTab). Read as the
-// collector's own Unimplemented it was PERMANENT: the buffered drain dropped
-// the whole backlog with no backoff, the tailer took its permanent-drop path,
-// and ingest told senders to discard what they pushed — for a 404, which the
-// HTTP arm has always kept transient because routes reprogram during a
-// rollout.
+// A proxy that is not gRPC-aware (an ingress default backend during a rollout)
+// answers with a plain HTTP 404, which grpc-go spells codes.Unimplemented.
+// Classified permanent, it would drop the buffered backlog and tell ingest
+// senders to discard their data.
 func TestGRPC404FromANonGRPCProxyIsTransient(t *testing.T) {
 	var p http.Protocols
 	p.SetHTTP1(true)
@@ -85,19 +78,18 @@ func TestGRPC404FromANonGRPCProxyIsTransient(t *testing.T) {
 		t.Errorf("the reporter narrated a transient 404 as an outright rejection:\n%s", out)
 	}
 
-	// A collector's OWN Unimplemented — no pipeline for the signal — is still
-	// its verdict and still permanent: the 501 parity the HTTP arm keeps.
+	// The collector's own Unimplemented (no pipeline for the signal) stays
+	// permanent, like HTTP 501.
 	own := status.Error(codes.Unimplemented, "unknown service opentelemetry.proto.collector.logs.v1.LogsService")
 	if !IsPermanent(own) {
 		t.Error("a collector's own Unimplemented must stay permanent")
 	}
 }
 
-// A cancelled export is not a destination failure. On gRPC — the default —
-// grpc-go reports it as status codes.Canceled, which errors.Is(err,
-// context.Canceled) does not match, so every shutdown with an export in flight
-// (and every unbuffered ingest forward whose sender gave up mid-send) logged
-// "are failing" and then a recovery, for a healthy collector.
+// A cancelled export is not a destination failure. grpc-go reports it as
+// codes.Canceled, which errors.Is(err, context.Canceled) does not match, so
+// every shutdown with an export in flight would report a healthy collector as
+// failing.
 func TestCancelledGRPCExportIsNotReportedAsAFailure(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -139,11 +131,9 @@ func (s *blockingLogSink) Export(ctx context.Context, _ plogotlp.ExportRequest) 
 	return plogotlp.NewExportResponse(), ctx.Err()
 }
 
-// A PLAINTEXT gRPC client whose peer does not answer the HTTP/2 preface. The
-// two shapes need opposite hints, so each is pinned against a real listener:
-// an HTTP/1.1 server (typically an OTLP/HTTP port, 4318) and a TLS server (an
-// own-endpoint route or export override naming a TLS backend inherits
-// -otlp-insecure, which defaults to true).
+// A plaintext gRPC client whose peer does not answer the HTTP/2 preface. An
+// HTTP/1.1 server (an OTLP/HTTP port) and a TLS server (-otlp-insecure defaults
+// to true) need opposite hints.
 func TestPlaintextGRPCToTheWrongListenerIsDiagnosed(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	for _, tc := range []struct {

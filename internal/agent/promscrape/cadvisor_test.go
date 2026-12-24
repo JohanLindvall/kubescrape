@@ -25,9 +25,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// TestMemoCadvisorChunkingStable pins that the per-scrape cgroupMemo (which
-// deliberately survives take()/reset()) produces identical series whether the
-// scrape is exported as one chunk or as many.
+// The per-scrape cgroupMemo survives take()/reset(), so a scrape must produce identical
+// series exported as one chunk or as many.
 func TestMemoCadvisorChunkingStable(t *testing.T) {
 	srv := serveBody(t, string(cadvisorBody))
 
@@ -52,11 +51,9 @@ func TestMemoCadvisorChunkingStable(t *testing.T) {
 	}
 }
 
-// TestMemoCadvisorSandboxOrderIndependent feeds a sandbox (container="POD") row
-// and a container row that share one cgroup id — the adversarial case for a memo
-// keyed on the raw id value — in both orders. The memo must hold only the parse
-// result, never the sandbox-adjusted identity, so the outcome must not depend on
-// which row was seen first.
+// A sandbox (container="POD") row and a container row can share one cgroup id. The memo
+// must hold only the parse result, never the sandbox-adjusted identity, or the outcome
+// depends on row order.
 func TestMemoCadvisorSandboxOrderIndependent(t *testing.T) {
 	id := "/kubepods/burstable/pod" + uid1 + "/" + appCID
 	sandboxRow := fmt.Sprintf("container_cpu_usage_seconds_total{namespace=%q,pod=%q,container=\"POD\",id=%q} 0.1\n", "ns1", "pod1", id)
@@ -85,16 +82,11 @@ func TestMemoCadvisorSandboxOrderIndependent(t *testing.T) {
 	}
 }
 
-// TestMemoCadvisorLargeBodyNoAliasing is the memo-key-lifetime attack: the
-// cgroupMemo retains the raw "id" label value across the whole scrape, so if the
-// parser ever handed out a string aliasing its reused read buffer the memo would
-// misattribute series. It forces every dangerous condition at once — a body far
-// larger than the 64 KiB read buffer (ReadSlice recycles it), ids longer than
-// the value-intern length cap (128) so they are never interned, and more
-// distinct label values than MaxInternedValues (8192) so the intern table fills
-// and later values are fresh allocations. Each sample's VALUE encodes the index
-// of its own container, so any misattribution shows up as a resource whose
-// container.id does not match its data point's value.
+// The cgroupMemo keeps raw "id" label values for the whole scrape, so a parser string
+// aliasing its reused read buffer would misattribute series. The body is larger than the 64
+// KiB read buffer, its ids are longer than the intern length cap (128), and it has more
+// distinct values than MaxInternedValues (8192). Each sample's VALUE encodes its
+// container's index, so misattribution is visible.
 func TestMemoCadvisorLargeBodyNoAliasing(t *testing.T) {
 	const n = 3000
 	uid := func(i int) string { return fmt.Sprintf("%08x-1111-2222-3333-%012x", i, i) }
@@ -152,11 +144,9 @@ func TestMemoCadvisorLargeBodyNoAliasing(t *testing.T) {
 	}
 }
 
-// Standalone (non-k8s) containers — a parseable container ID in the cgroup path
-// but no namespace/pod/container labels — must each get their OWN resource
-// carrying container.id: merging them into one anonymous resource would emit
-// indistinguishable, conflicting series (their id/name/image labels are elided
-// from pod-scoped rows).
+// Containers outside Kubernetes have a container ID in the cgroup path but no pod labels.
+// Each must get its OWN resource: their id/name/image labels are elided from the points, so
+// sharing one would make their series indistinguishable.
 func TestCadvisorStandaloneContainersStayDistinct(t *testing.T) {
 	cidA := strings.Repeat("a", 64)
 	cidB := strings.Repeat("b", 64)
@@ -229,13 +219,9 @@ func (f *fakeMetaSource) Container(_ context.Context, id string, _ time.Duration
 	return nil, notFound()
 }
 
-// notFound is the error a real metaclient returns for an object the metadata
-// service does not know, and the TYPE is load-bearing rather than decorative:
-// containerMeta classifies a miss by it (metaclient.IsNotFound), and the cgroup
-// sampler's whole retry policy turns on that classification. A fake returning a
-// bare errors.New would report every miss as "the service could not answer",
-// which is the opposite verdict — and would do it silently, in the fake, where
-// no production code could be blamed for it.
+// notFound is the error a real metaclient returns for an unknown object. The TYPE matters:
+// containerMeta classifies a miss with metaclient.IsNotFound, and the cgroup sampler's
+// retry policy depends on it.
 func notFound() error {
 	return &metaclient.StatusError{Code: http.StatusNotFound, Body: "no such object"}
 }
@@ -327,8 +313,7 @@ func TestScrapeCadvisor(t *testing.T) {
 		t.Fatalf("got %d resources: %v", len(byID), byID)
 	}
 
-	// Container-level: resolved via the cgroup container ID — exact
-	// incarnation, full metadata.
+	// Container-level: resolved via the cgroup container ID.
 	rm, ok := byID[uid1+"/"+appCID+"/app"]
 	if !ok {
 		t.Fatalf("missing container-level resource; have %v", keys(byID))
@@ -337,8 +322,8 @@ func TestScrapeCadvisor(t *testing.T) {
 	if attrStr(res, "k8s.deployment.name") != "dep1" || attrStr(res, "k8s.node.name") != "node1" {
 		t.Fatalf("container resource attrs = %v", res.Attributes().AsRaw())
 	}
-	// id/image/name duplicate the resolved resource identity — elided from
-	// pod/container-row data points (cmb-alloy parity).
+	// id/image/name duplicate the resource identity and are elided from pod and container
+	// rows.
 	cpuDP := rm.ScopeMetrics().At(0).Metrics().At(0).Sum().DataPoints().At(0)
 	for _, k := range []string{"id", "image", "name"} {
 		if _, ok := cpuDP.Attributes().Get(k); ok {
@@ -346,9 +331,8 @@ func TestScrapeCadvisor(t *testing.T) {
 		}
 	}
 
-	// Pod-level: the sandbox ("POD") row and the network series (no
-	// container label, pod cgroup id) share one pod resource — the pause
-	// container ID must not leak into it.
+	// Pod-level: the sandbox row and the network series share one pod resource, and the
+	// pause container ID must not leak into it.
 	rm, ok = byID[uid1+"//"]
 	if !ok {
 		t.Fatalf("missing pod-level resource; have %v", keys(byID))
@@ -387,8 +371,8 @@ func TestScrapeCadvisor(t *testing.T) {
 	if len(names) != 2 { // container_cpu (rollups) + machine_cpu_cores
 		t.Fatalf("node-level metrics = %v", names)
 	}
-	// Rollup rows share the node resource; there the cgroup path in "id" is
-	// the only distinguisher and must STAY on the data points.
+	// On the node resource the cgroup path in "id" is the rollup rows' only distinguisher
+	// and must STAY on the data points.
 	rollupDPs := rm.ScopeMetrics().At(0).Metrics().At(0).Sum().DataPoints()
 	ids := map[string]bool{}
 	for i := 0; i < rollupDPs.Len(); i++ {
@@ -548,12 +532,8 @@ container_size_bytes_count{namespace="ns1",pod="pod1",container="app",id="/kubep
 	}
 }
 
-// THE DRIFT internal/bearer resolves, from the kubelet side of it: this path
-// had no cache at all and did an os.ReadFile on EVERY kubelet request, so the
-// brief window in which kubelet replaces a projected ServiceAccount token —
-// the very rotation the "read per scrape" was written for — failed the scrape
-// outright. The agent's own token cache and the metadata service's accept set
-// both survived that window; two of the five copies did not.
+// A failed re-read must serve the cached token: kubelet briefly removes a projected
+// ServiceAccount token while rotating it, and that must not fail the scrape.
 func TestKubeletTokenSurvivesAFailedReread(t *testing.T) {
 	var gotAuth atomic.Value
 	gotAuth.Store("")
@@ -573,8 +553,8 @@ func TestKubeletTokenSurvivesAFailedReread(t *testing.T) {
 		Targets: staticTargets{}, Exporter: &captureExporter{}, StartTime: time.Now(),
 		Kubelet: KubeletConfig{Endpoint: srv.URL, NodeMetrics: true, TokenFile: tokenFile},
 	})
-	// Re-read on every request so the swap window below is reached without
-	// waiting out the production interval.
+	// Re-read on every request, to reach the swap window without waiting out the production
+	// interval.
 	s.kubeletToken = bearer.NewFile(tokenFile, nil, bearer.WithInterval(time.Nanosecond))
 
 	resp, err := s.kubeletGet(context.Background(), srv.URL+"/metrics", acceptExposition)
@@ -600,24 +580,17 @@ func TestKubeletTokenSurvivesAFailedReread(t *testing.T) {
 		t.Fatalf("Authorization = %q, want the last good Bearer tok123", got)
 	}
 
-	// With nothing ever read, the scrape still fails: an unauthenticated
-	// kubelet request would 401 anyway, and the error names the real cause.
+	// With nothing ever read the scrape fails: an unauthenticated request would only 401,
+	// and this error names the real cause.
 	s.kubeletToken = bearer.NewFile(filepath.Join(t.TempDir(), "never-existed"), nil)
 	if _, err := s.kubeletGet(context.Background(), srv.URL+"/metrics", acceptExposition); err == nil {
 		t.Fatal("an unreadable token file with nothing cached must fail the scrape")
 	}
 }
 
-// A pod whose exposition carries BOTH the pod-cgroup row and the sandbox
-// (container="POD") row of the SAME family produced two data points with
-// identical attribute sets in one metric — which is one series downstream, so
-// the two values (the pod total and the pause container's) collide.
-//
-// The two identities are byte-identical by construction: appendKey's podUID
-// branch omits namespace/pod, and the sandbox's containerID and image are
-// deliberately cleared so the pause row folds into the pod's resource. That
-// fold is intended; what was missing is anything left on the DATA POINT to tell
-// the two apart, because the redundant-label elision removed `id` from both.
+// The pod-cgroup row and the sandbox row of one family share the pod's resource. Something
+// on the DATA POINT must tell them apart, or the pod total and the pause container's value
+// collide in one series.
 func TestCadvisorSandboxRowIsDistinctFromThePodCgroupRow(t *testing.T) {
 	body := strings.NewReplacer("UID1", uid1, "PAUSECID", pauseCID).Replace(
 		`# TYPE container_memory_working_set_bytes gauge
@@ -670,13 +643,9 @@ func (rejectingExporter) ExportMetrics(context.Context, pmetric.Metrics) error {
 	return errors.New("collector rejected the chunk")
 }
 
-// The malformed accounting must survive a failing finish or export. Returning
-// on the export error before reporting it made a target serving partly-garbage
-// exposition to an unhealthy collector move
-// kubescrape_scrapes_total{outcome="error"} while
-// kubescrape_scrape_malformed_total — the metric naming the CAUSE — stayed
-// flat, and the protobuf front (which reports from a defer) disagreed with the
-// text front on identical input.
+// Malformed samples must be counted even when the export fails, on both fronts:
+// kubescrape_scrape_malformed_total names the CAUSE that
+// kubescrape_scrapes_total{outcome="error"} does not.
 func TestMalformedReportedWhenTheExportFails(t *testing.T) {
 	body := "# TYPE rpc summary\n" + // the summary sample has no quantile: converter-malformed
 		"rpc 5\n" +
@@ -694,11 +663,9 @@ func TestMalformedReportedWhenTheExportFails(t *testing.T) {
 	}
 }
 
-// A broken exemplar suffix costs the sample nothing, so it must not move the
-// data-loss signal — and it must move SOMETHING, or a target emitting invalid
-// exemplars is indistinguishable from one emitting none. Requesting exemplars
-// is also what decides whether anything is looked at: with the flag off the
-// suffix is not parsed and neither counter moves.
+// A broken exemplar suffix loses no sample, so it must not move the malformed-sample
+// counter, but it must move its own or a target emitting invalid exemplars looks like one
+// emitting none. With exemplars off the suffix is not parsed and neither moves.
 func TestMalformedExemplarsCountedApartFromMalformedSamples(t *testing.T) {
 	// OpenMetrics, since exemplars are only parsed there.
 	body := "ok_metric 1 # {trace_id=\"abc\"} 0.5\n" +
@@ -733,17 +700,14 @@ func TestMalformedExemplarsCountedApartFromMalformedSamples(t *testing.T) {
 	}
 }
 
-// The metadata cache's expiry sweep can never bound it: a splitter enriching a
-// 12k-pod cluster inserts every entry inside one TTL window, so above the cap
-// each insert re-swept a growing map, deleted nothing, and did it while holding
-// the mutex the concurrent scrape goroutines share. The cap must be real (a
-// low-water trim) and the sweep must be on a cadence rather than per insert.
+// Expiry cannot bound the metadata cache: a splitter on a large cluster inserts every entry
+// inside one TTL window. The cap must trim by size, and the sweep must run on a cadence,
+// since sweeping per insert would hold the shared mutex over a growing map.
 func TestPodCacheIsBoundedAndSweptOnACadence(t *testing.T) {
 	s := New(Config{Node: "n1", Interval: time.Minute, Exporter: &captureExporter{}, StartTime: time.Now()})
 	fresh := time.Now()
 
-	// Every entry fetched inside the TTL window: nothing is expired, so only a
-	// size trim can bound the map.
+	// Nothing is expired, so only a size trim can bound the map.
 	for i := range podCacheMaxEntries + 4000 {
 		s.objects.cachePut(fmt.Sprintf("n\x00ns/pod-%d", i), podCacheEntry{fetched: fresh})
 	}
@@ -780,11 +744,9 @@ func TestPodCacheIsBoundedAndSweptOnACadence(t *testing.T) {
 	}
 }
 
-// A target's broken exposition does not change between cycles, so the per-scrape
-// complaints must log once and let the counters carry the ongoing signal —
-// otherwise one target warns on every scrape for the process' life. Deduped by
-// the CONFIGURATION that produced the target (warnTarget), so a pod restart
-// neither re-fires them nor leaks a dedupe-table entry.
+// Per-scrape complaints about a target's exposition log once and leave the ongoing signal
+// to the counters. They are deduped by the CONFIGURATION that produced the target
+// (warnTarget), so a pod restart neither re-fires them nor leaks a table entry.
 func TestPerScrapeComplaintsAreDedupedPerTarget(t *testing.T) {
 	h := &countingHandler{}
 	s := New(Config{Node: "n1", Interval: time.Minute, Exporter: &captureExporter{}, StartTime: time.Now(), Logger: slog.New(h)})
@@ -795,8 +757,7 @@ func TestPerScrapeComplaintsAreDedupedPerTarget(t *testing.T) {
 	beforeMalformed := obs.ScrapeMalformed.WithLabelValues(pipelineTargets).Value()
 	const cycles = 5
 	for i := range cycles {
-		// One session per scrape, and a new pod IP every time: only the monitor
-		// endpoint is stable, which is exactly what the operator would edit.
+		// A new pod IP every time; only the monitor endpoint is stable.
 		url := fmt.Sprintf("http://10.4.0.%d:9090/metrics", i)
 		cb := newBatcher(func(pcommon.Resource) {}, time.Now(), time.Now())
 		ss := s.newScrapeSession(context.Background(), cb, pipelineTargets, url, warnTarget(tgt), nil, false)
@@ -835,11 +796,9 @@ func (r *recreatedPodSource) PodByName(_ context.Context, namespace, name string
 	return &p, nil
 }
 
-// The by-name pod cache was keyed by namespace/name alone. After a same-name
-// recreation the still-fresh entry for the PREDECESSOR was served, refused by
-// AnswersFor, and the new incarnation went out unresolved — service.name
-// "web-0" rather than "web" — for up to podMetaCacheTTL, without the metadata
-// service (which would have placed it) ever being asked.
+// The by-name pod cache must be keyed by uid too: after a same-name recreation, a fresh
+// entry for the PREDECESSOR would be refused by AnswersFor and leave the new pod unresolved
+// for up to podMetaCacheTTL without the metadata service being asked.
 func TestRecreatedPodIsAskedAboutAgainNotRefusedFromTheCache(t *testing.T) {
 	const uidA, uidB = "aaaaaaaa-0000-0000-0000-000000000001", "aaaaaaaa-0000-0000-0000-000000000002"
 	src := &recreatedPodSource{}
@@ -869,12 +828,9 @@ func TestRecreatedPodIsAskedAboutAgainNotRefusedFromTheCache(t *testing.T) {
 	}
 }
 
-// A containerMeta cache HIT serves the cached pod and container themselves, as
-// podMeta serves its cached pod. It used to copy both into a fresh
-// ContainerMetadata only for resolveContext to take the two fields' addresses
-// again: two allocations per container resource per chunk, and per container
-// per cgroupstats export, defending nothing — a Pod's maps and slices were
-// shared by the copy anyway, and nothing writes through either pointer.
+// A containerMeta cache HIT serves the cached pod and container themselves. Nothing writes
+// through either pointer, so copying them would only cost allocations per container per
+// chunk.
 func TestContainerMetaHitServesTheCachedValues(t *testing.T) {
 	src := &fakeMetaSource{}
 	s := newKubeletScraper(t, "http://unused", src, &captureExporter{}, false)
@@ -899,12 +855,8 @@ func TestContainerMetaHitServesTheCachedValues(t *testing.T) {
 	}
 }
 
-// cycle() runs the kubelet scrapes concurrently (cadvisor, /metrics and
-// /stats/summary, spawned back to back on one schedule) over an HTTP/1.1
-// transport, so each needs its own connection. A pool of ONE idle connection
-// closed the others after every cycle and re-dialled them — a fresh TCP+TLS
-// handshake per extra scrape per interval against the kubelet (21 connections
-// over 10 cycles of 3, measured, where 3 is the steady state).
+// cycle() runs the three kubelet scrapes concurrently over HTTP/1.1, so each needs its own
+// idle connection; a smaller pool costs a fresh TLS handshake per extra scrape per cycle.
 func TestKubeletTransportKeepsAnIdleConnectionPerConcurrentScrape(t *testing.T) {
 	c := newKubeletHTTPClient(KubeletConfig{InsecureTLS: true}, time.Second)
 	tr, ok := c.Transport.(*http.Transport)
@@ -916,10 +868,9 @@ func TestKubeletTransportKeepsAnIdleConnectionPerConcurrentScrape(t *testing.T) 
 	}
 }
 
-// TestSplitBatcherRoutingIsAllocationFree's sibling: a cadvisor exposition is
-// family-major too, so consecutive rows describe different containers and the
-// path that runs is a last-seen miss and a map hit. Parsing the row's identity
-// off its labels is part of it, once per sample.
+// A cadvisor exposition is family-major, so consecutive rows describe different containers
+// and the steady state is a last-seen miss and a map hit, plus parsing the row's identity
+// off its labels.
 func TestCadvisorBatcherRoutingIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")

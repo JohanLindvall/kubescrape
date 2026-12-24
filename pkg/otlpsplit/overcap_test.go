@@ -2,15 +2,10 @@
 
 package otlpsplit
 
-// An identity-bearing EMPTY scope must not blind the leaf-level cap check.
-//
-// With `held > 0` as the only emit-and-reopen guard, a chunk that had
-// accumulated a record-less scope's identity bytes (curBytes past the
-// resource+current-scope base with held still 0) took the next scope's first
-// leaf unchecked: a 16 KiB empty scope followed by a 60 KiB record emitted a
-// ~78 KiB part under a 64 KiB cap. An over-cap part is rejected wholesale by
-// the collector — the exact loss this package exists to prevent — so every
-// part must stay within the cap with no leaf lost. Same shape in all three
+// A record-less scope adds identity bytes to a chunk without adding a leaf, so
+// a cap check that only runs once the chunk holds a leaf would take the next
+// scope's first leaf unchecked. The collector rejects an over-cap part, so
+// every part must stay within the cap with no leaf lost, in all three
 // splitters.
 
 import (

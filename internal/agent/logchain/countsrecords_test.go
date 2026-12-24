@@ -7,19 +7,13 @@ import (
 	"testing"
 )
 
-// CountsRecords is the one answer to "does this configuration move a
-// per-record counter", and a producer that gates its observation proof on it
-// (the events reader) must never be told no for a config that counts: the
-// hand-written copy it replaces left enrichment out, and re-counted every
-// buffered event on every redelivering restart of a default configuration.
+// The events reader gates its observation proof on CountsRecords: a false "no" re-counts
+// every buffered event on each redelivering restart.
 //
-// So every Config field is judged here, by reflection: each one set alone must
-// make CountsRecords true, except the fields named as counting nothing. A new
-// field fails this test until someone decides which side it is on — which is
-// the moment to extend Input.Observed's list too.
+// A new Config field fails this test until it is classified here; one that counts also
+// belongs in Input.Observed's list.
 func TestCountsRecordsNamesEveryCountingField(t *testing.T) {
 	countsNothing := map[string]bool{
-		// Lifting attributes off the line moves no counter.
 		"LogAttrs": true,
 	}
 	if (Config{}).CountsRecords() {

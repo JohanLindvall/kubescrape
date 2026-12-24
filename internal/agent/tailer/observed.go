@@ -11,27 +11,22 @@ import (
 )
 
 // obsKey identifies one emitted entry: its segment-qualified byte range plus a
-// hash of its body. The hash is required, because a range alone repeats:
-//
-// - Dropping or admitting an interior line changes which lines a group joined
-// over the same range (TestObservedIdentityIsPerEntryNotPerRange).
-//
-// - After a rewind to offset 0, a same-length truncate-and-rewrite goes
-// undetected and is read at the old offsets under the old tail id
+// hash of its body. A range alone repeats: dropping or admitting an interior line
+// changes which lines a group joined over it
+// (TestObservedIdentityIsPerEntryNotPerRange), and after a rewind to 0 an undetected
+// same-length rewrite is read at the old offsets
 // (TestTruncatedFileIsObservedAgainAtTheSameOffsets).
 //
-// Accepted residual: replaced content with the same range and an identical
-// body, or a 2^-64 hash collision, is taken for the recorded entry and its
-// observation suppressed. Closing it needs a per-file epoch, more machinery
-// than one record's observation is worth.
+// Accepted residual: replaced content with the same range and an identical body, or
+// a hash collision, has its observation suppressed. Closing it needs a per-file
+// epoch, more machinery than one record's observation is worth.
 type obsKey struct {
 	startSeg, endSeg int
 	start, end       int64
 	body             uint64
 }
 
-// obsRange is the identity without the body hash, which is all reReadable
-// needs.
+// obsRange is the identity without the body hash.
 func (e entry) obsRange() obsKey {
 	return obsKey{
 		startSeg: e.start.seg, endSeg: e.end.seg,
@@ -39,25 +34,20 @@ func (e entry) obsRange() obsKey {
 	}
 }
 
-// obsKey is the entry's full identity. Take it before the parse hook or the
-// scrubber rewrites the body, or the same bytes yield different keys. It hashes
-// the body, so call it only where the hash is used.
+// obsKey is the entry's full identity. Take it before the parse hook or the scrubber
+// rewrites the body, or the same bytes yield different keys. It hashes the body.
 func (e entry) obsKey() obsKey {
 	k := e.obsRange()
 	k.body = rapidhash.Sum64String(e.body)
 	return k
 }
 
-// maxObservedEntries bounds the per-file observed set. It is reachable: a group
-// held open on one stream withholds everything the other stream flushes. Past
-// it new identities are not recorded, so a re-read over-counts them.
+// maxObservedEntries bounds the per-file observed set. Reachable: a group held open
+// on one stream withholds the other's commits. Past it a re-read over-counts.
 const maxObservedEntries = 8192
 
-// alreadyObserved reports whether this exact entry has been through the
-// per-record chain before. The emptiness check avoids hashing the body. The set
-// can be non-empty without any export failure: an open multi-line group on the
-// other stream withholds commits. Each entry then costs a hash or two, plus its
-// share of pruneObserved's pass over the set.
+// alreadyObserved reports whether this exact entry has been through the per-record
+// chain before. The emptiness check avoids hashing the body.
 func (f *file) alreadyObserved(e entry) bool {
 	if len(f.observed) == 0 {
 		return false
@@ -66,11 +56,9 @@ func (f *file) alreadyObserved(e entry) bool {
 	return ok
 }
 
-// observe records one just-flushed entry's identity if a rewind could still
-// bring its bytes back; call it once the export outcome is known. reReadable is
-// required for correctness, not just economy: an identity held longer than its
-// bytes are reachable is one a later entry can be mistaken for. It also runs
-// before the body is hashed.
+// observe records one just-flushed entry's identity if a rewind could still bring its
+// bytes back; call it once the export outcome is known. An identity held longer than
+// its bytes are reachable is one a later entry can be mistaken for.
 func (f *file) observe(e *entry) {
 	if !f.reReadable(e.obsRange()) || len(f.observed) >= maxObservedEntries {
 		return
@@ -90,9 +78,8 @@ func (f *file) pruneObserved() {
 	}
 }
 
-// reReadable reports whether a rewind could still bring an entry's bytes back:
-// it seeks to the committed frontier of the entry's segment, so anything at or
-// below that, or in a dead segment, is unreachable.
+// reReadable reports whether a rewind could still bring an entry's bytes back: it
+// seeks to the committed frontier of the entry's segment.
 func (f *file) reReadable(k obsKey) bool {
 	c, ok := f.committedIn(k.endSeg)
 	return ok && k.end > c

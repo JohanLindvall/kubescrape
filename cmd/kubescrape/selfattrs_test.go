@@ -18,8 +18,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// stubResolver is the owner/namespace enrichment the real informer-backed
-// resolver provides.
 type stubResolver struct{}
 
 func (stubResolver) Resolve(_ string, refs []metav1.OwnerReference) ([]kubemeta.Owner, int) {
@@ -36,8 +34,7 @@ func (stubResolver) Namespace(name string) *kubemeta.ObjectMeta {
 
 func (stubResolver) Node(string) *kubemeta.ObjectMeta { return nil }
 
-// addSelfPod puts a pod named like this process's hostname into the store,
-// standing in for the service's own pod.
+// addSelfPod stores a pod named after this process's hostname.
 func addSelfPod(t *testing.T, st *store.Store, namespace string) string {
 	t.Helper()
 	host, err := os.Hostname()
@@ -62,9 +59,8 @@ func addSelfPod(t *testing.T, st *store.Store, namespace string) string {
 	return host
 }
 
-// The service finds its own pod in its own store — no API traffic, no
-// downward-API env beyond the namespace it already has from the ServiceAccount
-// projection — and enriches it like the HTTP handlers do.
+// The service finds its own pod in its own store and enriches it as the HTTP
+// handlers do.
 func TestSelfResolverReadsOwnStore(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "monitoring")
 	st := store.New(time.Minute)
@@ -85,9 +81,8 @@ func TestSelfResolverReadsOwnStore(t *testing.T) {
 	}
 }
 
-// Before the pod informer has delivered this pod — and forever, for a process
-// that is not a pod of that name — the lookup fails and the caller keeps the
-// bare identity. It must never invent one.
+// Before the informer delivers the pod, or if this process is not a pod, the
+// lookup must fail and not invent an identity.
 func TestSelfResolverUnresolved(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "monitoring")
 	st := store.New(time.Minute)
@@ -95,8 +90,7 @@ func TestSelfResolverUnresolved(t *testing.T) {
 		t.Fatalf("resolved %+v from an empty store", pod)
 	}
 
-	// No namespace at all (no env, no ServiceAccount projection): also an
-	// error, never a lookup in the wrong namespace.
+	// With no namespace the lookup must fail, not search the wrong one.
 	t.Setenv("POD_NAMESPACE", "")
 	addSelfPod(t, st, "monitoring")
 	if _, err := os.Stat("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); os.IsNotExist(err) {
@@ -106,9 +100,7 @@ func TestSelfResolverUnresolved(t *testing.T) {
 	}
 }
 
-// The service's build is the built-in mapping: pod attributes plus the derived
-// Mimir identity. It carries no resourceAttributes config — that is the
-// agent's surface.
+// The service uses the built-in mapping; it has no resourceAttributes config.
 func TestServiceSelfBuild(t *testing.T) {
 	res := pcommon.NewResource()
 	selfBuild(res, &kubemeta.Pod{

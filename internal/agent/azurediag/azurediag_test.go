@@ -23,8 +23,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/logattrs"
 )
 
-// captureExporter records exported payloads; failN fails the first N sends
-// of each signal with err.
 type captureExporter struct {
 	mu       sync.Mutex
 	logs     []plog.Logs
@@ -79,9 +77,8 @@ func (c *captureExporter) records() []plog.LogRecord {
 	return out
 }
 
-// fakeSource replays canned polls, blocks when exhausted, and signals each
-// commit so tests are deterministic (no sleeps — the injectable-clock
-// discipline, applied to sequencing).
+// fakeSource replays canned polls, blocks when exhausted, and signals each commit so
+// tests need no sleeps.
 type fakeSource struct {
 	polls     [][][]byte
 	polled    int
@@ -113,8 +110,6 @@ func (f *fakeSource) commit(context.Context) error {
 }
 func (f *fakeSource) close() { f.closed = true }
 
-// runUntilCommit runs the reader until the source commits (or times out),
-// then cancels and waits for Run to return.
 func runUntilCommit(t *testing.T, r *Reader, src *fakeSource) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -147,7 +142,6 @@ const metricEnvelope = `{"records":[
   {"count":2,"total":6,"minimum":2,"maximum":4,"average":3,"resourceId":"` + armID + `","time":"2026-07-28T10:02:00Z","metricName":"cpu_percent","timeGrain":"PT1M"}
 ]}`
 
-// collectEnvelope adapts the callback form for tests.
 func collectEnvelope(msg []byte) ([][]byte, error) {
 	var out [][]byte
 	err := splitEnvelope(msg, func(raw []byte) error {
@@ -166,7 +160,7 @@ func TestSplitEnvelope(t *testing.T) {
 		{`[{"a":1},{"b":2},{"c":3}]`, 3},
 		{`{"time":"x","category":"y"}`, 1},     // bare single record
 		{`{"records":null}`, 1},                // no records ARRAY: the object is the record
-		{`{"time":"x", "records" : null }`, 1}, // lightning walks null as [], so null is checked apart
+		{`{"time":"x", "records" : null }`, 1}, // null is not an array either
 		{`{"records":[]}`, 0},
 		{`{"records":[{"s":"tricky \" ]} string","n":[1,[2,3]]},{"b":2}]}`, 2},
 		{"  \n[ {\"a\":1} , {\"b\":2} ]", 2},
@@ -179,9 +173,7 @@ func TestSplitEnvelope(t *testing.T) {
 			t.Fatalf("%s: records = %d, want %d (%q)", tc.in, len(got), tc.want, got)
 		}
 	}
-	// Strict since the move to lightning's ArrayEach: malformed syntax is an
-	// error, never elements silently fused (the old splitter accepted a
-	// missing comma and yielded two objects as one garbage element).
+	// Malformed syntax is an error, never elements silently fused.
 	for _, bad := range []string{``, `garbage`, `[{"a":1}`, `[{"a":1} {"b":2}]`, `{"records":[1,]}`} {
 		if _, err := collectEnvelope([]byte(bad)); err == nil {
 			t.Fatalf("%q: want an error", bad)
@@ -219,7 +211,6 @@ func TestDecodeClassifiesRecords(t *testing.T) {
 	if rec.category != "SQLSecurityAuditEvents" || rec.level != "Warning" || rec.resultType != "Failed" {
 		t.Fatalf("log fields misdecoded: %+v", rec)
 	}
-	// A log with a "count" field but no metricName stays a log.
 	rec, _, err = decodeRecord([]byte(`{"category":"c","count":3}`), nil)
 	if err != nil || rec.metric {
 		t.Fatalf("count-bearing log misclassified (err=%v metric=%v)", err, rec.metric)
@@ -245,7 +236,7 @@ func TestParseResourceID(t *testing.T) {
 	if nested.Type != "microsoft.insights/components" || nested.Name != "c1" {
 		t.Fatalf("nested = %+v", nested)
 	}
-	// Malformed IDs degrade to empty fields, never panic.
+	// Malformed IDs degrade to empty fields.
 	if got := parseResourceID(""); got != (armResource{}) {
 		t.Fatalf("empty id = %+v", got)
 	}
@@ -276,7 +267,6 @@ func TestLogConversion(t *testing.T) {
 			t.Errorf("attr %s = %q, want %q", k, v.AsString(), want)
 		}
 	}
-	// The ARM resource is the OTLP resource.
 	res := exp.logs[0].ResourceLogs().At(0).Resource().Attributes()
 	for k, want := range map[string]string{
 		"cloud.provider":            "azure",
@@ -342,11 +332,9 @@ func TestMetricConversion(t *testing.T) {
 	}
 }
 
-// The converters memoize the resource key per CONSECUTIVE ARM id and the
-// lowered metric name per spelling, so neither may change what groups with
-// what: records of one resource interleaved with another's, and the same id or
-// metric name spelled in another case, still land in ONE resource and ONE
-// gauge per aggregation, in first-seen order.
+// The converters memoize per consecutive ARM id and per metric-name spelling.
+// Interleaved resources and case variants must still group into one resource and
+// one gauge per aggregation, in first-seen order.
 func TestConvertGroupsInterleavedResourcesAndCaseVariantNames(t *testing.T) {
 	const idA = "/SUBSCRIPTIONS/S1/RESOURCEGROUPS/RG/PROVIDERS/MICROSOFT.SQL/SERVERS/SRV/DATABASES/A"
 	const idB = "/SUBSCRIPTIONS/S1/RESOURCEGROUPS/RG/PROVIDERS/MICROSOFT.SQL/SERVERS/SRV/DATABASES/B"
@@ -384,8 +372,8 @@ func TestConvertGroupsInterleavedResourcesAndCaseVariantNames(t *testing.T) {
 		}
 		return out
 	}
-	// First-seen order: a record's aggregations in agg order (count, total,
-	// minimum, maximum, average), so rec 1 creates maximum before average.
+	// A record's aggregations come in agg order (count, total, minimum, maximum,
+	// average), so rec 1 creates maximum before average.
 	wantA := []gauge{
 		{"azure.percentage cpu.maximum", []float64{2}},
 		{"azure.percentage cpu.average", []float64{1, 4, 5}},
@@ -410,8 +398,7 @@ func TestConvertGroupsInterleavedResourcesAndCaseVariantNames(t *testing.T) {
 	}
 }
 
-// A transient export failure must NOT commit: the poll is retried in place
-// and the offsets stay where the collector last acknowledged.
+// A transient failure must not commit: the poll is retried in place.
 func TestCommitOnlyAfterAck(t *testing.T) {
 	exp := &captureExporter{failLogs: 1, err: errors.New("collector down")}
 	src := newFakeSource([][]byte{[]byte(logEnvelope)})
@@ -426,8 +413,7 @@ func TestCommitOnlyAfterAck(t *testing.T) {
 	}
 }
 
-// A permanent rejection drops the payload and commits past it: one poison
-// batch must not wedge the partition forever.
+// One poison batch must not wedge the partition.
 func TestPermanentRejectionSkipsPast(t *testing.T) {
 	exp := &captureExporter{failLogs: 99, err: &otlpexport.HTTPStatusError{Code: 400}}
 	src := newFakeSource([][]byte{[]byte(logEnvelope)})
@@ -442,8 +428,8 @@ func TestPermanentRejectionSkipsPast(t *testing.T) {
 	}
 }
 
-// Undecodable messages are counted and committed past — poison data must not
-// wedge the partition.
+// Undecodable messages are counted and committed past, so they cannot wedge the
+// partition.
 func TestUndecodableMessageCommitsPast(t *testing.T) {
 	exp := &captureExporter{}
 	src := newFakeSource([][]byte{[]byte("not json at all")})
@@ -477,16 +463,14 @@ func TestRulesDropAzureLogs(t *testing.T) {
 	if recs[0].SeverityNumber() != plog.SeverityNumberWarn {
 		t.Fatalf("kept record severity = %v", recs[0].SeverityNumber())
 	}
-	// Dropped records still commit — the batch is settled.
+	// Dropped records still commit.
 	if src.commits != 1 {
 		t.Fatalf("commits = %d, want 1", src.commits)
 	}
 }
 
-// An errors-only fetch does not fail the poll, so it must not pass for a working
-// consumer either.
+// An errors-only fetch does not fail the poll, but is no proof of a working consumer.
 func TestErrorOnlyPollDoesNotClearReadiness(t *testing.T) {
-	// Two errors-only fetches, then a real one.
 	src := newFakeSource(nil, nil, [][]byte{[]byte(logEnvelope)})
 	readyAfter := -1
 	r := newTestReader(Config{
@@ -515,13 +499,9 @@ func TestSeverityMapping(t *testing.T) {
 	}
 }
 
-// Severity TEXT casing is a cross-producer contract, not a local style
-// choice: convert runs logenrich.Apply with overwrite semantics over every
-// record, and enrich writes its six level names in lowercase. Uppercase here
-// meant one Azure record shipped "ERROR" and the next shipped "error" purely
-// because the second body happened to parse — a difference a consumer sees as
-// two distinct severity values on one stream. journald and the events reader
-// carry the same assertion.
+// Severity casing is a cross-producer contract: enrich overwrites it with lowercase
+// names whenever the body parses, so uppercase here would give one stream two
+// spellings.
 func TestSeverityTextIsLowercase(t *testing.T) {
 	for _, level := range []string{"Informational", "Warning", "Error", "Critical", "Verbose", "Fatal", "Warn", "Debug", "", "4"} {
 		_, text := severityOf(level)
@@ -531,10 +511,8 @@ func TestSeverityTextIsLowercase(t *testing.T) {
 	}
 }
 
-// AzureRecords is dimensioned signal/plural like AzureExported and like every
-// other producer's counter; it used to spell the same dimension "kind" with
-// singular values, so the decoded and exported counts of one pipeline shared
-// no label to join on.
+// AzureRecords must share AzureExported's signal label values, so decoded and
+// exported counts can be joined.
 func TestRecordsCounterUsesSignalLabel(t *testing.T) {
 	beforeLogs := obs.AzureRecords.WithLabelValues("logs").Value()
 	beforeMetrics := obs.AzureRecords.WithLabelValues("metrics").Value()
@@ -553,7 +531,7 @@ func TestRecordsCounterUsesSignalLabel(t *testing.T) {
 	if got := obs.AzureRecords.WithLabelValues("metrics").Value() - beforeMetrics; got != 1 {
 		t.Errorf("signal=\"metrics\" = %v, want 1", got)
 	}
-	// The old singular values must be gone, not merely joined by new ones.
+	// The singular values must not be emitted.
 	if got := obs.AzureRecords.WithLabelValues("log").Value(); got != 0 {
 		t.Errorf("the singular kind value \"log\" is still being emitted: %v", got)
 	}
@@ -562,13 +540,8 @@ func TestRecordsCounterUsesSignalLabel(t *testing.T) {
 	}
 }
 
-// Several Readers now run in ONE process (one per credential — see
-// ResolveSources), and they share the compiled chain: the scrubber, the
-// logattrs extractor, the rules filter and — the one with mutable state — the
-// log-metrics set. Nothing here was concurrent before this: a single azurediag
-// Reader owned the chain within its own goroutine. Run under -race, this is
-// what says the sharing is safe; without it the failure would be a corrupted
-// series map on a customer's node, not a test.
+// Several Readers run in one process, one per credential, and share the compiled
+// chain, whose log-metrics set has mutable state. Run under -race.
 func TestConcurrentReadersShareTheChain(t *testing.T) {
 	scrub, err := logscrub.New(logscrub.Config{Builtin: []string{"defaults"}})
 	if err != nil {
@@ -615,7 +588,6 @@ func TestConcurrentReadersShareTheChain(t *testing.T) {
 		wg.Go(func() { ; r.Run(ctx) })
 	}
 
-	// Wait for every reader to have committed all of its polls, then stop.
 	for _, src := range srcs {
 		for range 8 {
 			select {
@@ -636,23 +608,14 @@ func TestConcurrentReadersShareTheChain(t *testing.T) {
 	}
 }
 
-// A transient export failure is THIS pipeline's, on BOTH signals.
-//
-// It used to bump kubescrape_log_export_failures_total, whose help reads "Log
-// batch exports that failed after retries (files rewound)" — and this reader
-// owns no file at all: the shipped singleton runs `-azure-diagnostics
-// -logs=false`, so an operator alerting on a rewinding tailer was paged by a
-// pod that runs none. journald was given its own counter for exactly that
-// reason and its two siblings were left behind. The METRICS signal was worse
-// than mislabelled: it was counted NOWHERE per-pipeline (only the client
-// layer's generic obs.Exports, which cannot say which producer retried), so a
-// hub carrying platform metrics retried invisibly.
+// A transient export failure counts per signal in this pipeline's own counter, not in
+// kubescrape_log_export_failures_total: that one means rewound files, and this reader
+// has none.
 func TestTransientExportFailuresCountPerSignal(t *testing.T) {
 	beforeLogs := obs.AzureExportFailures.WithLabelValues("logs").Value()
 	beforeMetrics := obs.AzureExportFailures.WithLabelValues("metrics").Value()
 	beforeRewinds := obs.LogExportFailures.Value()
 
-	// One envelope of each signal, each failing twice before it lands.
 	exp := &captureExporter{failLogs: 2, failMet: 2, err: errors.New("collector down")}
 	src := newFakeSource([][]byte{[]byte(logEnvelope), []byte(metricEnvelope)})
 	r := newTestReader(Config{Exporter: exp, RetryBackoff: time.Millisecond}, src)
@@ -676,10 +639,8 @@ func TestTransientExportFailuresCountPerSignal(t *testing.T) {
 	}
 }
 
-// An export outage ends with one line per signal that says so, sized like
-// journald's, events' and the tailer's: without it the per-attempt warnings
-// simply stop, which reads exactly like a reader that stopped trying. A signal
-// that never failed says nothing.
+// Without a recovery line the per-attempt warnings just stop, which reads like a
+// reader that stopped trying. A signal that never failed says nothing.
 func TestExportRecoveryIsLoggedOncePerFailingSignal(t *testing.T) {
 	log, dump := capturedLog()
 	exp := &captureExporter{failLogs: 2, err: errors.New("collector down")}
@@ -697,7 +658,7 @@ func TestExportRecoveryIsLoggedOncePerFailingSignal(t *testing.T) {
 		t.Fatalf("the recovery line does not name the signal and the failed attempts:\n%s", out)
 	}
 
-	// A second outage is a new one: it is counted from one again.
+	// A second outage is counted from one again.
 	exp.mu.Lock()
 	exp.failLogs = 1
 	exp.mu.Unlock()

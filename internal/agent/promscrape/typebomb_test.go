@@ -13,23 +13,13 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// A scrape target is input the process does not control: any pod with
-// prometheus.io/scrape annotations decides what the node's agent parses. A
-// ~2 MiB gzip body of `# TYPE <16 KiB name> counter` lines and no samples at
-// all used to retain >1.5 GB of live heap in the parser's TYPE table and OOMKill
-// the DaemonSet pod, while the scrape recorded outcome "ok" with zero samples
-// and zero malformed — indistinguishable from an idle exporter.
-//
-// pkg/promparse bounds the retention (TestTypeTableRetentionIsBoundedByBytes);
-// this is the other half: the refusal must reach an operator. It rides the
-// counter a TYPE line this parser will not honour already moves, so no new
-// metric is involved — but nothing pinned that the parser's verdict survives
-// the scrape session, which is where reportMalformed and its warnOnce dedupe
-// live.
+// Any annotated pod decides what the agent parses, and a small gzip body of long `# TYPE`
+// lines with no samples could fill the parser's TYPE table. pkg/promparse bounds that
+// (TestTypeTableRetentionIsBoundedByBytes); here the refusal must survive the scrape
+// session and move the malformed counter, or the scrape looks like an idle exporter's.
 func TestTypeBombIsCountedMalformed(t *testing.T) {
 	const lines = 200
-	// Far past the parser's family-token bound, and past any plausible future
-	// value of it: this is the reported attack's own name length.
+	// Far past the parser's family-token bound.
 	name := strings.Repeat("a", 16<<10)
 	var sb strings.Builder
 	for range lines {

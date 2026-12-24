@@ -12,10 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/tracehash"
 )
 
-// SpanKept and TraceKept answer "will this ship?" for the exemplar-bearing
-// aggregators above the sampler, so they must agree with what ExportTraces
-// actually forwards: SpanKept exactly (guard rails included), TraceKept as the
-// probability alone (never true for a trace the probability drops).
+// These predicates tell the aggregators above the sampler what will ship. SpanKept
+// must match ExportTraces exactly, guard rails included; TraceKept is the
+// probability alone.
 func TestKeptPredicatesAgreeWithWhatShips(t *testing.T) {
 	keepErrors := true
 	next := &sink{}

@@ -2,15 +2,9 @@
 
 package server
 
-// An informer RESYNC re-delivers every object it holds, byte-identical, on the
-// operator's `-resync` period. The monitor→Service cross product is memoised
-// behind the two indexes' change tokens precisely because it is expensive
-// (measured at 19.8 ms, 9.67 MB and 14,734 allocations per build for 50
-// monitors over 2,000 Services), and both indexes used to move their token for
-// every delivery rather than every change — so with `-resync` set, a
-// 2,000-Service cluster invalidated the memo continuously and essentially every
-// agent poll paid a rebuild. The store's pod path has always short-circuited on
-// resourceVersion; these two did not.
+// A resync re-delivers every object unchanged each `-resync` period. The
+// indexes' change tokens must move only on a real change, or each resync
+// invalidates the expensive monitor-to-Service memo.
 
 import (
 	"testing"
@@ -37,8 +31,7 @@ func TestResyncOfUnchangedObjectsDoesNotRebuildTheMonitorMemo(t *testing.T) {
 		MaxWait: 500 * time.Millisecond, Ready: closedChan(),
 	})
 
-	// What the informers hold: one Service and one ServiceMonitor, each with the
-	// resourceVersion the API server stamped.
+	// Each object carries the resourceVersion the API server stamped.
 	svc := func(rv, port string) *corev1.Service {
 		return &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
@@ -68,7 +61,6 @@ func TestResyncOfUnchangedObjectsDoesNotRebuildTheMonitorMemo(t *testing.T) {
 		t.Fatalf("builds after the first request = %d, want 1", n)
 	}
 
-	// The resync: both objects re-delivered unchanged, several times over.
 	for range 3 {
 		svcs.Upsert(svc("7", "http"))
 		if err := monitors.Upsert(mon("11", "http")); err != nil {
@@ -81,7 +73,6 @@ func TestResyncOfUnchangedObjectsDoesNotRebuildTheMonitorMemo(t *testing.T) {
 			"not invalidate the monitor→Service memo", n)
 	}
 
-	// A genuine edit on either side still rebuilds immediately.
 	svcs.Upsert(svc("8", "metrics"))
 	s.nodeTargets("node1")
 	if n := s.monBuilds.Load(); n != 2 {

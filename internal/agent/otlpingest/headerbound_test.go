@@ -18,12 +18,9 @@ import (
 	"google.golang.org/grpc/metadata"
 )
 
-// TestIngestGRPCBoundsTheHeaderBlock pins the receive-side half of the
-// unauthenticated-listener bound: grpc-go's server default lets a peer send a
-// 16 MiB header block, which this process decodes per stream before any
-// application code — the tap, the interceptor, the codec — runs. Without
-// MaxHeaderListSizeOption a 256 KiB header sails through and the push is
-// ACCEPTED; with it the sender is refused at the protocol level.
+// By default grpc-go lets a peer send a 16 MiB header block, decoded per
+// stream before the tap, the interceptor or the codec runs.
+// MaxHeaderListSizeOption must refuse it at the protocol level.
 func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -55,9 +52,8 @@ func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
 	rl.ScopeLogs().AppendEmpty().LogRecords().AppendEmpty().Body().SetStr("hi")
 	client := plogotlp.NewGRPCClient(conn)
 
-	// One ordinary push first: it waits for the listener AND for the client to
-	// have seen the server's SETTINGS frame, which is where the advertised
-	// bound arrives.
+	// This push waits for the listener and for the client to have seen the
+	// server's SETTINGS frame, which carries the bound.
 	var lastErr error
 	for range 100 {
 		if _, lastErr = client.Export(context.Background(), plogotlp.NewExportRequestFromLogs(ld)); lastErr == nil {
@@ -72,8 +68,8 @@ func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
 		t.Fatalf("warm-up push exported %d batches, want 1", len(exp.logs))
 	}
 
-	// 256 KiB in one header value: far inside grpc-go's 16 MiB default, far
-	// outside anything an OTLP sender writes.
+	// Far inside grpc-go's 16 MiB default, far outside anything an OTLP sender
+	// writes.
 	big := metadata.AppendToOutgoingContext(context.Background(), "x-junk", strings.Repeat("a", 256<<10))
 	rpcCtx, rpcCancel := context.WithTimeout(big, 10*time.Second)
 	defer rpcCancel()
@@ -85,13 +81,10 @@ func TestIngestGRPCBoundsTheHeaderBlock(t *testing.T) {
 	}
 }
 
-// TestIngestHTTPBoundsTheHeaderBlock is the HTTP arm of the same bound.
 // net/http's default MaxHeaderBytes is 1 MiB, and a handler parked in its body
-// read keeps the parsed header (~3x its wire size) for the whole ReadTimeout,
-// charged to no admission budget — so the HTTP arm of every OTLP receiver was
-// ~16x looser than the gRPC arm beside it. It runs the REAL listener
-// (NewServer + Run, i.e. NewPushHTTPServer), because a handler-level test would
-// never see net/http's refusal: it happens before any handler runs.
+// read keeps the parsed header for the whole ReadTimeout, charged to no
+// budget. This runs the real listener because net/http refuses before any
+// handler runs.
 func TestIngestHTTPBoundsTheHeaderBlock(t *testing.T) {
 	if got := NewPushHTTPServer(":0", http.NotFoundHandler()).MaxHeaderBytes; got != maxHeaderListBytes {
 		t.Fatalf("NewPushHTTPServer MaxHeaderBytes = %d, want maxHeaderListBytes (%d): both arms of one receiver share one header bound", got, maxHeaderListBytes)
@@ -138,8 +131,8 @@ func TestIngestHTTPBoundsTheHeaderBlock(t *testing.T) {
 		return resp.StatusCode, nil
 	}
 
-	// An honest sender's fattest header set (a long bearer token, a tenant id)
-	// is far inside the bound; this push also waits for the listener.
+	// A large honest header set is far inside the bound; this push also waits
+	// for the listener.
 	var code int
 	for range 100 {
 		if code, err = push(16 << 10); err == nil {

@@ -29,9 +29,8 @@ func parseFileName(name string) (containerID, namespace string, ok bool) {
 	if i < 0 || i == len(name)-1 {
 		return "", "", false
 	}
-	// Exactly two underscores, or it is not a CRI name: ok with a bogus ID would
-	// have the sweep goroutine block on a lookup that can never succeed, forever.
-	// Cut rather than Split, which allocates per globbed file per pass.
+	// Exactly two underscores, or the sweep goroutine would block on lookups of a
+	// bogus ID forever. Cut, because Split allocates per globbed file per pass.
 	_, rest, ok := strings.Cut(name[:i], "_")
 	if !ok {
 		return "", "", false
@@ -45,31 +44,28 @@ func parseFileName(name string) (containerID, namespace string, ok bool) {
 
 // scanSets is what one discovery pass learned about the listed paths.
 //
-// seen is presence: the path was listed and stat'd, or deliberately claimed and
-// skipped. A tracked file not in it is marked gone.
+// seen is presence: a tracked file not in it is marked gone.
 //
-// unproven is "listed, but the stat failed". It only protects the STORED
-// checkpoint from being pruned, which is irreversible and so needs proven
-// absence. It must not suppress gone-marking, which the sweep can withdraw: the
-// glob lists a dangling /var/log/containers symlink forever, and its file would
-// never be released.
+// unproven is "listed, but the stat failed". It only protects the STORED checkpoint
+// from being pruned, which is irreversible. It must not suppress gone-marking,
+// which the sweep can withdraw: a glob lists a dangling symlink forever, and its
+// file would never be released.
 //
-// skipped maps a path to the reason discovery declined it, for reportSkips.
+// skipped maps a path to the reason discovery declined it.
 type scanSets struct {
 	seen     map[string]struct{}
 	unproven map[string]struct{}
 	skipped  map[string]string
-	// detail is the error behind a skipStatError. Separate from skipped, whose
-	// value is the change-detection key: a changed errno must not re-log.
+	// detail is the error behind a skipStatError. Separate, because a changed errno
+	// must not re-log.
 	detail map[string]skipFailure
 }
 
 // skipFailure is the error behind a failure skip.
 type skipFailure struct {
 	msg string
-	// vanished marks an ENOENT: a rename rotation caught between the readdir and
-	// the stat. Benign and constant on a busy node, so it is counted but never
-	// warned about.
+	// vanished marks an ENOENT: a rotation caught between the readdir and the stat.
+	// Constant on a busy node, so counted but never warned about.
 	vanished bool
 }
 
@@ -90,9 +86,8 @@ func (s *scanSets) skipErr(path, reason string, err error) {
 	s.detail[path] = skipFailure{msg: err.Error(), vanished: errors.Is(err, os.ErrNotExist)}
 }
 
-// Discovery skip reasons. They are metric LABEL VALUES
-// (kubescrape_log_files_skipped_total{reason}), and the metric's help text
-// enumerates exactly these.
+// Discovery skip reasons: LABEL VALUES of kubescrape_log_files_skipped_total, whose
+// help text enumerates exactly these.
 const (
 	skipSourceExclude   = "source_exclude"
 	skipExcludedNS      = "excluded_namespace"
@@ -144,25 +139,22 @@ func (t *Tailer) scanDir(checkpoints map[string]checkpoint, initial bool) {
 				discovered = true
 			}
 		}
-		// Startup ends AFTER this source's own paths were claimed, so
-		// -logs-unknown-files still governs them. A PARTIAL listing ends it too:
-		// one permanently unreadable subdirectory would otherwise keep the source
-		// in startup, and every new file would be skipped to its end as history.
+		// Startup ends AFTER this source's paths were claimed, so
+		// -logs-unknown-files still governs them. A PARTIAL listing ends it too, or
+		// one unreadable subdirectory would have every new file skipped as history.
 		if ok || len(paths) > 0 {
 			src.startingUp = false
 		}
 	}
-	// Unlike startup, this needs EVERY source's listing: a path belongs to no
-	// source until one globs it, so only a complete scan proves absence.
+	// This needs EVERY source's listing: only a complete scan proves absence.
 	if listingOK {
 		for path, f := range t.files {
 			if _, ok := sets.seen[path]; !ok {
 				f.gone = true
 			}
 		}
-		// A stored offset must not outlive its file: applied to a recreated path
-		// it would skip bytes that never shipped. A path whose stat failed is not
-		// proven absent.
+		// A stored offset must not outlive its file: applied to a recreated path it
+		// would skip bytes that never shipped.
 		for path := range t.checkpoints {
 			if _, ok := sets.seen[path]; ok {
 				continue
@@ -173,31 +165,26 @@ func (t *Tailer) scanDir(checkpoints map[string]checkpoint, initial bool) {
 			delete(t.checkpoints, path)
 		}
 	}
-	// Set before anything below can save: saveCheckpoints prunes on it, and a
-	// stale verdict would destroy the offsets of files this scan could not see.
+	// Before anything below can save: a stale verdict would destroy the offsets of
+	// files this scan could not see.
 	t.lastListingOK = listingOK
 	t.reportSkips(sets.skipped, sets.detail, listingOK)
 	obs.LogFiles.Set(float64(len(t.files)))
 	if discovered && t.checkpointing() {
-		// Persist now: after a crash, a file without an entry is skipped to its end
-		// as history under -logs-unknown-files=end, or auto with an empty store.
-		// saveDiscovery coalesces bursts, since scanDir runs once per fsnotify event.
+		// A file without a stored entry may be skipped to its end after a crash.
 		t.saveDiscovery()
 	}
 }
 
-// reportSkips counts and logs each declined file once. Skips are re-decided on
-// every pass, so only a new skip or a changed reason is reported; a file that
-// stopped being skipped is forgotten and reports again if it comes back. A path
-// another source tracks is not a skip.
+// reportSkips counts and logs each declined file once: only a new skip or a changed
+// reason is reported. A path another source tracks is not a skip.
 //
-// The line is Debug because most reasons are the operator's own selection.
-// skipStatError is a file they meant to collect, so it gets a Warn: keyless, one
-// example plus a count, and not for a vanished path.
+// Debug, because most reasons are the operator's own selection. A skipStatError is a
+// file they meant to collect, so it warns: one example plus a count.
 func (t *Tailer) reportSkips(skipped map[string]string, detail map[string]skipFailure, listingOK bool) {
 	if !listingOK {
-		// A failed glob decides nothing about the paths it did not list.
-		// Forgetting them would count them again when the directory recovers.
+		// A failed glob decides nothing about the paths it did not list; forgetting
+		// them would count them again later.
 		for path, reason := range t.skipped {
 			if _, decided := skipped[path]; !decided {
 				skipped[path] = reason
@@ -236,12 +223,10 @@ func (t *Tailer) reportSkips(skipped map[string]string, detail map[string]skipFa
 	t.skipped = skipped
 }
 
-// statErrWarnEvery is the re-warn cadence for unstattable log files.
 const statErrWarnEvery = 5 * time.Minute
 
-// tooOld reports whether a source's ignoreOlder cutoff excludes this file. Never
-// one already tracked or with a stored offset: ignoring it would abandon its
-// unshipped bytes and re-ingest it whole if it were written to again.
+// tooOld reports whether a source's ignoreOlder cutoff excludes this file. Never one
+// already tracked or with a stored offset: that would abandon its unshipped bytes.
 func (t *Tailer) tooOld(st os.FileInfo, path string, cutoff time.Duration) bool {
 	if time.Since(st.ModTime()) <= cutoff {
 		return false
@@ -258,9 +243,8 @@ func (t *Tailer) tooOld(st os.FileInfo, path string, cutoff time.Duration) bool 
 // so that no later source tails it.
 func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) bool {
 	if known, ok := t.files[path]; ok && known.swept() {
-		// The sweep stats this path itself and marks the file gone on ENOENT, so
-		// skip the stat: this pass runs synchronously from every create/remove
-		// event, while the fsnotify channel is not drained.
+		// The sweep stats this path itself. Skip the stat: this pass runs on every
+		// create/remove event, while the fsnotify channel is not drained.
 		sets.seen[path] = struct{}{}
 		return false
 	}
@@ -270,8 +254,7 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 			sets.unproven[path] = struct{}{}
 			sets.skipErr(path, skipStatError, err)
 		} else {
-			// Never tracked: opening or reading a FIFO blocks indefinitely and
-			// would wedge the sweep goroutine.
+			// Reading a FIFO would block the sweep goroutine.
 			sets.skip(path, skipNonRegular)
 		}
 		return false
@@ -280,22 +263,20 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 	if src.containerd {
 		cid, namespace, ok := parseFileName(filepath.Base(path))
 		if ok && src.deniesNamespace(namespace) {
-			// A PROHIBITION, so claimed: a later catch-all source would otherwise
-			// tail it, such as the collector's own namespace in a feedback loop.
+			// A PROHIBITION, so claimed: a later catch-all source must not tail it.
 			sets.seen[path] = struct{}{}
 			sets.skip(path, skipExcludedNS)
 			return false
 		}
 		if ok && !src.allowsNamespace(namespace) {
-			// An allowlist MISS is not claimed: a later source may want the
-			// namespace. Reported, because a typo'd namespace glob is otherwise
-			// silent.
+			// An allowlist MISS is not claimed: a later source may want it. Reported,
+			// because a typo'd glob is otherwise silent.
 			sets.skip(path, skipNamespaceNotSel)
 			return false
 		}
 		if !ok || slices.Contains(t.cfg.ExcludeNamespaces, namespace) {
-			// Claimed, like the source's own denylist: ExcludeNamespaces is global
-			// and a later source must not export the raw CRI lines.
+			// Claimed: ExcludeNamespaces is global, and a later source must not
+			// export the raw CRI lines.
 			sets.seen[path] = struct{}{}
 			if !ok {
 				sets.skip(path, skipUnparseableName)
@@ -306,16 +287,15 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 		}
 		id = cid
 	}
-	// AFTER the prohibitions above: a stale file in an excluded namespace must
-	// still be claimed. The cutoff itself is a selection, so it does not claim.
+	// AFTER the prohibitions above, which must still claim a stale file. The
+	// cutoff is a selection, so it does not claim.
 	if src.ignoreOlder > 0 && t.tooOld(st, path, src.ignoreOlder) {
 		sets.skip(path, skipTooOld)
 		return false
 	}
 	sets.seen[path] = struct{}{}
 	if known, ok := t.files[path]; ok {
-		// Listed again, so withdraw a gone verdict that raced a rename+recreate
-		// rotation.
+		// Listed again: withdraw a gone verdict that raced a rotation.
 		known.resurrect()
 		t.noteUnopenedRotation(known, st)
 		return false
@@ -335,11 +315,11 @@ func (t *Tailer) claimPath(src *compiledSource, path string, sets *scanSets) boo
 }
 
 // noteUnopenedRotation detects a rotation of f before it is first opened, after
-// which readFile takes over. Metadata may take minutes to resolve, and each
-// incarnation that passes meanwhile would be lost uncounted.
+// which readFile takes over. Metadata may take minutes to resolve, and incarnations
+// that pass meanwhile would be lost uncounted.
 //
-// The old incarnation becomes an open-ended segment, which feedSegments replays
-// or counts lost, even with nothing committed: all of it is owed.
+// The old incarnation becomes an open-ended segment even with nothing committed: all
+// of it is owed.
 func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 	inode := inodeOf(st)
 	if f.opened || f.inode == 0 || f.inode == inode {
@@ -375,24 +355,21 @@ func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 	}
 }
 
-// initFile seeds a newly discovered file's identity and starting offset. st is the
-// discovery stat, so both describe the same file. A stored position applies on
-// whatever pass discovers the file; -logs-unknown-files only while the file's
-// source is starting up.
+// initFile seeds a new file's identity and starting offset. st is the discovery
+// stat, so both describe the same file. A stored position always applies;
+// -logs-unknown-files only while the file's source is starting up.
 func (t *Tailer) initFile(f *file, st os.FileInfo) {
 	if cp, ok := t.checkpoints[f.path]; ok {
-		// Consumed: re-applied to a recreated path it would skip the new
-		// file's first bytes.
+		// Consumed: re-applied to a recreated path it would skip its first bytes.
 		delete(t.checkpoints, f.path)
 		f.committed = cp.Offset
 		f.inode = cp.Inode
 		f.fp = fingerprint{Len: cp.FingerprintLen, Hash: cp.FingerprintHash}
-		// Not for a compressed file: readArchive never calls feedSegments, so its
-		// segments would be owed forever and settledGone could never be true.
+		// readArchive never calls feedSegments, so an archive's segments would be
+		// owed forever.
 		if !f.compressed {
 			for _, pp := range cp.Pending {
-				// Oldest first, all before the new inode is read. Ids are
-				// per-process: issue them in list order, below the tail id.
+				// Oldest first, with ids below the tail's.
 				f.segSeq++
 				f.segments = append(f.segments, &segment{
 					id:        f.segSeq,
@@ -413,12 +390,11 @@ func (t *Tailer) initFile(f *file, st os.FileInfo) {
 	}
 	f.inode = inodeOf(st)
 	if f.source.startingUp && !f.compressed {
-		// Present at startup with no checkpoint entry: Config.UnknownFiles
-		// decides. Compressed archives are always read whole.
+		// Compressed archives are always read whole.
 		mode := t.cfg.UnknownFiles
 		if mode == "" || mode == "auto" {
-			// A CORRUPT store looks like a first run, which would skip every
-			// file's unshipped window. Re-read instead: duplicates are tolerated.
+			// A CORRUPT store looks like a first run, which would skip every file's
+			// unshipped window. Re-read: duplicates are tolerated.
 			corrupt := t.cfg.Positions != nil && t.cfg.Positions.Corrupt()
 			if t.hadStoredCheckpoints || corrupt {
 				mode = "start"
@@ -428,8 +404,8 @@ func (t *Tailer) initFile(f *file, st os.FileInfo) {
 		}
 		if mode == "end" {
 			f.committed = st.Size()
-			// Logged because this is a common "nothing is collected" report on a
-			// first run. Not counted: skipping history is not a failure.
+			// A common "nothing is collected" report on a first run. Not counted:
+			// skipping history is not a failure.
 			t.log.Debug("existing log file skipped to its end as history",
 				"path", f.path, "bytes", st.Size(), "reason", mode,
 				"flag", "-logs-unknown-files")

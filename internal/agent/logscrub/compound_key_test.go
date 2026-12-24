@@ -7,10 +7,8 @@ import (
 	"testing"
 )
 
-// The most common secret spellings are compound keys. `\b` treats `_` as a word
-// character, so a keyword anchored with it could never match access_token,
-// client_secret, DB_PASSWORD or AWS_SECRET_ACCESS_KEY — i.e. the pattern caught
-// the rarest forms and shipped the usual ones in clear.
+// `\b` treats `_` as a word character, so a keyword anchored with it would miss the usual
+// spellings: access_token, DB_PASSWORD, AWS_SECRET_ACCESS_KEY.
 func TestCompoundKeySecretsRedacted(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, in := range []string{
@@ -25,15 +23,13 @@ func TestCompoundKeySecretsRedacted(t *testing.T) {
 		"accessToken: abc123",
 		"clientSecret: abc123",
 		"id_token=abc123",
-		// The keyword as a PREFIX of the key. Django's settings dump, the AWS
-		// SDK's camelCase JSON and every `secret_key:` YAML shipped in clear
-		// while the pattern only allowed the keyword as a suffix.
+		// The keyword as a prefix of the key.
 		"SECRET_KEY=django-insecure-8f2b",
 		"secret_key: hunter2",
 		`{"secretKey":"wJalrXUtnFEMIK7MDENG"}`,
 		"secretValue=abc123",
 		"TOKEN_VALUE=abc123",
-		// Forms that already worked must keep working.
+		// The plain keyword.
 		"api_key=sk-12345",
 		"password=hunter2",
 		`{"password": "hunter2"}`,
@@ -45,7 +41,7 @@ func TestCompoundKeySecretsRedacted(t *testing.T) {
 	}
 }
 
-// Widening the keyword boundary must not start redacting ordinary words.
+// Compound matching must not redact ordinary words.
 func TestCompoundKeyNoOverRedaction(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, in := range []string{
@@ -54,20 +50,15 @@ func TestCompoundKeyNoOverRedaction(t *testing.T) {
 		"monkey=banana",
 		"a perfectly innocuous log line",
 		"keys=3 processed",
-		// A suffix is only a suffix across a compound-word boundary: no
-		// separator and no camelCase hump means this is one ordinary word.
+		// A suffix needs a separator or a camelCase hump.
 		"TOKENIZER=bert-base",
 		"passwords_checked=3",
-		// `_id` names WHICH key was used — audit information, not the
-		// credential. The credential spelling (api_key=) is still covered, and
-		// an AWS access key ID is matched by value through the aws-key rule.
+		// `_id` names which key was used, which is audit information. An AWS access key ID
+		// is still matched by value.
 		"api_key_id=AKIAIOSFODNN7",
-		// Everyday Kubernetes vocabulary built on the same keywords. These are
-		// the lines an unbounded compound suffix destroyed: a Secret's NAME,
-		// its namespace and its reference are ordinary object identifiers that
-		// every controller logs, and scrubbing runs BEFORE logAttributes,
-		// enrich, logMetrics and the rules — so redacting them does not hide a
-		// secret, it deletes the field every downstream extraction keys on.
+		// Kubernetes object identifiers, not credentials. Scrubbing runs before
+		// logAttributes, enrich, logMetrics and the rules, so redacting one deletes the
+		// field they key on.
 		"secret_name=my-tls-cert",
 		`{"secretName":"example-tls"}`,
 		"secretRef: istio-ca",
@@ -80,9 +71,7 @@ func TestCompoundKeyNoOverRedaction(t *testing.T) {
 		}
 	}
 
-	// ...while the genuine credential spellings the same boundary has to keep
-	// catching. Widening or narrowing keySuffix must move exactly one of these
-	// two lists, never both.
+	// Real credentials around the same boundary.
 	for _, in := range []string{
 		"api_key=sk-1",
 		"secret=hunter2",
@@ -95,16 +84,9 @@ func TestCompoundKeyNoOverRedaction(t *testing.T) {
 	}
 }
 
-// The accepted cost of the curated suffix list. `value` is on it because
-// `secretValue=abc123` and `TOKEN_VALUE=abc123` are real credential spellings
-// (TestCompoundKeySecretsRedacted requires both), and RE2 has no lookahead to
-// tell those from an AWS SDK call named GetSecretValue. So an SDK log line
-// loses its ARN — which names a secret rather than containing one.
-//
-// Pinned deliberately: dropping `value` from keySuffix to recover this line
-// would ship the two spellings above in clear, which is the strictly worse
-// trade. If the pattern is ever narrowed some other way, this test is where
-// the decision gets re-made.
+// Accepted: `value` is a suffix because `secretValue=abc123` and `TOKEN_VALUE=abc123` are
+// real credentials, and RE2 has no lookahead to exempt an SDK call named GetSecretValue.
+// So such a line loses its ARN, which only names a secret.
 func TestSecretValueSuffixOverReachesOnSDKCallNames(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	const in = "secretsmanager.GetSecretValue: arn=arn:aws:secretsmanager:eu-west-1:1234:secret:prod/db-AbCdEf"
@@ -114,9 +96,8 @@ func TestSecretValueSuffixOverReachesOnSDKCallNames(t *testing.T) {
 	}
 }
 
-// An unquoted JSON value must not swallow the closing brace: scrubbing runs
-// BEFORE logattrs/enrich/log-metrics, so a corrupted line silently kills every
-// downstream field extraction on that record.
+// An unquoted JSON value must not swallow the closing brace: scrubbing runs first, so a
+// corrupted line loses every later field extraction.
 func TestScrubKeepsJSONWellFormed(t *testing.T) {
 	s := mustNew(t, Config{Builtin: []string{"defaults"}})
 	for _, in := range []string{

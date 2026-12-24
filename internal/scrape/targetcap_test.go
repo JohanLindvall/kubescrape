@@ -10,10 +10,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// A pod with a pathological prometheus.io/port list must produce at most
-// MaxPortsPerPod targets: every target embeds the whole pod, so an unbounded
-// list is an O(N²) response that OOMs the singleton service. Regression for the
-// per-pod target cap.
+// Every target embeds the whole pod, so an unbounded port list would be an
+// O(N²) response in the singleton service.
 func TestPodTargetsCappedPerPod(t *testing.T) {
 	pod := basePod()
 	var b strings.Builder
@@ -31,8 +29,7 @@ func TestPodTargetsCappedPerPod(t *testing.T) {
 	}
 }
 
-// The same cap applies to the declared-container-ports fallback (a pod that
-// declares thousands of ports with no annotation).
+// The cap also applies to the declared-ports fallback.
 func TestPodTargetsCapsDeclaredPorts(t *testing.T) {
 	pod := basePod()
 	delete(pod.Annotations, AnnotationPort)

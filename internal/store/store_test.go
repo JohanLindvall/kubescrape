@@ -120,8 +120,7 @@ func TestZeroTTLDeletesImmediately(t *testing.T) {
 func TestRestartedContainerOldIDStaysResolvable(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "old111"}))
-	// Container restarts: status now reports a new ID and no lastState
-	// (simulating the old ID having aged out entirely).
+	// The new status has no lastState, as when the old ID has aged out.
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "2", map[string]string{"app": "new222"}))
 
 	if res := mustGet(t, s, "new222"); res.Container.ID != "new222" {
@@ -206,9 +205,8 @@ func TestRunExitsOnCancel(t *testing.T) {
 	}
 }
 
-// Zero-TTL also applies to the RESTART path: a container ID replaced by a new
-// incarnation must expire immediately (expireEntryLocked's ttl<=0 branch), not
-// linger, while the new ID keeps resolving.
+// Zero TTL applies on the restart path too: a replaced container ID must expire
+// immediately while the new one keeps resolving.
 func TestZeroTTLRestartedContainerDeletesImmediately(t *testing.T) {
 	s, _ := newTestStore(0)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "old111"}))
@@ -220,10 +218,8 @@ func TestZeroTTLRestartedContainerDeletesImmediately(t *testing.T) {
 	}
 }
 
-// DeletePod followed by a re-upsert of the SAME UID with DIFFERENT container
-// IDs (delete event raced ahead of the last status update): the pod
-// resurrects, the new IDs index live, and the IDs from before the delete keep
-// the delete-time tombstone TTL rather than becoming immortal or vanishing.
+// A re-upsert of a deleted UID with different container IDs resurrects the pod, and
+// the old IDs must keep their delete-time TTL rather than become immortal.
 func TestResurrectWithChangedContainerIDs(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "before1"}))

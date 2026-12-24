@@ -29,16 +29,15 @@
 #     --from-literal=token="$(openssl rand -hex 24)"
 #   kubectl apply -f deploy/servicegraph.yaml
 #
-# This file used to ship that Secret with a placeholder token, which made the
-# two commands above cancel each other out: the apply replaced the operator's
-# random token with a literal published in this repository. The token
-# authenticates the tier's INTERNAL hop (:4319) — a receiver reachable from
-# every pod in the cluster, whose payloads are treated as FINAL (never
-# re-enriched, never re-routed) — so anyone able to read this file could inject
-# arbitrary spans into the graph. It is now absent by construction: without the
-# Secret the StatefulSet stays Pending on the missing volume, which is a far
-# better failure than running on a known credential. Both sides re-read the file
-# periodically, so rotation needs no restart.
+# It must not ship that Secret, not even with a placeholder token: the apply
+# would then replace the operator's random token with a literal published in
+# this repository. The token authenticates the tier's INTERNAL hop (:4319) — a
+# receiver reachable from every pod in the cluster, whose payloads are treated
+# as FINAL (never re-enriched, never re-routed) — so anyone able to read this
+# file could then inject arbitrary spans into the graph. Without the Secret the
+# StatefulSet stays Pending on the missing volume, which is a far better failure
+# than running on a known credential. Both sides re-read the file periodically,
+# so rotation needs no restart.
 #
 # -service-graph-shards must match .spec.replicas below: a larger count
 # addresses pods that do not exist, and a push whose trace hashes there FAILS
@@ -119,10 +118,10 @@ spec:
     metadata:
       labels:
         app: kubescrape-servicegraph
-      # The chart stamps these (metrics.scrapeAnnotations); these manifests did
-      # not, so a raw `kubectl apply -f deploy/` install opened :9090 and
-      # nothing ever scraped it. kubescrape's own annotation discovery picks
-      # them up, so the agents scrape this workload's runtime metrics.
+      # The same annotations the chart stamps (metrics.scrapeAnnotations).
+      # Without them nothing scrapes :9090. kubescrape's own annotation
+      # discovery picks them up, so the agents scrape this workload's runtime
+      # metrics.
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "9090"

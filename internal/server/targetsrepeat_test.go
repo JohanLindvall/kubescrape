@@ -2,17 +2,9 @@
 
 package server
 
-// The targets route's REPEATED work: the four things it used to recompute per
-// pod or per request that are functions of state which changes far less often.
-//
-// Each of these pins a SHAPE — how many selector evaluations, how many owner
-// resolutions, how many index snapshots — rather than a duration or an
-// allocation count, because a wall-clock ceiling passes at whatever fixture
-// size the repeat happens to be cheap at, and that is exactly how a per-pod
-// scan over a namespace's whole Service population survived two rounds of
-// benchmarking on the route it lives in. targetscost_test.go holds the
-// response-shape ceilings; targetsgolden_test.go pins that none of this changes
-// a byte.
+// These pin how often the targets route evaluates selectors, resolves owners
+// and snapshots indexes, not durations: a wall-clock ceiling passes at any
+// fixture size where the repeated work happens to be cheap.
 
 import (
 	"fmt"
@@ -33,11 +25,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// A namespace's Service population is namespace-wide while a node's pods are a
-// sliver of it, so a per-pod walk of that population makes the request scale
-// with the product. Nothing on this node opts into anything, so the answer is
-// an empty list either way — which is the point: the cost was paid before the
-// question was asked.
+// A per-pod walk of a namespace's Services scales with their product, even
+// when, as here, nothing opts into anything.
 func TestServiceScanDoesNotScaleWithPodsTimesServices(t *testing.T) {
 	const services = 2000
 	evalsAt := func(pods int) int64 {
@@ -50,8 +39,7 @@ func TestServiceScanDoesNotScaleWithPodsTimesServices(t *testing.T) {
 		return s.svcSelectorEvals.Load() - before
 	}
 	one, many := evalsAt(1), evalsAt(110)
-	// The pre-filter is a single pass over the namespace, so the per-pod walk
-	// sees only the Services that can opt a pod in — here, none.
+	// The pre-filter leaves only Services that can opt a pod in: here, none.
 	if one != 0 || many != 0 {
 		t.Errorf("selector evaluations = %d at 1 pod and %d at 110 pods, want 0 and 0: "+
 			"the per-pod walk must see only opt-in Services, and this namespace has none of %d",
@@ -59,13 +47,11 @@ func TestServiceScanDoesNotScaleWithPodsTimesServices(t *testing.T) {
 	}
 }
 
-// …and the narrowing must keep the Services that DO opt in, or the walk would
-// be cheap and wrong. One annotated Service among 2,000 is still walked, once
-// per pod.
+// The pre-filter must keep the Services that do opt in.
 func TestOptInServiceIsStillWalkedPerPod(t *testing.T) {
 	const pods, services = 5, 2000
 	s := scanShapeServer(t, pods, services)
-	// Annotate one of them, in place of the plain Service already indexed.
+	// Annotate one of the plain Services already indexed.
 	s.services.Upsert(&corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "svc-7", Namespace: "prod", UID: types.UID("svc-uid-7"),
@@ -86,10 +72,8 @@ func TestOptInServiceIsStillWalkedPerPod(t *testing.T) {
 	}
 }
 
-// countingResolver records what the targets path asks the owner/namespace
-// caches for. The real resolver answers each of these with a lister Get plus
-// kubemeta.CopyMeta — two map clones and the annotation denylist filter — per
-// object in the chain.
+// countingResolver counts what the targets path asks of the owner and namespace
+// caches; each real answer copies metadata for every object in the chain.
 type countingResolver struct {
 	stubResolver
 	resolves   atomic.Int64
@@ -106,9 +90,7 @@ func (c *countingResolver) Namespace(name string) *kubemeta.ObjectMeta {
 	return c.stubResolver.Namespace(name)
 }
 
-// A node's pods are a handful of workloads' replicas in one or two namespaces.
-// Resolving the chain and the namespace per POD does the same lister walk and
-// the same metadata copies over and over for an answer that cannot differ
+// A node's pods share few owners and namespaces, and the answer cannot differ
 // within one request.
 func TestOwnerAndNamespaceAreResolvedPerDistinctChain(t *testing.T) {
 	const pods, replicaSets = 110, 8
@@ -126,9 +108,8 @@ func TestOwnerAndNamespaceAreResolvedPerDistinctChain(t *testing.T) {
 		t.Errorf("namespace resolutions = %d, want 1 (every pod is in one namespace)", got)
 	}
 
-	// A SECOND request must resolve again: the memo is per request precisely so
-	// that an edited Deployment or namespace label reaches the next response
-	// instead of being pinned for the process' life.
+	// The memo is per request, so an edited Deployment or namespace label
+	// reaches the next response.
 	res.resolves.Store(0)
 	res.namespaces.Store(0)
 	s.nodeTargets("node1")
@@ -140,10 +121,8 @@ func TestOwnerAndNamespaceAreResolvedPerDistinctChain(t *testing.T) {
 	}
 }
 
-// The memo's key is the whole resolution input. Two pods whose owner references
-// differ in ANY field the resolver reads must get their own answer — a key over
-// the controller UID alone would hand one workload's labels to another's pods,
-// which is the failure the counter above cannot see.
+// The memo must key on every field the resolver reads: the controller UID alone
+// would give one workload's labels to another's pods.
 func TestEnrichMemoKeysOnTheWholeOwnerReference(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -170,8 +149,7 @@ func TestEnrichMemoKeysOnTheWholeOwnerReference(t *testing.T) {
 			}
 		})
 	}
-	// …and the namespace half is keyed on the namespace, so two namespaces are
-	// two answers.
+	// The namespace half is keyed on the namespace.
 	var c enrichCache
 	s := New(Config{Resolver: stubResolver{}, Ready: closedChan()})
 	pa := kubemeta.Pod{Namespace: "prod"}
@@ -188,9 +166,8 @@ func ref(apiVersion, kind, name, uid string) metav1.OwnerReference {
 	return metav1.OwnerReference{APIVersion: apiVersion, Kind: kind, Name: name, UID: types.UID(uid)}
 }
 
-// The PodMonitor list is identical across every node and every request until a
-// monitor changes, and rendering it costs a sort, a name string per monitor and
-// a namespace slice per monitor.
+// The PodMonitor list is the same for every node until a monitor changes, so it
+// is rendered once per change.
 func TestPodMonitorSnapshotIsRenderedPerMonitorChange(t *testing.T) {
 	s := repeatFixture(t, 1, 1, stubResolver{})
 	for i := range 5 {
@@ -204,7 +181,6 @@ func TestPodMonitorSnapshotIsRenderedPerMonitorChange(t *testing.T) {
 	if got := s.pmBuilds.Load(); got != 1 {
 		t.Errorf("PodMonitor snapshots after ten requests = %d, want 1", got)
 	}
-	// A change must be picked up at once — the memo is exact, not merely recent.
 	if err := s.monitors.UpsertPodMonitor(podMonitorObj("new")); err != nil {
 		t.Fatal(err)
 	}
@@ -217,9 +193,8 @@ func TestPodMonitorSnapshotIsRenderedPerMonitorChange(t *testing.T) {
 	}
 }
 
-// The monitor→Service cross product takes one Service snapshot per RUN of
-// monitors sharing a namespace set, not one per monitor. services.Index.Reads
-// counts locked reads, which is exactly the snapshot count.
+// One Service snapshot per run of monitors sharing a namespace set, not one per
+// monitor.
 func TestMonitorCrossProductSnapshotsPerNamespaceSet(t *testing.T) {
 	const monitors = 50
 	s := repeatFixture(t, 1, 1, stubResolver{})
@@ -238,9 +213,8 @@ func TestMonitorCrossProductSnapshotsPerNamespaceSet(t *testing.T) {
 	}
 }
 
-// …and a monitor naming a DIFFERENT namespace set must get its own snapshot, or
-// it would be matched against somebody else's Services. Index.All orders
-// monitors by (namespace, name), so this fixture alternates the two sets.
+// A monitor with a different namespace set needs its own snapshot, or it is
+// matched against the wrong Services.
 func TestMonitorCrossProductDoesNotShareASnapshotAcrossNamespaceSets(t *testing.T) {
 	st := store.New(time.Minute)
 	svcs := services.NewIndex()
@@ -258,9 +232,8 @@ func TestMonitorCrossProductDoesNotShareASnapshotAcrossNamespaceSets(t *testing.
 		})
 	}
 	mons := servicemonitors.NewIndex()
-	// Sorted by (namespace, name): alpha/m-own, alpha/n-any, beta/m-own,
-	// beta/n-any — so the namespace set changes on every step and a run cache
-	// that forgot to compare keys would answer three of the four wrongly.
+	// Sorted by (namespace, name) the namespace set changes at every step, so a
+	// run cache that did not compare keys would fail.
 	for _, ns := range []string{"alpha", "beta"} {
 		if err := mons.Upsert(ownNamespaceMonitor(ns, "m-own")); err != nil {
 			t.Fatal(err)
@@ -272,8 +245,8 @@ func TestMonitorCrossProductDoesNotShareASnapshotAcrossNamespaceSets(t *testing.
 	s := New(Config{Store: st, Services: svcs, Monitors: mons, Resolver: stubResolver{}, Ready: closedChan()})
 
 	got := s.monitoredServices()
-	// alpha's Service is selected by alpha/m-own plus both cluster-wide ones;
-	// beta's by beta/m-own plus both cluster-wide ones.
+	// Each Service is selected by its namespace's m-own and both cluster-wide
+	// monitors.
 	for _, want := range []struct {
 		uid      string
 		monitors []string
@@ -291,10 +264,8 @@ func TestMonitorCrossProductDoesNotShareASnapshotAcrossNamespaceSets(t *testing.
 	}
 }
 
-// --- fixtures -------------------------------------------------------------
-
-// scanShapeServer builds a node of pods that opt into nothing, in a namespace
-// carrying a large Service population that selects them.
+// scanShapeServer builds pods that opt into nothing, in a namespace with many
+// Services that select them.
 func scanShapeServer(t testing.TB, pods, svcCount int) *Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -308,9 +279,8 @@ func scanShapeServer(t testing.TB, pods, svcCount int) *Server {
 				Name: fmt.Sprintf("svc-%d", i), Namespace: "prod", UID: types.UID(fmt.Sprintf("svc-uid-%d", i)),
 			},
 			Spec: corev1.ServiceSpec{
-				// Every one of them SELECTS the pods: the narrowing must be by
-				// opt-in, and a fixture whose selectors miss would pass with no
-				// narrowing at all.
+				// Every Service selects the pods, so only narrowing by opt-in
+				// can pass.
 				Selector: map[string]string{"app": "web"},
 				Ports:    []corev1.ServicePort{{Name: "http", Port: 80, TargetPort: intstr.FromString("metrics")}},
 			},
@@ -338,7 +308,7 @@ func scanPod(i int) *corev1.Pod {
 }
 
 // repeatFixture is a node of annotated pods spread over replicaSets owners in
-// ONE namespace, plus one Service a monitor can select.
+// one namespace, plus one Service a monitor can select.
 func repeatFixture(t testing.TB, pods, replicaSets int, res MetadataResolver) *Server {
 	t.Helper()
 	st := store.New(time.Minute)

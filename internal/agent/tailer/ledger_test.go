@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for file identity (fingerprint.go, ledger.go): fingerprints and
-// checkpoint identity guards.
 package tailer
 
 import (
@@ -15,13 +13,11 @@ import (
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// computeFingerprint hashes through a fixed stack buffer in pieces. FNV-1a
-// streams, so the result must be bit-identical to hashing the whole head at
-// once — a persisted fingerprint from before the change (or a head longer than
-// one chunk) must still match, or every restart would read every file as
-// replaced.
+// Hashing in chunks must equal hashing the whole head: otherwise persisted fingerprints
+// stop matching and a restart reads every file as replaced.
 func TestFingerprintIsTheWholeHeadHashAcrossChunks(t *testing.T) {
 	content := make([]byte, 3*fingerprintChunk+123)
 	for i := range content {
@@ -54,9 +50,7 @@ func TestFingerprintIsTheWholeHeadHashAcrossChunks(t *testing.T) {
 	}
 }
 
-// The copytruncate re-verify calls fp.matches on every read of every active
-// file (readFile's pre-read check, whenever the mtime moved). It used to
-// allocate its whole -logs-fingerprint-bytes buffer per call.
+// fp.matches runs before every read of an active file whose mtime moved.
 func TestFingerprintMatchesIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -89,20 +83,19 @@ func TestFingerprintGuardsCheckpointResume(t *testing.T) {
 	cp := filepath.Join(cpDir, "checkpoints.json")
 	path := filepath.Join(dir, logName)
 
-	// First run: establish a checkpoint past line one.
+	// The first run commits past line one.
 	writeLog(t, dir, "2026-07-05T09:00:00Z stdout F old-one", "2026-07-05T09:00:01Z stdout F old-two")
 	exp1 := &fakeExporter{}
 	tl1 := newTestTailer(dir, cp, exp1)
 	tl1.cfg.FingerprintBytes = 64
 	stop1 := startTailer(t, tl1)
-	// Pre-existing file: skipped to end; append so something commits.
+	// A pre-existing file is skipped to its end, so append something to commit.
 	writeLog(t, dir, "2026-07-05T09:00:02Z stdout F old-three")
-	waitFor(t, func() bool { return len(exp1.get()) == 1 }, "first run record")
+	testsupport.WaitFor(t, "first run record", func() bool { return len(exp1.get()) == 1 })
 	stop1()
 
-	// Replace the file with different content of GREATER length than the
-	// committed offset (the inode may or may not be reused; the fingerprint
-	// must catch the replacement either way).
+	// Different content, longer than the committed offset. The inode may be reused, so the
+	// fingerprint must catch the replacement.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -118,8 +111,8 @@ func TestFingerprintGuardsCheckpointResume(t *testing.T) {
 	tl2.cfg.FingerprintBytes = 64
 	stop2 := startTailer(t, tl2)
 	defer stop2()
-	// A different file must be read from the top, not from the stale offset.
-	waitFor(t, func() bool { return len(exp2.get()) == 4 }, "replacement read from zero")
+	// Read from the top, not from the stale offset.
+	testsupport.WaitFor(t, "replacement read from zero", func() bool { return len(exp2.get()) == 4 })
 	if got := exp2.get(); got[0] != "new-one" {
 		t.Fatalf("records = %v", got)
 	}
@@ -134,7 +127,7 @@ func TestFingerprintAllowsResume(t *testing.T) {
 	tl1.cfg.FingerprintBytes = 64
 	stop1 := startTailer(t, tl1)
 	writeLog(t, dir, "2026-07-05T10:00:00Z stdout F one", "2026-07-05T10:00:01Z stdout F two")
-	waitFor(t, func() bool { return len(exp1.get()) == 2 }, "first run records")
+	testsupport.WaitFor(t, "first run records", func() bool { return len(exp1.get()) == 2 })
 	stop1()
 
 	writeLog(t, dir, "2026-07-05T10:00:02Z stdout F three")
@@ -143,26 +136,15 @@ func TestFingerprintAllowsResume(t *testing.T) {
 	tl2.cfg.FingerprintBytes = 64
 	stop2 := startTailer(t, tl2)
 	defer stop2()
-	waitFor(t, func() bool { return len(exp2.get()) == 1 }, "resumed record")
+	testsupport.WaitFor(t, "resumed record", func() bool { return len(exp2.get()) == 1 })
 	if got := exp2.get(); got[0] != "three" {
 		t.Fatalf("records = %v (history re-ingested?)", got)
 	}
 }
 
-// TestCheckpointFingerprintKeepsCopyTruncateGuard: the new PRE-read guard
-// in readFile trusts f.fp — but saveCheckpoints() RE-COMPUTES f.fp from the
-// file's current head on every checkpoint while fp.Len < FingerprintBytes
-// (1 KiB by default), i.e. for every log file smaller than 1 KiB: every quiet
-// container, and every file during its first seconds.
-//
-// A copytruncate that lands between a sweep's read and the next checkpoint
-// therefore rewrites the fingerprint to the NEW content's head before readFile
-// ever compares it. The guard then matches, no rotation is detected, and the
-// sweep reads from the stale offset into the middle of the new file — the exact
-// loss e39542d set out to fix, still open for small files.
-//
-// (housekeeping calls saveCheckpoints on its own ticker, independent of the
-// sweep; committing a batch persists too.)
+// saveCheckpoints extends the fingerprint of a file shorter than FingerprintBytes. After a
+// copytruncate it must not adopt the new content's head: readFile's guard would match and
+// the read would resume mid-file.
 func TestCheckpointFingerprintKeepsCopyTruncateGuard(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -177,9 +159,9 @@ func TestCheckpointFingerprintKeepsCopyTruncateGuard(t *testing.T) {
 		"2026-07-05T10:00:02Z stdout F old-3")
 	tl.scanDir(nil, false)
 	tl.sweep(ctx, true)
-	tl.flush(ctx) // committed == readPos, well under the 1 KiB fingerprint
+	tl.flush(ctx) // committed == readPos, well under the fingerprint length
 
-	// Copytruncate: same inode, truncated, refilled PAST the read offset.
+	// Copytruncate: same inode, refilled past the read offset.
 	time.Sleep(20 * time.Millisecond)
 	fh, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -192,7 +174,7 @@ func TestCheckpointFingerprintKeepsCopyTruncateGuard(t *testing.T) {
 	}
 	_ = fh.Close()
 
-	// A checkpoint lands before the next sweep (housekeeping's own ticker).
+	// A checkpoint lands before the next sweep.
 	tl.saveCheckpoints()
 
 	for range 3 {
@@ -210,9 +192,8 @@ func TestCheckpointFingerprintKeepsCopyTruncateGuard(t *testing.T) {
 	}
 }
 
-// Without a checkpoint store nothing used to extend fingerprints: a file first
-// opened at size 0 kept the matches-anything empty fingerprint forever,
-// blinding every fp-based rotation guard. The read path must extend it.
+// The read path must extend fingerprints too: without a checkpoint store, a file first
+// opened empty would keep a fingerprint that matches anything.
 func TestFingerprintExtendsWithoutCheckpointStore(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -220,7 +201,7 @@ func TestFingerprintExtendsWithoutCheckpointStore(t *testing.T) {
 	tl := driveTailer(dir, exp) // no positions store
 
 	tl.scanDir(tl.loadCheckpoints(), true)
-	// Discovered EMPTY: fp.Len == 0.
+	// Discovered empty: fp.Len == 0.
 	path := filepath.Join(dir, logName)
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -242,7 +223,7 @@ func TestFingerprintExtendsWithoutCheckpointStore(t *testing.T) {
 		t.Fatal("fingerprint never extended without a checkpoint store")
 	}
 
-	// Same-size copytruncate: identical length, different content, mtime moved.
+	// A copytruncate to the same length, with the mtime moved.
 	line2 := "2026-07-05T10:00:09Z stdout F bbbb\n"
 	if len(line2) != len(line1) {
 		t.Fatal("test geometry: lines must be same length")
@@ -258,8 +239,8 @@ func TestFingerprintExtendsWithoutCheckpointStore(t *testing.T) {
 		"same-size rewrite detected (fingerprint not blind)")
 }
 
-// FingerprintBytes < 0 disables content fingerprints: identity is the inode
-// alone. Resume must still work, and a rename rotation must still be detected.
+// FingerprintBytes < 0 makes the inode alone the identity. Resume and rename rotations
+// must still work.
 func TestNegativeFingerprintBytesInodeOnlyIdentity(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -276,7 +257,7 @@ func TestNegativeFingerprintBytesInodeOnlyIdentity(t *testing.T) {
 	tl.flush(ctx)
 	tl.saveCheckpoints()
 
-	// Restart on the same inode: resume, not re-read.
+	// Restart on the same inode: resume.
 	exp2 := &fakeExporter{}
 	tl2 := driveTailer(dir, exp2)
 	tl2.cfg.Positions = mustOpenPositions(t, ckpt)
@@ -290,7 +271,7 @@ func TestNegativeFingerprintBytesInodeOnlyIdentity(t *testing.T) {
 		t.Fatalf("inode-only resume exports = %v, want [two]", got)
 	}
 
-	// Rename rotation: new inode at the path is detected and read from zero.
+	// A new inode at the path is read from zero.
 	rotateAway(t, dir, 1)
 	writeLog(t, dir, "2026-07-05T10:00:02Z stdout F three")
 	for i := 0; i < 3 && !slices.Contains(exp2.get(), "three"); i++ {
@@ -302,26 +283,18 @@ func TestNegativeFingerprintBytesInodeOnlyIdentity(t *testing.T) {
 	}
 }
 
-// pos.less orders SEGMENT-first, and that is what makes watermark() the lowest
-// position in STREAM order rather than the smallest raw offset. Comparing
-// offsets alone lets a NEWER segment's low-offset buffered item win (a fresh
-// inode starts at 0), so the OLDER segment's commit candidate matches neither
-// clamp arm in flush() — it commits its whole owed range and the segment is
-// RETIRED with its lines still buffered, closing the only fd to a possibly
-// unlinked inode and dropping its checkpoint entry.
+// pos.less orders by segment first. By offset alone, an item buffered at a new segment's
+// low offset would be the watermark, and the older segment would retire with its lines
+// still buffered: its fd closed and its checkpoint entry dropped.
 //
-// The shape, all through the real read/rotate/flush path, with stack-trace
-// joining off so the only buffered state is a stage-1 CRI fragment run:
+// Trace joining is off, so only CRI fragment runs are buffered:
 //
-//	segment 1 (old inode)   stderr F alpha    [0, a)   -> entry in the batch
-//	                        stdout P frag     [a, b)   -> stdout run OPEN at a
-//	                        stderr F beta     [b, c)   -> entry in the batch
-//	rename rotation: nothing left to drain and stdout's run is buffered, so the
-//	pipeline is CARRIED and the old inode is recorded as segment 1 {0, c}
-//	segment 2 (new inode)   stderr P frag2    [0, x)   -> stderr run OPEN at 0
+//   - segment 1 (old inode): alpha [0, a) and beta [b, c) are in the batch; the stdout
+//     fragment at [a, b) opens a run;
+//   - a rename rotation carries the pipeline and records segment 1 as {0, c};
+//   - segment 2 (new inode): a stderr fragment opens a run at offset 0.
 //
-// The watermark must be {seg 1, off a} — the stdout run buffered in the OLD
-// segment precedes the stderr run at offset 0 of the new one.
+// The watermark must be {seg 1, off a}.
 func TestWatermarkOrdersBySegmentBeforeOffset(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -331,7 +304,7 @@ func TestWatermarkOrdersBySegmentBeforeOffset(t *testing.T) {
 
 	tl.scanDir(tl.loadCheckpoints(), true) // no files yet: the next one is new
 
-	ts := timeNowCRI() // near now, or the sweep's age-out tears the run
+	ts := timeNowCRI() // near now, or the age-out tears the run
 	l1 := ts + " stderr F alpha"
 	l2 := ts + " stdout P frag"
 	l3 := ts + " stderr F beta"
@@ -382,8 +355,8 @@ func TestWatermarkOrdersBySegmentBeforeOffset(t *testing.T) {
 			"segment precedes the stderr run at offset 0 of the new one", wm, ok, oldSeg, a)
 	}
 
-	// The flush that exports alpha+beta: their end (c) is segment 1's whole
-	// owed range, so only the watermark clamp keeps the segment alive.
+	// beta's end (c) is all segment 1 owes, so only the watermark clamp keeps the segment
+	// alive.
 	tl.flush(ctx)
 
 	if sg := f.segmentByID(oldSeg); sg == nil {
@@ -395,12 +368,8 @@ func TestWatermarkOrdersBySegmentBeforeOffset(t *testing.T) {
 	}
 }
 
-// The consequence of that premature retirement, driven to an actual export: the
-// rotated inode's fd is closed and its segment record gone, so the buffered
-// stdout fragment can never be replayed. A later export failure rewinds the
-// file and purges the pipeline; feedSegments must be able to re-read the owed
-// range so the joined record ships whole ("frag"+"rest") instead of as "rest"
-// alone — a silently truncated log line with no counter moving.
+// With segment 1 retired early, an export failure would purge the buffered stdout fragment
+// with nothing to replay it from, and "rest" would ship without "frag".
 func TestCarriedFragmentSurvivesARewindAfterRotation(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -421,17 +390,17 @@ func TestCarriedFragmentSurvivesARewindAfterRotation(t *testing.T) {
 	writeLog(t, dir, ts+" stderr P frag2")
 	tl.sweep(ctx, true)
 	tl.sweep(ctx, true)
-	tl.flush(ctx) // exports alpha+beta; the clamp must keep segment 1 alive
+	tl.flush(ctx) // the clamp must keep segment 1 alive
 
-	// The stdout fragment run completes in the new inode.
+	// The stdout run completes in the new inode.
 	writeLines(t, path, ts+" stdout F rest")
 	tl.sweep(ctx, true)
 	if !emitted(tl, "fragrest") {
 		t.Fatalf("setup: joined stdout entry not in the batch: %v", bodies(tl))
 	}
 
-	// That export fails: the file rewinds and the pipeline is purged, so the
-	// prefix has to come back from the old segment's record.
+	// The export fails: the file rewinds and the pipeline is purged, so the prefix must
+	// come back from the old segment.
 	exp.fail = 3
 	tl.flush(ctx)
 

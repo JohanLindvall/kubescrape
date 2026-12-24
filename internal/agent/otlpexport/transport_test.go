@@ -7,12 +7,10 @@ import (
 	"testing"
 )
 
-// Every field of Config is classified as either TRANSPORT (inherited by
-// TransportOnly) or DESTINATION-scoped (zeroed by it). A new Config field
-// fails this test until someone puts it in one of the two lists — which is the
-// whole point: the destination side carries credentials and trust decisions,
-// and a field that drifts into being inherited by accident is how a collector
-// token gets presented to a different host.
+// Every field of Config is either transport (inherited by TransportOnly) or
+// destination-scoped (zeroed by it). A new field fails the test until it is
+// listed: the destination side carries credentials, and one inherited by
+// accident is presented to a different host.
 var (
 	transportFields = map[string]bool{
 		"Protocol":         true,

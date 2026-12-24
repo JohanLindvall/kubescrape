@@ -2,14 +2,9 @@
 
 package main
 
-// -kubelet-endpoint normalisation (kubeletBase, kubeletendpoint.go).
-//
-// The shipped default is `https://$(NODE_IP):10250` in both the chart and
-// deploy/agent.yaml, and NODE_IP is status.hostIP — so on an IPv6 node it
-// expands to a BARE IPv6 literal, which net/url refuses for http/https. One
-// static manifest value cannot spell both families (a pre-bracketed
-// `[$(NODE_IP)]` renders `[10.0.0.5]`, which the same parser rejects as an
-// invalid IP-literal), so the bracketing has to happen in the agent.
+// The manifests use https://$(NODE_IP):10250, which on an IPv6 node expands to a
+// bare literal that net/url refuses. A pre-bracketed value breaks IPv4, so the
+// agent has to do the bracketing.
 
 import (
 	"context"
@@ -26,9 +21,7 @@ import (
 	"time"
 )
 
-// Only a host that genuinely parses as an IP literal is bracketed: an IPv4
-// address and a DNS name must come back untouched, or the repair would mint
-// exactly the "invalid IP-literal" the manifests cannot avoid.
+// Bracketing an IPv4 address or a DNS name would itself make an invalid literal.
 func TestKubeletBaseBracketsOnlyAnIPv6Literal(t *testing.T) {
 	for _, tc := range []struct{ name, in, want string }{
 		{"bare IPv6, as $(NODE_IP) expands on an IPv6 node", "https://fd00:10::5:10250", "https://[fd00:10::5]:10250"},
@@ -38,13 +31,12 @@ func TestKubeletBaseBracketsOnlyAnIPv6Literal(t *testing.T) {
 		{"bare IPv6 with no port", "https://fd00:10::5", "https://[fd00:10::5]"},
 		{"bare IPv6 with a path", "https://fd00:10::5:10250/", "https://[fd00:10::5]:10250/"},
 		{"empty disables the kubelet scrapes and stays empty", "", ""},
-		// Ports of 1-4 digits are also legal hextets, so the whole authority
-		// still parses as an address — see TestKubeletBaseReadsAShortPortAsAPort.
+		// Ports of 1-4 digits are also legal hextets; see
+		// TestKubeletBaseReadsAShortPortAsAPort.
 		{"bare IPv6, 4-digit port", "https://fd00:10::5:8443", "https://[fd00:10::5]:8443"},
 		{"bare IPv6, 3-digit port", "https://fd00::1:443", "https://[fd00::1]:443"},
 		{"bare IPv6 loopback, 3-digit port", "https://::1:443", "https://[::1]:443"},
 		{"bare IPv6, 4-digit port and a path", "https://fd00::1:4317/metrics", "https://[fd00::1]:4317/metrics"},
-		// url.Parse lowercases the scheme, and so does the request path.
 		{"upper-case scheme", "HTTPS://node-1.example:10250", "HTTPS://node-1.example:10250"},
 		{"plain http", "http://10.0.0.5:10255", "http://10.0.0.5:10255"},
 	} {
@@ -59,9 +51,7 @@ func TestKubeletBaseBracketsOnlyAnIPv6Literal(t *testing.T) {
 			if got == "" {
 				return
 			}
-			// What the scraper actually builds: base + the pipeline's path.
-			// This is where the un-normalised form dies, before any request
-			// goes out.
+			// What the scraper builds from the base.
 			if _, err := http.NewRequest(http.MethodGet, strings.TrimRight(got, "/")+"/metrics/cadvisor", nil); err != nil {
 				t.Fatalf("the normalised base still does not make a request: %v", err)
 			}
@@ -69,14 +59,12 @@ func TestKubeletBaseBracketsOnlyAnIPv6Literal(t *testing.T) {
 	}
 }
 
-// An endpoint no request can be built from is refused by -check-config rather
-// than by every scrape cycle on every node for the process lifetime. Nothing
-// parsed it at all before, so the dry run passed the one value that guarantees
-// total kubelet-metric loss.
+// An endpoint no request can be built from loses every kubelet metric, so
+// -check-config must refuse it.
 func TestValidateConfigParsesTheKubeletEndpoint(t *testing.T) {
 	restoreKubeletFlags(t)
 
-	// The shipped default on an IPv6 node: normalisable, therefore accepted.
+	// The shipped default on an IPv6 node.
 	*kubeletEndpoint = "https://fd00:10::5:10250"
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("a bare IPv6 endpoint is what the manifests render on an IPv6 cluster and must be accepted: %v", err)
@@ -85,9 +73,7 @@ func TestValidateConfigParsesTheKubeletEndpoint(t *testing.T) {
 	for _, bad := range []string{
 		"10.0.0.5:10250",           // no scheme: url.Parse reads the host as one
 		"https://[10.0.0.5]:10250", // bracketed IPv4 — the naive manifest "fix"
-		// A host but no requestable scheme: both PARSE with an authority, so
-		// the host check alone signed them off, and every scrape then failed
-		// with "unsupported protocol scheme".
+		// These parse with an authority, but every scrape would fail on the scheme.
 		"//node:10250",
 		"ftp://node:10250",
 		"ftp://fd00:10::5:10250", // the bracketing repair must not launder it
@@ -100,11 +86,8 @@ func TestValidateConfigParsesTheKubeletEndpoint(t *testing.T) {
 	}
 }
 
-// End to end through the shipped path: compileConfig is the one place the flag
-// is read and startScraper scrapes what it normalised, so the normalisation has
-// to survive that hand-off for a kubelet on an IPv6 node to be scraped at all.
-// The endpoint is built the way the manifests build it — scheme://host:port
-// with a bare host — against a listener on ::1.
+// The normalisation must survive from compileConfig to startScraper. The endpoint
+// is built as the manifests build it, against a listener on ::1.
 func TestKubeletScrapeReachesAnIPv6KubeletEndpoint(t *testing.T) {
 	restoreKubeletFlags(t)
 
@@ -128,8 +111,7 @@ func TestKubeletScrapeReachesAnIPv6KubeletEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The manifest's own concatenation: `https://$(NODE_IP):10250` with hostIP
-	// substituted verbatim, brackets nowhere.
+	// As https://$(NODE_IP):10250 expands: no brackets.
 	endpoint := "http://" + host + ":" + port
 	if _, rerr := http.NewRequest(http.MethodGet, endpoint+"/metrics/cadvisor", nil); rerr == nil {
 		t.Fatalf("%q already parses, so this test would pass without the normalisation", endpoint)
@@ -171,14 +153,9 @@ func TestKubeletScrapeReachesAnIPv6KubeletEndpoint(t *testing.T) {
 	}
 }
 
-// A trailing all-decimal group is read as a PORT, not as the last hextet of an
-// address. The two readings both succeed on `fd00::1:8443` — 1-4 digits is a
-// legal port AND a legal hextet — and the address-only one used to win, so an
-// IPv6 node with the kubelet on any port below 10000 got
-// `https://[fd00::1:8443]` back with err=nil: -check-config printed `config is
-// valid` and all three kubelet scrapes then dialled a host that does not exist,
-// on the scheme's default port, every cycle forever. The shipped :10250 is five
-// digits, which is the only reason this was ever survivable.
+// `fd00::1:8443` parses both as host and port and as one address. The address
+// reading would dial a host that does not exist, so a trailing decimal group is
+// a port.
 func TestKubeletBaseReadsAShortPortAsAPort(t *testing.T) {
 	for _, in := range []string{
 		"https://fd00::1:8443", "https://fd00::1:9090", "https://fd00::1:4317",
@@ -202,9 +179,8 @@ func TestKubeletBaseReadsAShortPortAsAPort(t *testing.T) {
 	}
 }
 
-// The port-less reading is still reachable, both ways: a trailing group that is
-// not all decimal digits, and the bracketed spelling an operator can always
-// fall back to.
+// A trailing group that is not all decimal, or explicit brackets, still gives
+// the port-less reading.
 func TestKubeletBaseStillAcceptsAPortLessIPv6Address(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"https://fd00:10::5", "https://[fd00:10::5]"},

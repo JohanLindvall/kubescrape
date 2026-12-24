@@ -2,11 +2,8 @@
 
 package server
 
-// The cost side of GET /v1/nodes/{node}/targets. Every agent in the fleet
-// re-fetches this route every scrape cycle and it re-serves the whole node's
-// pod set, so its scaling properties are load-bearing: the ceilings here are
-// what fail a build when one of them regresses. BenchmarkNodeTargets reports
-// the same shapes.
+// Every agent re-fetches the targets route each scrape cycle, so these budgets
+// fail the build when its scaling regresses.
 
 import (
 	"net/http"
@@ -25,18 +22,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// A conditional GET must be answered WITHOUT deriving the response.
-//
-// The ETag is a body hash, so a 304 otherwise cost everything a 200 cost —
-// PodsOnNode, per-pod owner and namespace enrichment, target derivation, the
-// sort and a full json.Marshal — and then threw the body away.
-//
-// The clock is HELD STILL here, so the test pins the MECHANISM under either
-// validation path: it would pass on the wall-clock fallback too, whose window
-// and the max-age the response advertises are the same duration. Whether a
-// DaemonSet agent polling past the TTL reaches the memo is
-// TestNodeTargetsMemoServesAConformingClient's question below — and with the
-// change token wired, it does.
+// A conditional GET must be answered without deriving the response. The clock
+// is held still, so either validation path passes; polling past the TTL is
+// TestNodeTargetsMemoServesAConformingClient's subject.
 func TestNodeTargetsRevalidationDoesNotRebuild(t *testing.T) {
 	f := targetsFixture{pods: 20, services: 5, cacheTTL: 10 * time.Second}
 	s := f.build(t)
@@ -54,7 +42,6 @@ func TestNodeTargetsRevalidationDoesNotRebuild(t *testing.T) {
 		t.Fatalf("builds after the first request = %d, want 1", n)
 	}
 
-	// Revalidations inside the TTL: 304, and no derivation at all.
 	for range 5 {
 		status, _ := conditionalGet(t, url, etag)
 		if status != http.StatusNotModified {
@@ -65,8 +52,8 @@ func TestNodeTargetsRevalidationDoesNotRebuild(t *testing.T) {
 		t.Errorf("builds after five revalidations = %d, want 1: a 304 must not derive the response", n)
 	}
 
-	// A request with no validator still gets a full 200 — the memo only ever
-	// answers "unchanged", never serves a body.
+	// The memo never serves a body, so a request without a validator is a full
+	// 200.
 	if got := getETag(t, url, ""); got != etag {
 		t.Errorf("unconditional GET returned ETag %q, want %q", got, etag)
 	}
@@ -74,7 +61,7 @@ func TestNodeTargetsRevalidationDoesNotRebuild(t *testing.T) {
 		t.Errorf("builds after an unconditional GET = %d, want 2", n)
 	}
 
-	// A validator that does NOT match rebuilds, because the answer is a body.
+	// A validator that does not match rebuilds, because the answer is a body.
 	if status, _ := conditionalGet(t, url, `"stale"`); status != http.StatusOK {
 		t.Errorf("stale validator status = %d, want 200", status)
 	}
@@ -82,14 +69,9 @@ func TestNodeTargetsRevalidationDoesNotRebuild(t *testing.T) {
 		t.Errorf("builds after a stale validator = %d, want 3", n)
 	}
 
-	// Past the TTL, with every source's change token still agreeing: 304, and
-	// STILL no derivation. Age stopped being the question the moment the memo
-	// gained a validity signal — staleness is bounded by proof now, not by a
-	// clock, and re-deriving an answer four sources agree has not changed is
-	// exactly the waste the token removes. What bounds staleness instead is
-	// TestNodeTargetsMemoRebuildsWhenAnySourceChanges: a change to any source
-	// is noticed on the next revalidation, at the same instant, with no TTL to
-	// wait out.
+	// Past the TTL but with every change token agreeing: still a 304 without a
+	// derivation. TestNodeTargetsMemoRebuildsWhenAnySourceChanges bounds
+	// staleness.
 	now = now.Add(11 * time.Second)
 	if status, _ := conditionalGet(t, url, etag); status != http.StatusNotModified {
 		t.Errorf("status = %d, want 304 (the content is in fact unchanged)", status)
@@ -100,9 +82,8 @@ func TestNodeTargetsRevalidationDoesNotRebuild(t *testing.T) {
 	}
 }
 
-// With caching off there is no validator to answer from, and nothing may be
-// memoised: -metadata-cache-ttl=0 is an operator asking for a freshly derived
-// answer every time.
+// -metadata-cache-ttl=0 asks for a freshly derived answer every time, so
+// nothing may be memoised.
 func TestNodeTargetsNotMemoisedWithoutTTL(t *testing.T) {
 	s := targetsFixture{pods: 5}.build(t)
 	srv := httptest.NewServer(s.Handler())
@@ -118,10 +99,8 @@ func TestNodeTargetsNotMemoisedWithoutTTL(t *testing.T) {
 	}
 }
 
-// A node the store has no pods on must never mint a memo entry: node names come
-// from the URL, so an unauthenticated caller could otherwise grow the map by
-// inventing them. Building an empty list is a map lookup, so there is nothing
-// to memoise anyway.
+// Node names come from the URL, so memoising unknown ones would let an
+// unauthenticated caller grow the map.
 func TestUnknownNodeIsNotMemoised(t *testing.T) {
 	s := targetsFixture{pods: 5, cacheTTL: 10 * time.Second}.build(t)
 	srv := httptest.NewServer(s.Handler())
@@ -138,32 +117,10 @@ func TestUnknownNodeIsNotMemoised(t *testing.T) {
 	}
 }
 
-// THE MEMO'S REACH, which is the whole point of the change token.
-//
-// TestNodeTargetsRevalidationDoesNotRebuild above holds the server's clock
-// still, and under the WALL CLOCK that was the only way a single conforming
-// client's revalidation could land inside the memo's window — not an artefact
-// of the test but the design: the memo lived for cacheTTL from the build, and
-// cacheTTL is also the max-age the response advertises, so a client honouring
-// its own cache asked again exactly when its copy expired, which is the instant
-// the memo did. The two windows were the same window, and at the shipped
-// defaults (-metadata-cache-ttl 10s under a 30s -scrape-interval, one DaemonSet
-// agent per node) EVERY steady-state poll re-derived, re-marshalled and
-// re-hashed the node's whole target list and then discarded the body to write
-// an empty 304. BenchmarkNodeTargetsRevalidation's agent_cadence arm reports
-// what that cost.
-//
-// The change token is what fixed it: a validity signal that is not a wall clock,
-// spanning the pod store, the owner/namespace metadata caches, the Services
-// index and the monitor index, so an unchanged node is answered 304 without
-// re-deriving AND without claiming freshness it has not checked. This test is
-// therefore the one that says the memo IS doing the job its doc comment
-// describes — for the caller it exists for, at that caller's real cadence — and
-// it fails the moment a source stops publishing, or starts over-publishing, its
-// token. The wall-clock fallback is still what an incompletely wired deployment
-// gets, and it still only covers a caller asking FASTER than the max-age it was
-// handed (a second agent during a rolling update, an operator's curl loop, a
-// client whose cache was evicted) — the two-client case below.
+// An agent honouring its max-age revalidates only after the TTL, so a memo
+// bounded by the clock would never serve it. The change token must answer 304
+// without deriving while the cluster is unchanged; this fails if a source stops
+// publishing its token or advances it without a change.
 func TestNodeTargetsMemoServesAConformingClient(t *testing.T) {
 	const ttl, poll = 10 * time.Second, 30 * time.Second
 	f := targetsFixture{pods: 20, services: 5, cacheTTL: ttl}
@@ -183,10 +140,6 @@ func TestNodeTargetsMemoServesAConformingClient(t *testing.T) {
 			t.Fatalf("poll answered %d with tag %s, want 304 with %s", status, tag, etag)
 		}
 	}
-	// The point of the change token: an agent polling on its scrape interval —
-	// the caller this memo exists for, and the one the wall clock could never
-	// reach, since the max-age it is handed IS the memo's lifetime — now costs
-	// nothing while the cluster is quiet.
 	if got := s.targetBuilds.Load() - builds; got != 0 {
 		t.Errorf("derivations across %d polls at %s under a %s TTL = %d, want 0.\n"+
 			"If this is now MORE, either a source's token is advancing when nothing changed "+
@@ -195,10 +148,8 @@ func TestNodeTargetsMemoServesAConformingClient(t *testing.T) {
 	}
 }
 
-// The safety half, and the one that matters: proving the memo cannot serve a
-// STALE list. Each source nodeTargets reads is changed in turn, and each change
-// must force a rebuild on the very next revalidation — no clock involved, since
-// every request here happens at one instant.
+// The memo must never serve a stale list: a change to any source forces a
+// rebuild on the next revalidation. The clock does not move here.
 func TestNodeTargetsMemoRebuildsWhenAnySourceChanges(t *testing.T) {
 	var ownerGen atomic.Uint64
 	f := targetsFixture{pods: 5, services: 2, monitors: 1, cacheTTL: 10 * time.Second,
@@ -225,8 +176,8 @@ func TestNodeTargetsMemoRebuildsWhenAnySourceChanges(t *testing.T) {
 				Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.9.9"},
 			})
 		}},
-		// A force-deleted or node-lost pod gets a Delete with no terminating
-		// update before it, so the delete itself must move the node's token.
+		// A force-deleted or node-lost pod gets no terminating update first, so
+		// the delete itself must move the node's token.
 		{"pod deleted", func() { s.store.DeletePod("pod-uid-0") }},
 		{"owner caches", func() { ownerGen.Add(1) }},
 		{"services index", func() {
@@ -242,7 +193,6 @@ func TestNodeTargetsMemoRebuildsWhenAnySourceChanges(t *testing.T) {
 		t.Run(tc.source, func(t *testing.T) {
 			etag := getETag(t, url, "")
 			builds := s.targetBuilds.Load()
-			// Unchanged: served from the memo, no derivation.
 			if status, _ := conditionalGet(t, url, etag); status != http.StatusNotModified {
 				t.Fatalf("revalidation before the change = %d, want 304", status)
 			}
@@ -250,8 +200,7 @@ func TestNodeTargetsMemoRebuildsWhenAnySourceChanges(t *testing.T) {
 				t.Fatalf("derivations before the change = %d, want 0", got)
 			}
 			tc.change()
-			// Changed: the token no longer matches, so the SAME request at the
-			// SAME instant must rebuild rather than answer from the memo.
+			// The same request at the same instant must now rebuild.
 			builds = s.targetBuilds.Load()
 			status, _ := conditionalGet(t, url, etag)
 			if got := s.targetBuilds.Load() - builds; got == 0 {
@@ -263,12 +212,8 @@ func TestNodeTargetsMemoRebuildsWhenAnySourceChanges(t *testing.T) {
 	}
 }
 
-// The pod half of the change token is PER NODE, because the derivation reads
-// only PodsOnNode(node). With the store-wide token, one readiness flip, restart
-// or Job pod ANYWHERE in the cluster — and every sweep that removed a tombstone
-// — lapsed every node's memo, so the memo's advertised win existed only on a
-// cluster with no pod churn at all. Churn on another node must leave this
-// node's revalidation a memo hit; churn on this node must still rebuild it.
+// The pod part of the change token is per node: pod churn elsewhere must leave
+// this node's memo valid, or any churn in the cluster defeats it.
 func TestNodeTargetsMemoIgnoresPodChurnOnOtherNodes(t *testing.T) {
 	f := targetsFixture{pods: 5, services: 2, cacheTTL: 10 * time.Second}
 	s := f.build(t)
@@ -302,7 +247,6 @@ func TestNodeTargetsMemoIgnoresPodChurnOnOtherNodes(t *testing.T) {
 			"node1's list cannot contain another node's pods", got)
 	}
 
-	// The same kind of change on node1 itself is noticed.
 	moved := far("3")
 	moved.UID, moved.Name, moved.Spec.NodeName = "near-uid", "near-pod", "node1"
 	s.store.UpsertPod(moved)
@@ -312,12 +256,8 @@ func TestNodeTargetsMemoIgnoresPodChurnOnOtherNodes(t *testing.T) {
 	}
 }
 
-// The Services index must be read ONCE PER NAMESPACE per request, not once per
-// pod: the per-pod call took the RLock and scanned every Service in the pod's
-// namespace, so a 110-pod node in a 1,000-Service namespace did 110 lock round
-// trips and 110,000 selector evaluations — on the default annotation path,
-// contending with the informer's writes, while the two sibling lookups on the
-// same request had both already been hoisted out of that loop.
+// One read per namespace per request, not per pod: each read takes the lock
+// informer writes need and scans the namespace's Services.
 func TestNodeTargetsReadsTheServicesIndexOncePerNamespace(t *testing.T) {
 	f := targetsFixture{pods: 40, services: 20}
 	s := f.build(t)
@@ -327,18 +267,14 @@ func TestNodeTargetsReadsTheServicesIndexOncePerNamespace(t *testing.T) {
 
 	before := svcs.Reads()
 	getJSON(t, srv.URL+"/v1/nodes/node1/targets", http.StatusOK, nil)
-	// One namespace on the node (the fixture puts every pod in "prod"), no
-	// monitors indexed, so the monitor→services match reads nothing.
+	// Every fixture pod is in "prod" and no monitors are indexed.
 	if got := svcs.Reads() - before; got != 1 {
 		t.Errorf("services index reads for one request = %d, want 1 (one namespace)", got)
 	}
 }
 
-// A monitor endpoint that can only be SHADOWED must not be materialised: a
-// ScrapeTarget embeds the whole pod document and allocates a Service view and a
-// relabeling copy, so a cluster-wide monitor set built a target per (pod,
-// monitor) and threw all but one away. The marginal cost of one more monitor
-// selecting the same Services is now the URL resolution and nothing else.
+// An endpoint that merges into a held URL must cost only its URL resolution: a
+// ScrapeTarget embeds the whole pod document.
 func TestShadowedMonitorTargetsAreNotMaterialised(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -346,11 +282,7 @@ func TestShadowedMonitorTargetsAreNotMaterialised(t *testing.T) {
 	const (
 		pods     = 20
 		monitors = 20
-		// Bytes per (pod, monitor), which is what discriminates: the two paths
-		// allocate a similar NUMBER of objects and wildly different amounts of
-		// memory. Resolving the URL to compare it is a short string; building
-		// the target instead is a 592-byte ScrapeTarget with the pod document
-		// embedded, plus a Service view and a relabeling copy.
+		// Bytes, not object count, tell a resolved URL from a built target.
 		budgetPerPair = 200
 	)
 	base := bytesPerTargetsBuild(t, targetsFixture{pods: pods, services: 1})
@@ -364,9 +296,8 @@ func TestShadowedMonitorTargetsAreNotMaterialised(t *testing.T) {
 		base, with, monitors, perPair)
 }
 
-// bytesPerTargetsBuild is the byte-allocation counterpart of AllocsPerRun.
-// TotalAlloc is exact and monotonic, so the average over a handful of builds is
-// stable — no GC timing enters it.
+// bytesPerTargetsBuild averages TotalAlloc, which is exact and monotonic, so GC
+// timing does not affect it.
 func bytesPerTargetsBuild(t *testing.T, f targetsFixture) float64 {
 	t.Helper()
 	const runs = 10
@@ -385,12 +316,8 @@ func bytesPerTargetsBuild(t *testing.T, f targetsFixture) float64 {
 
 var targetSink []kubemeta.ScrapeTarget
 
-// Two monitors declaring DIFFERENT auth for one URL on one pod: one scrape
-// cannot present two credentials, so the first monitor's is served — and the
-// conflict is counted, because a scrape running with a credential one of its
-// CRs did not choose must not be discoverable only by a packet capture. This
-// is the ONE unmergeable endpoint group; everything else merges silently
-// (TestTwoMonitorsOnOneURLMergeConfiguration).
+// One scrape cannot present two credentials: the first monitor's is served and
+// the conflict counted, or it would only show in a packet capture.
 func TestConflictingMonitorAuthIsCountedNotSilent(t *testing.T) {
 	before := obs.MonitorTargetShadowed.WithLabelValues("podmonitor").Value()
 	srv := twoPodMonitorsWithEndpoints(t, map[string]map[string]any{
@@ -405,8 +332,8 @@ func TestConflictingMonitorAuthIsCountedNotSilent(t *testing.T) {
 	if len(out.Targets) != 1 {
 		t.Fatalf("want exactly one target for one URL, got %+v", out.Targets)
 	}
-	// First by (namespace, name) — the same order the index publishes, so the
-	// winner does not depend on map iteration.
+	// The first by (namespace, name), so the winner does not depend on map
+	// iteration.
 	if out.Targets[0].Monitor != "default/pm-a" {
 		t.Errorf("winner = %q, want default/pm-a", out.Targets[0].Monitor)
 	}
@@ -418,10 +345,8 @@ func TestConflictingMonitorAuthIsCountedNotSilent(t *testing.T) {
 	}
 }
 
-// When the URL HOLDER is bare and a merged contributor's auth was adopted, the
-// served credential belongs to the contributor — a later conflict must be
-// judged (and attributed) against THAT material, and the served target proves
-// whose it is: the old warn named the holder, a monitor with no auth at all.
+// When a bare holder adopted another monitor's auth, a later conflict must be
+// judged against that adopted material.
 func TestAdoptedAuthIsServedAndConflictCounted(t *testing.T) {
 	before := obs.MonitorTargetShadowed.WithLabelValues("podmonitor").Value()
 	srv := twoPodMonitorsWithEndpoints(t, map[string]map[string]any{
@@ -448,10 +373,8 @@ func TestAdoptedAuthIsServedAndConflictCounted(t *testing.T) {
 	}
 }
 
-// The SAME auth declared by both monitors is not a conflict: the served
-// material is exactly what each CR asked for, so nothing is lost and nothing
-// may be counted — a false rate here would send an operator hunting for a
-// credential mismatch that does not exist.
+// Identical auth loses nothing, so counting it would send an operator after a
+// mismatch that does not exist.
 func TestIdenticalMonitorAuthMergesSilently(t *testing.T) {
 	before := obs.MonitorTargetShadowed.WithLabelValues("podmonitor").Value()
 	srv := twoPodMonitorsWithEndpoints(t, map[string]map[string]any{
@@ -497,14 +420,8 @@ func conditionalGet(t *testing.T, url, match string) (int, string) {
 	return resp.StatusCode, resp.Header.Get("ETag")
 }
 
-// The monitor→services memo holds one entry per (monitor, service, endpoint)
-// pair and lives as long as the monitors and Services are unchanged. A
-// cluster-wide 50 ServiceMonitors over 2,000 Services is 100,000 pairs, so the
-// pair's SIZE is the memo's memory: by value the Endpoint made it 304 bytes and
-// 40.2 MB resident, with the old and new maps both alive across a rebuild (an
-// 80 MB transient peak) in a process with a 128Mi request. Indexed monitors are
-// treat-as-immutable and the pair only ever reads the endpoint, so it holds a
-// pointer.
+// The memo holds one entry per (monitor, service, endpoint), so the pair's size
+// is the memo's memory. It must hold the endpoint by pointer.
 func TestMonitorEndpointPairStaysSmall(t *testing.T) {
 	const budget = 32
 	if got := unsafe.Sizeof(monitorEndpoint{}); got > budget {
@@ -513,19 +430,16 @@ func TestMonitorEndpointPairStaysSmall(t *testing.T) {
 	}
 }
 
-// memoisedNodes reads the ETag memo's size under its own lock: the handler
-// writes it from the serving goroutine.
+// memoisedNodes takes the lock because the handler writes the memo from the
+// serving goroutine.
 func (s *Server) memoisedNodes() int {
 	s.targetsMu.Lock()
 	defer s.targetsMu.Unlock()
 	return len(s.targetsETags)
 }
 
-// One monitor reaching one pod port through two Services is the same scrape
-// declaration arriving twice: the dedup collapses it, as it always has, and
-// nothing is lost — so it must not be counted as a shadowed monitor. Counting
-// it would put a permanent rate on the metric whose whole purpose is to say
-// that an operator's second monitor is not being applied.
+// One monitor through two Services is one declaration arriving twice, not a
+// shadowed monitor.
 func TestOneMonitorViaTwoServicesIsNotReportedAsShadowed(t *testing.T) {
 	before := obs.MonitorTargetShadowed.WithLabelValues("servicemonitor").Value()
 	s := targetsFixture{pods: 3, services: 2, monitors: 1, sharedSelector: true}.build(t)
@@ -544,43 +458,25 @@ func TestOneMonitorViaTwoServicesIsNotReportedAsShadowed(t *testing.T) {
 	}
 }
 
-// A sub-second -metadata-cache-ttl must still reach the memo, on BOTH of
-// nodeTargetsNotModified's branches.
-//
-// max-age has second granularity, so maxAgeSeconds rounds a sub-second TTL up:
-// the 200 says max-age=1 and a conforming client revalidates a second later.
-// The memo floored instead — the token branch to int(500ms/1s) = 0, the
-// wall-clock branch to a remaining window that can never reach a second — and
-// then refused every revalidation it had itself seeded, so every poll re-derived,
-// re-sorted, re-marshalled and re-hashed the whole node before writing an empty
-// 304. kubescrape_node_targets_builds_total reports "built" throughout, which is
-// indistinguishable from the memo being unwired: nothing else says a legal flag
-// value has switched the mechanism off.
+// A sub-second -metadata-cache-ttl must still reach the memo on both branches
+// of nodeTargetsNotModified. max-age rounds up to a second, so flooring the TTL
+// would refuse every revalidation and silently switch the memo off.
 func TestSubSecondCacheTTLStillReachesTheNodeTargetsMemo(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		noOwnerGen bool
-		// advance is how long after the 200 the revalidation arrives. The two
-		// branches serve different callers and neither choice is arbitrary: a
-		// change token makes the copy provably current, so it answers the
-		// conforming client that waited out the advertised max-age of 1s,
-		// while the wall clock can only ever answer a caller asking FASTER
-		// than its grant (the memo's lifetime IS the TTL, which a rounded-up
-		// max-age necessarily outlives) — a second agent during a rolling
-		// update, an operator's curl loop, a client whose cache was evicted.
+		// advance is how long after the 200 the revalidation arrives. The
+		// change token serves a client that waited out the max-age; the
+		// wall-clock fallback only one that asks sooner.
 		advance time.Duration
-		// expired marks a revalidation arriving after the memo's own
-		// builtAt+TTL on the wall-clock branch. That branch never refreshes
-		// builtAt, so a lapsed memo must REBUILD — the sub-second round-up is
-		// for a remainder that is still positive, and granting it to a
-		// negative one answered 304 max-age=1 to every later revalidation,
-		// forever, so a changed target list was never served. The rebuild
-		// still answers 304 here (the list is unchanged, so its ETag is too);
-		// what distinguishes the two is that the store was consulted.
+		// expired marks a revalidation past the memo's builtAt+TTL on the
+		// wall-clock branch, which must rebuild: rounding a negative remainder
+		// up would answer 304 forever and never serve a changed list. The
+		// unchanged list still gives a 304, so the build count is what tells
+		// them apart.
 		expired bool
 	}{
 		{"change token", false, time.Second, false},
-		// A deployment that has not wired every source.
 		{"wall-clock fallback", true, 200 * time.Millisecond, false},
 		{"wall-clock fallback past the ttl", true, 600 * time.Millisecond, true},
 	} {
@@ -612,7 +508,6 @@ func TestSubSecondCacheTTLStillReachesTheNodeTargetsMemo(t *testing.T) {
 					"or the client is told not to cache at all", cc)
 			}
 
-			// The revalidation, at whichever cadence this branch can serve.
 			builds := s.targetBuilds.Load()
 			now = now.Add(tc.advance)
 			status, tag := conditionalGet(t, url, etag)

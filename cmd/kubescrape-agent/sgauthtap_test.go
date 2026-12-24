@@ -20,16 +20,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/bearer"
 )
 
-// The internal hop's auth tap runs on grpc-go's per-connection frame-read
-// goroutine with the transport's mutex held, so it must never block on the
-// token mount. It used to reach bearer.Rotating.Tokens, which re-reads the file
-// on its caller once the refresh interval has lapsed — and on a wedged CSI/NFS
-// projection that read never returns, freezing every stream on the sibling's
-// connection until MaxConnectionAge reaped it.
-//
-// The wedge is a FIFO with no writer at the token path (open(2) itself hangs),
-// the same shape internal/bearer's own in-flight test uses, and the clock is
-// stepped past the refresh deadline so a refresh is due on the very call.
+// The auth tap runs on grpc-go's frame-read goroutine with the transport's mutex
+// held, so blocking on the token mount would freeze every stream on the
+// connection. The mount is a FIFO with no writer, where open(2) hangs, and the
+// clock is stepped so that a refresh is due.
 func TestServiceGraphAuthTapNeverReadsTheTokenFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "token")
 	if err := os.WriteFile(path, []byte("s3cr3t\n"), 0o600); err != nil {
@@ -43,22 +37,21 @@ func TestServiceGraphAuthTapNeverReadsTheTokenFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Swap the file for a FIFO only AFTER the initial (fatal) read succeeded.
+	// Only after the initial, fatal read.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Skipf("mkfifo unsupported here: %v", err)
 	}
-	// Release any reader a regression left parked in open(2): opening the write
-	// end completes the reader's open, and closing it gives the read an EOF.
+	// Release a reader parked in open(2).
 	t.Cleanup(func() {
 		if f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
 			_ = f.Close()
 		}
 	})
 	mu.Lock()
-	now = now.Add(10 * time.Second) // far past bearer.DefaultRefreshInterval
+	now = now.Add(10 * time.Second) // past bearer.DefaultRefreshInterval
 	mu.Unlock()
 
 	rcv := &sgReceiver{tokens: tok.Tokens, cached: tok.Cached, log: log}
@@ -81,14 +74,10 @@ func TestServiceGraphAuthTapNeverReadsTheTokenFile(t *testing.T) {
 		t.Fatal("authTap blocked on the token file: the gRPC tap must answer from the cached accept set and never read the mount on the transport's goroutine")
 	}
 
-	// Returning promptly is not enough: Tokens bounds its own wait (it parks
-	// the read on another goroutine after a short grace), so a tap that still
-	// CLAIMED the refresh would return in time and pay that grace on the
-	// transport goroutine every refresh interval. The claim itself is the
-	// defect, and it is visible here: a read that started is parked in open(2)
-	// on the FIFO, and a non-blocking open of the write end succeeds exactly
-	// when a reader is there (ENXIO otherwise). Polled, because the claimed
-	// read runs on its own goroutine.
+	// Returning in time is not enough: Tokens parks its read on another goroutine
+	// after a grace the tap must not pay. Opening the write end without blocking
+	// succeeds only if such a read has started. Polled, as it runs on its own
+	// goroutine.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
@@ -99,7 +88,7 @@ func TestServiceGraphAuthTapNeverReadsTheTokenFile(t *testing.T) {
 	}
 }
 
-// authUnary would still refuse these, but only after the message is in memory.
+// authUnary would refuse these too, but only once the message is in memory.
 func TestServiceGraphAuthTapRefusesBadCredentials(t *testing.T) {
 	rcv := &sgReceiver{cached: func() []string { return []string{"s3cr3t"} }, log: slog.New(slog.DiscardHandler)}
 	for name, info := range map[string]*tap.Info{

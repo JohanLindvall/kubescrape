@@ -1,9 +1,7 @@
 {{/*
   agentConfig merges the staticAttrs convenience value into the unified config's
-  resourceAttributes.static. It used to render the -resource-attrs-static flag,
-  which the agent dropped: static attributes now live only in the config
-  section they were always merged into. An explicit config value wins over
-  staticAttrs.
+  resourceAttributes.static, the only place static attributes live: there is no
+  flag for them. An explicit config value wins over staticAttrs.
 */}}
 {{- $cfg := fromYaml (include "kubescrape.agentConfig" .) }}
 apiVersion: v1
@@ -199,27 +197,27 @@ spec:
                    otel-collector.monitoring, so a release installed anywhere
                    else would tail the collector's own namespace.
 
-                   It used to read the FLAG endpoint alone, so the collectorless
-                   arrangement the export section exists for — `export.logs`
-                   pointing at an in-cluster gateway while the flag keeps its
-                   default — reopened exactly this loop. Silently: the files are
-                   skipped at DISCOVERY, so nothing counts and nothing warns.
-                   The first fix then read BOTH, which broke the same rule from
-                   the other side: with `export.logs` set, `ExportConfig.signalConfig`
+                   Reading the FLAG endpoint alone would reopen exactly this loop
+                   for the collectorless arrangement the export section exists for
+                   — `export.logs` pointing at an in-cluster gateway while the flag
+                   keeps its default. Silently: the files are skipped at
+                   DISCOVERY, so nothing counts and nothing warns. Reading BOTH
+                   breaks the same rule from the other side: with
+                   `export.logs` set, `ExportConfig.signalConfig`
                    REPLACES the base for that signal, so the flag endpoint is a
                    metrics/traces-only address (or, with all three overridden,
                    one `BuildExporter` never dials at all) and excluding its
-                   namespace stopped collecting logs it never caused — just as
-                   silently, and invisible to the goldens because every chartcheck
-                   fixture rendered into `monitoring`, the default endpoint's own
-                   namespace, where the two terms collapse under `uniq`.
+                   namespace stops collecting logs it never caused — just as
+                   silently, and invisible to any chartcheck fixture whose endpoint
+                   namespace is `monitoring`, the release's own, where the two terms
+                   collapse under `uniq`.
 
                    `agent.config.routing` routes are deliberately NOT read: a
                    route is selected BY namespace and the per-tenant shape names
                    the tenant's own namespace on both sides, so excluding it
                    would drop exactly the logs the route delivers. See
                    kubescrape.inClusterNamespace, which also owns the in-cluster
-                   test and the label-before-svc rule with their war stories.
+                   test and the label-before-svc rule.
 
                    `null` (the default) picks these; an explicit [] excludes
                    nothing, which `default` could not express. */}}
@@ -321,8 +319,7 @@ spec:
             - -pprof-listen={{ . }}
             {{- end }}
             {{- /* toYaml, not `- {{ . }}`: a bare plain scalar turns "-x=a: b" into a
-                   MAP and silently truncates "-x=y #z" at the comment marker.
-                   The two singletons already rendered it this way. */}}
+                   MAP and silently truncates "-x=y #z" at the comment marker. */}}
             {{- with .Values.agent.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -347,9 +344,9 @@ spec:
                   fieldPath: status.hostIP
           securityContext:
             # UID 0 because container log files under /var/log/pods are
-            # root-readable only. Reading them needs no CAPABILITIES, though,
-            # and the default set was being carried on the one workload that
-            # runs on every node — the siblings all drop ALL already.
+            # root-readable only. Reading them needs no CAPABILITIES, though, so
+            # ALL are dropped here as on the sibling workloads, rather than carrying
+            # the default set on the one workload that runs on every node.
             runAsUser: 0
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
@@ -408,8 +405,8 @@ spec:
           volumeMounts:
             {{- /* $cfg, NOT .Values.agent.config: staticAttrs merges into $cfg
                    and renders both the ConfigMap and -config, so guarding the
-                   mount on the raw value handed the agent a -config path that
-                   nothing mounted and CrashLoopBackOff-ed every node. */}}
+                   mount on the raw value would hand the agent a -config path that
+                   nothing mounts and CrashLoopBackOff every node. */}}
             {{- if $cfg }}
             - name: config
               mountPath: /etc/kubescrape/config
@@ -458,10 +455,10 @@ spec:
             {{- if .Values.agent.cgroupStats.enabled }}
             {{- /* The mount point follows `root`, because `root` is where the
                    agent LOOKS. Rendering -cgroup-stats-root against a mountPath
-                   hardcoded to /sys/fs/cgroup made every non-default value
+                   hardcoded to /sys/fs/cgroup would make every non-default value
                    CrashLoop the DaemonSet: an explicitly configured root with
                    nothing mounted behind it is fatal by design (an operator
-                   error, identical on every node), so the value was unusable
+                   error, identical on every node), so the value would be unusable
                    without hand-rolling a volume through extraVolumes. The
                    hostPath below stays /sys/fs/cgroup — that is where the
                    hierarchy is ON THE NODE, and a node where it is not is one
@@ -470,7 +467,7 @@ spec:
                    The default is /host/sys/fs/cgroup and NOT /sys/fs/cgroup:
                    the container runs in its own cgroup namespace, where
                    /sys/fs/cgroup is its OWN cgroup and /proc/self/cgroup says
-                   "/". Mounting the node's root over it made the agent read the
+                   "/". Mounting the node's root over it would make the agent read the
                    NODE root's memory.max, find no limit, and run with no Go
                    soft memory limit (GOMEMLIMIT) under a 512Mi cap — the OOM
                    insurance silently off on exactly the agents that enable
@@ -598,12 +595,12 @@ spec:
 {{- end }}
 {{- if .Values.networkPolicy.enabled }}
 ---
-# Agent ingress. The selector must be the AGENT's label: this policy used to
-# select `app: <release>` — the metadata SERVICE's pods — so enabling it left
-# the DaemonSet with no policy at all while silently narrowing the service to a
-# single port. Every port declared on the container belongs here, or the chart
-# would firewall off an endpoint it opened in the same file; the metrics port in
-# particular is the one metrics.scrapeAnnotations tells Prometheus to scrape.
+# Agent ingress. The selector must be the AGENT's label: `app: <release>` is the
+# metadata SERVICE's pods, so selecting it would leave the DaemonSet with no
+# policy at all while silently narrowing the service to a single port. Every
+# port declared on the container belongs here, or the chart would firewall off
+# an endpoint it opened in the same file; the metrics port in particular is the
+# one metrics.scrapeAnnotations tells Prometheus to scrape.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -659,8 +656,8 @@ spec:
     {{- end }}
     {{- /* Guarded on an endpoint EXISTING, not just on `enabled`: a rule whose
            `ports` list renders empty is `ports: null`, which means EVERY port —
-           so an ingest section enabled with both endpoints blanked would have
-           handed allowFrom's peers the probe and metrics ports as well, in the
+           so an ingest section enabled with both endpoints blanked would
+           hand allowFrom's peers the probe and metrics ports as well, in the
            one rule written to narrow something. */}}
     {{- if and .Values.agent.ingest.enabled (or .Values.agent.ingest.grpcEndpoint .Values.agent.ingest.httpEndpoint) }}
     # 3. The OTLP ingest ports — the ones agent.ingest.allowFrom is FOR, and the

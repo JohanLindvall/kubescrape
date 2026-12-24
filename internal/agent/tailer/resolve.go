@@ -33,7 +33,7 @@ func nextMetaBackoff(cur time.Duration) time.Duration {
 	return min(cur*2, maxMetaBackoff)
 }
 
-// jitterMetaBackoff spreads the retry over [d, 1.25d], so that files which failed
+// jitterMetaBackoff spreads the retry over [d, 1.25d], so files that failed
 // together do not hit a recovered metadata service together.
 func jitterMetaBackoff(d time.Duration) time.Duration {
 	if d <= 0 {
@@ -53,16 +53,14 @@ func (t *Tailer) resolveMetadata(ctx context.Context, f *file) bool {
 	}
 	md, err := t.cfg.Metadata.Container(ctx, f.containerID, t.cfg.MetadataWait)
 	if err != nil {
-		// Exponential, because the lookup BLOCKS for -metadata-wait on the one
-		// sweep goroutine: a flat retry would let a few unresolvable files stall
-		// every other file, and rotations would be missed.
+		// Exponential: the lookup BLOCKS for -metadata-wait on the one sweep
+		// goroutine, so a flat retry would stall every other file.
 		f.metaBackoff = nextMetaBackoff(f.metaBackoff)
 		f.nextMetaTry = time.Now().Add(jitterMetaBackoff(f.metaBackoff))
 		if metaclient.IsNotFound(err) {
 			t.log.Debug("container metadata not found yet", "path", f.path, "id", f.containerID)
 		} else if t.metaWarn.Allow(metaWarnEvery) {
-			// unresolvedFiles walks every tracked file, so it stays inside the
-			// throttled branch.
+			// unresolvedFiles walks every file, so only in the throttled branch.
 			t.log.Warn("fetching container metadata failed; these files are tracked but nothing is read from them until it resolves",
 				"path", f.path, "id", f.containerID, "error", err,
 				"files", t.unresolvedFiles(), "backoff", f.metaBackoff)
@@ -86,8 +84,7 @@ func (t *Tailer) resolveMetadata(ctx context.Context, f *file) bool {
 	return true
 }
 
-// unresolvedFiles counts tracked files that have not been attributed yet. It walks
-// every file: never call it per file or per line.
+// unresolvedFiles walks every tracked file: never call it per file or per line.
 func (t *Tailer) unresolvedFiles() int {
 	n := 0
 	for _, f := range t.files {
@@ -102,8 +99,7 @@ func (t *Tailer) unresolvedFiles() int {
 func (t *Tailer) resolvePlain(f *file) bool {
 	ni := t.nodeInfo()
 	if t.cfg.NodeInfo != nil && ni == nil {
-		// Configured but nothing produced yet: retry next sweep. Later changes,
-		// including from the agent's label-less placeholder to the real node, are
+		// Nothing produced yet: retry next sweep. Later changes are
 		// refreshNodeAttrs's job.
 		return false
 	}
@@ -122,10 +118,9 @@ func (t *Tailer) nodeInfo() *attrs.NodeInfo {
 	return t.cfg.NodeInfo()
 }
 
-// buildResource renders f.resource from the file's metadata or source statics plus
-// ni. It runs again whenever the node metadata changes, so everything that shapes
-// the resource must live HERE: an override applied at the resolve call site would
-// be dropped by the next render.
+// buildResource renders f.resource. It runs again whenever the node metadata
+// changes, so everything that shapes the resource must live HERE, or the next
+// render drops it.
 func (t *Tailer) buildResource(f *file, ni *attrs.NodeInfo) {
 	res := pcommon.NewResource()
 	actx := attrs.Context{Node: ni}
@@ -150,9 +145,8 @@ func (t *Tailer) buildResource(f *file, ni *attrs.NodeInfo) {
 		for i := range f.source.pathAttrs {
 			f.source.pathAttrs[i].apply(f.path, a)
 		}
-		// The source's attributes land after Build so they beat its defaults, so
-		// identity must be re-derived and the operator's attribute filter
-		// re-applied over the FINAL set.
+		// The attributes above beat Build's defaults, so re-derive identity and
+		// re-apply the operator's filter over the FINAL set.
 		attrs.Identity(res)
 		t.cfg.Attrs.FilterResource(res)
 	}
@@ -162,10 +156,8 @@ func (t *Tailer) buildResource(f *file, ni *attrs.NodeInfo) {
 }
 
 // refreshNodeAttrs re-renders a resolved file's resource when the node metadata
-// has changed since it was built: the agent starts with a placeholder without
-// labels, and nodes get relabeled. Resolution does not wait for the real value
-// instead, because a plain source must keep collecting while the metadata service
-// is unreachable. Records already flushed are unaffected: flush copies f.resource.
+// has changed. Resolution does not wait for the real node instead, because a plain
+// source must keep collecting while the metadata service is unreachable.
 func (t *Tailer) refreshNodeAttrs(f *file) {
 	if t.cfg.NodeInfo == nil || f.excluded {
 		return

@@ -7,11 +7,8 @@ import (
 	"time"
 )
 
-// The burst floor, pinned once for both adopters (ported from tracesample's
-// TestFractionalRateCapStillForwards, which still exercises it end-to-end): a
-// fractional rate must throttle, not black-hole. Refill caps tokens at burst
-// and admission requires a whole token, so a burst equal to a rate below 1
-// could never accumulate one — everything dropped forever.
+// Admission needs a whole token and refill caps at burst, so a burst equal to a rate
+// below 1 would never admit anything.
 func TestFractionalRateBurstFloor(t *testing.T) {
 	t0 := time.Unix(0, 0)
 	for _, m := range []struct {
@@ -29,16 +26,14 @@ func TestFractionalRateBurstFloor(t *testing.T) {
 		if m.take(b, 1, t0) {
 			t.Fatalf("%s: a drained 0.5/s bucket admitted a second token instantly", m.name)
 		}
-		// Two seconds at 0.5/s refills one whole token.
 		if !m.take(b, 1, t0.Add(2*time.Second)) {
 			t.Fatalf("%s: no refill after 2s at 0.5/s — a fractional rate drops 100%% forever", m.name)
 		}
 	}
 }
 
-// TakeExact is all-or-nothing: a payload larger than the tokens present takes
-// NOTHING (tracesample's fast path hands it to the per-span path, which bills
-// span by span).
+// A payload larger than the tokens present takes nothing: tracesample's fast path
+// then hands it to the per-span path, which bills span by span.
 func TestTakeExactIsAllOrNothing(t *testing.T) {
 	t0 := time.Unix(0, 0)
 	b := NewBucket(10)
@@ -50,9 +45,8 @@ func TestTakeExactIsAllOrNothing(t *testing.T) {
 	}
 }
 
-// AdmitDebt admits a trace larger than the whole bucket (need is min(n,
-// burst)) and charges the full n, so the refill pays the debt back before the
-// next admission.
+// A trace larger than the bucket is admitted from a full one and charged in full,
+// so the refill pays the debt back before the next admission.
 func TestAdmitDebtAdmitsOversizedAndGoesIntoDebt(t *testing.T) {
 	t0 := time.Unix(0, 0)
 	b := NewBucket(10)
@@ -63,45 +57,42 @@ func TestAdmitDebtAdmitsOversizedAndGoesIntoDebt(t *testing.T) {
 	if b.AdmitDebt(1, t0.Add(time.Second)) {
 		t.Fatal("AdmitDebt admitted while the bucket was still in debt")
 	}
-	// Another second → +5, a single span fits again.
 	if !b.AdmitDebt(1, t0.Add(2*time.Second)) {
 		t.Fatal("AdmitDebt refused after the debt was repaid")
 	}
 }
 
-// Peek answers AdmitDebt's question without spending tokens OR banking the
-// refill — a re-decision must be invisible to first-time traces.
+// Peek must neither spend tokens nor bank the refill: a re-decision must be
+// invisible to first-time traces.
 func TestPeekLeavesTheBucketUntouched(t *testing.T) {
 	t0 := time.Unix(0, 0)
 	b := NewBucket(10)
 	if !b.AdmitDebt(10, t0) {
 		t.Fatal("setup: draining the bucket failed")
 	}
-	// One second later ten tokens WOULD be back; Peek sees them...
+	// One second later ten tokens would be back, and Peek sees them.
 	if !b.Peek(10, t0.Add(time.Second)) {
 		t.Fatal("Peek did not apply the refill to its answer")
 	}
-	// ...but must not have banked the refill or spent anything: AdmitDebt at
-	// the ORIGINAL instant still sees the drained bucket.
+	// But AdmitDebt at the original instant still sees the drained bucket.
 	if b.AdmitDebt(1, t0) {
 		t.Fatal("Peek mutated the bucket (banked the refill or moved last)")
 	}
-	// The assertion above cannot see a Peek that moved `last` forward WITHOUT
-	// banking: the out-of-order AdmitDebt bills a negative elapsed as zero and
-	// refuses either way. This one can — the refill accrued between t0 and
-	// t0+1s must still be there for the first-time decision that follows a
-	// re-decision, or the rate cap under-admits every trace after one.
+	// The assertion above misses a Peek that moves `last` without banking. The
+	// refill accrued before the re-decision must still be there, or the cap
+	// under-admits every trace after one.
 	if !b.AdmitDebt(10, t0.Add(time.Second)) {
 		t.Fatal("Peek advanced last without banking: the refill accrued before it is lost")
 	}
 }
 
-// An out-of-order `now` (concurrent handlers read the clock outside the bucket
-// mutex) must not debit tokens or rewind `last`: it is billed as zero elapsed.
+// Concurrent handlers read the clock outside the bucket mutex, so `now` can go
+// backwards. That bills as zero elapsed, without debiting tokens or rewinding
+// `last`.
 func TestBucketOutOfOrderNowDoesNotDebit(t *testing.T) {
 	b := NewBucket(10) // burst 10, starts full
 	t0 := time.Unix(1_000_000, 0)
-	// Prime `last` and spend down to a known level at t0.
+	// Prime `last` and drain the bucket at t0.
 	if !b.TakeExact(10, t0) {
 		t.Fatal("full bucket must admit its whole burst")
 	}
@@ -109,24 +100,18 @@ func TestBucketOutOfOrderNowDoesNotDebit(t *testing.T) {
 	if !b.TakeExact(5, t0.Add(time.Second)) {
 		t.Fatal("after 1s the bucket refilled 10; taking 5 must succeed")
 	}
-	// A straggler now reads an EARLIER clock (t0). It must neither debit nor
-	// rewind: the 5 tokens banked as of t0+1s stay available.
+	// A straggler reads an earlier clock; the 5 tokens left stay available.
 	if !b.TakeExact(5, t0) {
 		t.Fatal("an out-of-order earlier `now` debited the bucket (F8 regression)")
 	}
-	// And a genuine later time still refills from the highest observed instant,
-	// not the stale straggler value.
+	// A later time refills from the highest observed instant, not the straggler's.
 	if !b.TakeExact(10, t0.Add(2*time.Second)) {
 		t.Fatal("refill must resume from the max observed time, not the rewound one")
 	}
 }
 
-// Peek is the re-decision stand-in for AdmitDebt, so for every bucket state
-// and every n it must give AdmitDebt's answer — the no-mutation half is
-// TestPeekLeavesTheBucketUntouched's; this is the agreement half. The states
-// cover a first call (no refill billed yet), a full and a part-spent bucket,
-// a bucket in DEBT, n below, at and above the burst, and a `now` earlier than
-// `last` (billed as zero elapsed).
+// Peek stands in for AdmitDebt on a re-decision, so it must give the same answer for
+// every bucket state and every n.
 func TestPeekAgreesWithAdmitDebt(t *testing.T) {
 	t0 := time.Unix(1_000_000, 0)
 	type state struct {

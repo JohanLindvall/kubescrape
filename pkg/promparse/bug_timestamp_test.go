@@ -8,11 +8,8 @@ import (
 	"testing"
 )
 
-// TestOpenMetricsNonFiniteTimestampRejected is the regression test for a
-// non-finite OpenMetrics timestamp (NaN/±Inf parse without error) becoming
-// int64-min after the *1000 conversion and riding onto the data point. Such a
-// line must be rejected as malformed, never emit a sample with a garbage
-// timestamp.
+// A non-finite OpenMetrics timestamp (NaN/±Inf parse without error) would become
+// int64-min after the *1000 conversion, so the line must be rejected as malformed.
 func TestOpenMetricsNonFiniteTimestampRejected(t *testing.T) {
 	parse := func(in string) (samples []Sample, malformed int) {
 		p := New(Options{MaxLineBytes: 1 << 20, OpenMetrics: true})
@@ -61,8 +58,7 @@ func TestOpenMetricsHugeFiniteTimestampRejected(t *testing.T) {
 	}
 }
 
-// A malformed # TYPE line (missing tokens or trailing garbage) is counted
-// malformed rather than silently ignored.
+// A malformed # TYPE line (missing tokens or trailing garbage) is counted.
 func TestMalformedTypeLineCounted(t *testing.T) {
 	p := New(Options{MaxLineBytes: 1 << 20})
 	var samples int

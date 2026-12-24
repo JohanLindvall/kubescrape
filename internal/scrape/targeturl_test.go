@@ -12,16 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The URL is a scrape target's identity: the server dedups on it, and the agent
-// keys a scrape by it. MonitorTargetURL exists so the server can decide whether
-// it already holds that identity BEFORE paying for a 592-byte target with the
-// whole pod document embedded — so if the cheap half could name a target
-// differently from the full half, the dedup would compare identities that do
-// not exist, and a monitor's endpoint configuration would be dropped or
-// duplicated according to which spelling won.
-//
-// Both halves must therefore agree on EVERY shape, resolution failures
-// included.
+// The server dedups on MonitorTargetURL before building the target, so it must
+// agree with the built target's URL for every shape, failures included.
+// Otherwise a monitor's configuration is dropped or duplicated.
 func TestTargetURLHalvesAgree(t *testing.T) {
 	pod := basePod() // container port "metrics" = 9090
 	svc := &services.Service{
@@ -63,7 +56,6 @@ func TestTargetURLHalvesAgree(t *testing.T) {
 		})
 	}
 
-	// A pod that cannot be scraped at all resolves to nothing on both halves.
 	gone := basePod()
 	gone.Phase = "Succeeded"
 	if url, ok := MonitorTargetURL(gone, svc, servicemonitors.Endpoint{Port: "http"}); ok {
@@ -72,7 +64,6 @@ func TestTargetURLHalvesAgree(t *testing.T) {
 	if url, ok := PodMonitorTargetURL(gone, servicemonitors.Endpoint{Port: "metrics"}); ok {
 		t.Errorf("a finished pod resolved to %q", url)
 	}
-	// And so does a nil Service on the ServiceMonitor arm.
 	if url, ok := MonitorTargetURL(pod, nil, servicemonitors.Endpoint{Port: "http"}); ok {
 		t.Errorf("a nil Service resolved to %q", url)
 	}

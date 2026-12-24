@@ -2,10 +2,6 @@
 
 package otlpingest
 
-// The datapoint/split path (split.go): regrouping every data point into one
-// resource per described object — attribution, identity, the per-push group
-// and copy budgets, their overflow, and the outcome accounting.
-
 import (
 	"context"
 	"fmt"
@@ -18,8 +14,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// Datapoint mode with points naming DIFFERENT pods inside ONE metric: each
-// point must land in its own resource, keeping the metric's identity. Clean.
+// Points naming different pods inside one metric must each land in their own
+// resource, keeping the metric's identity.
 func TestDatapointModeSplitsDifferentPodsInOneMetric(t *testing.T) {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -52,14 +48,9 @@ func TestDatapointModeSplitsDifferentPodsInOneMetric(t *testing.T) {
 	}
 }
 
-// Regression guard: in datapoint/split mode the output resource for EACH
-// described object starts as a copy of the SENDER's resource, which carries
-// the sender's own identity attrs (k8s.pod.name, service.name, ... — typical
-// of any SDK with a k8s resource detector). A merge that refused to overwrite
-// them ("the sender is authoritative") attributed every split point to the
-// pushing pod. The fix: on split resources the resolved identity OVERWRITES
-// the copied sender attributes (overwriteAttrs) — the sender is authoritative
-// about itself, not about the other objects it describes.
+// Each split resource starts as a copy of the sender's, identity attributes
+// included. The described object's identity must overwrite them
+// (overwriteAttrs), or every split point is attributed to the pushing pod.
 func TestSplitResourceUsesDescribedObjectIdentity(t *testing.T) {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -95,17 +86,13 @@ func TestSplitResourceUsesDescribedObjectIdentity(t *testing.T) {
 	}
 }
 
-// --- container id, then pod uid: the same token fallback as the resource path ---
+// The split path resolves ids with the resource path's
+// container-id-then-pod-uid fallback; otherwise the same payload is attributed
+// differently per metrics mode.
 
-// Regression tests: the datapoint-split path must resolve ids with the same
-// container-id-then-pod-uid fallback the resource path uses. Without it an
-// identical payload was attributed differently depending on the metrics mode,
-// and the split path additionally reduced the resource to the bare unresolved
-// id — discarding every attribute the sender had set.
-
-// staleIDMetrics builds a payload whose points carry an unresolvable container
-// id alongside a resolvable pod uid — an SDK k8s resource detector emits both,
-// then the container restarts (or its tombstone expires).
+// staleIDMetrics builds points with an unresolvable container id beside a
+// resolvable pod uid, as an SDK's resource detector emits before its container
+// restarts.
 func staleIDMetrics(onDataPoint bool) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -138,7 +125,6 @@ func podNames(md pmetric.Metrics) []string {
 	return out
 }
 
-// Both metrics modes must reach the same attribution for the same payload.
 func TestSplitFallsBackFromStaleContainerIDToPodUID(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -160,8 +146,8 @@ func TestSplitFallsBackFromStaleContainerIDToPodUID(t *testing.T) {
 	}
 }
 
-// The same fallback decides whether auto mode splits at all: a point whose
-// container id is stale but whose pod uid names another pod describes that pod.
+// The same fallback decides whether auto mode splits: a point whose container
+// id is stale but whose pod uid names another pod describes that pod.
 func TestStalePointContainerIDIsModeIndependent(t *testing.T) {
 	for _, mode := range []MetricsMode{MetricsAuto, MetricsDatapoint} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -175,9 +161,8 @@ func TestStalePointContainerIDIsModeIndependent(t *testing.T) {
 	}
 }
 
-// A resource carrying an unresolvable container id AND an unresolvable pod uid
-// is ONE unattributed resource. kubescrape_ingest_resources_total counts
-// resources, so probing two ids must not tally two.
+// kubescrape_ingest_resources_total counts resources, so probing two
+// unresolvable ids must not tally two.
 func TestUnresolvedCountedOncePerResource(t *testing.T) {
 	before := obs.Ingested.WithLabelValues("unresolved").Value()
 
@@ -196,39 +181,24 @@ func TestUnresolvedCountedOncePerResource(t *testing.T) {
 	}
 }
 
-// --- the enriched/unresolved tally ---
+// resource() calls sameObject, which caches both tokens, before builtAttrs
+// tallies the outcome. The tally must therefore use its own counted marker,
+// not whether the token was already cached, or every described object goes
+// uncounted.
 
-// F3 regression: the DRY refactor's shared Enricher.sameObject resolves both of
-// its candidate tokens through attrsFor, which writes them into the
-// per-request cache (reqCache) under the token key. builtAttrs then decided
-// WHETHER to tally the enriched/unresolved outcome by asking "was this token
-// already cached?", so on
-// the split path — where resource() calls sameObject BEFORE builtAttrs for the
-// same id — every described object was silently omitted from
-// kubescrape_ingest_resources_total{enriched|unresolved}, the ingest-attribution
-// health signal, in exactly the datapoint / auto-demoted-to-split mode the
-// counter matters most. The fix gates the tally on a dedicated counted-marker
-// instead, so it fires once per object regardless of what cached the token.
-
-// TestSplitCountsForeignDescribedObject is the F3 reproduction: a datapoint-mode
-// push whose resource names container A (pod A, via container.id) and whose
-// point names a DIFFERENT, resolvable pod B (via k8s.pod.uid). The point's
-// object is foreign, so resource() calls sameObject (which resolves and caches
-// both tokens) and then builtAttrs — which, pre-fix, saw the id already cached
-// and tallied 0. Post-fix it tallies enriched exactly once for pod B.
+// The resource names pod A and the point a different, resolvable pod B, so B
+// must be tallied as enriched exactly once.
 func TestSplitCountsForeignDescribedObject(t *testing.T) {
 	enriched := obs.Ingested.WithLabelValues("enriched").Value()
 	unresolved := obs.Ingested.WithLabelValues("unresolved").Value()
 
-	// newMeta: cafe01 -> web-1/pod-uid-1, pod-uid-2 -> web-2. Two distinct pods.
+	// cafe01 -> web-1/pod-uid-1, pod-uid-2 -> web-2.
 	md := gaugeWith(
 		map[string]string{"container.id": "cafe01"},   // resource = container A / pod A
 		map[string]string{"k8s.pod.uid": "pod-uid-2"}, // point = foreign pod B
 	)
 	out := newEnricher(newMeta(), MetricsDatapoint).EnrichMetrics(context.Background(), md)
 
-	// The foreign object was split out and enriched (sanity: the fix is about the
-	// COUNTER, but a wrong split would make the count meaningless).
 	if got := podNames(out); len(got) != 1 || got[0] != "web-2" {
 		t.Fatalf("pod names = %v, want [web-2]", got)
 	}
@@ -240,9 +210,8 @@ func TestSplitCountsForeignDescribedObject(t *testing.T) {
 	}
 }
 
-// mergePodMeta resolves container id cafe01 and pod uid pod-uid-1 to the SAME
-// pod, so a point naming the pod by uid describes the resource's own object at
-// pod grain (sameObject == true, the merge branch of resource()).
+// mergePodMeta resolves container id cafe01 and pod uid pod-uid-1 to the same
+// pod, so sameObject is true and resource() takes its merge branch.
 func mergePodMeta() *fakeMeta {
 	pod := kubemeta.Pod{Name: "web-1", Namespace: "default", UID: "pod-uid-1", NodeName: "node1"}
 	return &fakeMeta{
@@ -253,10 +222,8 @@ func mergePodMeta() *fakeMeta {
 	}
 }
 
-// TestSplitCountsSameObjectMergeOnce: when the point names the SAME object as
-// the resource (pod-grain merge branch), sameObject is still called first and
-// caches the id — yet the object must count exactly once, never zero (pre-fix)
-// and never twice (the double-count the single accounting site rules out).
+// On the merge branch sameObject also caches the id first; the object must
+// still count exactly once.
 func TestSplitCountsSameObjectMergeOnce(t *testing.T) {
 	enriched := obs.Ingested.WithLabelValues("enriched").Value()
 
@@ -274,11 +241,8 @@ func TestSplitCountsSameObjectMergeOnce(t *testing.T) {
 	}
 }
 
-// TestSplitDescribedObjectCountedOncePerRequest: two input resources both
-// describing the SAME foreign object must count that object once — the
-// counted-marker lives in the push-wide reqCache, so a second grouper
-// sharing it does not re-tally. Guards against the marker regressing to a
-// per-grouper flag.
+// Two input resources describing the same foreign object count it once: the
+// counted marker belongs to the push-wide reqCache, not to each grouper.
 func TestSplitDescribedObjectCountedOncePerRequest(t *testing.T) {
 	enriched := obs.Ingested.WithLabelValues("enriched").Value()
 
@@ -298,9 +262,7 @@ func TestSplitDescribedObjectCountedOncePerRequest(t *testing.T) {
 	}
 }
 
-// TestResourceModeStillCountsOnce pins that the fix did not disturb the
-// resource-mode accounting (which counts per RESOURCE, inline in enrichAttrs,
-// not through builtAttrs).
+// Resource mode counts per resource, in enrichAttrs rather than builtAttrs.
 func TestResourceModeStillCountsOnce(t *testing.T) {
 	enriched := obs.Ingested.WithLabelValues("enriched").Value()
 
@@ -312,9 +274,9 @@ func TestResourceModeStillCountsOnce(t *testing.T) {
 	}
 }
 
-// senderSelfLabelledPush is a sender naming ITSELF two ways: its resource
-// carries its container.id, one data point its pod's k8s.pod.uid, another
-// nothing at all.
+// senderSelfLabelledPush names itself twice: its resource carries its
+// container.id, one data point its pod's k8s.pod.uid, and another point
+// nothing.
 func senderSelfLabelledPush(resAttrs map[string]string, first map[string]string) pmetric.Metrics {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -331,13 +293,10 @@ func senderSelfLabelledPush(resAttrs map[string]string, first map[string]string)
 	return md
 }
 
-// Datapoint mode used to split ONE object across two resources when a sender
-// named itself two ways: the id-less point went to the container-grain group,
-// the pod-uid point to a second, pod-grain group with a different
-// service.instance.id and no container name — while auto mode attributed the
-// same payload to one resource. A point naming the sender's own object at the
-// same or a coarser grain now joins the sender's group, in both modes, and the
-// object is counted enriched once.
+// A point naming the sender's own object at the same or a coarser grain joins
+// the sender's group in both modes, and the object counts once. A second,
+// pod-grain group would split one object across two values of
+// service.instance.id.
 func TestSplitFoldsTheSendersOwnPointsIntoOneResource(t *testing.T) {
 	for _, mode := range []MetricsMode{MetricsAuto, MetricsDatapoint} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -367,9 +326,8 @@ func TestSplitFoldsTheSendersOwnPointsIntoOneResource(t *testing.T) {
 	}
 }
 
-// The fold is by grain, and only one way: a point naming one CONTAINER of the
-// pod a pod-grain resource describes is a FINER object, and keeps the group
-// datapoint mode exists to give it.
+// The fold goes one way only: a point naming one container of the pod a
+// pod-grain resource describes is a finer object and keeps its own group.
 func TestSplitKeepsTheContainerGrainOfAPointUnderAPodResource(t *testing.T) {
 	md := senderSelfLabelledPush(
 		map[string]string{"k8s.pod.uid": "pod-uid-1"},
@@ -389,28 +347,21 @@ func TestSplitKeepsTheContainerGrainOfAPointUnderAPodResource(t *testing.T) {
 	}
 }
 
-// --- a metric with no data points ---
-
-// TestSplitPreservesPointlessMetric is the regression test for datapoint/split
-// mode dropping a metric that carries no data points: the per-type routing loops
-// create the output metric shell only when a point routes, so a zero-point (or
-// MetricTypeEmpty) metric produced no shell and its descriptor vanished, whereas
-// resource mode keeps it. No sample data is lost either way, but the descriptor
-// must survive.
+// The routing loops create the output metric only when a point routes, so a
+// metric without points (or of MetricTypeEmpty) needs its own handling to keep
+// its descriptor, as in resource mode.
 func TestSplitPreservesPointlessMetric(t *testing.T) {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
 	scope := rm.ScopeMetrics().AppendEmpty().Metrics()
 
-	// A normal metric with a routable point.
 	g := scope.AppendEmpty()
 	g.SetName("queue.depth")
 	dp := g.SetEmptyGauge().DataPoints().AppendEmpty()
 	dp.SetIntValue(1)
 	dp.Attributes().PutStr("container.id", "cafe01")
 
-	// A metric with ZERO data points (e.g. a family scraped/pushed empty this
-	// cycle) plus a bare MetricTypeEmpty one.
+	// A metric with no data points, and a bare MetricTypeEmpty one.
 	empty := scope.AppendEmpty()
 	empty.SetName("build.info")
 	empty.SetEmptySum() // no data points
@@ -437,9 +388,9 @@ func TestSplitPreservesPointlessMetric(t *testing.T) {
 	}
 }
 
-// A point-level ID that fails to resolve must NOT leave the copied sender
-// identity on the foreign group's resource (misattribution): the group keeps
-// only the described object's raw ID, re-attributable downstream.
+// A foreign point-level ID that does not resolve must not leave the copied
+// sender identity on its group: the group keeps only the object's raw ID,
+// which can still be resolved downstream.
 func TestSplitUnresolvedForeignIDDropsSenderIdentity(t *testing.T) {
 	md := pmetric.NewMetrics()
 	rm := md.ResourceMetrics().AppendEmpty()
@@ -474,13 +425,9 @@ func TestSplitUnresolvedForeignIDDropsSenderIdentity(t *testing.T) {
 	}
 }
 
-// --- the per-push budgets: group count and copied bytes ---
-
-// A push naming more than maxSplitGroups distinct objects with NO id-less
-// point (so the "" fallback group is never created before the cap binds) must
-// not recurse forever: resource("") missing the map while the cap is exceeded
-// used to call itself unboundedly — a stack overflow crash on the
-// unauthenticated ingest listener, triggerable by any pod.
+// Over maxSplitGroups objects with no id-less point, so the "" fallback group
+// does not exist when the cap binds. resource("") must still create it rather
+// than recurse, or any pod could crash the agent.
 func TestSplitCapWithoutIdlessPointDoesNotRecurse(t *testing.T) {
 	md := pmetric.NewMetrics()
 	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
@@ -495,8 +442,6 @@ func TestSplitCapWithoutIdlessPointDoesNotRecurse(t *testing.T) {
 	out := NewEnricher(Config{Meta: newMeta(), MetricsMode: MetricsDatapoint}).
 		EnrichMetrics(context.Background(), md)
 
-	// Every point is still forwarded: the capped remainder folds into the one
-	// "" fallback resource rather than crashing.
 	got := 0
 	rms := out.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {
@@ -511,25 +456,18 @@ func TestSplitCapWithoutIdlessPointDoesNotRecurse(t *testing.T) {
 	if got != n {
 		t.Fatalf("forwarded %d points, want all %d (capped remainder folded, none dropped)", got, n)
 	}
-	// The fallback is a single bucket, so the group count is bounded at the cap.
 	if rms.Len() > maxSplitGroups+1 {
 		t.Fatalf("group count %d exceeds the cap+fallback bound", rms.Len())
 	}
 }
 
-// Regression tests for the split path's OUTPUT bounds. The ingest byte budget
-// bounds what a push READS and maxSplitGroups bounds how many groups it may
-// mint — but the groups are full copies of the sender's resource (and every
-// routed shell a copy of its metric's descriptor), so the group cap had to be
-// per PAYLOAD and the minted bytes needed a budget of their own
-// (maxSplitCopyBytes). Both degrade into the "" fallback: forwarded,
-// unenriched, counted split_capped — never refused, never an OOM.
+// The groups are full copies of the sender's resource, so the split needs a
+// group cap per payload and a budget for the copied bytes (maxSplitCopyBytes).
+// Past either, points are forwarded unenriched and counted split_capped, never
+// refused.
 
-// The split-group cap bounds one PUSH, not one input ResourceMetrics: with the
-// cap checked against a per-grouper map, 3 input resources of ~780 distinct
-// pod uids each minted ~2350 group resources — the payload's own structure
-// chose the bound, and a 16 MiB body fits enough minimal ResourceMetrics for
-// ~390k groups.
+// A cap per input ResourceMetrics would let the payload choose the bound,
+// since a body fits very many minimal ones.
 func TestSplitGroupCapIsPerPayload(t *testing.T) {
 	capped := obs.Ingested.WithLabelValues("split_capped").Value()
 
@@ -552,7 +490,6 @@ func TestSplitGroupCapIsPerPayload(t *testing.T) {
 	if got := out.DataPointCount(); got != rmCount*perRM {
 		t.Fatalf("forwarded %d points, want all %d (capped remainder folded, none dropped)", got, rmCount*perRM)
 	}
-	// The documented bound: the cap plus one "" fallback per input resource.
 	if got := out.ResourceMetrics().Len(); got > maxSplitGroups+rmCount {
 		t.Fatalf("output resources = %d, want <= %d: the group cap is per payload", got, maxSplitGroups+rmCount)
 	}
@@ -561,13 +498,10 @@ func TestSplitGroupCapIsPerPayload(t *testing.T) {
 	}
 }
 
-// The splitter's output BYTES are bounded. Every admitted group is a full copy
-// of the sender's resource, so a 282 KB push — 200 KiB of resource attributes
-// plus 2048 resolvable pod uids — serialized to 421 MB (1493x): one ~421 MB
-// marshal per push at the disk buffer's enqueue, ~112 otlpsplit parts without
-// one, from the unauthenticated listener. Past maxSplitCopyBytes the remaining
-// objects fold into the stripped overflow group (overflowID), exactly as the
-// group cap's refusals do.
+// Every admitted group copies the sender's resource, so a wide resource with
+// many resolvable uids would turn a small push into hundreds of MB. Past
+// maxSplitCopyBytes the remaining objects fold into the stripped overflow
+// group (overflowID).
 func TestSplitOutputBytesAreBounded(t *testing.T) {
 	capped := obs.Ingested.WithLabelValues("split_capped").Value()
 
@@ -602,9 +536,9 @@ func TestSplitOutputBytesAreBounded(t *testing.T) {
 	if got := out.DataPointCount(); got != uids {
 		t.Fatalf("forwarded %d points, want all %d", got, uids)
 	}
-	// Copy budget plus estimate slack (the estimate charges string payloads,
-	// not exact proto framing, and the last admitted group may overshoot by one
-	// resource copy).
+	// The slack is because the estimate charges string payloads, not exact
+	// proto framing, and the last admitted group may overshoot by one resource
+	// copy.
 	bound := maxSplitCopyBytes + maxSplitCopyBytes/2
 	if got := m.MetricsSize(out); got > bound {
 		t.Fatalf("output serializes to %d bytes for a %d-byte input, want <= %d: the split output is unbounded", got, in, bound)
@@ -612,8 +546,7 @@ func TestSplitOutputBytesAreBounded(t *testing.T) {
 	if obs.Ingested.WithLabelValues("split_capped").Value() == capped {
 		t.Fatal("split_capped did not move: the byte-budget degradation must be counted")
 	}
-	// Degraded, not disabled: groups admitted before the budget bound are
-	// still split out and enriched.
+	// Groups admitted before the budget bound are still split out and enriched.
 	enriched := 0
 	rms := out.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {
@@ -626,10 +559,9 @@ func TestSplitOutputBytesAreBounded(t *testing.T) {
 	}
 }
 
-// Descriptor copies are charged too: every point routed to a new shell repeats
-// its metric's description, so 2048 cheaply-admitted groups times a 256 KiB
-// description was the resource amplification through a different copy — and a
-// group admitted under the byte budget must stop minting shells once it binds.
+// Each new shell repeats its metric's description, so descriptor copies are
+// charged too, and a group admitted under the budget must stop minting shells
+// once it binds.
 func TestSplitDescriptorCopiesAreBounded(t *testing.T) {
 	md := pmetric.NewMetrics()
 	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
@@ -660,16 +592,12 @@ func TestSplitDescriptorCopiesAreBounded(t *testing.T) {
 	}
 }
 
-// --- what a refused object's points fold into ---
+// maxSplitCopyBytes/maxSplitGroups is 8 KiB of resource estimate, so an
+// attribute-rich exporter such as kube-state-metrics reaches the byte budget
+// well before the group cap. The overflow path is its ordinary case.
 
-// Regression tests for what happens to a described object the split budgets
-// REFUSE. maxSplitCopyBytes/maxSplitGroups is 8 KiB of resource estimate, so an
-// attribute-rich exporter reaches the byte budget long before the group cap —
-// the overflow path is the ordinary case for exactly the KSM-shaped senders
-// split mode exists for, not a corner.
-
-// ksmPush builds a describing-exporter payload: one fat sender resource naming
-// ITSELF, and pods data points naming distinct OTHER pods, all resolvable.
+// ksmPush builds a describing exporter's payload: one wide resource naming the
+// sender, and `pods` data points naming distinct other pods, all resolvable.
 func ksmPush(t *testing.T, pods, padAttrs int) (pmetric.Metrics, *fakeMeta) {
 	t.Helper()
 	meta := &fakeMeta{pods: map[string]*kubemeta.Pod{
@@ -698,11 +626,8 @@ func ksmPush(t *testing.T, pods, padAttrs int) (pmetric.Metrics, *fakeMeta) {
 	return md, meta
 }
 
-// A byte-refused object's points must not export under the SENDER's identity.
-// The refusal used to fold them into the id-less "" chain, which skips the
-// strip-and-overwrite the admitted groups get — so the exporter's
-// k8s.pod.name/service.name labelled hundreds of other pods' series, which in
-// Prometheus terms is those pods' series under the exporter's job and instance.
+// A refused object's points must not export under the sender's identity, or
+// other pods' series appear under the exporter's job and instance.
 func TestByteRefusedGroupDoesNotCarrySenderIdentity(t *testing.T) {
 	capped := obs.Ingested.WithLabelValues("split_capped").Value()
 	const pods = 400
@@ -736,8 +661,8 @@ func TestByteRefusedGroupDoesNotCarrySenderIdentity(t *testing.T) {
 	if mislabelled != 0 {
 		t.Errorf("%d described pods' points carry the exporter's service.name; the sender's identity must be stripped from a refused group", mislabelled)
 	}
-	// The id survives on the points, so a downstream consumer can still resolve
-	// what this push could not afford to.
+	// The id stays on the points, so a downstream consumer can still resolve
+	// it.
 	last := rms.At(rms.Len() - 1)
 	dp := last.ScopeMetrics().At(0).Metrics().At(0).Gauge().DataPoints().At(0)
 	if _, ok := dp.Attributes().Get("k8s.pod.uid"); !ok {
@@ -745,14 +670,11 @@ func TestByteRefusedGroupDoesNotCarrySenderIdentity(t *testing.T) {
 	}
 }
 
-// The other half of the same rule: a refused id that is the SENDER's own keeps
-// the sender's resource. Those points describe the exporter, so its identity is
-// theirs, and folding them into the stripped overflow group would lose what the
-// push got right.
+// A refused id that is the sender's own keeps the sender's resource, since
+// those points describe the exporter itself.
 func TestByteRefusedSenderIDKeepsItsOwnIdentity(t *testing.T) {
 	md, meta := ksmPush(t, 400, 42)
-	// A second metric, routed after the budget has bound, whose points name the
-	// SENDER — the id its own resource carries.
+	// Routed after the budget has bound, with points naming the sender.
 	sm := md.ResourceMetrics().At(0).ScopeMetrics().At(0)
 	own := sm.Metrics().AppendEmpty()
 	own.SetName("kube_state_metrics_build_info")
@@ -785,10 +707,9 @@ func TestByteRefusedSenderIDKeepsItsOwnIdentity(t *testing.T) {
 	}
 }
 
-// The peer-IP outcome accounting belongs to a push that named NOTHING. A
-// budget-refused id folding into the id-less chain made a fully-attributed
-// exporter tally unresolved once per input ResourceMetrics — noise on the one
-// counter that says whether ingest attribution works at all.
+// The peer-IP outcome belongs to a push that named nothing. Counting refused
+// ids there would add false unresolved tallies for a fully attributed
+// exporter.
 func TestByteRefusedGroupDoesNotCountUnresolved(t *testing.T) {
 	unresolved := obs.Ingested.WithLabelValues("unresolved").Value()
 	md, meta := ksmPush(t, 400, 42)
@@ -801,15 +722,9 @@ func TestByteRefusedGroupDoesNotCountUnresolved(t *testing.T) {
 	}
 }
 
-// Once the byte budget binds, admit also refuses further scope/shell copies
-// for ids that ALREADY have their own enriched group — and those refusals ARE
-// counted, once per object. The refused points do not stay on the group: they
-// fold into the stripped overflow resource, so the object's series fork across
-// its enriched resource and an unenriched one — a real degradation of an
-// object the push named, which is what split_capped reports. (An earlier
-// version left the grouped case uncounted on the theory that the object "was
-// in fact enriched"; its points' actual placement made that claim false and
-// the mid-push bind invisible.)
+// Once the byte budget binds, new shells are refused even for ids that already
+// have an enriched group. Those points fold into the overflow resource, so the
+// object's series fork, and split_capped must count it once per object.
 func TestByteRefusedShellOfAnEnrichedGroupIsCounted(t *testing.T) {
 	capped := obs.Ingested.WithLabelValues("split_capped").Value()
 
@@ -818,8 +733,8 @@ func TestByteRefusedShellOfAnEnrichedGroupIsCounted(t *testing.T) {
 	md := pmetric.NewMetrics()
 	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
 	for _, desc := range []string{"", strings.Repeat("d", 4<<20)} {
-		// Metric 1 admits every object cheaply; metric 2's fat descriptor drives
-		// splitCopied past the budget partway through the SAME ids.
+		// Metric 1 admits every object cheaply; metric 2's large descriptor
+		// exceeds the budget partway through the same ids.
 		g := sm.Metrics().AppendEmpty()
 		g.SetName(fmt.Sprintf("m%d", len(desc)))
 		g.SetDescription(desc)
@@ -839,11 +754,10 @@ func TestByteRefusedShellOfAnEnrichedGroupIsCounted(t *testing.T) {
 	if got := out.DataPointCount(); got != 2*objects {
 		t.Fatalf("forwarded %d points, want all %d", got, 2*objects)
 	}
-	// Every object got its own group from the first metric; the fat metric's
-	// points split between shells admitted before the budget bound (on their
-	// enriched groups) and the stripped overflow fallback after it.
+	// Metric 2's points split between shells admitted before the budget bound
+	// (on enriched groups) and the overflow fallback.
 	enriched := 0
-	forked := map[string]struct{}{} // uids whose fat-metric points landed on overflow
+	forked := map[string]struct{}{} // uids whose metric 2 points landed on overflow
 	rms := out.ResourceMetrics()
 	for i := 0; i < rms.Len(); i++ {
 		rm := rms.At(i)
@@ -879,14 +793,9 @@ func TestByteRefusedShellOfAnEnrichedGroupIsCounted(t *testing.T) {
 	}
 }
 
-// --- a mid-push bind on an already-grouped id ---
-
-// Mid-push byte-budget exhaustion for an id that ALREADY has a group: the
-// budget refuses the new (scope, metric) shell a later metric's point needs,
-// so that point folds into the stripped overflow resource while the group's
-// existing shells keep taking points. admit() used to leave that refusal
-// uncounted, behind a comment claiming the points "still land on their own
-// enriched resource" — the degradation was real and invisible.
+// The budget refuses the new shell a later metric needs in an existing group,
+// so that point folds into the stripped overflow resource, while the group's
+// existing shells keep taking points.
 
 func TestMidPushByteBudgetOnGroupedIDCountsAndFoldsToOverflow(t *testing.T) {
 	capped := obs.Ingested.WithLabelValues("split_capped").Value()
@@ -899,9 +808,9 @@ func TestMidPushByteBudgetOnGroupedIDCountsAndFoldsToOverflow(t *testing.T) {
 	a := rm.Resource().Attributes()
 	a.PutStr("k8s.pod.uid", "ksm-uid")
 	a.PutStr("service.name", "kube-state-metrics")
-	// One resource copy exceeds the whole byte budget on its own, so the budget
-	// binds immediately after the FIRST group is admitted and charged. (pcommon
-	// CopyTo shares string bytes, so the big value costs headers, not copies.)
+	// One resource copy exceeds the whole budget, so it binds right after the
+	// first group is admitted. CopyTo shares string bytes, so the big value is
+	// cheap.
 	a.PutStr("pad", strings.Repeat("x", maxSplitCopyBytes+1))
 	sm := rm.ScopeMetrics().AppendEmpty()
 	first := sm.Metrics().AppendEmpty()
@@ -912,9 +821,8 @@ func TestMidPushByteBudgetOnGroupedIDCountsAndFoldsToOverflow(t *testing.T) {
 		dp.SetIntValue(1)
 		dp.Attributes().PutStr("k8s.pod.uid", "uid-1")
 	}
-	// A SECOND metric for the SAME described object, routed after the budget
-	// has bound: its point needs a new metric shell in uid-1's group, which the
-	// byte budget refuses.
+	// A second metric for the same object, routed after the budget has bound:
+	// its point needs a new shell in uid-1's group, which is refused.
 	second := sm.Metrics().AppendEmpty()
 	second.SetName("kube_pod_status_ready")
 	dp := second.SetEmptyGauge().DataPoints().AppendEmpty()
@@ -945,16 +853,14 @@ func TestMidPushByteBudgetOnGroupedIDCountsAndFoldsToOverflow(t *testing.T) {
 				n := m.Gauge().DataPoints().Len()
 				switch m.Name() {
 				case "kube_pod_info":
-					// The group's EXISTING shell keeps taking points past the
-					// bind: both land on the enriched resource.
+					// The group's existing shell keeps taking points.
 					if !enriched {
 						t.Errorf("kube_pod_info points landed on an unenriched resource; the existing group must keep taking them")
 					}
 					groupPoints += n
 				case "kube_pod_status_ready":
-					// The refused shell's point folds into the stripped
-					// overflow fallback — unenriched, sender identity gone, its
-					// own id kept for downstream re-resolution.
+					// The refused shell's point folds into overflow: unenriched,
+					// sender identity removed, its own id kept.
 					if enriched {
 						t.Errorf("kube_pod_status_ready landed on the described object's group; the byte budget should have refused its shell")
 					}
@@ -972,9 +878,8 @@ func TestMidPushByteBudgetOnGroupedIDCountsAndFoldsToOverflow(t *testing.T) {
 	if groupPoints != 2 || overflowPoints != 1 {
 		t.Fatalf("placement: %d points on the enriched group (want 2), %d on the overflow fallback (want 1)", groupPoints, overflowPoints)
 	}
-	// The degradation is COUNTED: uid-1 tallies split_capped exactly once even
-	// though it has its own group — its series forked onto the overflow
-	// resource, which is what the counter's outcome reports.
+	// uid-1 counts split_capped once although it has its own group, because its
+	// series forked.
 	if got := obs.Ingested.WithLabelValues("split_capped").Value() - capped; got != 1 {
 		t.Fatalf("split_capped delta = %v, want 1 (the grouped id's refused shell must be counted once)", got)
 	}

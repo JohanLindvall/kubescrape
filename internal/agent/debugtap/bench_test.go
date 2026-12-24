@@ -2,10 +2,6 @@
 
 package debugtap
 
-// The tap is in the export chain unconditionally, so its ZERO-SUBSCRIBER cost
-// is paid by every export in every deployment. The package doc promises "one
-// atomic load per export"; this is what checks it.
-
 import (
 	"context"
 	"fmt"
@@ -34,8 +30,7 @@ func benchLogs(resources, records int) plog.Logs {
 	return ld
 }
 
-// Zero subscribers, which is every export on every node until somebody opens
-// /debug/otlp. The payload size must not matter at all here: nothing walks it.
+// Zero subscribers: the payload size must not matter, since nothing walks it.
 func BenchmarkTapNoSubscribers(b *testing.B) {
 	ctx := context.Background()
 	for _, n := range []int{1, 512} {
@@ -69,8 +64,7 @@ func BenchmarkTapNoSubscribersMetrics(b *testing.B) {
 	}
 }
 
-// One attached stream, for scale: the render runs on the EXPORTING goroutine,
-// which is the cost the doc warns about.
+// One attached stream, for scale: the render runs on the exporting goroutine.
 func BenchmarkTapOneSubscriber(b *testing.B) {
 	ctx := context.Background()
 	ld := benchLogs(64, 16)

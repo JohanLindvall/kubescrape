@@ -2,47 +2,19 @@
 
 package docscheck
 
-// JSON-Schema generation for the agent's -config YAML, by reflection over the
-// very structs the file decodes into. The config decodes through
-// sigs.k8s.io/yaml → encoding/json with UnmarshalStrict, so the schema's
-// additionalProperties: false is not a stylistic choice — it is what the
-// binary actually enforces, and an editor validating against the generated
-// schema (yaml-language-server) rejects exactly the typo the binary would.
+// JSON Schema generation for the agent's -config YAML, by reflection over the
+// structs it decodes into (sigs.k8s.io/yaml, encoding/json, UnmarshalStrict).
 //
-// Three deliberate loosenings keep the schema honest rather than optimistic —
-// honest meaning it never rejects a document the binary accepts:
+// The schema must never reject a document the binary accepts:
 //
-//   - a type with its own UnmarshalJSON decodes by rules reflection cannot
-//     see, so it renders as an unconstrained schema;
-//   - every field is optional, because required-ness in this config is
-//     semantic (validated by -check-config) rather than structural;
-//   - every value below the root also admits null. encoding/json accepts a
-//     JSON null for ANY field (a no-op on a value, nil on a pointer, map or
-//     slice), and YAML spells null as a key with nothing after it — which is
-//     what a section whose children are all commented out looks like. A schema
-//     without the null arm made an editor flag `logs:` as the wrong type while
-//     the agent loaded it without a word.
+//   - a type with its own UnmarshalJSON renders as an unconstrained schema;
+//   - every field is optional, because -check-config validates what is required;
+//   - every value below the root also admits null, which is what a YAML key with
+//     nothing after it decodes to.
 //
-// The generator also follows the two encoding/json rules that are not about
-// struct tags: an encoding.TextUnmarshaler (netip.Addr, say) decodes from a
-// JSON STRING, never from its fields, and the exported fields of an embedded
-// struct are promoted even when the embedded type itself is unexported (a
-// POINTER to an unexported struct excepted — encoding/json cannot allocate one
-// and refuses the key, so the schema does too).
-//
-// There is NOT a fourth. A RECURSIVE type — attrs.Config, whose `pipelines` map
-// holds more attrs.Config; tailsample.PolicyConfig, whose `and`/`composite`
-// arms hold more PolicyConfig — renders once into "definitions" and by "$ref"
-// on re-entry, so the recursive subtrees carry the same
-// additionalProperties: false as everything else. Emitting an unconstrained {}
-// there instead (the obvious way to stop an infinite descent, and what this
-// generator did) quietly made the schema accept ANY object at exactly three
-// nodes: per-pipeline resourceAttributes overrides and both flavours of
-// tail-sampling sub-policy — hand-written surfaces, deeply nested, and so
-// among the likeliest places to typo a key. A typo there passed CI and then
-// killed every agent on the strict decoder. If a future change needs a bail-out
-// for a shape $ref cannot express, say so here and delete the parity claim
-// above with it; do not leave the claim standing over a hole.
+// It must also reject what the strict decoder rejects. A recursive type renders
+// once into "definitions" and by "$ref" on re-entry; an unconstrained {} there
+// would let a typo in a nested section pass the schema and stop every agent.
 
 import (
 	"encoding"
@@ -63,8 +35,7 @@ func ConfigSchema(v any, title, description string) ([]byte, error) {
 	root["title"] = title
 	root["description"] = description
 	if len(c.defs) > 0 {
-		// "definitions" rather than "$defs": the document declares draft-07,
-		// and $defs is draft 2019-09's spelling of the same thing.
+		// Draft-07 spells it "definitions"; "$defs" is draft 2019-09.
 		root["definitions"] = c.defs
 	}
 	return json.MarshalIndent(root, "", "  ")
@@ -75,9 +46,8 @@ var (
 	textUnmarshaler = reflect.TypeFor[encoding.TextUnmarshaler]()
 )
 
-// schemaCtx carries the walk's state: seen is the ANCESTOR path (a type is on
-// it only while its own subtree is being rendered), names/defs are the shared
-// registry of recursive types, which outlives any single branch.
+// schemaCtx carries the walk's state: seen is the ancestor path, names and defs
+// the registry of recursive types.
 type schemaCtx struct {
 	seen  map[reflect.Type]bool
 	names map[reflect.Type]string
@@ -89,22 +59,14 @@ func (c *schemaCtx) schemaFor(t reflect.Type) map[string]any {
 		t = t.Elem()
 	}
 	if c.seen[t] {
-		// A cycle. Render the type ONCE under definitions and point at it, so
-		// the recursive subtree keeps additionalProperties: false; returning an
-		// empty schema here would accept any object at this node (see the
-		// package doc). Only a struct can be on the path — every other kind
-		// returns before seen is written — so define() always has fields.
+		// A cycle. Only a struct can be on the path, so define always has fields.
 		return c.define(t)
 	}
-	// A custom unmarshaler decodes by its own rules; describing its FIELDS
-	// would reject inputs the binary accepts.
 	if t.Implements(jsonUnmarshaler) || reflect.PointerTo(t).Implements(jsonUnmarshaler) {
 		return map[string]any{}
 	}
-	// Checked AFTER json.Unmarshaler, which takes precedence in encoding/json
-	// too. A TextUnmarshaler accepts a JSON string (or null) and nothing else:
-	// describing its struct fields instead refused the only spelling the
-	// binary takes.
+	// After json.Unmarshaler, which takes precedence in encoding/json too. A
+	// TextUnmarshaler accepts only a JSON string (or null).
 	if t.Implements(textUnmarshaler) || reflect.PointerTo(t).Implements(textUnmarshaler) {
 		return map[string]any{"type": "string"}
 	}
@@ -149,21 +111,16 @@ func (c *schemaCtx) structSchema(t reflect.Type) map[string]any {
 	}
 }
 
-// define registers t under definitions (once) and returns a $ref to it.
-//
-// The body is rendered with t ALONE on the path, so the inner re-entry lands
-// back here, finds the name already reserved and emits a $ref instead of
-// descending — which is what terminates. The reservation must happen BEFORE
-// the body is built, or that inner call would recurse forever.
+// define registers t under definitions (once) and returns a $ref to it. The name
+// must be reserved before the body is built, or a recursive type never terminates.
 func (c *schemaCtx) define(t reflect.Type) map[string]any {
 	name, ok := c.names[t]
 	if !ok {
 		name = defName(t)
 		for other, taken := range c.names {
 			if taken == name && other != t {
-				// Two identically named types from different packages. Rare
-				// enough that the config tree has none today, but a silent
-				// merge would describe one type with the other's fields.
+				// Two identically named types from different packages: a merge would
+				// describe one with the other's fields.
 				name = t.PkgPath() + "." + t.Name()
 				break
 			}
@@ -186,23 +143,19 @@ func defName(t reflect.Type) string {
 	return t.String()
 }
 
-// jsonPointerEscape escapes the two characters a JSON-pointer token may not
-// carry literally (RFC 6901). A Go package path can contain "/", which the
-// duplicate-name fallback above puts into a key.
+// jsonPointerEscape escapes a JSON-pointer token (RFC 6901): a package path in a
+// definition name can contain "/".
 func jsonPointerEscape(s string) string {
 	s = strings.ReplaceAll(s, "~", "~0")
 	return strings.ReplaceAll(s, "/", "~1")
 }
 
-// collectStructProps flattens a struct's exported fields into props,
-// descending into untagged embedded structs the way encoding/json does.
+// collectStructProps flattens a struct's exported fields into props, descending
+// into untagged embedded structs as encoding/json does.
 //
-// The embedded-struct arm runs BEFORE the exported check, because
-// encoding/json promotes the exported fields of an UNEXPORTED embedded struct
-// too — skipping the field first dropped them, and the schema then refused keys
-// the binary decodes. The one exception is a POINTER to an unexported struct:
-// encoding/json cannot allocate it and fails the decode ("cannot set embedded
-// pointer to unexported struct"), so its keys stay out.
+// The embedded arm runs before the exported check, because encoding/json also
+// promotes the fields of an unexported embedded struct. It cannot allocate a
+// pointer to one, so those keys stay out.
 func (c *schemaCtx) collectStructProps(t reflect.Type, props map[string]any) {
 	for f := range t.Fields() {
 		tag, _, _ := strings.Cut(f.Tag.Get("json"), ",")
@@ -229,11 +182,9 @@ func (c *schemaCtx) collectStructProps(t reflect.Type, props map[string]any) {
 	}
 }
 
-// nullable adds the null arm every value below the root carries (see the
-// package doc): a second type on a typed schema, an anyOf around a $ref (in
-// draft-07 a keyword beside $ref is ignored, so the ref has to be wrapped), and
-// nothing on an unconstrained {} or a schema with no type of its own, which
-// already accept null.
+// nullable adds the null arm: a second type on a typed schema, an anyOf around a
+// $ref (draft-07 ignores keywords beside one), and nothing on a schema without a
+// type, which already accepts null.
 func nullable(s map[string]any) map[string]any {
 	if ref, ok := s["$ref"]; ok {
 		return map[string]any{"anyOf": []any{map[string]any{"$ref": ref}, map[string]any{"type": "null"}}}

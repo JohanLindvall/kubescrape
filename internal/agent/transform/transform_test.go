@@ -18,10 +18,10 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/logdedupe"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// compileStarlark is the tests' shorthand for one batch transform section:
-// src must define transform(batch), as Compile requires of logs/metrics/traces.
+// compileStarlark compiles one batch section; src must define transform(batch).
 func compileStarlark(signal, src string) (*starlarkProgram, error) {
 	return compileStarlarkFn(signal, src, "transform")
 }
@@ -139,8 +139,8 @@ traces: |
 
 	md := pmetric.NewMetrics()
 	sm := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty()
-	// Real metrics with data points: an untyped shell is pruned as empty, so a
-	// fixture built from one would test the prune rather than the script.
+	// With data points, because an untyped or empty metric is pruned whatever
+	// the script does.
 	kill := sm.Metrics().AppendEmpty()
 	kill.SetName("kill_me")
 	kill.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
@@ -194,16 +194,9 @@ func TestRuntimeErrorFailsExport(t *testing.T) {
 	}
 }
 
-// writeAtomic replaces path the way Kubernetes does: a ConfigMap update
-// populates a new directory and swaps the ..data symlink with rename(2), so a
-// reader resolving the path gets either the whole old file or the whole new
-// one. os.WriteFile does NOT model that — it truncates and then writes, and a
-// reader sampling the gap sees a ZERO-LENGTH file, which is valid YAML and
-// compiles to a valid program with no transforms. Compile-then-commit cannot
-// reject it (nothing failed), so the reloader swapped it in and the test below
-// blamed the broken edit for a displacement the truncation caused: ~0.5% of
-// runs on a loaded machine, always via the poll tick, which unlike the event
-// path has no debounce to wait the writer out.
+// writeAtomic replaces path with rename(2), as a ConfigMap update does.
+// os.WriteFile truncates first, and a reload that reads the empty file gets a
+// valid program with no transforms.
 func writeAtomic(t *testing.T, path, content string) {
 	t.Helper()
 	tmp := path + ".new"
@@ -215,35 +208,11 @@ func writeAtomic(t *testing.T, path, content string) {
 	}
 }
 
-// waitFor polls cond to a deadline. The reloader is a goroutine woken by
-// fsnotify and a ticker, so a test can assert that a state is REACHED but
-// never how long reaching it takes; every wait here is on an observable the
-// reloader publishes, never on an elapsed duration.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for %s", what)
-}
-
-// A good edit swaps the active program; a broken one keeps the last good.
-//
-// Both halves wait on a happens-after, not a clock. The swap is awaited by the
-// EXACT hash v2 must produce — "any hash but v1" would also accept a state the
-// reloader merely passes through, and then pin the second half to it. The
-// rejection is awaited by the reloads{failed} counter, bumped on the one
-// branch that also declines to swap: once it moves past the baseline taken
-// before the write, the reloader has read the broken file, rejected it and
-// returned without touching the program, so the assertion is about a settled
-// state instead of a guess at how long a compile takes. (That counter is a
-// process-global, which is sound here because only Reload writes it and the
-// check is baseline-relative — but it is why this test must not go parallel
-// with another that reloads.)
+// A good edit swaps the active program and a broken one keeps the last good.
+// The swap is awaited by v2's exact hash and the rejection by the failed-reload
+// counter, which moves only once the reloader has read and declined the file.
+// That counter is process-global, so this test must not run in parallel with
+// another that reloads.
 func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "transforms.yaml")
@@ -260,8 +229,7 @@ func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	// A short poll so the fsnotify fallback is exercised too; nothing below
-	// depends on which of the two paths gets there first.
+	// A short poll, so that the fallback for fsnotify runs too.
 	go func() { defer close(done); Reload(ctx, w, path, 20*time.Millisecond, testLogger()) }()
 
 	h1, h2 := contentHash([]byte(v1)), contentHash([]byte(v2))
@@ -269,11 +237,10 @@ func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 		t.Fatalf("initial program hash %s, want v1 %s", got, h1)
 	}
 
-	// Good edit: swaps, and to exactly v2.
 	writeAtomic(t, path, v2)
-	waitFor(t, "the v2 program to go active", func() bool { return w.Active().Hash == h2 })
+	testsupport.WaitFor(t, "the v2 program to go active", func() bool { return w.Active().Hash == h2 })
 
-	// Broken edit: compiles to nothing, so v2 must survive it.
+	// Broken edit: v2 must survive it.
 	mustBeV2 := func(when string) {
 		t.Helper()
 		if got := w.Active().Hash; got != h2 {
@@ -283,12 +250,9 @@ func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 	failed := obs.TransformReloads.WithLabelValues("failed")
 	before := failed.Value()
 	writeAtomic(t, path, broken)
-	waitFor(t, "the broken file to be read and rejected", func() bool { return failed.Value() > before })
+	testsupport.WaitFor(t, "the broken file to be read and rejected", func() bool { return failed.Value() > before })
 	mustBeV2("at the moment the reload was rejected")
-	// And still after the reloader has exited: joining it is what makes the
-	// negative airtight, since no goroutine is left that could swap anything
-	// in. Checking only above would leave a reloader that swaps AFTER counting
-	// its failure indistinguishable from one that never swaps.
+	// And after the reloader has exited: nothing is left that could swap late.
 	cancel()
 	<-done
 	mustBeV2("after the reloader stopped")
@@ -296,8 +260,8 @@ func TestReloadSwapsAndKeepsLastGoodOnFailure(t *testing.T) {
 
 func testLogger() *slog.Logger { return slog.Default() }
 
-// drop() then rename must still drop the metric (the marker lives in the
-// pdata-internal Metadata map, not the name field).
+// The drop marker is in the metric's Metadata, not its name, so a rename after
+// drop() must not save the metric.
 func TestMetricDropThenRename(t *testing.T) {
 	prog, err := Compile([]byte("metrics: |\n  def transform(batch):\n      for m in batch:\n          m.drop()\n          m.name = \"survivor\"\n"))
 	if err != nil {
@@ -306,9 +270,8 @@ func TestMetricDropThenRename(t *testing.T) {
 	next := &capExp{}
 	w := Wrap(next, next, prog)
 	md := pmetric.NewMetrics()
-	// A real metric, so the script's drop() is what removes it rather than the
-	// empty-metric prune (an untyped shell would go either way, which would
-	// make this assertion prove nothing).
+	// With a data point, so that drop() removes it and not the empty-metric
+	// prune.
 	victim := md.ResourceMetrics().AppendEmpty().ScopeMetrics().AppendEmpty().Metrics().AppendEmpty()
 	victim.SetName("victim")
 	victim.SetEmptyGauge().DataPoints().AppendEmpty().SetIntValue(1)
@@ -323,8 +286,7 @@ func TestMetricDropThenRename(t *testing.T) {
 	}
 }
 
-// A top-level comprehension in the transforms file must not hang compile —
-// the step limit bounds it to a config error.
+// The step limit turns a huge top-level comprehension into a config error.
 func TestCompileBoundsTopLevelComprehension(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
@@ -341,8 +303,6 @@ func TestCompileBoundsTopLevelComprehension(t *testing.T) {
 	}
 }
 
-// severity_number is settable (advertised in AttrNames; assigning must not
-// fail the export).
 func TestSetSeverityNumber(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.severity_number = 17\n"))
 	if err != nil {
@@ -359,12 +319,10 @@ func TestSetSeverityNumber(t *testing.T) {
 	}
 }
 
-// An UNMARKED transform must NOT mutate its input: the unmarked producers
-// (logchain.Pending's render-once batches, tailbuffer's drain) retry the SAME
-// payload object, and the spanmetrics tap Consumes a forwarded trace after
-// the export. A non-idempotent script re-run on the original must produce the
-// same output, and the input must be unchanged for the tap. (Handoff-marked
-// payloads opt out of this — see handoff_test.go.)
+// An unmarked transform must not mutate its input: producers such as
+// logchain.Pending and tailbuffer's drain retry the same object, and the
+// spanmetrics tap reads a forwarded trace after the export. handoff_test.go
+// covers marked payloads.
 func TestTransformDoesNotMutateInput(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch):\n      for r in batch:\n          r.body = \"[node] \" + r.body\n"))
 	if err != nil {
@@ -377,15 +335,13 @@ func TestTransformDoesNotMutateInput(t *testing.T) {
 	if err := w.ExportLogs(context.Background(), ld); err != nil {
 		t.Fatal(err)
 	}
-	// Input unchanged.
 	if got := ld.ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str(); got != "hello" {
 		t.Fatalf("input mutated: body = %q", got)
 	}
-	// Forwarded copy transformed once.
 	if got := next.logs[0].ResourceLogs().At(0).ScopeLogs().At(0).LogRecords().At(0).Body().Str(); got != "[node] hello" {
 		t.Fatalf("forwarded = %q", got)
 	}
-	// Re-export the SAME object (batcher retry) — must NOT double-apply.
+	// Exporting the same object again must not apply the script twice.
 	next2 := &capExp{}
 	w2 := Wrap(next2, next2, prog)
 	if err := w2.ExportLogs(context.Background(), ld); err != nil {
@@ -396,8 +352,7 @@ func TestTransformDoesNotMutateInput(t *testing.T) {
 	}
 }
 
-// A logs-only transforms file must not break the trace pass-through when the
-// downstream supports traces.
+// A file without a traces section must still pass traces through.
 func TestLogsOnlyTransformForwardsTraces(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n  def transform(batch): pass\n"))
 	if err != nil {
@@ -415,10 +370,8 @@ func TestLogsOnlyTransformForwardsTraces(t *testing.T) {
 	}
 }
 
-// A fork shares the parent's program: the agent runs one chain through the
-// namespace router and a second — carrying its own metrics — around it, and a
-// reload must reach both. Two independently reloaded wrappers could otherwise
-// run different scripts on the same signal.
+// A fork shares the parent's program. The agent runs one chain through the
+// router and one around it, and a reload must reach both.
 func TestForkSharesTheReloadedProgram(t *testing.T) {
 	renamer, err := Compile([]byte(`
 metrics: |
@@ -447,7 +400,7 @@ metrics: |
 		t.Fatalf("fork applied a program before any was installed: name=%q", got)
 	}
 
-	// Swapping on the PARENT (what the reloader holds) must apply to the fork.
+	// Swapping on the parent, which the reloader holds, must apply to the fork.
 	w.Swap(renamer)
 	if f.Active() != w.Active() {
 		t.Fatal("fork and parent report different active programs")
@@ -463,12 +416,9 @@ metrics: |
 	}
 }
 
-// `"k" in attrs` must answer honestly. Starlark's IN tries Container.Has
-// before Mapping.Get, and Get reports found=true for a MISSING key so scripts
-// can write `attrs["k"] != None` — so without Has every membership test
-// answered True. A script keying a drop on one is then a total outage for
-// whatever it filters: everything drops, the export forwards nothing, returns
-// nil, and the producer commits its offsets.
+// Get reports found for a missing key, so that scripts can write `attrs["k"] !=
+// None`. Without Has, `"k" in attrs` would always be True, and a drop keyed on
+// it would silently drop everything.
 func TestAttributeMembershipIsNotAlwaysTrue(t *testing.T) {
 	prog, err := Compile([]byte("logs: |\n" +
 		"  def transform(batch):\n" +
@@ -501,15 +451,9 @@ func TestAttributeMembershipIsNotAlwaysTrue(t *testing.T) {
 	}
 }
 
-// A broken transforms file is a PERSISTING CONDITION, and the failure path had
-// no dedupe at all: every poll tick and every fsnotify event re-read the same
-// broken bytes, emitted the same full Starlark error at Warn and stepped the
-// counter — ~2,880 lines per node per day for one bad edit, on a log stream
-// the agent itself collects, with nothing distinguishing the thousandth
-// repetition from the first. The success path has always been deduped by
-// content hash; this asserts the other outcome is deduped by the same
-// identity, that a NEW broken edit is still reported, and that recovering and
-// breaking again reports again.
+// Every poll tick and fsnotify event reads a broken file again, so a failure is
+// reported once per distinct content. A new broken edit, and breaking it again
+// after a recovery, are reported again.
 func TestBrokenTransformsFileIsReportedOncePerDistinctEdit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "transforms.yaml")
@@ -524,8 +468,8 @@ func TestBrokenTransformsFileIsReportedOncePerDistinctEdit(t *testing.T) {
 	r := &reloader{w: w, path: path, log: testLogger(), currentHash: prog.Hash}
 
 	failed := obs.TransformReloads.WithLabelValues("failed")
-	// applyMany is the poll ticker, deterministically: whatever is on disk,
-	// read 50 times.
+	// applyMany stands in for the poll ticker: it reads what is on disk 50
+	// times.
 	applyMany := func(content string) float64 {
 		writeAtomic(t, path, content)
 		before := failed.Value()
@@ -541,18 +485,16 @@ func TestBrokenTransformsFileIsReportedOncePerDistinctEdit(t *testing.T) {
 	if got := applyMany("logs: |\n  also broken ===\n"); got != 1 {
 		t.Fatalf("a DIFFERENT broken edit counted %v failures, want 1: the dedupe must not swallow a new edit", got)
 	}
-	// The last good program survived all of it.
 	if got := w.Active().Hash; got != prog.Hash {
 		t.Fatalf("active %s, want the last good %s", got, prog.Hash)
 	}
-	// Recovering clears the memory, so breaking it again reports again.
 	if got := applyMany(good + "metrics: |\n  def transform(batch): pass\n"); got != 0 {
 		t.Fatalf("a good edit counted %v failures, want 0", got)
 	}
 	if got := applyMany("logs: |\n  broken ===\n"); got != 1 {
 		t.Fatalf("breaking it again after a recovery counted %v failures, want 1", got)
 	}
-	// An unreadable file is the same condition, reported the same way.
+	// An unreadable file is the same condition.
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -565,10 +507,8 @@ func TestBrokenTransformsFileIsReportedOncePerDistinctEdit(t *testing.T) {
 	}
 }
 
-// A poll tick or a duplicate event re-reads an UNCHANGED file, which is the
-// active program's own source: it must not be compiled again. Compiling re-ran
-// every section's module top level — a module-level print() logged a line on
-// every node every poll period — and then threw the program away.
+// An unchanged file is the active program's own source and must not be compiled
+// again: that runs every section's module top level, print() included.
 func TestUnchangedTransformsFileDoesNotRerunModuleCode(t *testing.T) {
 	var logged bytes.Buffer
 	old := slog.Default()
@@ -588,8 +528,8 @@ func TestUnchangedTransformsFileDoesNotRerunModuleCode(t *testing.T) {
 		t.Helper()
 		logged.Reset()
 		for range applies {
-			// Open the 1/s script-log gate each time, so a suppressed line
-			// cannot pass for a module that did not run.
+			// Open the script-log gate each time, so a suppressed line cannot
+			// pass for a module that did not run.
 			scriptLogGates.logs = logdedupe.Throttle{}
 			r.apply()
 		}
@@ -598,7 +538,7 @@ func TestUnchangedTransformsFileDoesNotRerunModuleCode(t *testing.T) {
 	if got := runs(3); got != 0 {
 		t.Fatalf("3 re-reads of an unchanged file ran its module code %d times, want 0", got)
 	}
-	// The probe does see a module run: an edit compiles, once.
+	// Check the probe itself: an edit compiles, once.
 	writeAtomic(t, path, src+"metrics: |\n  def transform(batch):\n      pass\n")
 	if got := runs(3); got != 1 {
 		t.Fatalf("an edit read 3 times ran its module code %d times, want 1", got)
@@ -606,13 +546,10 @@ func TestUnchangedTransformsFileDoesNotRerunModuleCode(t *testing.T) {
 	scriptLogGates.logs = logdedupe.Throttle{}
 }
 
-// The failed-reload COUNTER is deduped per distinct edit, so it cannot say the
-// file is STILL broken: an alert on its rate resolves one window after the
-// edit while every node keeps running the last good program — and a node
-// restarted in that state CrashLoops, because the startup compile is fatal.
-// kubescrape_transform_reload_failing is that state: it tracks the FILE, set
-// on every broken read and cleared by every compiling one, while the counter
-// keeps tracking the EVENT.
+// The failure counter counts distinct edits, so it cannot say the file is still
+// broken, and a node restarted in that state CrashLoops.
+// kubescrape_transform_reload_failing is that state: set by every broken read,
+// cleared by every good one.
 func TestReloadFailingGaugeTracksTheFileNotTheEvent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "transforms.yaml")
@@ -664,7 +601,7 @@ func TestReloadFailingGaugeTracksTheFileNotTheEvent(t *testing.T) {
 			defer close(stopped)
 			Reload(ctx, Wrap(next, next, prog), path, 5*time.Millisecond, testLogger())
 		}()
-		waitFor(t, "the running reloader to notice the missing file", func() bool {
+		testsupport.WaitFor(t, "the running reloader to notice the missing file", func() bool {
 			return reloadsFailing.Load() == before+1
 		})
 		cancel()

@@ -100,12 +100,9 @@ func (h *blockingHarness) state() State {
 	return st
 }
 
-// Export is one transaction over the delivery gate. Overlapping exports would
-// otherwise let a SUCCESSFUL send mark values delivered that only a FAILED
-// payload ever carried: a slow export renders v1, an observation folds v2, a
-// second export renders v2 and fails, and the first one's success then promotes
-// the v2-carrying series — after which stale eviction may destroy the v1 -> v2
-// delta (and the window's exemplars) with no collector having seen it.
+// Export is one transaction over the delivery gate. If exports overlapped, a slow
+// export carrying v1 could succeed after a second one carrying v2 failed, and mark
+// v2 delivered; stale eviction may then destroy a delta no collector has seen.
 func TestOverlappingExportsCannotCertifyEachOthersValues(t *testing.T) {
 	h := newBlockingHarness()
 	h.failWith(2) // the SECOND send fails
@@ -129,9 +126,8 @@ func TestOverlappingExportsCannotCertifyEachOthersValues(t *testing.T) {
 		// Fails; whether it even renders depends on the serialization.
 		_ = h.store.Export(ctx, h, res)
 	})
-	// The second export must NOT render while the first holds the gate. There is
-	// no event to wait for when it is correctly blocked, so give it a window it
-	// would comfortably beat if it were not.
+	// The second export must NOT render while the first holds the gate. A correct
+	// block has no event to wait for, so allow a window it would comfortably beat.
 	select {
 	case <-h.rendered:
 		t.Fatal("a second export rendered while the first was still in flight: its render is now the one the first export's success will mark delivered")

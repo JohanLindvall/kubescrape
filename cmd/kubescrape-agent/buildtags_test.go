@@ -9,35 +9,22 @@ import (
 	"testing"
 )
 
-// Both assertions of the build-tag design, written so ONE untagged test file
-// proves it in every build: the expectation is derived from the same constants
-// the production code reads, so `go test` (neither tag), `go test -tags
-// journald,azure` (the Makefile default) and each single-tag build all run it
-// and each checks the branch it actually has.
-//
-// What must hold either way: the FLAG EXISTS (internal/manifestcheck asserts
-// the chart's flags do — see manifestflags_test.go — and a flag that vanished
-// with a build tag would turn a diagnosable refusal into `flag provided but
-// not defined` + exit 2), and enabling a pipeline that was compiled out is a
-// LOUD startup error naming the tag, from validateConfig, so -check-config
-// catches it before a rollout does.
+// In every tag combination the flag exists, and enabling a pipeline that was
+// compiled out is a validateConfig error naming the tag. The expectation comes
+// from the production constants, so each build checks the branch it has.
 func TestExcludedPipelinesRefusedByValidateConfig(t *testing.T) {
 	for _, p := range optionalPipelines() {
 		t.Run(p.tag, func(t *testing.T) {
 			old := *p.on
 			defer func() { *p.on = old }()
 			*p.on = true
-			// An enabled Azure consumer also needs something to consume from,
-			// which validateAzureFlags checks inside validateConfig too; that is
-			// its own requirement, not what this test is about, so satisfy it.
-			// The flag exists in every build, like every pipeline flag.
+			// validateAzureFlags, inside validateConfig, also needs something to consume.
 			oldNS := *azureNamespace
 			defer func() { *azureNamespace = oldNS }()
 			*azureNamespace = "example.servicebus.windows.net"
 
 			err := validateConfig(agentConfig{}, "")
 			if p.built {
-				// This build HAS the pipeline: the flag must be accepted.
 				if err != nil {
 					t.Fatalf("-%s rejected in a build that contains the %s: %v", p.flag, p.what, err)
 				}
@@ -46,8 +33,7 @@ func TestExcludedPipelinesRefusedByValidateConfig(t *testing.T) {
 			if err == nil {
 				t.Fatalf("-%s accepted in a build compiled without the %s: the pipeline would silently collect nothing", p.flag, p.what)
 			}
-			// The message has to be actionable from the log line alone: which
-			// flag, which tag, and that a rebuild is the fix.
+			// Actionable from the log line alone.
 			for _, want := range []string{"-" + p.flag, p.tag, "make build"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("refusal %q does not mention %q", err, want)
@@ -57,11 +43,8 @@ func TestExcludedPipelinesRefusedByValidateConfig(t *testing.T) {
 	}
 }
 
-// The stubs raise their refusal through excludedPipelineErrorFor, which looks
-// the (flag, tag, what) triple up from the registry — re-typing it in each
-// stub is how one drifts from the wording validateConfig raises. This pin also
-// anchors the helper in builds where both pipelines are compiled in and no
-// stub exists to call it.
+// Stubs take their wording from the registry. This also anchors the helper in
+// builds where every pipeline is compiled in and no stub calls it.
 func TestStubErrorsMatchTheRegistry(t *testing.T) {
 	for _, p := range optionalPipelines() {
 		got, want := excludedPipelineErrorFor(p.tag).Error(), excludedPipelineError(p.flag, p.tag, p.what).Error()
@@ -74,11 +57,8 @@ func TestStubErrorsMatchTheRegistry(t *testing.T) {
 	}
 }
 
-// A build variant may drop a pipeline's CODE but never its FLAGS: the shipped
-// manifests pass them (internal/manifestcheck guards that against the flag
-// set), and a binary that had quietly dropped one would exit 2 with `flag
-// provided but not defined` — no message, no mention of a build tag, on a
-// manifest the default build accepts.
+// A build variant may drop a pipeline's code but never its flags: the shipped
+// manifests pass them, and an unknown flag exits 2 without naming a build tag.
 func TestOptionalPipelineFlagsExist(t *testing.T) {
 	anchored := optionalPipelineFlags()
 	if len(anchored) < 15 {
@@ -94,10 +74,8 @@ func TestOptionalPipelineFlagsExist(t *testing.T) {
 	}
 }
 
-// The start path refuses too. validateConfig runs first on every real start,
-// so this is defence in depth — but a pipeline that is absent must never be
-// startable by any route, and a stub that silently succeeded would be a
-// second, wrong code path.
+// validateConfig refuses first; the start path must refuse too, since a stub
+// that silently succeeded would collect nothing.
 func TestExcludedPipelinesRefusedAtStart(t *testing.T) {
 	p := &pipelines{}
 	starts := map[string]func(context.Context) error{
@@ -119,8 +97,7 @@ func TestExcludedPipelinesRefusedAtStart(t *testing.T) {
 	}
 }
 
-// Off by default, so a variant binary starts normally as long as nothing asks
-// for what it lacks — that is the entire point of shipping one.
+// A variant binary starts normally as long as nothing asks for what it lacks.
 func TestUnsetExcludedPipelinesAreFine(t *testing.T) {
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("a default config must validate in every build variant: %v", err)
@@ -137,10 +114,7 @@ func TestUnsetExcludedPipelinesAreFine(t *testing.T) {
 	}
 }
 
-// The startup log line and -check-config both report which optional pipelines
-// the binary contains. With the tags POSITIVE and the default carried by the
-// Makefile, a bare `go build` produces an agent with neither — so this string
-// is how an operator tells which binary they are looking at.
+// This string is how an operator tells which pipelines a binary contains.
 func TestBuiltPipelinesNamesTheTags(t *testing.T) {
 	got := builtPipelines()
 	for _, p := range optionalPipelines() {
@@ -153,11 +127,8 @@ func TestBuiltPipelinesNamesTheTags(t *testing.T) {
 	}
 }
 
-// A config file is shared across differently-built binaries (one ConfigMap,
-// one chart), so no build variant may make it undecodable: no section of the
-// -config file belongs to either optional pipeline, and both are configured by
-// flags. Decoding is strict (UnmarshalStrict), which is exactly what would
-// break if a section ever became tag-owned.
+// One ConfigMap is shared across differently built binaries and decoding is
+// strict, so no config section may belong to a build tag.
 func TestConfigParsesInEveryVariant(t *testing.T) {
 	const y = `
 logs:

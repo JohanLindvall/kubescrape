@@ -28,9 +28,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// awaitGates spins until every gate reports synced, so the caller observes the
-// FIRST moment readiness would flip — a sleeping poll could let the handlers
-// catch up in between and hide an informer-gated regression.
+// awaitGates spins without sleeping, because a pause would let the handlers catch
+// up and hide a gate that uses the informer's HasSynced.
 func awaitGates(t *testing.T, gates []syncGate) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
@@ -60,14 +59,10 @@ func gateNames(gates []syncGate) []string {
 	return names
 }
 
-// The core readiness gates must be the HANDLER REGISTRATIONS' HasSynced, never
-// the informer's: the informer's flips once its DeltaFIFO has drained the
-// initial LIST, while the store and the service index are filled from inside
-// our handlers, which the shared processor runs asynchronously behind it.
-// Gated on the informer, /readyz answers 200 while the store is still filling
-// and an agent's first poll gets a half-built target list. The initial LIST is
-// large enough that the handlers visibly trail the informer (reverting either
-// gate to the informer's HasSynced fails this in every trial measured).
+// The gates must be the handler registrations' HasSynced. The informer's flips
+// once the initial LIST is drained, while our handlers are still filling the
+// store, so /readyz would let an agent read a partial target list. The LIST is
+// large so that the handlers visibly trail.
 func TestCoreGatesWaitForTheHandlersNotTheInformer(t *testing.T) {
 	const nPods, nSvcs = 3000, 500
 	objs := make([]k8sruntime.Object, 0, nPods+nSvcs)
@@ -116,11 +111,9 @@ func TestCoreGatesWaitForTheHandlersNotTheInformer(t *testing.T) {
 	}
 }
 
-// startServiceMonitors must gate readiness on EVERY monitor cache it starts,
-// and on the handlers that fill the index: /v1/nodes/{node}/targets reads the
-// PodMonitor index too, and a PodMonitor informer that was started but never
-// awaited let /readyz report 200 while that index was empty — or permanently
-// so, when a missing podmonitors RBAC rule 403-loops its LIST.
+// Every monitor informer started must gate readiness, or /readyz answers 200
+// while an index the targets route reads is empty, possibly for good if RBAC
+// refuses the LIST.
 func TestMonitorGatesCoverEveryWatchedKind(t *testing.T) {
 	sm := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "monitoring.coreos.com/v1", "kind": "ServiceMonitor",

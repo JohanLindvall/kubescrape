@@ -22,8 +22,7 @@ image:
   pullPolicy: ""
 
 # (Go runtime and process metrics are always served on the -metrics-listen port
-# below — see `metrics.enabled`. The former `runtimeMetrics` value configured a
-# flag that no longer exists and made every agent refuse to start.)
+# below — see `metrics.enabled`.)
 
 # Grace period for ALL THREE workloads — the agent DaemonSet, the events/Azure
 # singleton AND the service-graph StatefulSet. It has to cover the bounded
@@ -77,7 +76,7 @@ logLevel: info
 #
 # (The agent additionally runs as UID 0 and mounts hostPath /var/log, so it can
 # never satisfy `restricted` whatever this says — its namespace needs
-# `privileged`. The other three can and now do.)
+# `privileged`. The other three can and do.)
 seccompProfile:
   type: RuntimeDefault
 
@@ -522,9 +521,8 @@ agent:
     # work unset.
     #
     # This drives the mount AND the -cgroup-stats-root flag (always rendered),
-    # so both move together. (It used to render only the flag, against a mount
-    # fixed at /sys/fs/cgroup, so every value except the default CrashLooped
-    # the DaemonSet.) The host side is always the node's /sys/fs/cgroup;
+    # so both move together: a flag naming a root the mount does not serve
+    # CrashLoops the DaemonSet. The host side is always the node's /sys/fs/cgroup;
     # mounting some other host path is what extraVolumes and extraVolumeMounts
     # are for.
     #
@@ -938,8 +936,7 @@ serviceGraph:
   # with a random token and name it here; the file is re-read periodically so
   # rotating it needs no restart. REQUIRED whenever serviceGraph.enabled: the
   # template refuses to render without it, because the binary refuses to start
-  # without it — leaving `name` empty used to install cleanly and then
-  # CrashLoopBackOff every shard.
+  # without it.
   #   kubectl -n monitoring create secret generic kubescrape-service-graph \
   #     --from-literal=token="$(openssl rand -hex 24)"
   tokenSecret:

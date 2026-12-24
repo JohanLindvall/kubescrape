@@ -2,13 +2,8 @@
 
 package server
 
-// Drain's COUNT is idempotent, not just its close. main logs the number —
-// "released blocked container lookups so they can be answered" — as the one
-// loss a graceful shutdown causes, so a second call reporting the same parks
-// again re-reports a loss that happened once. It could: the readiness-park
-// count was read OUTSIDE the sync.Once, so only the store's half (which
-// returns 0 on its second call) was idempotent, and the existing coverage
-// parked its request in the store where readyParked is 0.
+// main logs Drain's count as the lookups a shutdown released, so a second call
+// must not report the same parks again.
 
 import (
 	"testing"
@@ -17,9 +12,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/store"
 )
 
-// The counter is set directly rather than by parking a real request: a parked
-// request wakes and decrements the instant Drain closes the channel, so a
-// second call could read 0 by timing alone and prove nothing.
+// The counter is set directly: a really parked request decrements it as soon as
+// Drain closes the channel, so a second call could read 0 by timing alone.
 func TestDrainReportsTheReadinessParksExactlyOnce(t *testing.T) {
 	api := newAPI(store.New(time.Minute), time.Second)
 	api.readyParked.Store(3)
@@ -30,17 +24,15 @@ func TestDrainReportsTheReadinessParksExactlyOnce(t *testing.T) {
 	if got := api.Drain(); got != 0 {
 		t.Errorf("second Drain reported %d, want 0: those parks were released by the first call, and the caller logs a nonzero count as a loss", got)
 	}
-	// The parks are still counted as parked (their handlers have not returned
-	// yet), which is precisely why the guard has to be the sync.Once and not
-	// the counter reaching zero.
+	// The handlers decrement the counter on their way out, so the guard must be
+	// the sync.Once, not the counter reaching zero.
 	if got := api.readyParked.Load(); got != 3 {
 		t.Errorf("readyParked = %d, want it untouched by Drain: the handlers decrement it on their way out", got)
 	}
 }
 
-// A Server with no store at all (Config.Store nil is legal for the halves of
-// this API that do not need it) must still close the channel once and report
-// its own parks once.
+// Config.Store may be nil; Drain must still close the channel and report its
+// own parks once.
 func TestDrainWithoutAStoreIsStillIdempotent(t *testing.T) {
 	api := newAPI(nil, time.Second)
 	api.readyParked.Store(1)

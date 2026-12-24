@@ -2,19 +2,10 @@
 
 package promscrape
 
-// Tests for the per-scrape metadata allowance (metabudget.go).
-//
-// The defect these pin was MEASURED on a live cluster: with -metadata-endpoint
-// pointing at a blackholed address, the summary and cadvisor scrapes fetched
-// their payloads, parsed every statistic and then threw all of it away, because
-// the metadata lookups had consumed the very context the export runs in —
-// `up=False dur=15.007s samples=204` for 23 consecutive cycles, while the
-// /metrics pipeline beside them (which resolves nothing) kept succeeding.
-//
-// A blackhole, not a refusal, is the shape that has to be exercised: a refused
-// connection returns instantly and was always benign. hangingMetaSource is
-// therefore a lookup that returns only when its CONTEXT gives out, which is
-// exactly what a dropping firewall produces.
+// Tests for the per-scrape metadata allowance (metabudget.go). Without it, lookups against
+// a blackholed metadata service consume the context the export runs in, and every parsed
+// statistic is lost. A refused connection returns instantly and does not show this, so
+// hangingMetaSource returns only when its CONTEXT gives out.
 
 import (
 	"context"
@@ -26,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pmetric"
@@ -33,11 +25,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// hangingMetaSource is a metadata service that accepts the connection and never
-// answers. Every lookup parks until its context gives out, and the time parked
-// is recorded: that total is what the allowance bounds, and measuring it is how
-// these tests tell "the lookups were cut short" from "the lookups happened to
-// be quick".
+// hangingMetaSource accepts the connection and never answers. Every lookup parks until its
+// context gives out; the total parked time is what the allowance bounds.
 type hangingMetaSource struct {
 	calls   atomic.Int64
 	blocked atomic.Int64
@@ -61,11 +50,8 @@ func (h *hangingMetaSource) Container(ctx context.Context, _ string, _ time.Dura
 
 func (h *hangingMetaSource) parked() time.Duration { return time.Duration(h.blocked.Load()) }
 
-// deadlineExporter is captureExporter plus the one behaviour that decides this
-// whole class of bug: an expired context is REFUSED. Both real transports do
-// that — the live reproduction's summary failure was literally
-// `rpc error: code = DeadlineExceeded` out of grpc-go — and an exporter that
-// ignores its context would record a payload production never sent.
+// deadlineExporter is captureExporter that REFUSES an expired context, as both real
+// transports do; ignoring it would record a payload production never sent.
 type deadlineExporter struct {
 	mu      sync.Mutex
 	batches []pmetric.Metrics
@@ -101,11 +87,7 @@ func (d *deadlineExporter) snapshot() []pmetric.Metrics {
 // that the allowance (half of it) cannot be mistaken for scheduling noise.
 const hungScrapeBudget = 600 * time.Millisecond
 
-// A hung metadata service must cost the summary scrape its ATTRIBUTION and
-// nothing else. Before the allowance existed, the first lookup parked on the
-// scrape's own deadline, so by the time the walk finished there was no context
-// left to export in: every statistic the kubelet reported was parsed and then
-// dropped.
+// A hung metadata service must cost the summary scrape its ATTRIBUTION and nothing else.
 func TestSummaryScrapeSurvivesAHungMetadataService(t *testing.T) {
 	body := loadSummary(t, "summary-1.30.json")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -127,8 +109,7 @@ func TestSummaryScrapeSurvivesAHungMetadataService(t *testing.T) {
 	if n == 0 || exp.points() == 0 {
 		t.Fatalf("the scrape parsed %d statistics and exported %d data points; a metadata outage must cost the join, not the data", n, exp.points())
 	}
-	// The bound itself, measured where it is spent: the lookups may park for at
-	// most half the scrape's budget, which is what leaves the other half for the
+	// Lookups may park for at most half the scrape's budget, leaving the rest for the
 	// conversion and the export.
 	if allowed := hungScrapeBudget / metaBudgetDivisor; meta.parked() > allowed+allowed/2 {
 		t.Errorf("the lookups parked for %v, past the %v allowance carved out of a %v scrape budget", meta.parked(), allowed, hungScrapeBudget)
@@ -137,15 +118,13 @@ func TestSummaryScrapeSurvivesAHungMetadataService(t *testing.T) {
 		t.Errorf("the scrape took %v, i.e. its whole %v budget", elapsed, hungScrapeBudget)
 	}
 
-	// "Unattributed data, not no data": the objects carry the identity the
-	// payload itself gave them, which is what the label fallback exists for.
+	// The objects carry the identity the payload itself gave them.
 	pts := flattenSummary(exp.snapshot())
 	var found bool
 	for _, p := range pts {
 		if p.res["k8s.pod.name"] == "pod1" && p.res["k8s.namespace.name"] == "ns1" {
 			found = true
-			// service.name is the fallback attrs.ServiceName ends at, and it is
-			// what keeps the series carrying a Prometheus job at all.
+			// service.name keeps the series carrying a Prometheus job at all.
 			if p.res["service.name"] != "pod1" {
 				t.Errorf("an unresolved pod's service.name is %v, want the pod name", p.res["service.name"])
 			}
@@ -156,9 +135,7 @@ func TestSummaryScrapeSurvivesAHungMetadataService(t *testing.T) {
 	}
 }
 
-// The same for the cadvisor scrape, which resolves through the same seam from a
-// cgroup path and lost the same way: `scrape failed pipeline=cadvisor
-// error="context deadline exceeded"` beside the summary line, every cycle.
+// The same for the cadvisor scrape, which resolves through the same seam.
 func TestCadvisorScrapeSurvivesAHungMetadataService(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(cadvisorBody))
@@ -180,8 +157,7 @@ func TestCadvisorScrapeSurvivesAHungMetadataService(t *testing.T) {
 	if allowed := hungScrapeBudget / metaBudgetDivisor; meta.parked() > allowed+allowed/2 {
 		t.Errorf("the lookups parked for %v, past the %v allowance carved out of a %v scrape budget", meta.parked(), allowed, hungScrapeBudget)
 	}
-	// The rows keep their label identity: that is the cadvisor path's documented
-	// fallback and the reason an unresolved row is still worth exporting.
+	// The rows keep their label identity, the cadvisor path's documented fallback.
 	byIdent := resourcesByIdentity(mergedMetrics(exp.snapshot()))
 	if _, ok := byIdent[uid1+"/"+appCID+"/app"]; !ok {
 		t.Errorf("no resource carries the row's own cgroup identity; got %v", identityKeys(byIdent))
@@ -206,9 +182,7 @@ func identityKeys(m map[string]pmetric.ResourceMetrics) []string {
 	return out
 }
 
-// A healthy metadata service must be unaffected: the allowance bounds a hang,
-// it does not ration ordinary lookups. Without this the previous two tests
-// would pass just as well against a scraper that had stopped resolving at all.
+// The allowance bounds a hang; it does not ration ordinary lookups.
 func TestScrapeStillResolvesWithTheAllowanceInPlace(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(cadvisorBody))
@@ -230,22 +204,18 @@ func TestScrapeStillResolvesWithTheAllowanceInPlace(t *testing.T) {
 	if !ok {
 		t.Fatal("the app container's resource is missing")
 	}
-	// Resolved through the metadata service: an owner-derived service.name is
-	// something the label fallback cannot produce (it ends at the pod name).
+	// The label fallback cannot produce an owner-derived service.name.
 	if got := attrStr(rm.Resource(), "service.name"); got != "dep1" {
 		t.Errorf("service.name = %q, want the owner-derived dep1 — the lookup did not resolve", got)
 	}
 }
 
-// The allowance is spent by MEASURED ELAPSED TIME, and once it is gone no
-// further lookup is issued: another parked round trip can only take time from
-// the export, and the object it would attribute is exported either way.
+// The allowance is spent by MEASURED ELAPSED TIME, and once it is gone no further lookup is
+// issued: it could only take time from the export.
 //
-// Nothing here races the wall clock. The charge is asserted as a LOWER bound
-// (a stall can only raise it), and the allowance is then spent by adding to
-// the charge directly, against a scrape budget no stall can exhaust — the
-// earlier version parked a lookup until a 100ms deadline and then required a
-// 200ms scrape context to still be live, which a loaded -race run broke.
+// Nothing here races the wall clock: the charge is asserted as a LOWER bound, and the
+// allowance is then spent by adding to the charge directly, under a scrape budget no stall
+// can exhaust.
 func TestMetaLookupStopsIssuingOnceTheAllowanceIsSpent(t *testing.T) {
 	s := New(Config{Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{}})
 	ctx, cancel := s.scrapeContext(context.Background(), 10*time.Second, pipelineSummary)
@@ -275,19 +245,17 @@ func TestMetaLookupStopsIssuingOnceTheAllowanceIsSpent(t *testing.T) {
 	if _, _, may := metaLookup(ctx, nil); may {
 		t.Error("a lookup was issued after the allowance was spent")
 	}
-	// The scrape's own context is untouched: that is the whole point — what is
-	// left of it belongs to the conversion and the export.
+	// What is left of the scrape's context belongs to the conversion and the export.
 	if err := ctx.Err(); err != nil {
 		t.Errorf("the scrape context is %v after the allowance was spent", err)
 	}
 }
 
-// No single lookup may take more than what is LEFT: the allowance is a budget
-// for the scrape, not a per-lookup timeout that N lookups can each claim.
+// No single lookup may take more than what is LEFT: the allowance is per scrape, not a
+// timeout each lookup can claim.
 //
-// The earlier spending is charged directly rather than slept through, and the
-// assertion is an UPPER bound on the second lookup's deadline, which a stall
-// cannot break: what is left does not shrink while nothing is being charged.
+// The earlier spending is charged directly, and the assertion is an UPPER bound on the
+// second lookup's deadline, which a stall cannot break.
 func TestMetaLookupClampsToTheRemainingAllowance(t *testing.T) {
 	s := New(Config{Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{}})
 	ctx, cancel := s.scrapeContext(context.Background(), 10*time.Second, pipelineSummary)
@@ -308,10 +276,9 @@ func TestMetaLookupClampsToTheRemainingAllowance(t *testing.T) {
 	}
 }
 
-// A caller outside a scrape carries no allowance and is bounded only by its own
-// context — internal/agent/cgroupstats reaches podMeta/containerMeta through
-// the exported FillContainerResource and brings its own deadline and its own
-// retry policy.
+// A caller outside a scrape carries no allowance and is bounded only by its own context:
+// internal/agent/cgroupstats reaches podMeta/containerMeta through FillContainerResource
+// with its own deadline and retry policy.
 func TestMetaLookupIsUnboundedWithoutAnAllowance(t *testing.T) {
 	ctx := context.Background()
 	lctx, spent, may := metaLookup(ctx, nil)
@@ -327,9 +294,8 @@ func TestMetaLookupIsUnboundedWithoutAnAllowance(t *testing.T) {
 	}
 }
 
-// A blackholed metadata service must not be negative-cached: nothing was
-// answered, and a minute of cached "unknown" would keep every object of the
-// node unattributed long after the partition healed.
+// A blackholed service must not be negative-cached: nothing was answered, and a cached
+// "unknown" would outlive the partition.
 func TestASpentAllowanceIsNotNegativeCached(t *testing.T) {
 	meta := &hangingMetaSource{}
 	s := New(Config{
@@ -358,44 +324,43 @@ func TestASpentAllowanceIsNotNegativeCached(t *testing.T) {
 	}
 }
 
-// The exhausted allowance is not silent: the counters an operator already has
-// (kubescrape_summary_unresolved_total, kubescrape_metadata_requests_total) say
-// that objects went unplaced, and only this line says why.
+// The unresolved and request counters say that objects went unplaced; only this line says
+// why.
 func TestASpentAllowanceIsWarnedAbout(t *testing.T) {
-	var buf strings.Builder
-	s := New(Config{
-		Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{},
-		Logger: slog.New(slog.NewTextHandler(&buf, nil)),
-	})
-	ctx, cancel := s.scrapeContext(context.Background(), 20*time.Millisecond, pipelineSummary)
+	synctest.Test(t, func(t *testing.T) {
+		var buf strings.Builder
+		s := New(Config{
+			Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{},
+			Logger: slog.New(slog.NewTextHandler(&buf, nil)),
+		})
+		ctx, cancel := s.scrapeContext(context.Background(), 20*time.Millisecond, pipelineSummary)
 
-	_, spent, may := metaLookup(ctx, nil)
-	if !may {
-		t.Fatal("the first lookup of a scrape was refused")
-	}
-	time.Sleep(15 * time.Millisecond)
-	spent()
-	for range 3 {
-		if _, _, may := metaLookup(ctx, nil); may {
-			t.Fatal("a lookup was issued after the allowance was spent")
+		_, spent, may := metaLookup(ctx, nil)
+		if !may {
+			t.Fatal("the first lookup of a scrape was refused")
 		}
-	}
-	// The line lands when the SCRAPE ends, which is the only moment the shed
-	// count is final — and the count is most of what makes it actionable.
-	if strings.Contains(buf.String(), "metadata allowance") {
-		t.Errorf("the allowance was warned about mid-scrape, where the shed count is not yet final; log was %q", buf.String())
-	}
-	cancel()
-	got := buf.String()
-	for _, want := range []string{"metadata allowance", "pipeline=summary", "unattributed=3"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("the end-of-scrape warning is missing %q; log was %q", want, got)
+		time.Sleep(15 * time.Millisecond)
+		spent()
+		for range 3 {
+			if _, _, may := metaLookup(ctx, nil); may {
+				t.Fatal("a lookup was issued after the allowance was spent")
+			}
 		}
-	}
+		// The line lands when the SCRAPE ends, the only moment the shed count is final.
+		if strings.Contains(buf.String(), "metadata allowance") {
+			t.Errorf("the allowance was warned about mid-scrape, where the shed count is not yet final; log was %q", buf.String())
+		}
+		cancel()
+		got := buf.String()
+		for _, want := range []string{"metadata allowance", "pipeline=summary", "unattributed=3"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the end-of-scrape warning is missing %q; log was %q", want, got)
+			}
+		}
+	})
 }
 
-// A scrape that never exhausted its allowance says nothing: the line is about
-// an outage, and one per healthy scrape would be a permanent flood.
+// A scrape that never exhausted its allowance says nothing.
 func TestAnUnspentAllowanceIsSilent(t *testing.T) {
 	var buf strings.Builder
 	s := New(Config{
@@ -414,9 +379,7 @@ func TestAnUnspentAllowanceIsSilent(t *testing.T) {
 	}
 }
 
-// context.WithTimeout takes the earlier deadline, so a scrape already at the end
-// of its budget bounds the lookup rather than the allowance extending it past
-// the scrape.
+// A scrape at the end of its budget bounds the lookup; the allowance never extends it.
 func TestMetaLookupNeverOutlivesTheScrape(t *testing.T) {
 	s := New(Config{Node: "node1", Targets: staticTargets{}, Exporter: &captureExporter{}})
 	ctx, cancel := s.scrapeContext(context.Background(), time.Second, pipelineSummary)
@@ -432,9 +395,7 @@ func TestMetaLookupNeverOutlivesTheScrape(t *testing.T) {
 	if dl.After(scrapeDeadline) {
 		t.Errorf("a lookup may run past the scrape's own deadline (%v > %v)", dl, scrapeDeadline)
 	}
-	// Cancelling the SCRAPE must cancel the lookup with it: a derived context
-	// that outlived its parent would leave a hung lookup running after the
-	// cycle it belongs to gave up.
+	// Cancelling the SCRAPE must cancel the lookup, or a hung one outlives its cycle.
 	cancel()
 	if !errors.Is(lctx.Err(), context.Canceled) {
 		t.Errorf("cancelling the scrape left the lookup context at %v, want context.Canceled", lctx.Err())

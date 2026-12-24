@@ -3,56 +3,25 @@
 package promscrape
 
 // The /stats/summary batcher: the metric set, the resource each statistic lands
-// on, and the chunking that keeps a payload under the collector's receive limit.
+// on, and the chunking.
 //
-// THE ATTRIBUTION RULE, which is what the feature is actually about: every
-// statistic lands on the resource for the object it DESCRIBES, and every such
-// resource is built by the code a cadvisor row goes through
-// (Resolver.fillIdentityResource — the body behind both cadvisorBatcher's
-// fillResource and the exported FillContainerResource that
-// internal/agent/cgroupstats borrows). A summary series is only worth having
-// while it joins the cadvisor series for the same object, and two series join
-// exactly when their resource attributes — hence the derived Prometheus job and
-// instance — are byte-identical. A second identity implementation would agree
-// with this one until the first edit to either.
+// Every statistic lands on the resource of the object it DESCRIBES (a volume's on
+// its pod's), built by the code a cadvisor row goes through
+// (Resolver.fillIdentityResource): the series are only useful while they join the
+// cadvisor series for the same object.
 //
-//   - a container stat  -> that container's resource (fs.type on the point)
-//   - a pod stat        -> that pod's resource
-//   - a volume stat     -> that POD's resource, volume named on the point
-//   - a node stat       -> the summary pipeline's own node resource
+// Names follow the OpenTelemetry Collector's kubeletstatsreceiver where it has
+// one. The deliberate divergences:
 //
-// NAMING is OTLP-dotted, following the OpenTelemetry Collector's
-// kubeletstatsreceiver verbatim wherever it has a name. This is the opposite
-// call from internal/agent/cgroupstats, and the difference between the two
-// cases is the whole argument: cgroupstats' gauges are a higher-resolution
-// reading of a series cadvisor already publishes, so they have to sit in the
-// same panel expression as it and a name in another naming system sits beside
-// nothing. Here there is nothing to be adjacent to — pod ephemeral storage,
-// per-container log bytes and per-volume usage appear in no cadvisor family, no
-// kube-state-metrics series and (for emptyDir, and per pod) no
-// kubelet_volume_stats_* series, which is why the feature exists — and the join
-// this pipeline does need is a RESOURCE join, indifferent to the names on
-// either side. Copying either reference exporter's unnamespaced global names
-// (ephemeral_storage_pod_usage, kubelet_stats_*) would additionally make
-// "run both for a week and compare" mean two producers writing one series.
-//
-// The divergences from the receiver, each with a mechanical reason, so nobody
-// rediscovers them as bugs:
-//
-//   - inode counts take the unit {inode}, not the receiver's 1. The
-//     OTLP->Prometheus translation appends the unit to the name and a bare "1"
-//     on a GAUGE becomes _ratio, so k8s.volume.inodes renders upstream as
-//     k8s_volume_inodes_ratio — a count of inodes wearing the word "ratio".
-//     Brace-annotated units are never appended. Same hazard cgroupstats' metric
-//     block names: the UNIT field can rewrite the NAME.
-//   - k8s.volume.usage rather than the receiver's optional
-//     k8s.pod.volume.usage: its four siblings are k8s.volume.*, and the value is
-//     the volume's.
-//   - k8s.node.filesystem.{inodes,inodes.free,inodes.used} rather than its
-//     optional inode.count/inode.free pair (which has no `used` at all): one
-//     inode spelling across pods, containers, volumes and nodes.
-//   - k8s.node.imagefs.* / k8s.node.containerfs.* and the node process pair are
-//     additions; the receiver has imagefs as a literal todo in its accumulator.
+//   - inode counts have the unit {inode}, not 1: the OTLP->Prometheus translation
+//     turns a "1" on a gauge into a _ratio suffix, and never appends a braced
+//     unit;
+//   - k8s.volume.usage, not k8s.pod.volume.usage, to match its k8s.volume.*
+//     siblings;
+//   - k8s.node.filesystem.inodes[.free|.used], not inode.count/inode.free: one
+//     inode spelling at every level;
+//   - k8s.node.imagefs.*, k8s.node.containerfs.* and k8s.node.process.* have no
+//     counterpart there.
 
 import (
 	"context"
@@ -64,19 +33,16 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 )
 
-// The units. A count is never dimensionless here: see the naming note above for
-// what a bare "1" does to a gauge's name.
+// A count is never dimensionless: a bare "1" renames a gauge (see above).
 const (
 	unitBytes     = "By"
 	unitInodes    = "{inode}"
 	unitProcesses = "{process}"
 )
 
-// The data-point attribute keys. fs.type's values PARTITION an additive whole
-// (a container's rootfs plus its logs IS its ephemeral storage), which is the
-// rule that decides attribute-versus-name throughout this pipeline: an
-// attribute where the values partition an additive whole, separate names where
-// they do not.
+// The data-point attribute keys. Use an attribute only where its values partition
+// an additive whole, as fs.type's do (rootfs plus logs is a container's ephemeral
+// storage); otherwise use separate metric names.
 const (
 	attrFsType       = "fs.type"
 	attrVolumeName   = "k8s.volume.name"
@@ -84,31 +50,23 @@ const (
 	attrPVCNamespace = "k8s.persistentvolumeclaim.namespace"
 )
 
-// The two container filesystem label sets, shared and never mutated: putLabels
-// only reads them, so one package-level slice each costs no per-point
-// allocation.
+// The two container filesystem label sets, shared to save a per-point allocation.
+// Never mutate them.
 var (
 	fsTypeRootfs = []Label{{Name: attrFsType, Value: "rootfs"}}
 	fsTypeLogs   = []Label{{Name: attrFsType, Value: "logs"}}
 )
 
-// summaryMetric is one exported series: name, unit, and the ONE sentence of
-// description it carries.
-//
-// Descriptions stay short because this pipeline has the one-resource-per-object
-// shape whose cost cgroupstats measured: a descriptor is repeated per resource,
-// so 480-byte descriptions were 81% of a 110-container payload there. The
-// argument for a name belongs in the docs; the wire carries a sentence.
+// summaryMetric is one exported series. Keep desc to one short sentence: it is
+// repeated per resource, and long ones dominate the payload.
 type summaryMetric struct {
 	name string
 	unit string
 	desc string
 }
 
-// The per-container set. Names and fs.type values are the kubeletstats
-// receiver's optional k8s.container.ephemeral_storage.* verbatim. Its DEFAULT
-// container.filesystem.usage is deliberately not also emitted: it is the rootfs
-// half of this same number under a second name.
+// The per-container set, as in the kubeletstats receiver. Its
+// container.filesystem.usage is not emitted: it is the rootfs half of this.
 var (
 	metContainerEphemeralUsage = summaryMetric{
 		"k8s.container.ephemeral_storage.usage", unitBytes,
@@ -120,10 +78,8 @@ var (
 	}
 )
 
-// The per-pod set. k8s.pod.filesystem.usage is the receiver's spelling for the
-// ephemeral-storage block and it is the wrong-sounding name for the right
-// number — the description carries the correction, because this is the metric
-// issue #10 exists for and nothing else reports it.
+// The per-pod set. The receiver's k8s.pod.filesystem.usage is the pod's ephemeral
+// storage, which the description spells out.
 var (
 	metPodFilesystemUsage = summaryMetric{
 		"k8s.pod.filesystem.usage", unitBytes,
@@ -133,29 +89,23 @@ var (
 		"k8s.pod.filesystem.inodes.used", unitInodes,
 		"Inodes the pod's ephemeral storage uses.",
 	}
-	// Overlaps cadvisor's container_processes on the pod cgroup — but that row
-	// is exactly what -cadvisor-rollups=false deletes, so this one is the pids
-	// signal that survives the configuration where the other disappears.
+	// The kubelet's own per-pod figure, not a sum of cadvisor's
+	// container_processes: the two differ. It also survives
+	// -cadvisor-rollups=false, which deletes cadvisor's pod-cgroup row.
 	metPodProcessCount = summaryMetric{
 		"k8s.pod.process.count", unitProcesses,
 		"Processes running in the pod.",
 	}
 )
 
-// fsMetrics is the six-metric family one filesystem contributes, in the order
-// addFS reads the fsFields slots.
+// fsMetrics is the metric family one filesystem contributes.
 type fsMetrics struct {
 	usage, available, capacity     summaryMetric
 	inodes, inodesFree, inodesUsed summaryMetric
 }
 
-// The per-volume set, on the POD's resource. Five of the six are the receiver's
-// defaults verbatim; k8s.volume.usage is ours (see the naming note).
-//
-// There is deliberately no k8s.volume.type: the receiver reads it from the pod
-// SPEC, and store.trimPod strips `volumes` from the spec the metadata service
-// caches, so it is not derivable here. Said out loud rather than left as a
-// missing attribute to be rediscovered.
+// The per-volume set, on the pod's resource. There is no k8s.volume.type: it is
+// in the pod spec, whose volumes the metadata service does not keep.
 var volumeMetrics = fsMetrics{
 	usage:      summaryMetric{"k8s.volume.usage", unitBytes, "Bytes in use on the volume."},
 	available:  summaryMetric{"k8s.volume.available", unitBytes, "Bytes available on the volume."},
@@ -165,10 +115,8 @@ var volumeMetrics = fsMetrics{
 	inodesUsed: summaryMetric{"k8s.volume.inodes.used", unitInodes, "Inodes in use on the volume."},
 }
 
-// The three node filesystems. Three families rather than one with an fs.name
-// attribute, because they partition nothing: on a node whose runtime does not
-// split imagefs they are the same device under three keys, so a sum across them
-// is wrong and separate names make that query unwriteable.
+// The three node filesystems. Separate names, not an fs.name attribute: they can
+// be one device reported three times, so a sum across them would be wrong.
 var (
 	nodeFsMetrics = fsMetrics{
 		usage:      summaryMetric{"k8s.node.filesystem.usage", unitBytes, "Bytes in use on the node filesystem (nodefs)."},
@@ -199,9 +147,7 @@ var (
 )
 
 // summaryMetrics is the exported set with the object each metric describes, for
-// the test that pins the spellings and the units (cgroupstats' metricNames, one
-// column wider). A name is wire-visible and a unit rewrites a name, so both
-// belong under an exact-match assertion rather than a length check.
+// the test that pins the names and units.
 var summaryMetrics = []struct {
 	m     summaryMetric
 	level string
@@ -242,8 +188,7 @@ var summaryMetrics = []struct {
 	{metNodeProcessMax, levelNode},
 }
 
-// The object levels, used for the unresolved accounting and by the metric
-// table above.
+// The object levels.
 const (
 	levelPod       = "pod"
 	levelContainer = "container"
@@ -251,46 +196,36 @@ const (
 	levelNode      = "node"
 )
 
-// summaryTarget names the resource one statistic lands on. It is resolved on
-// every add rather than held as a handle, because a chunk flush replaces the
-// payload and would leave a held ScopeMetrics pointing into the batch that has
-// already been sent.
+// summaryTarget names the resource one statistic lands on. It is resolved on every
+// add and never held as a handle: a chunk flush replaces the payload, and a held
+// ScopeMetrics would point into the batch already sent.
 type summaryTarget struct {
 	ident cadvisorIdentity
 	node  bool
-	// level is the object this target describes, for the unresolved accounting;
-	// only pod and container can fail to resolve.
+	// level is the object this target describes, for the unresolved accounting.
 	level string
-	// created is a CONTAINER's creation time as the kubelet reports it (zero
-	// for every other level, and for a payload without one): what lets the
-	// by-name match refuse a pod document older than this incarnation
-	// (Scraper.containerIncarnation). Not part of the resource key — one name
-	// is one container per pod at any instant.
+	// created is a container's creation time as the kubelet reports it, zero if
+	// unknown or for other levels (see Resolver.containerIncarnation).
 	created time.Time
 }
 
-// summaryNodeKey is the node resource's slot in the batch. cadvisorIdentity's
-// appendKey always starts with 'u' or 'n', so a NUL-prefixed key cannot collide
-// with an object's.
+// summaryNodeKey is the node resource's key. appendKey's keys start with 'u' or
+// 'n', so it cannot collide with an object's.
 const summaryNodeKey = "\x00node"
 
-// summaryScope is one object's place in the current batch: the scope its
-// metrics are appended to, plus the materialized resource key its metrics are
-// memoized under.
+// summaryScope is one object's place in the current batch: its scope and the key
+// its metrics are memoized under.
 type summaryScope struct {
 	sm  pmetric.ScopeMetrics
 	key string
 }
 
-// summaryBatcher accumulates one /stats/summary conversion, chunked by the same
-// BatchPoints/BatchBytes bound every other batcher obeys.
+// summaryBatcher accumulates one /stats/summary conversion, chunked by the shared
+// batch bound.
 //
-// It deliberately does NOT reuse cadvisorBatcher.addNumber. That path runs
-// drop(), whose pod-level arm deletes a pod-level row of any family that is not
-// container_network_* — so under -cadvisor-rollups=false every pod-level summary
-// series would silently disappear, on a non-default flag, with nothing counting
-// it. The rollup filter is about cadvisor's cgroup hierarchy and has no meaning
-// for a payload the kubelet has already attributed.
+// It must not reuse cadvisorBatcher.addNumber, whose rollup filter deletes
+// pod-level rows: under -cadvisor-rollups=false every pod-level summary series
+// would silently disappear.
 type summaryBatcher struct {
 	s        *Scraper
 	ctx      context.Context
@@ -302,35 +237,29 @@ type summaryBatcher struct {
 	byKey  map[string]pmetric.Metric
 	points int
 	bytes  int
-	// scraped is every point the document PRODUCED, across chunks and BEFORE
-	// the filter: points resets with the batch and is the chunk bound's input,
-	// while this is what the scrape reports as its sample count. Pre-filter
-	// because kubescrape_scrape_samples_total says "before filtering" and
-	// kubescrape_scrape_samples_dropped_total is the term subtracted from it —
-	// see add().
+	// scraped counts every point the document produced, across chunks and before
+	// the filter: kubescrape_scrape_samples_total is defined that way. points
+	// resets with the batch.
 	scraped int
 	keyBuf  []byte
 
-	// filter is the per-scrape memoizing view of metrics.pipelines.summary. It
-	// sees the OTLP metric name and the DATA POINT attributes, so a rule can
-	// select on k8s.volume.name — the pipeline's cardinality lever.
+	// filter sees the OTLP metric name and the data point attributes.
 	filter  *filterSession
 	dropped int
 
-	// exportErr is sticky so a failed chunk export can travel out of a
-	// lightning ArrayEach callback without being read as a decode failure.
+	// exportErr is sticky, so an export failure leaving an ArrayEach callback is
+	// not read as a decode failure.
 	exportErr error
 
 	malformed struct{ pods, containers, volumes, node int }
-	// unresolved counts objects exported with their LABEL identity because the
-	// metadata service could not place them; see object().
+	// unresolved counts objects whose series cannot join cadvisor's; see scope.
 	unresolved struct{ pods, containers int }
 
 	// The GetPaths output buffers, one per element shape so a nested walk cannot
 	// clobber the slots its caller is still reading.
 	podSlots, ctrSlots, volSlots, nodeSlots [][]byte
-	// volLabels backs one volume's data-point attributes; putLabels copies them
-	// into the point immediately, so one buffer serves every volume.
+	// volLabels backs one volume's attributes; putLabels copies them at once, so
+	// one buffer serves every volume.
 	volLabels []Label
 }
 
@@ -371,8 +300,6 @@ func (sb *summaryBatcher) count() int { return sb.points }
 func (sb *summaryBatcher) size() int  { return sb.bytes }
 
 // flushIfFull ships the accumulated chunk once it reaches either batch bound.
-// It is safe between any two points: nothing holds a scope across a call,
-// because every add resolves its resource afresh.
 func (sb *summaryBatcher) flushIfFull() error {
 	if !sb.s.chunkFull(sb) {
 		return nil
@@ -380,16 +307,12 @@ func (sb *summaryBatcher) flushIfFull() error {
 	return sb.flush()
 }
 
-// flush exports the accumulated chunk, if any. An empty payload is not sent: it
-// costs an OTLP RPC and, with -buffer-dir, a durable queue record.
+// flush exports the accumulated chunk, if any: an empty payload would cost an RPC
+// and, with -buffer-dir, a durable queue record.
 func (sb *summaryBatcher) flush() error {
 	if sb.points == 0 {
 		return nil
 	}
-	// exportChunk classifies the failure reason=export, like every exposition
-	// chunk: the kubelet answered and the COLLECTOR refused the payload. Sticky
-	// once classified, so the ArrayEach callback path carries the reason out
-	// too.
 	if err := sb.s.exportChunk(sb.ctx, sb); err != nil {
 		sb.exportErr = err
 		return err
@@ -397,8 +320,8 @@ func (sb *summaryBatcher) flush() error {
 	return nil
 }
 
-// scope returns the ScopeMetrics for a target's resource, creating it on first
-// use per chunk.
+// scope returns the scope for a target's resource, creating it on first use per
+// chunk.
 func (sb *summaryBatcher) scope(t summaryTarget) summaryScope {
 	if t.node {
 		if sc, ok := sb.scopes[summaryNodeKey]; ok {
@@ -411,22 +334,9 @@ func (sb *summaryBatcher) scope(t summaryTarget) summaryScope {
 		return sc
 	}
 	return sb.newScope(string(sb.keyBuf), func(res pcommon.Resource) {
-		// ONE identity path, shared with the cadvisor batcher and with
-		// FillContainerResource: that is what makes these series join the cadvisor
-		// series for the same object, and a copy would agree until the first edit.
-		//
-		// An UNRESOLVED object is still exported, which is cadvisor's policy and
-		// deliberately not cgroupstats'. The asymmetry is the reason both exist: a
-		// cgroup path yields two hex ids and no service.name, so such a series has
-		// no Prometheus job and joins nothing — while the summary carries pod name,
-		// namespace, uid and container name, so fillIdentityResource's label
-		// fallback still yields a named, placeable resource. For a POD that is
-		// exactly what an unresolved cadvisor row for the same pod produces. For a
-		// CONTAINER it matches on everything except container.id and
-		// container.image.name, which the cadvisor row takes from its cgroup path
-		// and labels and the summary has no source for — and hence
-		// service.instance.id, which is the join loss report() describes. Both
-		// states go through one function, so nothing ELSE can differ.
+		// An unresolved object is still exported, unlike in cgroupstats: the
+		// payload names its pod and container, so the label fallback still gives a
+		// placeable resource.
 		resolved, _ := sb.s.objects.fillIdentityResourceCreated(sb.ctx, res, t.ident, t.created)
 		switch t.level {
 		case levelPod:
@@ -434,31 +344,11 @@ func (sb *summaryBatcher) scope(t summaryTarget) summaryScope {
 				sb.unresolved.pods++
 			}
 		case levelContainer:
-			// The container level is counted on the ABSENCE of container.id, not
-			// on `resolved`, because container.id is exactly what the join is
-			// made of: attrs.Identity derives service.instance.id from it when it
-			// is there and from <pod uid>/<name> when it is not, while the
-			// cadvisor row for the same container always has the id — so a
-			// resource without one does not line up with anything, which is the
-			// loss this counter and the warning below both describe.
-			//
-			// `resolved` alone reports only ONE of the four ways to get here (a
-			// pod the service could not place) and stays TRUE for the other
-			// three: it is true, with k8s.container.name stamped from the row,
-			// for a placed pod whose document does not name the container, and
-			// true again for a container the document DOES name from the
-			// pod spec but whose status has not reached the API server yet —
-			// kubemeta builds Containers from the spec with status folded in, so
-			// that one has an empty ID and attrs.Container writes no
-			// container.id. That shape is the ~1s start-up window of a FIRST
-			// start, i.e. the common case, and a name-miss test would not see it
-			// at all. The fourth is its RESTART twin: the document still names
-			// the PREVIOUS incarnation, id and all, because it predates this
-			// one's creation. containerIncarnation re-asks when the scraper's own
-			// cache is why, and while the service itself is still behind it
-			// withholds the incarnation (no container.id, no restart_count)
-			// rather than stamp the dead one's id — service.instance.id would
-			// be cadvisor-<old id>, joining nothing — so it lands here too.
+			// Counted on the absence of container.id, not on `resolved`: the join
+			// with cadvisor's service.instance.id is made of it. resolved stays
+			// true for a placed pod whose document does not name the container,
+			// lists it from the spec without a status yet, or describes an earlier
+			// incarnation.
 			if _, ok := res.Attributes().Get("container.id"); !ok {
 				sb.unresolved.containers++
 			}
@@ -474,29 +364,19 @@ func (sb *summaryBatcher) newScope(key string, fill func(pcommon.Resource)) summ
 	sm.Scope().SetVersion(obs.ScopeVersion)
 	sc := summaryScope{sm: sm, key: key}
 	sb.scopes[key] = sc
-	// One resource per described object: its attributes are charged where it is
-	// created, or a payload of hundreds of enriched resources flushes past the
-	// collector's receive limit the estimate exists to respect.
 	sb.bytes += resourceBytes(rm.Resource(), scopeNameSummary)
 	return sc
 }
 
-// fillNodeResource builds the node-level resource: the /metrics scrape's shape
-// (service.name=kubelet + the node attributes) under the SUMMARY pipeline's
-// builder, whose default instance prefix is what keeps the two apart. Without
-// it both would derive (job=kubelet, instance=<node>) while differing on
-// url.full — one series described by two attribute sets, flapping every cycle.
-//
-// The node itself is always s.nodeInfo(), never the nodeName the payload
-// reports, so this resource stays consistent with every other pipeline's on
-// this agent; a disagreement between the two is warned about where it is
-// noticed (addNode).
+// fillNodeResource builds the node-level resource under the summary pipeline's
+// builder, whose instance prefix keeps it apart from the /metrics scrape's; they
+// would otherwise share (job, instance) with different attributes. The node is
+// always this agent's, never the payload's nodeName (see addNode).
 func (sb *summaryBatcher) fillNodeResource(res pcommon.Resource) {
 	sb.s.fillKubeletResource(res, pipelineSummary, sb.url)
 }
 
-// metric returns the (per-resource) gauge for one metric name, creating it on
-// first use per chunk.
+// metric returns the resource's gauge for met, creating it on first use per chunk.
 func (sb *summaryBatcher) metric(sc summaryScope, met summaryMetric) pmetric.Metric {
 	sb.keyBuf = append(sb.keyBuf[:0], sc.key...)
 	sb.keyBuf = append(sb.keyBuf, 0)
@@ -504,27 +384,17 @@ func (sb *summaryBatcher) metric(sc summaryScope, met summaryMetric) pmetric.Met
 	if m, ok := sb.byKey[string(sb.keyBuf)]; ok { // no alloc: the map read elides the copy
 		return m
 	}
-	key := string(sb.keyBuf) // materialize once per new metric per chunk
+	key := string(sb.keyBuf)
 	m := sc.sm.Metrics().AppendEmpty()
 	m.SetName(met.name)
-	// Every metric here is a Gauge: no start timestamp to carry, no cumulative
-	// reset to represent, and the only cumulative-looking candidates the kubelet
-	// schema offers (usageCoreNanoSeconds, pageFaults) are in the cpu/memory set
-	// this pipeline does not export.
 	m.SetEmptyGauge()
 	sb.byKey[key] = m
-	// The description and unit are charged with the descriptor: a
-	// resource-per-object batch repeats every descriptor per object, and
-	// uncharged text is what flushes a chunk past the receive limit.
 	sb.bytes += chargeDescriptor(m, met.name, metricMeta{help: met.desc, unit: met.unit})
 	return m
 }
 
-// addOpt emits one OPTIONAL statistic: the single place a decoded slot becomes
-// a data point, and therefore the single place the kubelet's nil-is-not-zero
-// rule is enforced. A slot that is absent, null or unreadable produces no point
-// at all — never a zero, which would read as a container using no ephemeral
-// storage and be both wrong and invisible.
+// addOpt emits one optional statistic. A slot that is absent, null or unreadable
+// must produce no point, never a zero, which would read as real usage of none.
 func (sb *summaryBatcher) addOpt(t summaryTarget, met summaryMetric, raw []byte, tsMs int64, labels []Label) {
 	v, ok := parseCount(raw)
 	if !ok {
@@ -534,15 +404,7 @@ func (sb *summaryBatcher) addOpt(t summaryTarget, met summaryMetric, raw []byte,
 }
 
 func (sb *summaryBatcher) add(t summaryTarget, met summaryMetric, v uint64, tsMs int64, labels []Label) {
-	// Counted BEFORE the filter, at the seam scrapeSession.accept counts an
-	// exposition sample at. kubescrape_scrape_samples_total documents itself as
-	// the count "before filtering" and kubescrape_scrape_samples_dropped_total
-	// is the term subtracted from it; counting a point only once it had survived
-	// the filter made that arithmetic under-report this pipeline by exactly the
-	// number of points an operator's own keep/drop rules removed — so a filter
-	// that emptied the pipeline showed as a pipeline with nothing to say. A stat
-	// the kubelet did not report is not counted anywhere, which is right: there
-	// is no sample to have (addOpt returns before reaching this).
+	// Before the filter, so that samples minus dropped is what was exported.
 	sb.scraped++
 	if !sb.filter.Keep(met.name, labels) {
 		sb.dropped++
@@ -550,9 +412,7 @@ func (sb *summaryBatcher) add(t summaryTarget, met summaryMetric, v uint64, tsMs
 	}
 	m := sb.metric(sb.scope(t), met)
 	dp := m.Gauge().DataPoints().AppendEmpty()
-	// Int, not Double: every value here is a count of bytes, inodes or
-	// processes, and parseCount has already refused anything a float64 could not
-	// hold exactly.
+	// Int: every value is a count, and parseCount refuses inexact ones.
 	dp.SetIntValue(int64(v))
 	dp.SetTimestamp(pointTS(tsMs, sb.scrapeTS))
 	putLabels(dp.Attributes(), labels)
@@ -560,8 +420,7 @@ func (sb *summaryBatcher) add(t summaryTarget, met summaryMetric, v uint64, tsMs
 	sb.bytes += numberBytes(Sample{Labels: labels})
 }
 
-// addFS emits one filesystem's six statistics from the fsFields slots at base,
-// all stamped with that filesystem's own time.
+// addFS emits one filesystem's six statistics from the fsFields slots at base.
 func (sb *summaryBatcher) addFS(t summaryTarget, fm fsMetrics, slots [][]byte, base int, labels []Label) {
 	ts := statTime(slots[base+fTime])
 	sb.addOpt(t, fm.usage, slots[base+fUsed], ts, labels)
@@ -572,50 +431,30 @@ func (sb *summaryBatcher) addFS(t summaryTarget, fm fsMetrics, slots [][]byte, b
 	sb.addOpt(t, fm.inodesUsed, slots[base+fInodesUsed], ts, labels)
 }
 
-// report tallies the scrape's accounting, once, from a defer — the abort paths
-// have to report too: a scrape that failed on its last chunk still filtered and
-// still skipped whatever it skipped.
+// report tallies the scrape's accounting. Defer it: an aborted scrape filtered and
+// skipped elements too.
 func (sb *summaryBatcher) report() {
 	if sb.dropped > 0 {
 		obs.ScrapeSamplesDropped.WithLabelValues(pipelineSummary, "filter").Add(float64(sb.dropped))
 	}
 	m := sb.malformed
 	if n := m.pods + m.containers + m.volumes + m.node; n > 0 {
-		// Per-element degradation counted the way a malformed exposition line is:
-		// data was dropped, and this is the metric that names the cause. The log
-		// line is deduped per endpoint — nothing about a kubelet's broken payload
-		// changes between cycles, and the counter is the ongoing signal.
 		obs.ScrapeMalformed.WithLabelValues(pipelineSummary).Add(float64(n))
 		sb.s.warnOnce("summarymalformed:"+sb.url,
 			"the kubelet's /stats/summary had elements that could not be decoded; they were skipped and the rest of the document was exported",
 			"url", sb.url, "pods", m.pods, "containers", m.containers, "volumes", m.volumes, "node", m.node)
 	}
 	if u := sb.unresolved; u.pods+u.containers > 0 {
-		// Counted per OBJECT, not per point, and split by which kind of object:
-		// `pod` is a pod the metadata service could not place at all, `container`
-		// is a container whose resource carries no container.id — which happens
-		// BOTH when its pod could not be placed (so the two labels do move
-		// together for that cause) and when the pod was placed while the
-		// container was not: an ephemeral container the cached document predates,
-		// the start-up window where the container is listed from the spec with
-		// no status yet, or a restart the document has not caught up with
-		// (containerIncarnation). See scope(); the log line below says it once for the
-		// whole process. A condition nobody can alert on is a condition nobody
-		// knows about — the closest sibling is kubescrape_cgroup_unresolved_total,
-		// which exists for exactly this.
+		// Per object. A container counts when its resource has no container.id,
+		// so it can count although its pod was placed; see scope.
 		if u.pods > 0 {
 			obs.SummaryUnresolved.WithLabelValues(levelPod).Add(float64(u.pods))
 		}
 		if u.containers > 0 {
 			obs.SummaryUnresolved.WithLabelValues(levelContainer).Add(float64(u.containers))
 		}
-		// What is lost here is the JOIN, not the series: an unresolved container
-		// resource has no container.id, so its service.instance.id is
-		// cadvisor-<uid>/<name> where the cadvisor row for the same container has
-		// cadvisor-<id>, and the two stop lining up until a lookup succeeds. It is
-		// bounded and self-healing, so the LOG line is said once and the counter
-		// above is the ongoing signal — a persisting condition, complained about
-		// the way internal/logdedupe says to.
+		// What is lost is the join, not the series, until a lookup succeeds. Logged
+		// once; the counter is the ongoing signal.
 		sb.s.warnOnce("summaryunresolved:"+sb.url,
 			"the metadata service could not place objects in the kubelet's /stats/summary; they are exported with their label identity, but until the lookups succeed their series do not join the cadvisor series for the same objects",
 			"url", sb.url, "pods", u.pods, "containers", u.containers)

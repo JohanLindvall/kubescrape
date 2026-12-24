@@ -2,12 +2,6 @@
 
 package azurediag
 
-// What the operator can SEE when the Event Hubs consumer degrades. The three
-// cases that were invisible: a credential that does not work (kgo retries it
-// internally and forever), data that does not decode (committed past, so it is
-// gone by the time anyone looks) and a per-hub fetch error that repeats on
-// every poll.
-
 import (
 	"bytes"
 	"context"
@@ -31,19 +25,16 @@ func capturedLog() (*slog.Logger, func() string) {
 	return slog.New(h), buf.String
 }
 
-// An undecodable message is skipped AND COMMITTED PAST, so it is not retried
-// and cannot be inspected later. The counter says how much; only the line says
-// what the decoder made of it.
+// An undecodable message is committed past and cannot be inspected later, so the line
+// must say what the decoder made of it.
 func TestUndecodableDataIsLoggedWithoutItsBody(t *testing.T) {
 	log, dump := capturedLog()
 	r := New(Config{Logger: log, Exporter: nil})
 	before := obs.AzureDecodeErrors.Value()
 
-	// A secret-looking body, to pin that nothing copies it into the log: a
-	// diagnostic-settings record is customer data.
+	// A record is customer data, so nothing may copy its body into the log.
 	body := []byte(`{"records":[{"category":"x","properties":{"password":"hunter2"}}`)
-	// A truncated envelope may yield the elements it did parse; what matters is
-	// that the SYNTAX error is counted and reported rather than swallowed.
+	// A truncated envelope may still yield the elements it parsed.
 	r.decode([][]byte{body})
 	if obs.AzureDecodeErrors.Value() <= before {
 		t.Error("kubescrape_azure_decode_errors_total did not move")
@@ -60,8 +51,7 @@ func TestUndecodableDataIsLoggedWithoutItsBody(t *testing.T) {
 	}
 }
 
-// The same producer writes the same broken shape forever, so the line is
-// throttled to the condition rather than the message.
+// A producer writes the same broken shape forever, so the line is throttled.
 func TestUndecodableDataWarningIsThrottled(t *testing.T) {
 	log, dump := capturedLog()
 	r := New(Config{Logger: log})
@@ -73,8 +63,8 @@ func TestUndecodableDataWarningIsThrottled(t *testing.T) {
 	}
 }
 
-// A token that cannot be acquired makes every new Kafka connection fail SASL,
-// which kgo retries internally: without this line the consumer just goes quiet.
+// kgo retries a failed SASL handshake internally, so without this line the consumer
+// just goes quiet.
 func TestTokenFailureIsLoggedAndNeverCarriesTheToken(t *testing.T) {
 	log, dump := capturedLog()
 	now := time.Unix(1000, 0)
@@ -94,12 +84,11 @@ func TestTokenFailureIsLoggedAndNeverCarriesTheToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Inside the refresh margin, still valid: the stale token is served, and
-	// THAT is the thing to report — the pipeline is fine until the expiry.
+	// reported.
 	now = now.Add(time.Hour - time.Minute)
 	if _, err := ts.get(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	// Past expiry: no usable token at all.
 	now = now.Add(2 * time.Minute)
 	if _, err := ts.get(context.Background()); err == nil {
 		t.Fatal("want an error past expiry")
@@ -121,9 +110,7 @@ func TestTokenFailureIsLoggedAndNeverCarriesTheToken(t *testing.T) {
 	}
 }
 
-// A per-topic fetch error repeats on every poll for as long as the ACL gap
-// exists. The FATAL shape is different: it rebuilds the client, which is a
-// transition worth a line every time.
+// A per-topic fetch error repeats on every poll for as long as the ACL gap exists.
 func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 	log, dump := capturedLog()
 	tab := logdedupe.New(fetchWarnKeys, fetchWarnEvery)
@@ -141,7 +128,7 @@ func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 		t.Errorf("the warning does not name the hub:\n%s", out)
 	}
 
-	// A DIFFERENT topic is a different condition and gets its own line.
+	// A different topic is a different condition and gets its own line.
 	if _, err := pollResult(errFetch("insights-logs-other", 0, kerr.TopicAuthorizationFailed), log, tab); err != nil {
 		t.Fatal(err)
 	}
@@ -150,8 +137,8 @@ func TestFetchErrorWarningIsThrottledPerTopic(t *testing.T) {
 	}
 }
 
-// A cluster-wide failure closes and rebuilds the consumer, and says so — the
-// log must not make that look like the retried per-topic case.
+// A cluster-wide failure rebuilds the consumer, and the log must not make it look like
+// the retried per-topic case.
 func TestFatalFetchErrorIsLoggedAsSuch(t *testing.T) {
 	log, dump := capturedLog()
 	// The shape kgo produces for a namespace-wide credential refusal.
@@ -164,9 +151,8 @@ func TestFatalFetchErrorIsLoggedAsSuch(t *testing.T) {
 	}
 }
 
-// kgo's own logging is what makes a dial or SASL failure visible at all, since
-// kgo retries those internally. Warn-level records must survive at Info, and
-// kgo's chatter must be asked for only when Debug is on.
+// kgo retries dial and SASL failures internally, so only its own logging shows them.
+// Warnings must survive at Info; its chatter is asked for only at Debug.
 func TestKgoLoggerLevels(t *testing.T) {
 	log, dump := capturedLog()
 	kl := kgoLoggerFor(log)
@@ -188,13 +174,9 @@ func TestKgoLoggerLevels(t *testing.T) {
 	}
 }
 
-// kgo produces its Error and Warn records PER CONNECTION ATTEMPT, and it
-// retries forever: "unable to initialize sasl" is one line per failed
-// connection, "read from broker errored, killing connection" one per read. The
-// adapter exists to make a wrong credential visible, so it must not turn it
-// into a flood that buries itself — while keeping the conditions independent,
-// because the dial failure looping every second is not the SASL failure that
-// explains it.
+// kgo logs per connection attempt and retries forever, so its warnings are throttled
+// per message: a flood would bury the wrong credential, and a looping dial failure
+// must not hide the SASL failure that explains it.
 func TestKgoWarningsAreThrottledPerMessage(t *testing.T) {
 	log, dump := capturedLog()
 	kl := kgoLoggerFor(log)
@@ -206,12 +188,12 @@ func TestKgoWarningsAreThrottledPerMessage(t *testing.T) {
 	if n := strings.Count(dump(), "unable to initialize sasl"); n != 1 {
 		t.Errorf("six identical kgo errors produced %d lines, want 1:\n%s", n, dump())
 	}
-	// The first line of the window still carries this attempt's own detail.
+	// The surviving line still carries that attempt's own detail.
 	if !strings.Contains(dump(), "broker=ns.servicebus.windows.net:9093") {
 		t.Errorf("the surviving line lost kgo's fields:\n%s", dump())
 	}
 
-	// A DIFFERENT condition must not be suppressed by the first one's window.
+	// A different condition is not suppressed by the first one's window.
 	for range 3 {
 		kl.Log(kgo.LogLevelWarn, "read from broker errored, killing connection", "err", "EOF")
 	}
@@ -220,8 +202,8 @@ func TestKgoWarningsAreThrottledPerMessage(t *testing.T) {
 	}
 }
 
-// A message about one partition is one condition per partition: kgo reports a
-// consumer overtaken by retention this way, and nothing else names the hub.
+// One condition per partition: this is how kgo reports a consumer overtaken by
+// retention, and nothing else names the hub.
 func TestKgoWarningsAreThrottledPerPartition(t *testing.T) {
 	log, dump := capturedLog()
 	kl := kgoLoggerFor(log)
@@ -236,8 +218,7 @@ func TestKgoWarningsAreThrottledPerPartition(t *testing.T) {
 	}
 }
 
-// The Debug arm is asked for — Level() only returns Debug when the slog level
-// does — and is read during an incident, where a gap is worse than volume.
+// Debug is read during an incident, where a gap is worse than volume.
 func TestKgoDebugArmIsNotThrottled(t *testing.T) {
 	log, dump := capturedLog()
 	kl := kgoLoggerFor(log)
@@ -249,9 +230,7 @@ func TestKgoDebugArmIsNotThrottled(t *testing.T) {
 	}
 }
 
-// Two clients in one namespace (one per credential, sources.go) must each keep
-// their own gate: one hub's broker trouble silencing another's is exactly the
-// shared-gate mistake logdedupe exists to prevent.
+// With one client per credential, one hub's broker trouble must not silence another's.
 func TestKgoThrottlesArePerAdapter(t *testing.T) {
 	log, dump := capturedLog()
 	a, b := kgoLoggerFor(log), kgoLoggerFor(log)

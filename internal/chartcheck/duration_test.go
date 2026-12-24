@@ -19,21 +19,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// durationValues is every chart value the templates render into a
-// flag.Duration, with the two exceptions to "a Go duration string and nothing
-// else" spelled out per field. helm renders a value VERBATIM into the flag, so
-// a value the binary's duration parse rejects is `invalid value for flag` +
-// exit 2 in the container — a CrashLoopBackOff discovered after the rollout
-// started, not a refused `helm upgrade`.
-//
-// The table is hand-written and TestDurationValuesAreSchemaGuarded derives the
-// same set from the templates and the GENERATED docs/FLAGS.md, so a duration
-// value added to the chart cannot skip it. That derivation is the point:
-// agent.logsIdleClose carried HALF the guard its twins
-// service/agent.selfMetricsInterval had (the integer bound, no string
-// pattern), so `--set-string agent.logsIdleClose=abc` rendered
-// `-logs-idle-close=abc` and the agent exited 2 on flag parse — a
-// per-field audit found the twins one at a time and missed one.
+// durationValues is every chart value rendered into a flag.Duration. helm renders
+// a value verbatim, so one the flag cannot parse is a CrashLoopBackOff after the
+// rollout has started. TestDurationValuesAreSchemaGuarded derives the same set and
+// fails if this table misses one.
 var durationValues = []struct {
 	path    string // dotted path into values.yaml
 	flag    string // the flag it renders into
@@ -59,49 +48,38 @@ var durationValues = []struct {
 	{path: "serviceGraph.spanMetricsInterval", flag: "ingest-span-metrics-interval"},
 }
 
-// durationRefs are the schema definitions carrying the Go-duration grammar.
-// They are the ONLY place it may live: seventeen hand-copied patterns cannot
-// be fixed once, which is exactly how the twin above stayed open.
+// durationRefs are the schema definitions that hold the Go-duration grammar, the
+// only place it may be written.
 var durationRefs = map[string]bool{
 	"#/definitions/duration":        true,
 	"#/definitions/durationOrEmpty": true,
 	"#/definitions/durationOrZero":  true,
 }
 
-// featureFlags turn on every workload whose duration flags are rendered behind
-// an `if`, so one `helm template` covers all of durationValues.
 var featureFlags = []string{
 	"--set", "agent.journald.enabled=true",
 	"--set", "agent.cgroupStats.enabled=true",
 	"--set", "events.enabled=true",
 	"--set", "serviceGraph.enabled=true",
 	"--set", "serviceGraph.spanMetrics=true",
-	// Not a feature: the trace tier refuses to RENDER without a token secret
-	// (servicegraph.yaml), because the binary refuses to start without one.
-	// Turning the tier on is what pulls this in.
+	// Not a feature: the trace tier does not render without a token secret.
 	"--set", "serviceGraph.tokenSecret.name=kubescrape-service-graph",
 }
 
-// renderFeatures renders the chart with featureFlags appended, so one render
-// holds every workload whose duration and byte-size flags sit behind an `if`.
+// renderFeatures renders with every workload enabled whose duration and byte-size
+// flags sit behind an `if`.
 func renderFeatures(helm string, args ...string) ([]byte, error) {
 	return helmTemplate(helm, "monitoring", slices.Concat(args, featureFlags)...)
 }
 
-// TestDurationValuesAreSchemaGuarded is the DRIFT guard: it derives, from the
-// chart templates plus the generated flag docs, which values reach a
-// flag.Duration, and fails unless each one $refs the shared duration grammar
-// AND appears in durationValues. Adding `foo: 30s` to the chart with a bare
-// `"type": "string"` schema entry fails here — the audit does not have to be
-// repeated by hand, and the helm-driven test below cannot go stale.
-//
-// It needs no helm (it reads three files), so it runs on every machine.
+// The set of duration values is derived from the templates and the generated flag
+// docs, so a new one cannot miss the schema's duration grammar or the table above.
+// It needs no helm.
 func TestDurationValuesAreSchemaGuarded(t *testing.T) {
 	durFlags := durationFlagsFromDocs(t)
 	rendered := chartValuePaths(t)
 
-	// Derive: a rendered flag that the docs report with a Go-duration default
-	// is a flag.Duration, and the value feeding it must be schema-guarded.
+	// A flag whose documented default is a Go duration is a flag.Duration.
 	derived := map[string]string{} // value path -> flag
 	for flag, paths := range rendered {
 		if !durFlags[flag] {
@@ -148,8 +126,7 @@ func TestDurationValuesAreSchemaGuarded(t *testing.T) {
 		}
 	}
 
-	// ...and the grammar stays in one place: a property that spells the unit
-	// alternation out again is a copy by definition.
+	// The grammar stays in one place.
 	forEachSchemaProperty(schema, func(path string, node map[string]any) {
 		if pat, _ := node["pattern"].(string); strings.Contains(pat, "ns|us") {
 			t.Errorf("values.schema.json %s inlines the duration grammar; $ref #/definitions/duration instead", path)
@@ -163,23 +140,14 @@ func TestDurationValuesAreSchemaGuarded(t *testing.T) {
 	}
 }
 
-// TestDurationValuesRejectWhatTheFlagCannotParse drives the pinned helm over
-// every value in durationValues: what time.ParseDuration accepts must render,
-// and what it rejects must be refused by name at template time, whichever way
-// the operator spells it.
-//
-// The refusal cannot be left to a numeric bound: helm's strvals keeps any
-// token it cannot read as an int64 as a STRING, so `--set x=0.5`, `=abc` and
-// `=1e1` never reach the number branch at all, and `--set-string` bypasses it
-// by design. One helm run per candidate value covers the whole table, and the
-// per-path assertion is that the error NAMES the path — a hole shows up as a
-// missing name rather than a passing render.
+// Every duration value must be refused by name at template time if the flag cannot
+// parse it, however it is set: helm keeps a token it cannot read as an int64 as a
+// string, so a numeric bound alone does not see `--set x=0.5` or `x=abc`.
 func TestDurationValuesRejectWhatTheFlagCannotParse(t *testing.T) {
 	helm := helmBin(t)
 
-	// Accepted: every path takes a DISTINCT duration in one render, so each
-	// one's flag can be checked individually — two paths share -otlp-timeout,
-	// and a shared value would let one of them render nothing unnoticed.
+	// Distinct durations, because two paths share -otlp-timeout and one of them could
+	// render nothing unnoticed.
 	var args []string
 	set := map[string]string{}
 	for i, v := range durationValues {
@@ -196,8 +164,7 @@ func TestDurationValuesRejectWhatTheFlagCannotParse(t *testing.T) {
 		}
 	}
 
-	// The pattern must not be tighter than the flag: sub-second, fractional,
-	// multi-unit and bare-zero forms all parse.
+	// The pattern must accept every form the flag does.
 	for _, ok := range []string{"500ms", "1.5h", "1h30m", "90s", "0s", "0", "1500us"} {
 		var a []string
 		for _, v := range durationValues {
@@ -208,9 +175,7 @@ func TestDurationValuesRejectWhatTheFlagCannotParse(t *testing.T) {
 		}
 	}
 
-	// ...and nothing time.ParseDuration rejects gets through, by either route
-	// into the value. "-1m" parses, but every duration here is a period, a
-	// timeout or a budget where a negative silently means off or immediate.
+	// A negative parses, but for these values it would silently mean off or immediate.
 	for _, bad := range []struct{ setFlag, value string }{
 		{"--set-string", "abc"}, // not a duration at all
 		{"--set-string", "60"},  // unitless: the shape an operator reaches for first
@@ -220,8 +185,8 @@ func TestDurationValuesRejectWhatTheFlagCannotParse(t *testing.T) {
 		{"--set-string", "5 s"}, // a space is not a separator
 		{"--set", "60"},         // the number branch
 		{"--set", "9223372036"}, // a plain count of seconds is not a duration
-		{"--set", "0.5"},        // strvals cannot read these as int64, so they
-		{"--set", "abc"},        // arrive as STRINGS and the numeric bound
+		{"--set", "0.5"},        // strvals cannot read the last three as int64, so they
+		{"--set", "abc"},        // arrive as strings and the numeric bound
 		{"--set", "1e1"},        // never sees them
 	} {
 		var a []string
@@ -242,8 +207,8 @@ func TestDurationValuesRejectWhatTheFlagCannotParse(t *testing.T) {
 		}
 	}
 
-	// An empty value renders `-flag=`, which is `invalid duration ""` — legal
-	// only where the template `with`-guards the flag and renders nothing.
+	// An empty value renders `-flag=`, which is invalid unless the template guards the
+	// flag using `with`.
 	var emptyArgs, emptyPaths []string
 	for _, v := range durationValues {
 		if v.empty {
@@ -275,20 +240,15 @@ func TestDurationValuesRejectWhatTheFlagCannotParse(t *testing.T) {
 	}
 }
 
-// TestDocumentedZeroRendersTheSameFlagEitherWay covers the values.yaml
-// promise "0 disables". 0 is what an operator copies, and YAML reads a bare 0
-// as a NUMBER — a string-only schema refused the whole install before
-// rendering anything ("got number, want string"). Both forms must stay legal
-// AND render the same pods, or `--set x=0` and a values file carrying "0"
-// would disagree; and a bare non-zero number must NOT be legal, since only
-// the special-cased 0 parses without a unit.
+// values.yaml documents "0 disables", and YAML reads a bare 0 as a number. Both
+// forms must be legal and render the same pods, but any other bare number has no
+// unit and must be refused.
 func TestDocumentedZeroRendersTheSameFlagEitherWay(t *testing.T) {
 	helm := helmBin(t)
 	for _, v := range durationValues {
 		t.Run(v.path, func(t *testing.T) {
 			if !v.zeroNum {
-				// Not documented as zeroable: the number branch stays closed,
-				// so the refusal is a helm error and never a rendered pod.
+				// Not documented as zeroable, so the schema refuses it.
 				out, err := renderFeatures(helm, "--set", v.path+"=0")
 				if err == nil {
 					t.Errorf("--set %s=0 rendered fine, but the schema types it as a duration string; either the row needs zeroNum or the schema drifted:\n%s", v.path, out)
@@ -310,7 +270,6 @@ func TestDocumentedZeroRendersTheSameFlagEitherWay(t *testing.T) {
 			if !bytes.Contains(num, []byte("- -"+v.flag+"=0\n")) {
 				t.Errorf("--set %s=0 rendered no -%s=0 flag", v.path, v.flag)
 			}
-			// A bare non-zero number is not a duration in any spelling.
 			if out, err := renderFeatures(helm, "--set", v.path+"=30"); err == nil {
 				t.Errorf("--set %s=30 rendered fine; -%s=30 is `invalid duration`:\n%s", v.path, v.flag, out)
 			}
@@ -318,25 +277,16 @@ func TestDocumentedZeroRendersTheSameFlagEitherWay(t *testing.T) {
 	}
 }
 
-// byteSizeStringValues are the byte-size values NOT typed integer, with what
-// guards them instead. There is exactly one, and it is the reason the rest are
-// integers: -logs-metrics-max-bytes is rendered through the
-// kubescrape.logsMetricsMaxBytes helper, whose fail() is what still refuses
-// "3MiB" under --skip-schema-validation and in subchart use, where a parent's
-// schema does not apply (TestLogsMetricsMaxBytesRejectsHumanSizes drives both
-// layers).
+// byteSizeStringValues are the byte sizes not typed integer, with the pattern that
+// guards them. -logs-metrics-max-bytes also has a guard in its template helper
+// (TestLogsMetricsMaxBytesRejectsHumanSizes).
 var byteSizeStringValues = map[string]string{
 	"agent.logsMetrics.maxBytes": "^[0-9]*$",
 }
 
-// TestByteSizeValuesAreIntegerTyped is the other half of the audit. A byte
-// size has no generated type signal the way a duration does (an int flag's
-// default is just a number), so the flag NAME is the honest discriminator:
-// every `-*-bytes` flag the chart renders must come from an integer-typed
-// value. Integer is what makes helm refuse "1GiB" and "40Mi" from --set and
-// --set-string alike — a string-typed byte size would reach the template,
-// where helm's int64 parses any non-number to 0 and several of these flags
-// define 0 as "no bound", the opposite of what was asked for.
+// Integer typing is what makes helm refuse "1GiB". As a string it would reach the
+// template, where int64 parses it to 0, which several of these flags read as "no
+// bound". A byte size is recognised by the flag's -bytes suffix.
 func TestByteSizeValuesAreIntegerTyped(t *testing.T) {
 	schema := readSchema(t)
 	for _, path := range byteSizeValuePaths(t) {
@@ -356,12 +306,9 @@ func TestByteSizeValuesAreIntegerTyped(t *testing.T) {
 	}
 }
 
-// TestByteSizeValuesRejectHumanFormats drives the pinned helm: a human-format
-// size must be refused BY NAME at template time, whichever way it is spelled,
-// and a plain integer must render as digits. The digits matter: helm parses a
-// values FILE through JSON, so every number arrives as a float64 and
-// 2147483648 formats as 2.147483648e+09 — which is why the templates cast with
-// int64, and this is what fails if a new byte flag is rendered bare.
+// A human-format size must be refused by name. A plain integer must render as
+// digits: from a values file every number is a float64, so without the int64 cast
+// 2147483648 renders as 2.147483648e+09.
 func TestByteSizeValuesRejectHumanFormats(t *testing.T) {
 	helm := helmBin(t)
 	paths := byteSizeValuePaths(t)
@@ -384,7 +331,7 @@ func TestByteSizeValuesRejectHumanFormats(t *testing.T) {
 		}
 	}
 
-	// A values FILE, which is the float64 route into the templates.
+	// A values file is the float64 route into the templates.
 	file := filepath.Join(t.TempDir(), "bytes.yaml")
 	values := "agent:\n  bufferDir: /var/lib/kubescrape-agent/buffer\n  bufferMaxBytes: 2147483648\n" +
 		"  logsFingerprintBytes: 1048576\n  logsMetrics:\n    maxBytes: \"3145728\"\n" +
@@ -409,8 +356,7 @@ func TestByteSizeValuesRejectHumanFormats(t *testing.T) {
 			t.Errorf("no %q in the render; a bare number would be 2.147483648e+09 here", strings.TrimSpace(want))
 		}
 	}
-	// ...and every byte flag the chart renders is covered by that file, so a
-	// new one cannot slip past the float64 check.
+	// Every byte flag must be set in that file.
 	for _, p := range paths {
 		if !strings.Contains(values, lastKey(p)+":") {
 			t.Errorf("%s is a byte size the values-file check above does not set; add it", p)
@@ -418,8 +364,8 @@ func TestByteSizeValuesRejectHumanFormats(t *testing.T) {
 	}
 }
 
-// byteSizeValuePaths are the chart values feeding a `-*-bytes` flag, derived
-// from the templates so a new one joins the guards automatically.
+// byteSizeValuePaths derives the values that feed a `-*-bytes` flag from the
+// templates.
 func byteSizeValuePaths(t *testing.T) []string {
 	t.Helper()
 	var out []string
@@ -449,20 +395,14 @@ func lastKey(path string) string {
 	return path[i+1:]
 }
 
-// ---- derivation helpers -------------------------------------------------
-
-// jsonPointer renders a dotted values path the way helm's schema validator
-// names it in an error ("agent.logsIdleClose" -> "/agent/logsIdleClose").
+// jsonPointer renders a dotted values path the way helm's schema errors name it.
 func jsonPointer(path string) string {
 	return "/" + strings.ReplaceAll(path, ".", "/")
 }
 
-// durationFlagsFromDocs reads docs/FLAGS.md — GENERATED from each binary's
-// registered flag set, so its default column cannot drift from the code, and
-// read back through docscheck.ParseFlagTable, the inverse of the renderer that
-// wrote it — and returns the flags whose default is a Go duration. time.Duration.String()
-// always emits a unit ("0s", never "0"), which is what separates a
-// flag.Duration from a flag.Int whose default happens to be 0.
+// durationFlagsFromDocs returns the flags whose default in the generated
+// docs/FLAGS.md is a Go duration. Duration.String always ends in a unit ("0s"),
+// which tells it from an int flag that defaults to 0.
 func durationFlagsFromDocs(t *testing.T) map[string]bool {
 	t.Helper()
 	b, err := os.ReadFile(flagsDocPath)
@@ -489,16 +429,11 @@ func durationFlagsFromDocs(t *testing.T) map[string]bool {
 	return out
 }
 
-// flagsDocPath is the generated flag reference both readers below parse.
 var flagsDocPath = filepath.Join("..", "..", "docs", "FLAGS.md")
 
-// flagDefaultFromDocs returns a flag's default as docs/FLAGS.md states it —
-// GENERATED from the registered flag sets and held current by each binary's
-// TestFlagsDocIsCurrent, so a changed default in main.go reaches every guard
-// reading it here, where a hand-copied literal would go on asserting the old
-// one. It fails the test when the flag has no row or no default, or when the
-// two binaries document the same flag with different defaults (the question
-// "what is its default" then has no single answer).
+// flagDefaultFromDocs returns a flag's default from the generated docs/FLAGS.md,
+// so a default changed in main.go reaches the guards here. It fails if the two
+// binaries document different defaults.
 func flagDefaultFromDocs(t *testing.T, flag string) string {
 	t.Helper()
 	b, err := os.ReadFile(flagsDocPath)
@@ -524,8 +459,8 @@ func flagDefaultFromDocs(t *testing.T, flag string) string {
 	return def
 }
 
-// unresolved prefixes a "path" the template scan could not read back to a
-// values key; the guards fail on one rather than pass over it.
+// unresolved prefixes a value the scan could not trace to a values key; the guards
+// fail on it.
 const unresolved = "?"
 
 var (
@@ -535,47 +470,24 @@ var (
 	tplCommentEnd   = regexp.MustCompile(`\*/\s*-?\}\}`)
 )
 
-// chartValuePaths maps each flag the templates render to the values paths that
-// feed it. It resolves the three spellings this chart uses — `.Values.a.b`, a
-// `{{- $x := .Values.a }}` alias, and the `{{ . }}` of an enclosing
-// `{{- with .Values.a.b }}` — and reports the block depth it tracked, so a
-// template shape it cannot follow fails the caller instead of silently
-// yielding a smaller set (a guard that quietly degrades to "pass" is worse
-// than no guard: the green check is read as coverage).
-//
-// That contract covers the ARGUMENT's shape as well as the expression's. An
-// argument is read in either dash spelling and quoted or not (`- -a=…`,
-// `- --a=…`, `- "-a=…"`: YAML strips the quotes and Go's flag package takes
-// both dashes, so each passes the flag) — through manifestcheck.ArgEntry, the
-// grammar internal/manifestcheck reads the same templates with, so the two
-// scans cannot disagree about which lines pass a flag. A value that is exactly ONE template
-// action is resolved; a value that CONTAINS a template action but is not one —
-// `-a={{ .Values.a }}s`, `-a="{{ .Values.a }}"` (quotes inside the value reach
-// the flag verbatim) — is recorded as unresolved rather than skipped, and the
-// guards decide whether that flag was one they had to see. A literal value
-// with no action feeds from no values path and records nothing.
+// chartValuePaths maps each flag the templates render to the values paths feeding
+// it. It follows `.Values.a.b`, a `$x := .Values.a` alias, and `.` inside a
+// `with`. A value built around an action, such as `{{ .Values.a }}s`, is recorded
+// as unresolved and not skipped, so a guard cannot pass on what it did not read.
 func chartValuePaths(t *testing.T) map[string][]string {
 	t.Helper()
 	return chartValuePathsIn(t, filepath.Join(chartDir, "templates"))
 }
 
-// chartValuePathsIn is chartValuePaths over an arbitrary templates directory,
-// which is what lets its test feed it the shapes the shipped chart does not
-// (yet) contain.
+// chartValuePathsIn takes the directory, so a test can feed it shapes the chart
+// does not contain.
 func chartValuePathsIn(t *testing.T, dir string) map[string][]string {
 	t.Helper()
-	// Walked, not globbed — see manifestcheck.ManifestFiles: helm renders a
-	// template in a subdirectory like a flat one, and a value path this guard
-	// never reads is a value path nothing checks.
 	files, err := manifestcheck.ManifestFiles(dir)
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no chart templates found (err=%v)", err)
 	}
-	// A block of flags a template takes from a _helpers.tpl define is read
-	// where it is included, through the same expansion manifestcheck's flag
-	// check reads it with: the three agent-binary workloads' -otlp-* block
-	// lives there, and a scan of the bare template would see an include line
-	// and derive nothing.
+	// Args that come from a _helpers.tpl define are read where they are included.
 	helpers, err := manifestcheck.Helpers(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -601,16 +513,12 @@ func chartValuePathsIn(t *testing.T, dir string) map[string][]string {
 				}
 				continue
 			}
-			// A TEMPLATE comment only ({{- /* … */}}), never a YAML `#` line
-			// that happens to contain "/*" — "prometheus.io/*" swallowed a
-			// hundred lines of blocks and left the scan unbalanced.
+			// Template comments only: a YAML `#` line can contain "/*", as in
+			// "prometheus.io/*".
 			if tplCommentStart.MatchString(line) && !tplCommentEnd.MatchString(line) {
 				inComment = true
 				continue
 			}
-			// A live entry only: a commented-out one passes nothing. ArgEntry
-			// has already dropped a quoted list item's closing quote, which is
-			// YAML's, not the value's.
 			if flag, expr, commented, ok := manifestcheck.ArgEntry(line); ok && !commented {
 				unreadable := func() {
 					path := unresolved + ln.Where
@@ -619,14 +527,11 @@ func chartValuePathsIn(t *testing.T, dir string) map[string][]string {
 					}
 				}
 				if inner := tplAction.FindStringSubmatch(expr); inner != nil && inner[0] != expr {
-					// A value BUILT from an action — a suffix, a prefix, quotes
-					// that reach the flag, two actions — is not a values path
-					// this scan can name. Recorded, not skipped: see below.
+					// Built from an action, so it is not a path this scan can name.
 					unreadable()
 				} else if inner != nil {
-					// The VALUE is the action's last argument: `.Values.a.b`,
-					// `int64 $.Values.a.b`, `$sg.b`, or the `.` of the
-					// enclosing `with` (`int64 .`, `include "…" .`).
+					// The value is the action's last argument: `int64 $.Values.a.b`, or the `.` of
+					// the enclosing `with`.
 					fields := strings.Fields(inner[1])
 					last := strings.TrimRight(fields[len(fields)-1], ")")
 					path, ok := "", false
@@ -641,10 +546,6 @@ func chartValuePathsIn(t *testing.T, dir string) map[string][]string {
 						path, ok = resolveValuePath(last, aliases)
 					}
 					if !ok {
-						// Recorded, not dropped: a guard below decides whether
-						// this flag was one it had to see. Silently skipping
-						// what the scan cannot read is how a green check comes
-						// to mean nothing.
 						unreadable()
 					} else if !slices.Contains(out[flag], path) {
 						out[flag] = append(out[flag], path)
@@ -679,15 +580,8 @@ func chartValuePathsIn(t *testing.T, dir string) map[string][]string {
 	return out
 }
 
-// chartValuePaths must hand its guards every argument that takes its value from
-// the chart, in every shape the argument can be written — or say it could not
-// read one. Only the bare `- -a={{ one action }}` shape was recognised: a GNU
-// spelling or a quoted list item yielded no entry at all, and a value BUILT
-// from an action (a unit suffix, quotes that reach the flag) was skipped
-// without a record, so a duration or byte-size value written that way would
-// have left both guards green while never reading it. None of the shipped
-// templates carries such a duration or byte value today; this is what keeps
-// the first one from being invisible.
+// An argument shape the scan misses would leave the duration and byte-size guards
+// green without reading that value.
 func TestChartValuePathsReadsEveryArgumentShape(t *testing.T) {
 	dir := t.TempDir()
 	const tpl = `spec:
@@ -704,9 +598,8 @@ func TestChartValuePathsReadsEveryArgumentShape(t *testing.T) {
         - -bare-flag
         {{- include "t.args" . }}
 `
-	// A block of args a template takes from a helper is read where it is
-	// included, and an unreadable value in it is reported at the HELPER's
-	// line, which is the text to edit.
+	// An unreadable value from a helper is reported at the helper's line, which is the
+	// text to edit.
 	const helpers = `{{- define "t.args" }}
         - -helped={{ .Values.a.helped }}
         {{- with .Values.a.withHelped }}
@@ -726,7 +619,7 @@ func TestChartValuePathsReadsEveryArgumentShape(t *testing.T) {
 		"gnu":     {"a.gnu"},
 		"dquoted": {"a.dquoted"},
 		"squoted": {"a.squoted"},
-		// Line numbers are 1-based, counted in the fixtures above.
+		// file:line, counted in the fixtures above.
 		"suffixed":     {unresolved + "a.yaml:8"},
 		"quoted-value": {unresolved + "a.yaml:9"},
 		"helped":       {"a.helped"},
@@ -741,7 +634,6 @@ func TestChartValuePathsReadsEveryArgumentShape(t *testing.T) {
 	if p, ok := got["literal"]; ok {
 		t.Errorf("-literal carries no template action, so no values path feeds it; got %q", p)
 	}
-	// A commented-out entry passes nothing, and a bare flag has no value.
 	for _, flag := range []string{"commented", "bare-flag"} {
 		if p, ok := got[flag]; ok {
 			t.Errorf("-%s passes no value from the chart; got %q", flag, p)
@@ -752,7 +644,6 @@ func TestChartValuePathsReadsEveryArgumentShape(t *testing.T) {
 	}
 }
 
-// resolveValuePath turns a template expression into a dotted values path.
 func resolveValuePath(expr string, aliases map[string]string) (string, bool) {
 	expr = strings.TrimSpace(expr)
 	switch {
@@ -787,7 +678,6 @@ func readSchema(t *testing.T) map[string]any {
 	return s
 }
 
-// schemaNode walks `properties` down a dotted path.
 func schemaNode(t *testing.T, schema map[string]any, path string) map[string]any {
 	t.Helper()
 	node := schema
@@ -803,8 +693,7 @@ func schemaNode(t *testing.T, schema map[string]any, path string) map[string]any
 	return node
 }
 
-// forEachSchemaProperty visits every node under `properties`, deepest last, in
-// a stable order.
+// forEachSchemaProperty visits every node under `properties` in a stable order.
 func forEachSchemaProperty(schema map[string]any, fn func(path string, node map[string]any)) {
 	var walk func(prefix string, node map[string]any)
 	walk = func(prefix string, node map[string]any) {

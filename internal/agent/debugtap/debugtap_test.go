@@ -37,9 +37,8 @@ func logsWithNamespaces(namespaces ...string) plog.Logs {
 	return ld
 }
 
-// One streaming client: filtered resources arrive as JSON lines, non-matching
-// ones are cut out of the payload, and the export always reaches the inner
-// chain untouched.
+// Filtered resources arrive as JSON lines, non-matching ones are cut out of
+// the payload, and the inner chain gets the export untouched.
 func TestStreamFiltersByResourceAttributes(t *testing.T) {
 	inner := &fakeInner{}
 	tap := New(inner)
@@ -86,8 +85,6 @@ func TestStreamFiltersByResourceAttributes(t *testing.T) {
 	}
 }
 
-// sample=0 keeps nothing; sample=100 keeps everything; the boundary is the
-// subscriber's own RNG so the test injects a deterministic one.
 func TestSamplePercentage(t *testing.T) {
 	tap := New(&fakeInner{})
 	tap.randFloat = func() float64 { return 0.5 } // every draw is 50%
@@ -111,8 +108,8 @@ func TestSamplePercentage(t *testing.T) {
 	}
 }
 
-// A slow reader must never block the export path: over the channel bound the
-// payload is dropped for that stream and counted, and the exports all land.
+// Over the channel bound a payload is dropped for that stream and counted; the
+// exports all land.
 func TestSlowReaderNeverBlocksExports(t *testing.T) {
 	inner := &fakeInner{}
 	tap := New(inner)
@@ -165,9 +162,8 @@ func TestUIServes(t *testing.T) {
 	}
 }
 
-// The subscriber cap: each stream costs a render per export on the exporting
-// goroutine, whoever is authorised to open it, so streams past the cap are
-// refused with 503 — and a closed one frees the slot.
+// Each stream costs a render per export on the exporting goroutine, so streams
+// past the cap get 503, and a closed one frees its slot.
 func TestSubscriberCap(t *testing.T) {
 	tap := New(&fakeInner{})
 	var unsubs []func()
@@ -202,14 +198,14 @@ func TestSubscriberCap(t *testing.T) {
 	}
 }
 
-// The queue is bounded by BYTES, not just slots: a reader that stops reading
-// pins at most maxQueuedBytes, and everything past it drops (counted).
+// A reader that stops reading pins at most maxQueuedBytes; everything past it
+// is dropped and counted.
 func TestQueueIsByteBounded(t *testing.T) {
 	tap := New(&fakeInner{})
 	sub, unsub := tap.subscribe(sigLogs, nil, 100)
 	defer unsub()
 
-	// ~1 MiB per rendered payload; maxQueuedBytes should bind long before the
+	// ~1 MiB per rendered payload: maxQueuedBytes binds long before the
 	// 256-slot channel does.
 	big := strings.Repeat("x", 1<<20)
 	ld := plog.NewLogs()
@@ -226,12 +222,10 @@ func TestQueueIsByteBounded(t *testing.T) {
 	}
 }
 
-// Renders run OUTSIDE the tap mutex (offer snapshots the subscriber set and
-// releases t.mu before copying/marshaling), so concurrent exports, subscriber
-// churn and readers draining mid-offer must coexist with no deadlock and no
-// send on a closed channel — unsubscribe only unpublishes, it never closes
-// sub.ch. Run under -race; the pinned unread stream proves the bounded queue
-// keeps counting drops through the churn.
+// Renders run outside the tap mutex, so concurrent exports, subscriber churn
+// and draining readers must not deadlock or send on a closed channel:
+// unsubscribe only unpublishes and never closes sub.ch. The pinned unread
+// stream proves drops are still counted.
 func TestConcurrentOffersRaceSubscriberChurn(t *testing.T) {
 	inner := &fakeInner{}
 	tap := New(inner)

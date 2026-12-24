@@ -16,18 +16,9 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// The two aggregators' staleAfter fields mean the same thing, and for a while
-// they did not answer the same way: serviceGraph.staleAfter refused a negative
-// duration, traceMetrics.staleAfter CLAMPED it to zero — which is that field's
-// "disable eviction" spelling. So `traceMetrics: {staleAfter: "-15m"}` passed
-// -check-config, passed New, and silently turned the cardinality cap into the
-// one-way latch that eviction exists to prevent, on the one configuration where
-// an operator plainly meant to set a window.
-//
-// Both surfaces now parse through cumagg.ParseStaleAfter. This test is the
-// cross-package assertion that they still agree: it is deliberately outside
-// both packages, because agreement between them is the property, and a test
-// inside either one can only see its own half.
+// Both config surfaces must refuse a negative staleAfter. Clamped to zero it
+// would disable eviction and turn the cardinality cap into a one-way latch. The
+// test sits outside both packages because their agreement is the property.
 func TestNegativeStaleAfterRejectedByBothConfigSurfaces(t *testing.T) {
 	for _, value := range []string{"-15m", "-1s", "-1ns"} {
 		t.Run(value, func(t *testing.T) {
@@ -43,8 +34,7 @@ func TestNegativeStaleAfterRejectedByBothConfigSurfaces(t *testing.T) {
 			if sgErr == nil || smErr == nil {
 				return
 			}
-			// Same shape of message, each naming its OWN config path: the rule
-			// is shared, the field name an operator has to fix is not.
+			// Same shape of message, each naming its OWN config path.
 			for _, c := range []struct {
 				name, field string
 				err         error
@@ -62,12 +52,9 @@ func TestNegativeStaleAfterRejectedByBothConfigSurfaces(t *testing.T) {
 	}
 }
 
-// The dimension rule drifted too, on the EMPTY name: servicegraph refused a ""
-// dimension in a loop of its own while spanmetrics — through the shared rule,
-// which did not know about it — rendered an attribute with an empty KEY on
-// every calls, size and duration point. Both surfaces now read the same rule,
-// and both REPORT the same entry through the pure function configWarnings
-// emits, so -check-config says it for either section.
+// An empty dimension name would render an attribute with an empty KEY on every
+// point. Both surfaces must drop it and report it through DimensionWarnings,
+// which -check-config prints.
 func TestEmptyDimensionIsDroppedAndReportedByBothSurfaces(t *testing.T) {
 	dims := []string{"http.route", ""}
 	sg := (&servicegraph.Config{Dimensions: dims}).DimensionWarnings()
@@ -117,9 +104,8 @@ func TestEmptyDimensionIsDroppedAndReportedByBothSurfaces(t *testing.T) {
 	}
 }
 
-// The empty-name and repeat rules are ONE rule on both surfaces: the same list
-// yields the same verdicts, entry for entry, differing only in the section the
-// sentence names (neither list here meets a built-in).
+// The same list yields the same verdicts on both surfaces, entry for entry,
+// differing only in the section named (neither list here meets a built-in).
 func TestDimensionRulesAgreeAcrossBothSurfaces(t *testing.T) {
 	dims := []string{"", "x", "x"}
 	sg := (&servicegraph.Config{Dimensions: dims}).DimensionWarnings()
@@ -143,8 +129,7 @@ func (c *captureMetrics) ExportMetrics(_ context.Context, md pmetric.Metrics) er
 	return nil
 }
 
-// The other half of the same drift: a valid value, and the "0 disables it"
-// escape hatch, must also read identically on both surfaces.
+// Valid values, "0 disables it" included, also read identically on both surfaces.
 func TestStaleAfterSpellingsAgree(t *testing.T) {
 	for _, value := range []string{"", "0", "0s", "5m", "15m"} {
 		if err := (&servicegraph.Config{StaleAfter: value}).Validate(); err != nil {
@@ -172,17 +157,8 @@ func (c *captureExporter) ExportMetrics(_ context.Context, md pmetric.Metrics) e
 	return nil
 }
 
-// Both trace-tier families render through the ONE ScopeMetrics-creating path in
-// cumagg.Store.Render, and that path stamped a scope NAME and no VERSION — so
-// traces.span.metrics.* and traces_service_graph_* were the only kubescrape
-// payloads shipping otel_scope_version="", while METRICS.md promised the
-// version universally. A query grouping the trace tier's RED or edge metrics by
-// otel_scope_version, or inventorying producers with otel_scope_version!="",
-// matched nothing for them on every release.
-//
-// Asserted from outside both packages for the same reason the staleAfter drift
-// is: the property is that the two agree, and each package can only see its own
-// half of a shared render path.
+// Both trace-tier families must carry a scope VERSION as well as a name: queries
+// group by otel_scope_version, and METRICS.md promises it on every payload.
 func TestBothTraceTierFamiliesCarryAScopeVersion(t *testing.T) {
 	sg := servicegraph.NewRegistry(servicegraph.Config{}, nil)
 	sg.Record(servicegraph.Edge{

@@ -2,13 +2,9 @@
 
 package services
 
-// A Service deleted and recreated under the SAME name gets a fresh UID. The
-// index is keyed by UID, so if the Delete event is ever missed — which
-// DeltaFIFO.Replace makes possible, since it synthesizes Deleted only for keys
-// ABSENT from a relist — the old record becomes unreachable and immortal: it
-// keeps matching pods and keeps yielding targets from a configuration that no
-// longer exists. Same failure, same guard and same test shape as
-// internal/store/samename_regression_test.go.
+// A Service recreated under the same name gets a fresh UID, and a relist can
+// swallow the predecessor's Delete. The index is keyed by UID, so without the name
+// guard the old record keeps yielding targets forever.
 
 import (
 	"testing"
@@ -33,10 +29,8 @@ func svcNamed(uid types.UID, name string, annotations map[string]string) *corev1
 
 func TestRecreatedServiceReplacesItsPredecessor(t *testing.T) {
 	ix := NewIndex()
-	// The original opted into scraping.
 	ix.Upsert(svcNamed("uid-old", "web", map[string]string{"prometheus.io/scrape": "true"}))
-	// Recreated under the same name with the annotation REMOVED, and with no
-	// Delete for the predecessor — the relist-gap case.
+	// Recreated with the annotation removed and no Delete for the predecessor.
 	ix.Upsert(svcNamed("uid-new", "web", nil))
 
 	matched := matching(ix, "ns", map[string]string{"app": "web"})
@@ -54,8 +48,7 @@ func TestRecreatedServiceReplacesItsPredecessor(t *testing.T) {
 	}
 }
 
-// A Delete for the PREDECESSOR arriving after the successor already claimed
-// the name must not unindex the successor.
+// A late Delete for the predecessor must not unindex the successor.
 func TestLateDeleteOfPredecessorKeepsSuccessor(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(svcNamed("uid-old", "web", nil))
@@ -65,18 +58,14 @@ func TestLateDeleteOfPredecessorKeepsSuccessor(t *testing.T) {
 	if matched := matching(ix, "ns", map[string]string{"app": "web"}); len(matched) != 1 || matched[0].UID != "uid-new" {
 		t.Fatalf("successor lost to a late predecessor delete: %+v", matched)
 	}
-	// And deleting the successor really does empty the index.
 	ix.Delete("ns", "uid-new")
 	if matched := matching(ix, "ns", map[string]string{"app": "web"}); len(matched) != 0 {
 		t.Fatalf("index not empty after deleting the live service: %+v", matched)
 	}
 }
 
-// The DELETE side of the guard has to clean the name index, or byName grows by
-// one permanently-stale entry per deleted Service — and the next Service to
-// take that name is then treated as a replacement of a record that no longer
-// exists. Nothing else in the suite reads byName after a delete, so removing
-// the cleanup entirely left every test green.
+// A stale byName entry leaks, and makes the next Service to take the name look
+// like a replacement of a record that no longer exists.
 func TestDeleteClearsTheNameIndex(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(svcNamed("uid-a", "web", nil))
@@ -93,8 +82,7 @@ func TestDeleteClearsTheNameIndex(t *testing.T) {
 		t.Errorf("byName holds %d entries, want 1 (only the live Service)", n)
 	}
 
-	// And deleting the last Service in the namespace must leave nothing behind
-	// at all — that path also removes the namespace map, and an early return
+	// Deleting the last Service also removes the namespace map; an early return
 	// there would skip the name cleanup.
 	ix.Delete("ns", "uid-b")
 	ix.mu.RLock()
@@ -105,9 +93,8 @@ func TestDeleteClearsTheNameIndex(t *testing.T) {
 	}
 }
 
-// The name key is namespaced. Without the namespace component, two Services
-// sharing a name in DIFFERENT namespaces would evict each other — and no test
-// in the package put the same name in two namespaces.
+// Without the namespace in the name key, equal names in different namespaces
+// would evict each other.
 func TestSameNameInDifferentNamespacesCoexist(t *testing.T) {
 	ix := NewIndex()
 	a := svcNamed("a1", "web", nil)
@@ -124,7 +111,6 @@ func TestSameNameInDifferentNamespacesCoexist(t *testing.T) {
 		}
 	}
 
-	// Replacing the one in namespace "a" must not disturb namespace "b".
 	a2 := svcNamed("a2", "web", nil)
 	a2.Namespace = "a"
 	ix.Upsert(a2)
@@ -136,7 +122,6 @@ func TestSameNameInDifferentNamespacesCoexist(t *testing.T) {
 	}
 }
 
-// Distinct names in one namespace must be unaffected by the name guard.
 func TestDistinctNamesCoexist(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(svcNamed("uid-a", "web", nil))
@@ -146,8 +131,6 @@ func TestDistinctNamesCoexist(t *testing.T) {
 	}
 }
 
-// An ordinary update (same UID, same name) must replace in place, not
-// duplicate or self-evict.
 func TestUpdateInPlaceKeepsOneRecord(t *testing.T) {
 	ix := NewIndex()
 	ix.Upsert(svcNamed("uid-a", "web", map[string]string{"prometheus.io/scrape": "true"}))

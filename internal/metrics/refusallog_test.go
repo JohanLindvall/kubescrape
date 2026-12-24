@@ -3,54 +3,27 @@
 package metrics
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"math"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
+
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// syncBuf collects log output that may be written from a background goroutine
-// while the test reads it.
-type syncBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (s *syncBuf) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.Write(p)
-}
-
-func (s *syncBuf) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.buf.String()
-}
-
-func (s *syncBuf) Reset() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.buf.Reset()
-}
-
 // capture builds a Debug-level logfmt logger over a buffer.
-func capture() (*slog.Logger, *syncBuf) {
-	buf := &syncBuf{}
+func capture() (*slog.Logger, *testsupport.LogBuffer) {
+	buf := &testsupport.LogBuffer{}
 	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})), buf
 }
 
-// A NaN or Inf observation is refused, and used to be refused SILENTLY apart
-// from a process-wide counter — so "kubescrape_log_metrics_dropped_nan_total is
-// climbing" arrived with no way to reach the rule whose value extraction was
-// producing garbage.
+// A refused NaN or Inf observation must name the metric: the process-wide counter
+// alone cannot lead to the rule whose extraction is wrong.
 func TestNonFiniteObservationNamesTheMetric(t *testing.T) {
 	t0 := int64(1_700_600_000)
 	setTimeForTest(time.Unix(t0, 0))
@@ -78,9 +51,8 @@ func TestNonFiniteObservationNamesTheMetric(t *testing.T) {
 	}
 }
 
-// The cardinality cap DROPS observations and frees slots only through
-// idleness, so it is a Warn, not the Info it used to be — Info is reserved for
-// lifecycle an operator reads without asking.
+// The cardinality cap DROPS observations and frees slots only through idleness, so
+// it is a Warn.
 func TestCardinalityCapWarns(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_600_000, 0))
 	defer testEpoch.Store(0)
@@ -100,9 +72,8 @@ func TestCardinalityCapWarns(t *testing.T) {
 	}
 }
 
-// A failed export used to warn once per interval per node with no counterpart,
-// so an operator watching the lines stop could not tell a recovery from a
-// process that had stopped exporting at all.
+// An export outage logs one Warn, then a recovery line: silence alone could mean a
+// process that stopped exporting.
 func TestExportFailureTransitionsAndRecovers(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_600_000, 0))
 	defer testEpoch.Store(0)
@@ -134,8 +105,8 @@ func TestExportFailureTransitionsAndRecovers(t *testing.T) {
 	}
 }
 
-// A zero interval is a legal configuration that observes every line and
-// exports nothing — indistinguishable, from outside, from a working one.
+// A zero interval is legal, observes every line and exports nothing, so it must say
+// so.
 func TestZeroExportIntervalSaysSo(t *testing.T) {
 	log, buf := capture()
 	set, err := newTestSet([]Dynamic{{Name: "c", Type: CounterType, Value: "1", Match: []string{"m=1"}}}, WithLogger(log))
@@ -158,11 +129,9 @@ func TestZeroExportIntervalSaysSo(t *testing.T) {
 	}
 }
 
-// The re-offer buffer filling is REAL LOSS — the retention is what makes a
-// failed export at-least-once, so an evicted generation is observations no
-// export will ever carry. It was counted and never described, and the two bounds
-// (resources, samples) bind for different reasons and are tuned separately, so
-// the line has to say which one bound.
+// An evicted retained generation is REAL LOSS, so it is described as well as
+// counted. The two bounds (resources, samples) are tuned separately, so the line
+// must say which one bound.
 func TestRetentionEvictionIsDescribed(t *testing.T) {
 	log, buf := capture()
 	set := &DynamicMetricSet{log: log}

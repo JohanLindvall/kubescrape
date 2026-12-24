@@ -2,21 +2,10 @@
 
 package scrape
 
-// A pod declaring ONE container-port name on two containers. Kubernetes only
-// WARNS about that at admission, so it reaches the store, and the resolution
-// paths one request runs disagreed about it: the pod annotation resolved the
-// name to EVERY declaration (two targets) while the Service's named targetPort
-// and a monitor endpoint resolved it to the FIRST (one target) — the same pod,
-// the same name, two answers in one response.
-//
-// They now share ONE resolver (containerPortByName, whose doc carries the
-// first-declaration rule and the EndpointSlice/prometheus-operator fidelity
-// argument for it), and these tests are what hold every path to it. The
-// asymmetry that made the disagreement harmful is the point: the monitor path
-// resolves ONE URL by contract — MonitorTargetURL is the identity the server
-// dedups and merges on — so a path resolving a second port produced a target
-// no monitor endpoint could upgrade, i.e. a bare service-source target next to
-// a monitor-derived one carrying the CR's bearer token and drop rules.
+// Kubernetes only warns about one port name on two containers, so such pods
+// reach the store. Every path must resolve the name to the first declaration: a
+// monitor endpoint resolves one URL, so a second port on another path would be
+// a target without the monitor's credentials or drop rules.
 
 import (
 	"slices"
@@ -30,7 +19,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// dupPortNamePod declares "dup" twice, on two containers.
 func dupPortNamePod() kubemeta.Pod {
 	pod := basePod()
 	pod.Containers = []kubemeta.Container{
@@ -41,7 +29,6 @@ func dupPortNamePod() kubemeta.Pod {
 	return pod
 }
 
-// dupPortNameService selects it by that name.
 func dupPortNameService() *services.Service {
 	svc := baseService()
 	svc.Ports = []services.Port{{Name: "metrics", Port: 80, TargetPortName: "dup"}}
@@ -56,11 +43,6 @@ func targetPorts(ts []kubemeta.ScrapeTarget) []int32 {
 	return out
 }
 
-// EVERY path that turns a container-port NAME into a pod port must give one
-// answer for one pod: the first declaration. A path resolving a second port is
-// not merely inconsistent — the monitor path cannot follow it (one endpoint,
-// one URL), so the extra target is served with none of the configuration of
-// the CR that selected the pod.
 func TestEveryPortPathAgreesOnADuplicateName(t *testing.T) {
 	pod := dupPortNamePod()
 	svc := dupPortNameService()
@@ -83,8 +65,8 @@ func TestEveryPortPathAgreesOnADuplicateName(t *testing.T) {
 	}
 }
 
-// The other declarations are still reachable — by NUMBER, and without a port
-// annotation at all. Nothing here is a target that cannot be asked for.
+// The other declarations stay reachable by number, or without a port
+// annotation.
 func TestDuplicateNameOtherDeclarationsAreReachableByNumber(t *testing.T) {
 	pod := dupPortNamePod()
 	pod.Annotations[AnnotationPort] = "9100,9200"
@@ -98,8 +80,7 @@ func TestDuplicateNameOtherDeclarationsAreReachableByNumber(t *testing.T) {
 	}
 }
 
-// explain mirrors the derivation, so its verdict must resolve the same one
-// port — and must SAY that the name is declared twice, which is the one fact
+// Explain must resolve the same port and say the name is declared twice, which
 // the target list cannot show.
 func TestExplainSaysWhichDuplicateDeclarationResolved(t *testing.T) {
 	pod := dupPortNamePod()
@@ -121,7 +102,6 @@ func TestExplainSaysWhichDuplicateDeclarationResolved(t *testing.T) {
 			t.Errorf("verdict %+v does not say the name is declared twice", v)
 		}
 	}
-	// Parity with the derivation, entry by entry.
 	if got, want := resolvedPorts(podVerdicts), len(PodTargets(pod)); got != want {
 		t.Errorf("explain resolves %d pod-annotation ports, the derivation serves %d targets", got, want)
 	}
@@ -130,8 +110,6 @@ func TestExplainSaysWhichDuplicateDeclarationResolved(t *testing.T) {
 	}
 }
 
-// A name declared ONCE earns no note: the caveat must not become noise on
-// every named port in the cluster.
 func TestSingleDeclarationHasNoDuplicateNote(t *testing.T) {
 	pod := basePod()
 	pod.Annotations[AnnotationPort] = "metrics"
@@ -147,8 +125,8 @@ func TestSingleDeclarationHasNoDuplicateNote(t *testing.T) {
 	}
 }
 
-// The seen-port dedup still spans the whole resolution: a second service port
-// targeting the same name adds no target, and says so.
+// Dedup spans service ports: a second one targeting the same name adds no
+// target, and says so.
 func TestDuplicateNameDedupsAcrossServicePorts(t *testing.T) {
 	pod := dupPortNamePod()
 	svc := dupPortNameService()

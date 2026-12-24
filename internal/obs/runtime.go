@@ -20,19 +20,12 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/metrics"
 )
 
-// RuntimeHandler serves Prometheus text metrics on a dedicated registry for
-// the dedicated metrics listener (-metrics-listen): always the Go runtime and
-// process metrics (go_*, process_*), plus — when internal is true — the
-// kubescrape_* Registry metrics through the non-mutating Dump bridge.
+// RuntimeHandler serves the Go runtime and process metrics (go_*, process_*) and,
+// when internal is true, the kubescrape_* Registry metrics.
 //
-// The runtime metrics are deliberately NOT pushed over OTLP: they are
-// operator-facing process diagnostics, and a Prometheus scrape is how they are
-// consumed. The kubescrape_* metrics default to the OTLP push (Registry.Run);
-// the callers enable them here exactly when that push is off
-// (-self-metrics-interval=0), so one knob selects the delivery modality and
-// the two paths never double-deliver. Serving them is safe alongside a
-// hypothetical concurrent push because Dump touches none of the interval
-// state the exporter depends on.
+// Callers pass internal exactly when the OTLP self-metrics push is off
+// (-self-metrics-interval=0), so the two paths never both deliver. The runtime
+// metrics are never pushed over OTLP.
 func RuntimeHandler(internal bool) http.Handler {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector())
@@ -43,13 +36,10 @@ func RuntimeHandler(internal bool) http.Handler {
 	return promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
 }
 
-// registryCollector bridges an OTLP-push Registry onto a Prometheus scrape as
-// const metrics, via metrics.Registry.Dump (point-in-time, non-mutating). An
-// unchecked collector: the label sets are data-driven, so there is nothing
-// useful to Describe. reg is the registry it serves — always the process's
-// Registry in production; a field rather than the global so a test can drive
-// the refusal arm on a private registry instead of leaving a deliberately
-// broken series registered on the one every test in this package shares.
+// registryCollector bridges a Registry onto a Prometheus scrape as const metrics,
+// via Registry.Dump. It is an unchecked collector: the label sets are data-driven,
+// so there is nothing to Describe. reg is a field so tests can use a private
+// registry.
 type registryCollector struct{ reg *metrics.Registry }
 
 func (registryCollector) Describe(chan<- *prometheus.Desc) {}
@@ -78,32 +68,15 @@ func (c registryCollector) Collect(ch chan<- prometheus.Metric) {
 				}
 				m, err = prometheus.NewConstHistogram(desc, p.Count, p.Sum, buckets, values...)
 			default:
-				// Dump only ever reports the three kinds above (metrics.kindType
-				// refuses the rest), so this is a new kind that reached the
-				// bridge without a case here — a point vanishing from the
-				// exposition for a reason nothing else records.
+				// Dump reports only the three kinds above, so this is a new kind that
+				// has no case here.
 				err = fmt.Errorf("no Prometheus mapping for series kind %q", s.Kind)
 			}
 			if err != nil {
-				// NOT silently dropped. This is the /metrics exposition, which
-				// with -self-metrics-interval=0 is the ONLY delivery path for
-				// every kubescrape_* metric, so a discarded point is a series
-				// simply absent from the response and every alert written over
-				// it matching nothing — the same invisible shrinkage
-				// metrics.Registry already counts one layer down, on the same
-				// counter (kubescrape_self_metrics_points_skipped_total).
-				//
-				// What can refuse: NewDesc an invalid metric or label NAME
-				// (every one here is code-defined kubescrape_*, so that is a
-				// bug); NewConstMetric/NewConstHistogram a label-count
-				// mismatch (also a bug) AND a label VALUE that is not valid
-				// UTF-8. The last is reachable: most values are code-defined
-				// too, but some are operator-supplied strings — a readiness
-				// gate named after a flag value, and argv is not guaranteed
-				// to be UTF-8 — and nothing below this bridge validates one
-				// (metrics.truncLabelCut even keeps an already-invalid value's
-				// bytes rather than dropping the label). Either way the point
-				// is counted and named rather than silently absent.
+				// Count the refusal: this can be the only delivery path, where a
+				// missing point is a series every alert silently stops matching. It
+				// is reachable: a label value from an operator-supplied string (a
+				// gate named after a flag value) may not be valid UTF-8.
 				c.reg.NoteSkippedPoint(s.Name, err)
 				continue
 			}
@@ -112,25 +85,17 @@ func (c registryCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
-// ServeMetrics starts a dedicated HTTP listener serving RuntimeHandler on
-// /metrics, shut down by the returned func, which the caller must call.
-// It takes no context deliberately — see stopper. internal additionally serves the
-// kubescrape_* Registry metrics (callers pass "the OTLP self-metrics push is
-// disabled"). A separate port from the health and debug surface: the scrape
-// target is what a Prometheus/ServiceMonitor setup points at, while /debug and
-// /readyz are operator-facing and often reachable only inside the cluster. An
-// empty addr disables it.
+// ServeMetrics starts a dedicated HTTP listener serving RuntimeHandler on /metrics.
+// The caller must call the returned func to shut it down; it takes no context
+// deliberately (see stopper). An empty addr disables it.
 func ServeMetrics(addr string, internal bool, log *slog.Logger) (func(), error) {
 	if addr == "" {
 		return func() {}, nil
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", RuntimeHandler(internal))
-	// Bounded like the agent's debug server: this port is open to every pod
-	// (the chart's NetworkPolicy leaves the scrape port unscoped by design),
-	// and a client that opens a connection and then neither finishes its
-	// request nor closes holds a file descriptor on a process whose tailer
-	// needs one per log file. ReadHeaderTimeout alone bounds only the head.
+	// Bounded because every pod can reach this port, and a client that never
+	// finishes or closes holds a file descriptor the tailer needs.
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,
@@ -143,15 +108,8 @@ func ServeMetrics(addr string, internal bool, log *slog.Logger) (func(), error) 
 }
 
 // serve binds srv.Addr and serves srv on it in the background, returning its
-// stopper. The endpoint's name ("metrics", "pprof") and path only label the
-// error and the lines.
-//
-// The bind is SYNCHRONOUS so a failure reaches the caller. It used to be logged
-// from inside the goroutine and dropped: with -self-metrics-interval=0 — the
-// documented way to choose the scrape modality over the OTLP push — the metrics
-// port is the ONLY delivery path for every kubescrape_* metric, and the chart's
-// prometheus.io annotations keep pointing at a port that never opened. A dead
-// ingest listener is fatal for exactly this reason.
+// stopper. The bind is synchronous so that its failure reaches the caller: with the
+// OTLP push off, this port is the only delivery path for kubescrape_* metrics.
 func serve(srv *http.Server, name, path string, log *slog.Logger) (func(), error) {
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
@@ -166,27 +124,14 @@ func serve(srv *http.Server, name, path string, log *slog.Logger) (func(), error
 	return stopper(srv), nil
 }
 
-// ListenerShutdownTimeout bounds each ServeMetrics/ServePprof stopper's
-// Shutdown. Exported because both binaries defer those stoppers AFTER their own
-// shutdown sequence, so it is part of the termination-grace budget they are
-// tested against.
+// ListenerShutdownTimeout bounds each ServeMetrics/ServePprof stopper's Shutdown.
+// Both binaries run those after their own shutdown sequence, so it counts towards
+// the termination grace budget they are tested against.
 const ListenerShutdownTimeout = 5 * time.Second
 
-// stopper returns an idempotent shutdown func for srv.
-//
-// It deliberately does NOT arm the shutdown on ctx. Doing that is the obvious
-// reading of the doc comments these two listeners have always carried
-// ("shutting down when ctx is done"), and it is wrong: ctx is the PROCESS
-// signal context, so a context.AfterFunc fires at the SIGTERM instant — t=0 of
-// shutdown — and both diagnostic listeners would go dark for the whole
-// termination grace, which is 60s on the agent. That is precisely the window in
-// which an operator is scraping /metrics to watch the buffer drain, or
-// attaching to pprof to find out why shutdown is hanging. The listeners must
-// outlive the sequence they exist to observe.
-//
-// So the returned func is the ONLY shutdown, and both callers defer it — which
-// is what actually keeps the listener from leaking. The doc comments say that
-// now instead of promising ctx.
+// stopper returns an idempotent shutdown func for srv, which is its only shutdown.
+// It must not be tied to the process signal context: that ends when shutdown
+// starts, and the diagnostic listeners must stay up to observe the shutdown.
 func stopper(srv *http.Server) func() {
 	return sync.OnceFunc(func() {
 		sctx, cancel := context.WithTimeout(context.Background(), ListenerShutdownTimeout)
@@ -196,19 +141,11 @@ func stopper(srv *http.Server) func() {
 }
 
 // ServePprof starts a dedicated HTTP listener serving net/http/pprof under
-// /debug/pprof, shut down by the returned func, which the caller must call.
-// It takes no context deliberately — see stopper.
+// /debug/pprof. The caller must call the returned func to shut it down (see
+// stopper). An empty addr disables it.
 //
-// Its own port, separate from both the metrics endpoint and the
-// health/debug surface: profiles expose goroutine stacks and heap contents, so
-// the port that carries them is the one you firewall, bind to localhost, or
-// leave unset. Empty addr disables it.
-//
-// The bind is synchronous and its failure returned, like ServeMetrics (serve).
-// The consequence is milder here — this listener is opt-in, and an unset flag
-// produces no log line at all while a bind failure produces exactly one Error,
-// so the two states were already distinguishable — but a caller that asked for
-// a port and did not get one should not have to read the log to find out.
+// It has its own port because profiles expose goroutine stacks and heap contents,
+// so an operator can firewall it or bind it to localhost.
 func ServePprof(addr string, log *slog.Logger) (func(), error) {
 	if addr == "" {
 		return func() {}, nil
@@ -219,11 +156,7 @@ func ServePprof(addr string, log *slog.Logger) (func(), error) {
 	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
-	// No WriteTimeout here: /debug/pprof/profile?seconds=N streams for as long
-	// as it was asked to, and a write deadline would cut a 30-second CPU
-	// profile short. The read side and idle keep-alives are bounded as on the
-	// metrics port — ReadTimeout covers reading the REQUEST, which a profile
-	// GET finishes at once, so it neither cancels nor shortens a long profile.
+	// No WriteTimeout: it would cut a long profile?seconds=N short.
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           mux,

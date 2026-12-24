@@ -2,24 +2,15 @@
 
 package cli
 
-// The flag blocks both binaries register identically. Each main used to
-// register its own copy of these, held equal by nothing, and the help text had
-// already micro-drifted ("per-export timeout" vs "per-export-attempt timeout",
-// an -otlp-insecure hint present on one side only). Registered ONCE here, a
-// default or wording edit reaches both binaries by construction; what remains
-// per-main is exactly what genuinely differs — the agent's retry/backoff/
-// max-send-bytes knobs, the service's repeatable -otlp-header, and the two
-// help hints RegisterObsFlags takes as parameters.
+// The flag blocks both binaries share, so that defaults and help cannot drift.
 
 import (
 	"flag"
 	"time"
 )
 
-// OTLPFlags holds the values behind the shared -otlp-* exporter flag block.
-// The fields are the flag pointers, valid to read after the set is parsed;
-// otlpexport.ConfigFromFlags maps them onto a Config (the agent adds its retry
-// fields, the service its headers) and SummaryAttrs reports them.
+// OTLPFlags holds the values behind the shared -otlp-* exporter flag block, valid
+// after the set is parsed. otlpexport.ConfigFromFlags maps them onto a Config.
 type OTLPFlags struct {
 	Endpoint           *string
 	Protocol           *string
@@ -32,10 +23,7 @@ type OTLPFlags struct {
 	Timeout            *time.Duration
 }
 
-// RegisterOTLPFlags registers the nine -otlp-* flags shared by both binaries
-// on fs. endpointHelp is the one line that legitimately differs: the service's
-// exporter carries only its self-metrics and its help says so, while the
-// agent's carries every pipeline.
+// RegisterOTLPFlags registers the -otlp-* flags shared by both binaries on fs.
 func RegisterOTLPFlags(fs *flag.FlagSet, endpointHelp string) *OTLPFlags {
 	return &OTLPFlags{
 		Endpoint:           fs.String("otlp-endpoint", "otel-collector.monitoring:4317", endpointHelp),
@@ -50,11 +38,8 @@ func RegisterOTLPFlags(fs *flag.FlagSet, endpointHelp string) *OTLPFlags {
 	}
 }
 
-// SummaryAttrs is the block as the "effective destinations" startup line
-// reports it: every one of the nine flags, under fixed keys, credentials only
-// as the PATH they are read from. One list for both binaries, because each
-// main hand-picked its own and the service's had dropped the two that change
-// what goes on the wire (compression, and TLS verification switched off).
+// SummaryAttrs is the block as the "effective destinations" startup line reports
+// it: every flag, with credentials only as the path they are read from.
 func (f *OTLPFlags) SummaryAttrs() []any {
 	return []any{
 		"otlpEndpoint", *f.Endpoint,
@@ -69,10 +54,7 @@ func (f *OTLPFlags) SummaryAttrs() []any {
 	}
 }
 
-// ObsFlags holds the values behind the shared process-observability flag
-// block: the metrics and pprof listeners of the three-listener story, the
-// self-metrics cadence, and the process logger's level (SetupLogging consumes
-// it).
+// ObsFlags holds the values behind the shared process-observability flag block.
 type ObsFlags struct {
 	MetricsListen       *string
 	PprofListen         *string
@@ -80,11 +62,8 @@ type ObsFlags struct {
 	LogLevel            *string
 }
 
-// RegisterObsFlags registers the shared observability flags on fs. The two
-// hints that genuinely differ between the binaries are parameters: binary
-// names the process in the self-metrics help ("service"/"agent"), and
-// listenServes names what the binary's own -listen port carries ("the API" /
-// "the debug/health surface") in the metrics-listen help.
+// RegisterObsFlags registers the shared observability flags on fs. binary names
+// the process, and listenServes what its -listen port carries, in the help text.
 func RegisterObsFlags(fs *flag.FlagSet, binary, listenServes string) *ObsFlags {
 	return &ObsFlags{
 		MetricsListen: fs.String("metrics-listen", ":9090",
@@ -93,10 +72,6 @@ func RegisterObsFlags(fs *flag.FlagSet, binary, listenServes string) *ObsFlags {
 			"listen address for net/http/pprof under /debug/pprof, on its own port (empty disables). Off by default and separate from -listen and -metrics-listen: profiles expose goroutine stacks and heap contents, so this is the port to firewall or bind to localhost"),
 		SelfMetricsInterval: fs.Duration("self-metrics-interval", time.Minute,
 			"export the "+binary+"'s own metrics over OTLP at this interval (0 disables)"),
-		// There is no -log-format. The process logs logfmt, always: one format
-		// means every consumer parses the same bytes, and it means the format's
-		// correctness is a property internal/cli holds (see NewLogfmtHandler)
-		// rather than a per-deployment choice between two half-checked ones.
 		LogLevel: fs.String("log-level", "info", "log level: debug, info, warn, error. Output is logfmt (key=value), always — there is no format flag"),
 	}
 }

@@ -2,20 +2,16 @@
 
 package journald
 
-// Tests for the reader's OBSERVABILITY contracts: the repairs it makes to an
-// entry before exporting it change the record the operator receives and are
-// invisible in that record, so each needs a counter for the rate and a
-// throttled line for the unit.
+// The reader's repairs change the record the operator receives without showing in it, so
+// each needs a counter for the rate and a throttled line naming the unit.
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -23,35 +19,17 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-type journalCapture struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (c *journalCapture) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.Write(p)
-}
-
-func (c *journalCapture) String() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.String()
-}
-
-func captureLog(r *Reader, level slog.Level) *journalCapture {
-	c := &journalCapture{}
+func captureLog(r *Reader, level slog.Level) *testsupport.LogBuffer {
+	c := &testsupport.LogBuffer{}
 	r.log = slog.New(slog.NewTextHandler(c, &slog.HandlerOptions{Level: level}))
 	return c
 }
 
-// TestInvalidUTF8IsCountedAndNamesItsUnit. The journal stores raw BYTES, so a
-// producer writing binary makes the exported body differ from what it wrote —
-// silently, because a replacement rune looks exactly like a character the
-// producer chose. The unit is the actionable half and the counter is the rate.
+// The journal stores raw bytes, and a replacement rune looks like a character the
+// producer chose, so the repair must be reported.
 func TestInvalidUTF8IsCountedAndNamesItsUnit(t *testing.T) {
 	r := sanitizer(1 << 20)
 	logs := captureLog(r, slog.LevelInfo)
@@ -69,8 +47,8 @@ func TestInvalidUTF8IsCountedAndNamesItsUnit(t *testing.T) {
 		t.Fatalf("the repair did not name its unit; got:\n%s", out)
 	}
 
-	// THROTTLED: a unit that logs raw bytes does it on every message, so the
-	// line must not follow the entry rate. The counter still does.
+	// A unit that logs raw bytes does it on every message, so the line is throttled;
+	// the counter is not.
 	for range 20 {
 		r.sanitize("ok \xff bytes", "binary-logger.service")
 	}
@@ -82,8 +60,6 @@ func TestInvalidUTF8IsCountedAndNamesItsUnit(t *testing.T) {
 	}
 }
 
-// TestValidMessageReportsNoDefect: the counter must mean something, so the
-// overwhelmingly common path may not touch it.
 func TestValidMessageReportsNoDefect(t *testing.T) {
 	r := sanitizer(1 << 20)
 	before := obs.JournalEntryDefects.WithLabelValues(defectInvalidUTF8).Value()
@@ -95,13 +71,8 @@ func TestValidMessageReportsNoDefect(t *testing.T) {
 	}
 }
 
-// TestTruncationPastTheInvalidBytesReportsNoDefect pins the deliberate
-// asymmetry: only the SURVIVING bytes are probed, so an over-cap message whose
-// invalid bytes fall past the cut exports a body byte-identical to what the
-// producer wrote for as far as it goes. The truncation itself is already
-// carried by log.truncated and kubescrape_journal_truncated_total; reporting a
-// UTF-8 defect for bytes nobody receives would be a false positive on a
-// counter an operator is meant to act on.
+// Only the surviving bytes are probed. Invalid bytes past the cut reach nobody, so
+// reporting them would be a false positive; the truncation is reported separately.
 func TestTruncationPastTheInvalidBytesReportsNoDefect(t *testing.T) {
 	r := sanitizer(8)
 	before := obs.JournalEntryDefects.WithLabelValues(defectInvalidUTF8).Value()
@@ -114,10 +85,8 @@ func TestTruncationPastTheInvalidBytesReportsNoDefect(t *testing.T) {
 	}
 }
 
-// TestMissingTimestampIsCountedAndNamesItsUnit. An entry with no realtime stamp
-// is dated with the AGENT's clock, which looks exactly as authoritative as the
-// producer's and is what makes a post-restart backlog appear to have happened
-// all at once.
+// An entry with no realtime stamp is dated with the agent's clock, which looks as
+// authoritative as the producer's.
 func TestMissingTimestampIsCountedAndNamesItsUnit(t *testing.T) {
 	r := New(Config{MaxEntryBytes: 1 << 20, BatchSize: 10, MaxBatchBytes: 1 << 20})
 	logs := captureLog(r, slog.LevelInfo)
@@ -135,16 +104,13 @@ func TestMissingTimestampIsCountedAndNamesItsUnit(t *testing.T) {
 		t.Fatalf("the substitution did not name its unit; got:\n%s", out)
 	}
 
-	// An entry that DOES carry a stamp reports nothing.
 	r.ingest(rawEntry{unit: "ok.service", priority: "6", realtime: time.Now()}, "hello", 0)
 	if got := obs.JournalEntryDefects.WithLabelValues(defectNoTimestamp).Value() - before; got != 1 {
 		t.Fatalf("%s counted %v after a stamped entry, want it unchanged at 1", defectNoTimestamp, got)
 	}
 }
 
-// TestExportRecoveryIsReported: without it a collector outage ends in silence
-// that reads exactly like the reader having stopped, and the only evidence
-// delivery resumed is a counter that stops moving.
+// Without a recovery line, the end of an outage reads like the reader having stopped.
 func TestExportRecoveryIsReported(t *testing.T) {
 	r := New(Config{MaxEntryBytes: 1 << 20, BatchSize: 10, MaxBatchBytes: 1 << 20})
 	logs := captureLog(r, slog.LevelInfo)
@@ -152,8 +118,7 @@ func TestExportRecoveryIsReported(t *testing.T) {
 	for range 4 {
 		r.exportOutage.Fail(time.Now().Add(-90*time.Second), 0)
 	}
-	// flushRetry's success arm, reached with an empty batch (flush returns nil
-	// immediately), which is the settled state a recovered export leaves.
+	// An empty batch makes flush succeed at once, reaching flushRetry's success arm.
 	if err := r.flushRetry(t.Context()); err != nil {
 		t.Fatalf("flushRetry: %v", err)
 	}
@@ -164,7 +129,6 @@ func TestExportRecoveryIsReported(t *testing.T) {
 	if n := r.exportOutage.Failures(); n != 0 {
 		t.Fatalf("exportOutage.Failures() = %d after recovery, want 0", n)
 	}
-	// Quiet in the steady state.
 	if err := r.flushRetry(t.Context()); err != nil {
 		t.Fatalf("flushRetry: %v", err)
 	}
@@ -173,20 +137,14 @@ func TestExportRecoveryIsReported(t *testing.T) {
 	}
 }
 
-// TestOneDefectClassDoesNotSuppressTheOther. The two read-side repairs are
-// independent conditions with different remedies, and they co-occur on exactly
-// the same kind of unit — one emitting raw bytes is also the kind that arrives
-// without a realtime stamp. Under a single keyless throttle whichever fired
-// first silenced the other for the whole window, so a node could be
-// substituting its own clock for every entry of a unit with nothing in the log
-// to say so and only a counter climbing.
+// The two defects have different remedies and co-occur on the same units, so one
+// throttle for both would let whichever fired first silence the other.
 func TestOneDefectClassDoesNotSuppressTheOther(t *testing.T) {
 	r := New(Config{MaxEntryBytes: 1 << 20, BatchSize: 10, MaxBatchBytes: 1 << 20})
 	logs := captureLog(r, slog.LevelInfo)
 
-	// Invalid UTF-8 first, claiming its own window.
 	r.sanitize("ok \xff bytes", "binary-logger.service")
-	// The other class, immediately afterwards and well inside that window.
+	// The other class, well inside that window.
 	r.ingest(rawEntry{unit: "clockless.service", priority: "6"}, "hello", 0)
 
 	out := logs.String()
@@ -196,7 +154,6 @@ func TestOneDefectClassDoesNotSuppressTheOther(t *testing.T) {
 	if !strings.Contains(out, "carried no timestamp") || !strings.Contains(out, "unit=clockless.service") {
 		t.Fatalf("the missing-timestamp substitution was suppressed by the UTF-8 warning's throttle; got:\n%s", out)
 	}
-	// Each class is still throttled within itself.
 	for range 5 {
 		r.sanitize("ok \xff bytes", "binary-logger.service")
 		r.ingest(rawEntry{unit: "clockless.service", priority: "6"}, "hello", 0)
@@ -209,14 +166,8 @@ func TestOneDefectClassDoesNotSuppressTheOther(t *testing.T) {
 	}
 }
 
-// TestPerUnitDebugAnswersWhyAUnitIsNotShipping. Below the aggregate counters
-// the reader had nothing to say about an individual unit, so the commonest
-// operator question — "kubelet.service is in the journal, where are its logs?"
-// — was unanswerable without a packet capture: the two candidate answers
-// (nothing is arriving; the rules are dropping it) look identical from
-// kubescrape_journal_entries_total alone. The report is per BATCH and per UNIT,
-// never per entry, and every part of it is behind an Enabled guard because slog
-// evaluates arguments eagerly.
+// The aggregate counters cannot tell a unit whose entries never arrive from one whose
+// entries the rules drop. The report is per batch and unit, never per entry.
 func TestPerUnitDebugAnswersWhyAUnitIsNotShipping(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", MatchRegexp: []string{"__line__=healthz"}},
@@ -242,42 +193,38 @@ func TestPerUnitDebugAnswersWhyAUnitIsNotShipping(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); r.Run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	waitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
-	// The cursor commit, which a restart depends on, is the last line of the
-	// report: waiting for an earlier one reads the log before it is complete.
-	waitFor(t, "the cursor commit report", func() bool { return strings.Contains(logs.String(), "journal cursor committed") })
+	testsupport.WaitFor(t, "the kept entry exported", func() bool { return len(exp.records()) == 1 })
+	// The cursor commit is the last line of the report; waiting for an earlier one
+	// would read the log before it is complete.
+	testsupport.WaitFor(t, "the cursor commit report", func() bool { return strings.Contains(logs.String(), "journal cursor committed") })
 
 	out := logs.String()
-	// Which units the journal will hand over at all: the match set is applied
-	// inside libsystemd, so a unit missing from it never reaches this process.
+	// The match set is applied inside libsystemd, so a unit missing from it never
+	// reaches this process.
 	if !strings.Contains(out, "journal source opened") || !strings.Contains(out, "start=tail") ||
 		!strings.Contains(out, "units=kubelet.service,containerd.service") {
 		t.Fatalf("the source's position and match set were not reported; got:\n%s", out)
 	}
-	// The unit IS arriving...
 	if !strings.Contains(out, "journal unit active") || !strings.Contains(out, "unit=kubelet.service") {
 		t.Fatalf("no per-unit line, so an arriving unit cannot be told from a silent one; got:\n%s", out)
 	}
-	// ...and entries vs records is what separates "nothing arrived" from "the
-	// rules dropped it".
+	// Entries versus records separates "nothing arrived" from "the rules dropped
+	// it".
 	if !strings.Contains(out, "entries=3") || !strings.Contains(out, "records=1") {
 		t.Fatalf("the batch report did not separate ingested entries from delivered records; got:\n%s", out)
 	}
 }
 
-// TestPerUnitDebugCostsNothingAtInfo pins the guard. The tally walks the batch
-// and fills a map; slog evaluates arguments eagerly, so an unguarded report
-// pays that on every flush at Info — the exact defect this campaign found
-// elsewhere — while emitting nothing at all.
+// The tally walks the batch and slog evaluates arguments eagerly, so an unguarded report
+// would cost that on every flush at Info.
 func TestPerUnitDebugCostsNothingAtInfo(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector adds bookkeeping allocations")
 	}
 	r := New(Config{MaxEntryBytes: 1 << 20, BatchSize: 1000, MaxBatchBytes: 1 << 20})
 	captureLog(r, slog.LevelInfo)
-	// Enough distinct units that the counts boxed into the Debug call cannot
-	// come from the runtime's small-integer cache: an unguarded report is 3
-	// allocations here, a guarded one is none.
+	// Enough distinct units that the counts boxed into the Debug call cannot come
+	// from the runtime's small-integer cache.
 	for i := range 300 {
 		r.ingest(mkEntry("c", fmt.Sprintf("unit-%d.service", i), "hello", "6"), "hello", 0)
 	}
@@ -294,10 +241,8 @@ func TestPerUnitDebugCostsNothingAtInfo(t *testing.T) {
 	}
 }
 
-// TestPositionWriteFailureWarnsOnceAndRecovers. The positions file is the SAME
-// store the tailer writes, and is throttled like it. A read-only
-// mount or a full disk persists, so the useful information is the first line,
-// a periodic reminder and the line that says it is over.
+// A read-only mount or a full disk persists, so it warns once, repeats periodically and
+// reports the recovery.
 func TestPositionWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root writes into a read-only directory anyway")
@@ -367,12 +312,9 @@ func TestPositionWriteFailureWarnsOnceAndRecovers(t *testing.T) {
 	count(failed, 3, "the first failure of a new outage")
 }
 
-// TestPerUnitDebugNamesWhatTheResourceCarries. The per-unit line exists to be
-// matched against the exported resources, so it must group and name exactly as
-// convert does: an entry carrying neither a unit nor a syslog identifier is the
-// resource named "journald" (it used to be reported as unit=""), and a syslog
-// identifier that equals a real unit's name is a SEPARATE group — two resources,
-// so two lines, where the report used to fold them into one tally.
+// The per-unit line is matched against the exported resources, so it must group and name
+// as convert does: an entry with neither unit nor identifier is "journald", and an
+// identifier equal to a real unit's name is a separate group.
 func TestPerUnitDebugNamesWhatTheResourceCarries(t *testing.T) {
 	r := New(Config{MaxEntryBytes: 1 << 20, BatchSize: 100, MaxBatchBytes: 1 << 20})
 	logs := captureLog(r, slog.LevelDebug)
@@ -393,9 +335,8 @@ func TestPerUnitDebugNamesWhatTheResourceCarries(t *testing.T) {
 	}
 }
 
-// An entry without a unit is named by its syslog identifier, which the journal
-// stores as raw bytes too: unrepaired, the resource name alone can get a whole
-// payload refused.
+// A syslog identifier is raw bytes too; unrepaired, the resource name alone can get a
+// whole payload refused.
 func TestInvalidIdentifierIsRepairedBeforeExport(t *testing.T) {
 	bad := mkEntry("c00", "", "m", "6")
 	bad.ident = "caf\xe9-daemon"
@@ -405,7 +346,7 @@ func TestInvalidIdentifierIsRepairedBeforeExport(t *testing.T) {
 
 	before := obs.JournalEntryDefects.WithLabelValues("invalid_identifier").Value()
 	exp, _ := startReader(t, Config{}, []rawEntry{bad, good}, false, 0)
-	waitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
+	testsupport.WaitFor(t, "2 records", func() bool { return len(exp.records()) == 2 })
 
 	exp.mu.Lock()
 	defer exp.mu.Unlock()

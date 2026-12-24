@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for the tailer core (tailer.go): Config/New, sweep scheduling and
-// idle-close fd management.
 package tailer
 
 import (
@@ -15,9 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/collector/pdata/pcommon"
+
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
-	"go.opentelemetry.io/collector/pdata/pcommon"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
 func TestTailAndExport(t *testing.T) {
@@ -27,32 +27,27 @@ func TestTailAndExport(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// The file appears after the tailer starts, so it is read from the top.
+	// The file appears after start, so it is read from the top.
 	writeLog(t, dir,
 		"2026-07-05T10:00:00Z stdout F hello",
 		"2026-07-05T10:00:01Z stderr F oops",
 		"2026-07-05T10:00:02Z stdout P multi ",
 		"2026-07-05T10:00:03Z stdout F line",
 	)
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 log records")
+	testsupport.WaitFor(t, "3 log records", func() bool { return len(exp.get()) == 3 })
 
 	got := exp.get()
 	if got[0] != "hello" || got[1] != "oops" || got[2] != "multi line" {
 		t.Fatalf("records = %v", got)
 	}
 
-	// Appends are picked up incrementally.
 	writeLog(t, dir, "2026-07-05T10:00:04Z stdout F more")
-	waitFor(t, func() bool { return len(exp.get()) == 4 }, "4th record")
+	testsupport.WaitFor(t, "4th record", func() bool { return len(exp.get()) == 4 })
 }
 
-// TestEventSweepsNotStarvedByContinuousWrites guards the debounce against
-// per-event re-arming: a file written more often than the debounce interval
-// must still get event-driven sweeps (the poll interval here is far too long
-// to deliver anything within the test deadline). With per-event Reset the
-// debounce timer never fires under sustained writes, sweeps degrade to the
-// poll fallback, and sub-poll-interval rename rotations silently lose whole
-// segments.
+// The debounce must not re-arm per event: under sustained writes it would never fire,
+// sweeps would fall back to polling, and a rename rotation shorter than the poll interval
+// would lose whole segments.
 func TestEventSweepsNotStarvedByContinuousWrites(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -70,9 +65,8 @@ func TestEventSweepsNotStarvedByContinuousWrites(t *testing.T) {
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// Continuous writes: an event at least every few milliseconds.
 	writerCtx, cancelWriter := context.WithCancel(t.Context())
-	defer cancelWriter() // stop the writer BEFORE the stop() deferred above; t.Context() alone ends after it
+	defer cancelWriter() // before the stop() deferred above; t.Context() ends only after it
 	go func() {
 		for i := 0; writerCtx.Err() == nil; i++ {
 			writeLog(t, dir, timeNowCRI()+" stdout F line"+strconv.Itoa(i))
@@ -80,16 +74,12 @@ func TestEventSweepsNotStarvedByContinuousWrites(t *testing.T) {
 		}
 	}()
 
-	waitFor(t, func() bool { return len(exp.get()) > 0 }, "event-driven sweep exports under sustained writes")
+	testsupport.WaitFor(t, "event-driven sweep exports under sustained writes", func() bool { return len(exp.get()) > 0 })
 }
 
-// TestIdleCloseReleasesAndReopens: a fully-caught-up idle file's fd closes
-// after IdleClose — through HOUSEKEEPING, the production wiring, not a direct
-// closeIdleFiles call — and the file transparently reopens and resumes on new
-// activity without loss or duplication. It is driven synchronously and asserts
-// the release itself: the earlier Run-based version only checked that the
-// second line arrived, which it does with the fd never closed, so it passed
-// with closeIdleFiles removed from housekeeping.
+// A caught-up idle file's fd closes through housekeeping, the production wiring, and
+// reopens on activity without loss or duplication. The release itself is asserted: later
+// delivery works with the fd open too.
 func TestIdleCloseReleasesAndReopens(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -105,7 +95,6 @@ func TestIdleCloseReleasesAndReopens(t *testing.T) {
 		"first line exported")
 	f := tl.files[path]
 
-	// Age the file's mtime past IdleClose, and let one sweep observe it.
 	old := time.Now().Add(-time.Minute)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
@@ -129,16 +118,14 @@ func TestIdleCloseReleasesAndReopens(t *testing.T) {
 	}
 }
 
-// drop drains a vanished file into the batch and releases it unconditionally
-// (test helper; production uses drainGone/release so the fd outlives a failed
-// export).
+// drop drains and releases a vanished file at once. Production uses drainGone and release,
+// so the fd outlives a failed export.
 func (t *Tailer) drop(f *file) {
 	t.drainGone(context.Background(), f)
 	t.release(f)
 }
 
-// idleFile builds a tracked, resolved file with `content` already on disk and
-// the tailer caught up to `committed`.
+// idleFile tracks and resolves a file holding `content`, caught up to `committed`.
 func idleFile(t *testing.T, tl *Tailer, dir, content string, committed int64) *file {
 	t.Helper()
 	path := filepath.Join(dir, logName)
@@ -164,16 +151,14 @@ func idleFile(t *testing.T, tl *Tailer, dir, content string, committed int64) *f
 	return f
 }
 
-// The zero-loss baseline: a file whose fd is still held recovers its unread
-// tail from an UNLINKED inode, because the fd is the only handle left to it.
-// This is what -logs-idle-close is off by default to protect.
+// The held fd is the only handle to an unlinked inode's unread tail, which is why
+// -logs-idle-close is off by default.
 func TestDropRecoversUnlinkedTailWithFDHeld(t *testing.T) {
 	dir := t.TempDir()
 	tl := newTestTailer(dir, "", &fakeExporter{})
 	first := timeNowCRI() + " stdout F first\n"
 	f := idleFile(t, tl, dir, first, int64(len(first)))
 
-	// The container writes its last line; the log file is then removed.
 	last := timeNowCRI() + " stdout F LAST-LINE\n"
 	fh, err := os.OpenFile(f.path, os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
@@ -193,17 +178,14 @@ func TestDropRecoversUnlinkedTailWithFDHeld(t *testing.T) {
 	}
 }
 
-// The counterpart: with the fd released (as -logs-idle-close does), the
-// unlinked inode is unreachable and its tail is lost. This test PINS that
-// trade-off — it is why the flag defaults to 0. If someone makes idle-close
-// the default again, this is the guarantee they are giving up.
+// The accepted cost of -logs-idle-close: once the fd is released, an unlinked inode's tail
+// is lost.
 func TestIdleCloseForfeitsUnlinkedTail(t *testing.T) {
 	dir := t.TempDir()
 	tl := newTestTailer(dir, "", &fakeExporter{})
 	first := timeNowCRI() + " stdout F first\n"
 	f := idleFile(t, tl, dir, first, int64(len(first)))
 
-	// Idle-close releases the fd (the file was caught up at that moment).
 	_ = f.f.Close()
 	f.f = nil
 
@@ -227,7 +209,7 @@ func TestIdleCloseForfeitsUnlinkedTail(t *testing.T) {
 	}
 }
 
-// New() defaulting: batch size, rate burst 2x limit.
+// The rate burst defaults to 2x the limit.
 func TestNewConfigDefaults(t *testing.T) {
 	tl := New(Config{Dir: "/tmp", RateLimit: 5, Metadata: fakeMeta{}, Exporter: nullExporter{}})
 	if tl.cfg.RateBurst != 10 {
@@ -241,9 +223,8 @@ func TestNewConfigDefaults(t *testing.T) {
 	}
 }
 
-// closeIdleFiles' must-not-close guards: an idle deadline never pulls the fd
-// of a file with uncommitted data, a rate-limit pause, or unread bytes on
-// disk (the re-stat race guard).
+// The deadline never closes a file with uncommitted data, a rate-limit pause or unread
+// bytes on disk.
 func TestIdleCloseGuards(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -256,12 +237,12 @@ func TestIdleCloseGuards(t *testing.T) {
 	tl.scanDir(nil, false)
 	path := filepath.Join(dir, logName)
 
-	// (a) uncommitted data (export failing): fd must stay.
+	// (a) uncommitted data.
 	exp.mu.Lock()
 	exp.fail = 3
 	exp.mu.Unlock()
 	tl.sweep(ctx, true)
-	tl.flush(ctx) // fails; readPos rewound to committed=0 but content unshipped
+	tl.flush(ctx) // fails and rewinds to committed=0
 	f := tl.files[path]
 	tl.sweep(ctx, true) // re-reads: readPos > committed
 	if f.readPos == f.committed {
@@ -274,7 +255,6 @@ func TestIdleCloseGuards(t *testing.T) {
 		t.Fatal("idle-close pulled the fd of a file with uncommitted data")
 	}
 
-	// Deliver everything; now the file is caught up.
 	exp.mu.Lock()
 	exp.fail = 0
 	exp.mu.Unlock()
@@ -283,8 +263,7 @@ func TestIdleCloseGuards(t *testing.T) {
 		t.Fatalf("file not caught up (readPos=%d committed=%d)", f.readPos, f.committed)
 	}
 
-	// (b) bytes appended after the last read (unswept write): the re-stat
-	// guard must keep the fd even though the deadline passed.
+	// (b) bytes written after the last sweep: closeIdleFiles stats the file again.
 	writeLog(t, dir, "2026-07-05T10:00:01Z stdout F unswept")
 	time.Sleep(5 * time.Millisecond)
 	tl.lastIdleScan = time.Time{}
@@ -295,7 +274,7 @@ func TestIdleCloseGuards(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 
-	// (c) a rate-limit paused file keeps its fd.
+	// (c) a rate-limit pause.
 	f.limited = true
 	time.Sleep(5 * time.Millisecond)
 	tl.lastIdleScan = time.Time{}
@@ -305,14 +284,14 @@ func TestIdleCloseGuards(t *testing.T) {
 	}
 	f.limited = false
 
-	// Control: with every guard clear, the deadline DOES close the fd.
+	// Control: with every guard clear, the deadline closes the fd.
 	time.Sleep(5 * time.Millisecond)
 	tl.lastIdleScan = time.Time{}
 	tl.closeIdleFiles()
 	if f.f != nil {
 		t.Fatal("idle-close kept the fd of a fully-caught-up idle file")
 	}
-	// And activity reopens it with identity re-verified.
+	// Activity reopens it, verifying identity again.
 	writeLog(t, dir, "2026-07-05T10:00:02Z stdout F reopened")
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
@@ -321,15 +300,14 @@ func TestIdleCloseGuards(t *testing.T) {
 	}
 }
 
-// closeIdle drives one file through idle-close: age its mtime past IdleClose,
-// let a sweep observe the new mtime, and force the idle scan.
+// closeIdle drives one file through idle-close.
 func closeIdle(t *testing.T, tl *Tailer, ctx context.Context, path string, f *file) {
 	t.Helper()
 	old := time.Now().Add(-time.Minute)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
 	}
-	tl.sweep(ctx, true) // re-stat: lastMod picks up the aged mtime, no content change
+	tl.sweep(ctx, true) // picks up the aged mtime
 	tl.flush(ctx)
 	tl.lastIdleScan = time.Time{}
 	tl.closeIdleFiles()
@@ -341,12 +319,8 @@ func closeIdle(t *testing.T, tl *Tailer, ctx context.Context, path string, f *fi
 	}
 }
 
-// An idle-closed fd must STAY closed across activity-free poll sweeps: the
-// poll case sweeps every tracked file each PollInterval, and readFile's
-// unconditional ensureOpen reopened any f.f == nil file (fingerprint read
-// included) just for closeIdleFiles to re-close it on its own, coarser
-// cadence — idle fds were open ~98% of steady state, defeating
-// -logs-idle-close. An append IS activity and must still reopen and deliver.
+// Polling must not reopen an idle-closed file: closeIdleFiles runs less often than the
+// poll, so the fd would be open most of the time. An append still reopens it.
 func TestIdleClosedFileStaysClosedAcrossPollSweeps(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -363,7 +337,7 @@ func TestIdleClosedFileStaysClosedAcrossPollSweeps(t *testing.T) {
 	f := tl.files[path]
 	closeIdle(t, tl, ctx, path, f)
 
-	// (a) no activity: poll sweeps leave the fd closed.
+	// (a) no activity.
 	for range 5 {
 		tl.sweep(ctx, true)
 		tl.flush(ctx)
@@ -372,18 +346,15 @@ func TestIdleClosedFileStaysClosedAcrossPollSweeps(t *testing.T) {
 		}
 	}
 
-	// (b) an append is activity: the stat gate sees the size move, the file
-	// reopens (identity re-verified) and the new line is delivered.
+	// (b) an append.
 	writeLog(t, dir, timeNowCRI()+" stdout F after-idle")
 	driveUntil(t, ctx, tl, func() bool { return slices.Contains(exp.get(), "after-idle") },
 		"append after idle-close delivered")
 }
 
-// A rename rotation while the fd is idle-closed must still be recovered: the
-// stat gate sees a different inode at the path and falls through to
-// ensureOpen, whose replaced arm records the old incarnation as an open-ended
-// segment and replays its unshipped remainder via findRotated. The gate must
-// never swallow that detection.
+// After a rename rotation with no fd held, the stat gate sees another inode at the path.
+// It must fall through to ensureOpen, which records the old incarnation as a segment and
+// replays its remainder.
 func TestIdleClosedRotationRecovered(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -400,8 +371,7 @@ func TestIdleClosedRotationRecovered(t *testing.T) {
 	f := tl.files[path]
 	closeIdle(t, tl, ctx, path, f)
 
-	// While no fd is held: the writer appends its final line, the runtime
-	// rotates the file away, and a fresh incarnation appears at the path.
+	// The writer appends a last line, the file is rotated away and a new one appears.
 	writeLog(t, dir, timeNowCRI()+" stdout F final-before-rotate")
 	rotateAway(t, dir, 1)
 	writeLog(t, dir, timeNowCRI()+" stdout F after-rotate")
@@ -413,21 +383,16 @@ func TestIdleClosedRotationRecovered(t *testing.T) {
 	}, "rotation while idle-closed recovered through the replaced arm")
 	driveUntil(t, ctx, tl, func() bool { return len(f.segments) == 0 },
 		"open-ended segment retired after recovery")
-	// Handled like every other rotation, so counted like one: the replaced arm
-	// was the one rotation door kubescrape_log_rotations_total never saw.
+	// Counted like every other rotation.
 	if got := obs.LogRotations.Value() - rotations; got != 1 {
 		t.Fatalf("kubescrape_log_rotations_total moved by %v across a rotation handled by ensureOpen's "+
 			"replaced arm, want 1", got)
 	}
 }
 
-// A copytruncate (or an O_TRUNC reopen) while the fd is idle-closed rewrites
-// the SAME inode: the head no longer matches, so ensureOpen sees an identity
-// change — but there is no rotated copy under that inode to replay. Recording
-// an open-ended segment for it only ever produced a certain findRotated miss:
-// kubescrape_log_prefix_lost_total plus a "rotated segment source not found"
-// warning for a file that was fully caught up when its fd was released, and no
-// rotation counted at all.
+// A copytruncate while idle-closed keeps the inode but changes the head. There is no
+// rotated copy to replay, so an open-ended segment would report a loss for a file that was
+// fully caught up.
 func TestIdleClosedCopytruncateIsNotALoss(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -464,11 +429,8 @@ func TestIdleClosedCopytruncateIsNotALoss(t *testing.T) {
 	}
 }
 
-// The other door into the same arm keeps its loss report: through a restart
-// (or a rewind whose Seek dropped the handle) a same-inode head mismatch is
-// also what a rename rotation, a prune and INODE REUSE while the agent was
-// down look like — a genuine loss of the checkpointed remainder, which the
-// segment's findRotated miss used to count. Only the wording changes.
+// After a restart, a same-inode head mismatch may also be a rename, a prune and inode
+// reuse while the agent was down, so the checkpointed remainder counts as lost.
 func TestInPlaceRewriteFoundAtRestartIsStillCountedLost(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -482,7 +444,7 @@ func TestInPlaceRewriteFoundAtRestartIsStillCountedLost(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx)
 	f := tl.files[path]
-	// No fd, but NOT an idle close: the restart-before-first-open shape.
+	// No fd, but not an idle close: a restart before the first open.
 	_ = f.f.Close()
 	f.f = nil
 
@@ -507,17 +469,12 @@ func TestInPlaceRewriteFoundAtRestartIsStillCountedLost(t *testing.T) {
 		"the rewritten file's content delivered")
 }
 
-// A caught-up file whose trailing bytes never entered the pipeline must still
-// idle-close. The old guard compared readPos to committed, and such bytes can
-// never commit (no entry ever covers them), so those files held their fd
-// forever; the guard compares fedEnd() to committed like every sibling
-// completion decision.
+// Bytes that never entered the pipeline can never commit, so the guard compares fedEnd()
+// with committed, not readPos: otherwise the fd is held forever.
 //
-// The tail here is the prefix of an oversized line whose discard window is
-// still OPEN, which is the one member of that class the commit frontier cannot
-// absorb: file.skipEnd only ever names a line BOUNDARY, and this frontier sits
-// mid-line (blank and rate-DROPPED tails are absorbed instead, so for those the
-// two guards now agree — see TestBlankTrailingLineAdvancesTheCommitFrontier).
+// The tail is the prefix of an oversized line whose discard window is still open. The
+// frontier absorbs blank and rate-dropped tails instead, because those end at a line
+// boundary (TestBlankTrailingLineAdvancesTheCommitFrontier).
 func TestIdleCloseWithNeverFedTrailingBytes(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -528,8 +485,7 @@ func TestIdleCloseWithNeverFedTrailingBytes(t *testing.T) {
 
 	tl.scanDir(tl.loadCheckpoints(), true)
 	path := filepath.Join(dir, logName)
-	// One over-cap line with no terminator: the prefix is discarded unseen and
-	// the discard window stays open.
+	// An over-cap line with no terminator.
 	if err := os.WriteFile(path, []byte(strings.Repeat("y", tl.cfg.MaxEntryBytes+oversizeSlack+1)), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -558,12 +514,8 @@ func TestIdleCloseWithNeverFedTrailingBytes(t *testing.T) {
 	}
 }
 
-// closeIdleFiles deliberately releases the fd of a file whose oversized-line
-// discard window is still OPEN (see TestIdleCloseWithNeverFedTrailingBytes). The
-// reopen must resume that window: restarting at `committed` — the line's start —
-// re-read the already-dropped prefix, and when the re-read met the newline
-// before crossing the cap again, the ONE physical line was counted into
-// kubescrape_log_oversized_dropped_total AND exported as a truncated record.
+// The reopen must resume an open discard window. Restarting at `committed`, the line's
+// start, could count the one line as dropped and also export it truncated.
 func TestIdleCloseResumesAnOpenDiscardWindow(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -609,12 +561,8 @@ func TestIdleCloseResumesAnOpenDiscardWindow(t *testing.T) {
 	}
 }
 
-// allowLine grants only whole tokens and caps the bucket at RateBurst, so an
-// effective burst below 1 could never grant: -logs-rate-limit=0.4 (burst
-// derived as 2x) wedged every file in pause mode and discarded 100% in drop
-// mode, and -check-config passed it. New floors the burst at one grantable
-// token — validateConfig lives in cmd/kubescrape-agent and cannot carry the
-// guard, so the constructor does.
+// allowLine grants whole tokens, so a burst below 1 never grants: every file would wedge
+// in pause mode and lose everything in drop mode.
 func TestSubOneRateBurstIsFlooredToGrantable(t *testing.T) {
 	for _, cfg := range []Config{
 		{RateLimit: 0.4},               // derived burst would be 0.8
@@ -634,12 +582,9 @@ func TestSubOneRateBurstIsFlooredToGrantable(t *testing.T) {
 	}
 }
 
-// An idle file whose ROTATED SEGMENT is still owed keeps its fd. The replay
-// only ever runs from readFile, whose idle-close stat gate returns BEFORE
-// feedSegments for a file that has not changed on disk — so releasing the fd
-// here defers the rest of the segment until the live file is written to again,
-// which for a stopped container is never: the lines are neither delivered nor
-// counted lost, and the file never settles.
+// The replay runs from readFile, whose idle stat gate returns early for an unchanged file.
+// Releasing the fd would strand the rest of the segment until the next write, which a
+// stopped container never makes.
 func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -648,8 +593,8 @@ func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 
 	// The rotated inode, checkpointed as an owed Pending range.
 	rot := path + ".1"
-	// Fixed-WIDTH timestamps: RFC3339Nano trims trailing zeros, so a per-line
-	// byte budget derived from the first line would not hold for the rest.
+	// Fixed-width timestamps, so that the byte budget from the first line holds for the
+	// rest; RFC3339Nano trims zeros.
 	var segLines []string
 	for i := range 6 {
 		segLines = append(segLines, fmt.Sprintf("2026-07-05T10:00:%02dZ stdout F seg-%d", i, i))
@@ -661,8 +606,7 @@ func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// The live tail was fully shipped before the crash, so nothing about IT
-	// keeps the fd: the segment is the only guard left.
+	// The live tail is already shipped, so only the segment keeps the fd.
 	writeLog(t, dir, timeNowCRI()+" stdout F tail-one")
 	tst, err := os.Stat(path)
 	if err != nil {
@@ -695,8 +639,7 @@ func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 		t.Fatalf("setup: tail not caught up (readPos=%d committed=%d size=%d)", f.readPos, f.committed, tst.Size())
 	}
 
-	// Age the tail's mtime past IdleClose and let a sweep observe it, so every
-	// OTHER idle-close guard is clear.
+	// Clear every other idle-close guard.
 	old := time.Now().Add(-time.Minute)
 	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatal(err)
@@ -710,7 +653,7 @@ func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 			"readFile's idle stat gate now returns before feedSegments, so the replay never resumes")
 	}
 
-	// And the whole segment does finish, with no further writes to the file.
+	// The segment finishes with no further writes to the file.
 	driveUntil(t, ctx, tl, func() bool {
 		return slices.Contains(exp.get(), "seg-5")
 	}, "the rest of the rotated segment being replayed while the live file stays idle")

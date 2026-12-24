@@ -11,29 +11,17 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// The attack these tests keep refuted, from the third adversarial review.
+// One push from an unauthenticated sender whose framing is just under the cap,
+// with very many tiny records, must not become a part per record that each
+// re-carries that framing.
 //
-// Any pod in the cluster reaches the agent's unauthenticated OTLP listeners
-// (-ingest) or the trace tier's application ports. One push whose SINGLE
-// resource carries one attribute a few bytes under -otlp-max-send-bytes, plus
-// half a million empty records, passes every admission bound (bytes, decoded
-// estimate, nesting depth) and is forwarded verbatim to the exporter. The
-// splitter used to re-copy that near-cap resource into a chunk PER RECORD:
-// measured at 100,000 parts and 366 GiB of marshal+gzip+send from a 4.5 MiB
-// push, all on the goroutine holding the sender's in-flight slot, with the
-// parts slice materialised in full before the first send.
-//
-// The bound is amplification, not part count. These shapes take the ABANDON
-// path at its first decision — the re-copied framing is past splitPaysOff's
-// threshold before a single leaf is placed — so nothing is ever chunked: the
-// resource ships as ONE part, byte for byte the input (shippedWhole). That is
-// not the general bound. A split that runs part of the way before abandoning,
-// or never abandons, is held to the constant minChunkRoomDiv derives (7x for
-// logs and spans, 19x for metrics, NOT minChunkRoomDiv itself, since packing
-// is next-fit), pinned shape by shape in amplification_bound_test.go.
+// These shapes abandon the split at its first decision (splitPaysOff), so the
+// resource ships as one part of the input's size. A split that runs part of
+// the way, or never abandons, is held to the larger constant minChunkRoomDiv
+// derives, pinned in amplification_bound_test.go.
 
-// shippedWhole asserts the abandon-at-the-first-decision outcome: one part,
-// exactly the input's size — no framing re-copied at all.
+// shippedWhole asserts one part of exactly the input's size: no framing
+// re-copied.
 func shippedWhole(t *testing.T, parts, total, in int) {
 	t.Helper()
 	if parts != 1 || total != in {
@@ -42,8 +30,8 @@ func shippedWhole(t *testing.T, parts, total, in int) {
 	}
 }
 
-// nearCapAttr is a value that leaves less than one chunk's worth of room under
-// the cap once it is framed — the attacker's choice.
+// nearCapAttr is a value that, once framed, leaves less than one chunk's worth
+// of room under the cap.
 func nearCapAttr(maxBytes int) string { return strings.Repeat("a", maxBytes-2048) }
 
 func totalLogBytes(parts []plog.Logs) int {
@@ -71,13 +59,12 @@ func TestNearCapResourceFramingDoesNotAmplifyLogs(t *testing.T) {
 	in := m.LogsSize(ld)
 	parts, rep := LogsWithReport(ld, maxBytes)
 
-	// Before the splitPaysOff guard this was `records` parts and ~20 GiB.
 	shippedWhole(t, len(parts), totalLogBytes(parts), in)
 	if rep.Abandoned != 1 {
 		t.Fatalf("abandoned split not reported: %+v (parts=%d)", rep, len(parts))
 	}
-	// Nothing is lost: the remainder ships whole and is rejected at the
-	// collector, which is what the counter and its warning are for.
+	// Nothing is lost here: the part ships whole, and the collector's rejection
+	// is what the report warns about.
 	got := 0
 	for _, p := range parts {
 		for i := 0; i < p.ResourceLogs().Len(); i++ {
@@ -91,8 +78,8 @@ func TestNearCapResourceFramingDoesNotAmplifyLogs(t *testing.T) {
 	}
 }
 
-// The scope identity is re-copied per chunk exactly like the resource, so a
-// modest resource plus one near-cap SCOPE name degenerates the same way.
+// The scope is re-copied per chunk like the resource, so a near-cap scope name
+// has the same effect.
 func TestNearCapScopeFramingDoesNotAmplifyLogs(t *testing.T) {
 	const maxBytes = 1 << 20
 	const records = 20000
@@ -168,9 +155,9 @@ func TestNearCapResourceFramingDoesNotAmplifyMetrics(t *testing.T) {
 	}
 }
 
-// The data-point splitter re-copies the metric SHELL per chunk, and on a
-// pushed payload the description is the sender's string — so the same
-// degeneration is reachable with a small resource and a fat descriptor.
+// The data-point splitter re-copies the metric shell per chunk, and a sender
+// chooses the description, so a small resource with a large descriptor has the
+// same effect.
 func TestNearCapMetricShellDoesNotAmplify(t *testing.T) {
 	const maxBytes = 1 << 20
 	const points = 20000
@@ -198,7 +185,6 @@ func TestNearCapMetricShellDoesNotAmplify(t *testing.T) {
 	if rep.Abandoned == 0 {
 		t.Fatalf("abandoned split not reported: %+v (parts=%d)", rep, len(parts))
 	}
-	// Every data point still ships.
 	got := 0
 	for _, p := range parts {
 		got += p.DataPointCount()
@@ -208,17 +194,16 @@ func TestNearCapMetricShellDoesNotAmplify(t *testing.T) {
 	}
 }
 
-// A payload whose framing is comfortably under the cap must still split
-// normally — the guard must not be reachable by an honest producer, whose
-// resource attributes are Kubernetes metadata and whose parts are the delivery
-// this package exists for.
+// Framing comfortably under the cap must still split: honest producers'
+// resource attributes are Kubernetes metadata, and they must not reach the
+// abandon guard.
 func TestOrdinaryFramingStillSplitsCleanly(t *testing.T) {
 	const maxBytes = 1 << 20
 
 	ld := plog.NewLogs()
 	rl := ld.ResourceLogs().AppendEmpty()
-	// A generous but realistic resource: ~16 KiB of annotations against a
-	// 1 MiB cap (in production the cap is 3.75 MiB).
+	// A generous but realistic resource: ~16 KiB of annotations against a 1 MiB
+	// cap.
 	rl.Resource().Attributes().PutStr("k8s.pod.annotation.config", strings.Repeat("y", 16<<10))
 	sl := rl.ScopeLogs().AppendEmpty()
 	for range 4000 {

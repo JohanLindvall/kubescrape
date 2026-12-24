@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for GET /v1/self: the CALLER's own pod, attributed by the connection's
-// source address. The httptest client connects over loopback, so a pod whose
-// PodIP is 127.0.0.1 is "the caller".
+// /v1/self resolves the caller by its connection's source address. The test
+// client uses loopback, so a pod with PodIP 127.0.0.1 is the caller.
 package server
 
 import (
@@ -19,7 +18,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// addAgentPod adds a pod owning ip, standing in for the caller's own pod.
 func addAgentPod(st *store.Store, ip string, hostNetwork bool) {
 	ctrl := true
 	st.UpsertPod(&corev1.Pod{
@@ -52,18 +50,14 @@ func TestSelfEndpointResolvesTheCaller(t *testing.T) {
 	if pod.Name != "kubescrape-agent-xyz" || pod.Namespace != "monitoring" || pod.UID != "agent-uid" {
 		t.Fatalf("pod = %+v; want the loopback caller's own pod", pod)
 	}
-	// The owner chain and namespace metadata must be enriched like every other
-	// pod endpoint — they are what the caller stamps as k8s.daemonset.name.
+	// The caller stamps the owner chain as k8s.daemonset.name.
 	if len(pod.Owners) != 1 || pod.Owners[0].Kind != "DaemonSet" {
 		t.Fatalf("owners = %+v", pod.Owners)
 	}
 }
 
-// The response identifies the CALLER, so it is cached PRIVATE: a per-client
-// cache (metaclient, one per process, always asking about the same pod) may
-// hold it, a shared cache must not — that marker is the only thing standing
-// between "cheap re-reads" and one caller being handed another's identity.
-// The ETag is what makes a re-read a 304.
+// The response identifies the caller, so a per-client cache may hold it but a
+// shared cache must not, or one caller gets another's identity.
 func TestSelfEndpointIsPrivatelyCached(t *testing.T) {
 	st := store.New(time.Minute)
 	addAgentPod(st, "127.0.0.1", false)
@@ -85,15 +79,11 @@ func TestSelfEndpointIsPrivatelyCached(t *testing.T) {
 	if etag == "" {
 		t.Fatal("no ETag; a re-read could not be answered 304")
 	}
-	// The conditional re-read a poll makes: 304, no body.
 	condGet(t, srv.URL+"/v1/self", etag, http.StatusNotModified)
 }
 
-// Turning the metadata cache off (-metadata-cache-ttl=0) removes the freshness
-// lifetime — but NOT the private marker. A 200 with no freshness information is
-// heuristically cacheable by a shared cache (RFC 9111 4.2.2), and this is the
-// one response that names its caller, so at a zero TTL it must say so
-// explicitly rather than fall silent.
+// At a zero TTL it must still say private: a shared cache may heuristically
+// store a 200 that has no freshness information (RFC 9111 4.2.2).
 func TestSelfEndpointStaysPrivateWithZeroTTL(t *testing.T) {
 	st := store.New(time.Minute)
 	addAgentPod(st, "127.0.0.1", false)
@@ -107,7 +97,7 @@ func TestSelfEndpointStaysPrivateWithZeroTTL(t *testing.T) {
 	if cc := resp.Header.Get("Cache-Control"); cc != "private, no-store" {
 		t.Fatalf("Cache-Control = %q; want private, no-store with the metadata cache off", cc)
 	}
-	// The shared-cache routes keep their existing behaviour: no headers at all.
+	// The shared-cache routes send no caching headers.
 	pod, err := http.Get(srv.URL + "/v1/pods/monitoring/kubescrape-agent-xyz")
 	if err != nil {
 		t.Fatal(err)
@@ -118,8 +108,8 @@ func TestSelfEndpointStaysPrivateWithZeroTTL(t *testing.T) {
 	}
 }
 
-// The peer address comes from the CONNECTION. A caller that sets
-// X-Forwarded-For must not be handed the identity of the pod it names.
+// A caller must not be handed the identity of a pod it names in
+// X-Forwarded-For.
 func TestSelfEndpointIgnoresForwardedForHeader(t *testing.T) {
 	st := store.New(time.Minute)
 	addAgentPod(st, "10.1.2.3", false) // some OTHER pod
@@ -140,15 +130,13 @@ func TestSelfEndpointIgnoresForwardedForHeader(t *testing.T) {
 	}
 }
 
-// A caller no live pod owns (outside the cluster, hostNetwork, or behind an
-// address-rewriting hop) gets a 404, never someone else's identity.
+// A caller no live pod owns gets a 404, never another's identity.
 func TestSelfEndpointUnknownCaller(t *testing.T) {
 	st := store.New(time.Minute)
 	srv := testServer(t, st, closedChan())
 	getJSON(t, srv.URL+"/v1/self", http.StatusNotFound, nil)
 
-	// hostNetwork pods share the node IP and are not indexed, even when their
-	// reported PodIP happens to be the caller's address.
+	// hostNetwork pods share the node IP and are not indexed.
 	st2 := store.New(time.Minute)
 	addAgentPod(st2, "127.0.0.1", true)
 	srv2 := testServer(t, st2, closedChan())

@@ -2,16 +2,10 @@
 
 package otlpexport
 
-// The gzip level is a PER-DESTINATION config field, and New is called once per
-// destination (per-signal x3 plus the default, plus one per route). Writing it
-// into a process-global from inside New made the LAST client constructed set
-// the level for every client in the process — inert only because no per-signal
-// or per-route level exists yet to disagree.
-//
-// Now: the HTTP body path takes the level as a parameter (so it really is
-// per-destination), and the gRPC codec — which grpc-go resolves by name from a
-// process-global registry, with no per-call seam — REFUSES a second, differing
-// level at construction instead of silently adopting it.
+// The gzip level is per destination. The HTTP path takes it as a parameter, but
+// grpc-go resolves the codec from a process-global registry, so a second gRPC
+// client with a different level must be refused rather than silently given the
+// first one's.
 
 import (
 	"context"
@@ -25,8 +19,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/plog"
 )
 
-// withFreshGzipPin isolates a test from the process-wide gRPC codec pin (other
-// tests in this package construct gRPC clients too).
+// withFreshGzipPin isolates a test from the process-wide gRPC codec pin, which
+// other tests here set by constructing gRPC clients.
 func withFreshGzipPin(t *testing.T) {
 	t.Helper()
 	gzipPinMu.Lock()
@@ -49,8 +43,6 @@ func TestGRPCGzipLevelConflictRefusedAtConstruction(t *testing.T) {
 	}
 	defer func() { _ = first.Close() }()
 
-	// Same level: fine, this is every deployment today (CompressionLevel is a
-	// TransportOnly field, so derived destinations inherit it).
 	same, err := New(Config{Endpoint: "other:4317", Protocol: "grpc", Insecure: true,
 		Compression: "gzip", CompressionLevel: 1})
 	if err != nil {
@@ -58,7 +50,6 @@ func TestGRPCGzipLevelConflictRefusedAtConstruction(t *testing.T) {
 	}
 	defer func() { _ = same.Close() }()
 
-	// A DIFFERENT level cannot be honoured for gRPC, so it must not be accepted.
 	c, err := New(Config{Endpoint: "third:4317", Protocol: "grpc", Insecure: true,
 		Compression: "gzip", CompressionLevel: 9})
 	if err == nil {
@@ -70,9 +61,9 @@ func TestGRPCGzipLevelConflictRefusedAtConstruction(t *testing.T) {
 	}
 }
 
-// A level set on one HTTP destination must not reach another. Constructed
-// last-to-first on purpose: with a process-global set inside New, the level-1
-// client's construction would have re-set the level for the level-9 one.
+// A level set on one HTTP destination must not reach another. The level-1
+// client is constructed last, so a process-global level would show on the
+// other.
 func TestHTTPGzipLevelIsPerDestination(t *testing.T) {
 	sizes := map[string]int{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

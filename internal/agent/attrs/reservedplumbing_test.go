@@ -2,12 +2,8 @@
 
 package attrs_test
 
-// This external test package imports internal/agent/route and
-// internal/agent/transform (which both depend on internal/agent/attrs, so the
-// non-test attrs package cannot import them) to pin attrs.ReservedPlumbing's
-// literal keys to the real markers. If route.ScriptMarker or
-// transform.DropMarker ever changes, this fails rather than silently leaving
-// the pod-annotation / logAttributes surface unprotected.
+// Pins attrs.ReservedPlumbing's literal keys to the real markers. It is an external test
+// package because route and transform depend on attrs.
 
 import (
 	"testing"
@@ -23,8 +19,7 @@ func TestReservedPlumbingMatchesTheMarkers(t *testing.T) {
 			t.Errorf("attrs.ReservedPlumbing(%q) = false; the marker is not covered by the reserved set", k)
 		}
 	}
-	// And the enumerated set is exactly those two, so a new marker forces a
-	// deliberate addition here rather than silently escaping the strip.
+	// Exactly those two, so a new marker forces a deliberate addition here.
 	got := attrs.ReservedPlumbingKeys()
 	want := map[string]bool{route.ScriptMarker: true, transform.DropMarker: true}
 	if len(got) != len(want) {

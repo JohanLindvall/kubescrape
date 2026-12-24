@@ -38,9 +38,8 @@ type dedupTarget struct {
 	} `json:"metricRelabelings"`
 }
 
-// annotatedPodAndMonitor builds a pod carrying prometheus.io annotations that
-// resolve to the SAME URL a PodMonitor endpoint does — the common case when an
-// org-wide scrape annotation coexists with prometheus-operator CRDs.
+// annotatedPodAndMonitor builds a pod whose prometheus.io annotations resolve
+// to the same URL as a PodMonitor endpoint.
 func annotatedPodAndMonitor(t *testing.T, endpoint map[string]any) *httptest.Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -81,11 +80,9 @@ func annotatedPodAndMonitor(t *testing.T, endpoint map[string]any) *httptest.Ser
 	return srv
 }
 
-// When an annotation-derived target and a monitor-derived one resolve to the
-// same URL, the dedup must keep the monitor's endpoint CONFIGURATION. Dropping
-// the metricRelabelings exported the very series a drop rule asked to remove —
-// silently, and contradicting the design rule that a relabel failure fails the
-// scrape rather than exporting what the user asked to drop.
+// When an annotation and a monitor resolve to one URL, the monitor's
+// configuration must survive: losing its relabelings would export series a drop
+// rule removes.
 func TestDedupKeepsMonitorRelabelings(t *testing.T) {
 	srv := annotatedPodAndMonitor(t, map[string]any{
 		"port": "metrics",
@@ -109,9 +106,7 @@ func TestDedupKeepsMonitorRelabelings(t *testing.T) {
 	}
 }
 
-// Same for the bearer token: losing it means scraping a token-protected
-// endpoint unauthenticated — a 401 and total metric loss for that target,
-// visible only as up=0.
+// Losing the credential means a 401 and only up=0 to show for it.
 func TestDedupKeepsMonitorAuthSecret(t *testing.T) {
 	srv := annotatedPodAndMonitor(t, map[string]any{
 		"port": "metrics",
@@ -133,9 +128,8 @@ func TestDedupKeepsMonitorAuthSecret(t *testing.T) {
 	}
 }
 
-// The dedup predicate must not enumerate config fields: every time an endpoint
-// field became interpreted (basicAuth, authorization, tlsConfig, interval) the
-// enumeration went stale and that config was silently dropped again.
+// The dedup predicate must not enumerate config fields: a field missing from
+// the list would be silently dropped.
 func TestDedupKeepsEveryKindOfMonitorConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -169,10 +163,8 @@ func TestDedupKeepsEveryKindOfMonitorConfig(t *testing.T) {
 }
 
 // twoPodMonitorsWithEndpoints builds a pod selected by several PodMonitors
-// (name → its one endpoint) whose endpoints all resolve to the same container
-// port — the shape the per-URL merge exists for. Upsert order is the map's
-// (random): the served result may depend only on the index's (namespace, name)
-// order.
+// (name to its one endpoint) resolving to one URL. They are upserted in random
+// map order, on which the served result must not depend.
 func twoPodMonitorsWithEndpoints(t *testing.T, endpoints map[string]map[string]any) *httptest.Server {
 	t.Helper()
 	st := store.New(time.Minute)
@@ -211,9 +203,8 @@ func twoPodMonitorsWithEndpoints(t *testing.T, endpoints map[string]map[string]a
 	return srv
 }
 
-// twoPodMonitorsOnOneURL is the platform-team / app-team shape: a cluster-wide
-// monitor with no configuration and a team's own monitor carrying a drop rule
-// and a credential, both resolving to one URL.
+// twoPodMonitorsOnOneURL has a cluster-wide monitor with no configuration and a
+// team's own monitor with a drop rule and a credential.
 func twoPodMonitorsOnOneURL(t *testing.T) *httptest.Server {
 	t.Helper()
 	return twoPodMonitorsWithEndpoints(t, map[string]map[string]any{
@@ -228,12 +219,8 @@ func twoPodMonitorsOnOneURL(t *testing.T) *httptest.Server {
 	})
 }
 
-// The original failure story: a bare platform monitor sorts first and used to
-// win WHOLE, stripping the app team's drop rule and bearer token from the
-// served target (their scrape then exported the series the CR dropped and
-// 401ed on the credential it named). The single served target must honour
-// BOTH monitors: the winner's name, the loser's relabelings and auth merged in
-// — and nothing counted, because nothing was lost.
+// The bare monitor sorts first and wins the name; the other's relabelings and
+// auth must merge in. Nothing is counted, because nothing was lost.
 func TestTwoMonitorsOnOneURLMergeConfiguration(t *testing.T) {
 	before := obs.MonitorTargetShadowed.WithLabelValues("podmonitor").Value()
 	srv := twoPodMonitorsOnOneURL(t)
@@ -263,11 +250,8 @@ func TestTwoMonitorsOnOneURLMergeConfiguration(t *testing.T) {
 	}
 }
 
-// Two explicit cadences on one URL: the finer interval wins — the coarser
-// monitor is still scraped at least as often as it asked — and the timeout
-// travels with the interval that won (a timeout has no meaning apart from the
-// interval it was written against; the agent clamps it to that interval).
-// Either sort order: fineness decides, not monitor name.
+// The finer interval wins in either sort order, and brings its own timeout: a
+// timeout only makes sense with the interval it was written for.
 func TestMergedCadenceFinerIntervalWinsWithItsTimeout(t *testing.T) {
 	for name, endpoints := range map[string]map[string]map[string]any{
 		"finer-second": {
@@ -300,12 +284,9 @@ func TestMergedCadenceFinerIntervalWinsWithItsTimeout(t *testing.T) {
 	}
 }
 
-// The merged response is a pure function of the monitor SET: the index orders
-// monitors by (namespace, name) and the merge folds in that order, so the
-// upsert order — informer delivery order, which differs across service
-// replicas and restarts — must not change a byte of the body. The ETag is a
-// body hash, so a shuffled body would also defeat every agent's 304
-// revalidation on the one route that re-sends the node's whole pod set.
+// Upsert order, which is informer delivery order, differs across replicas and
+// restarts. It must not change a byte of the body, or the ETag changes and
+// agents' 304 revalidation fails.
 func TestMergedTargetsBodyStableAcrossUpsertOrder(t *testing.T) {
 	monitorsInOrder := func(names []string) *httptest.Server {
 		endpoints := map[string]map[string]any{
@@ -387,8 +368,6 @@ func TestMergedTargetsBodyStableAcrossUpsertOrder(t *testing.T) {
 	if etagA != etagB {
 		t.Errorf("ETags differ across upsert orders: %q vs %q", etagA, etagB)
 	}
-	// The merge itself happened: the winning monitor's target carries the
-	// others' contributions.
 	var out struct {
 		Targets []dedupTarget `json:"targets"`
 	}
@@ -409,13 +388,9 @@ func TestMergedTargetsBodyStableAcrossUpsertOrder(t *testing.T) {
 	}
 }
 
-// A PodMonitor target carries no Service (it selects pods directly), so when it
-// UPGRADES a service-annotation target for the same URL it must not take the
-// Service with it: promscrape's fillTargetResource reads it, and every sample
-// of that endpoint would lose k8s.service.name and k8s.service.uid. The
-// preference's justification — that a monitor target carries strictly MORE
-// configuration — is true of the ServiceMonitor arm, which sets Service, and
-// false of this one.
+// A PodMonitor target carries no Service, so when it upgrades a
+// service-annotation target it must keep that target's Service, or every sample
+// loses k8s.service.name and k8s.service.uid.
 func TestPodMonitorUpgradeKeepsTheServiceMetadata(t *testing.T) {
 	st := store.New(time.Minute)
 	st.UpsertPod(&corev1.Pod{

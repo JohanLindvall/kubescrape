@@ -2,15 +2,10 @@
 
 package promscrape
 
-// Cross-package proof of the server's per-URL monitor merge: when two monitors
-// resolve to one URL, the metadata service serves ONE target whose
-// MetricRelabelings is the concatenation of both monitors' chains (see
-// internal/scrape.MergeMonitorEndpoint). The agent applies that chain per
-// sample exactly as it applies a single monitor's — a longer chain is still
-// one compiled session — so a series EITHER monitor asked to drop is dropped
-// from the one scrape. That union is the documented divergence from
-// prometheus-operator's job-per-monitor model, and this pins the agent half
-// of it without the server in the loop.
+// When two monitors resolve to one URL, the metadata service serves ONE target whose
+// MetricRelabelings concatenates both chains (internal/scrape.MergeMonitorEndpoint). A
+// series EITHER monitor drops is therefore dropped, a documented divergence from
+// prometheus-operator's job-per-monitor model. This pins the agent half.
 
 import (
 	"context"

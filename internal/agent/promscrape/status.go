@@ -10,9 +10,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// TargetStatus is one target's LAST scrape outcome, exposed on the agent's
-// GET /debug/targets for "which targets exist and which are failing, why" —
-// the human-readable counterpart of the health metrics.
+// TargetStatus is one target's last scrape outcome, exposed on the agent's
+// GET /debug/targets.
 type TargetStatus struct {
 	Pipeline  string `json:"pipeline"` // targets | cadvisor | node | summary (the pipeline* consts)
 	URL       string `json:"url"`
@@ -21,17 +20,14 @@ type TargetStatus struct {
 	Namespace string `json:"namespace,omitempty"`
 	Pod       string `json:"pod,omitempty"`
 	Up        bool   `json:"up"`
-	// Pending marks a discovered target this process has not scraped yet (its
-	// first per-target interval has not elapsed). Up is meaningless while set.
+	// Pending marks a discovered target not scraped yet. Up is meaningless
+	// while set.
 	Pending  bool      `json:"pending,omitempty"`
 	Error    string    `json:"error,omitempty"`
 	Duration string    `json:"duration,omitempty"`
 	Samples  int       `json:"samples,omitempty"`
 	Scraped  time.Time `json:"scraped,omitzero"`
-	// key is the merge identity publishStatus carries across cycles — the
-	// pipeline plus scheduleKey for a discovered target, the pipeline plus URL
-	// for the kubelet scrapes. In-memory only (the snapshot never round-trips
-	// through JSON), so it stays unexported and off the debug page.
+	// key is the merge identity publishStatus carries across cycles.
 	key string
 }
 
@@ -41,27 +37,14 @@ type CycleStatus struct {
 	Targets   []TargetStatus `json:"targets"`
 }
 
-// publishStatus merges the cycle's outcomes into the per-target snapshot
-// (failures first, then by URL — the reader is almost always looking for what
-// is broken).
-//
-// MERGES, not replaces: per-target cadences mean a cycle scrapes only what
-// was due, so a snapshot of one cycle's outcomes made a 5-minute-interval
-// target's status visible for one cycle in ten and invisible — including its
-// standing failure — the rest of the time. A target the schedule still knows
-// keeps its LAST outcome (Scraped says how old it is), a discovered-but-
-// never-scraped target appears as Pending rather than not at all, and a
-// target gone from the list is dropped — unless the list itself failed to
-// fetch (targetsOK false), where dropping everything would turn a metadata-
-// service blip into an empty debug page precisely while someone is looking.
+// publishStatus merges the cycle's outcomes into the per-target snapshot. It
+// must merge, not replace: a cycle scrapes only what was due, so a target keeps
+// its last outcome until it is due again. A target gone from the list is dropped,
+// unless the list failed to fetch (targetsOK false): an outage must not empty the
+// debug page.
 func (s *Scraper) publishStatus(outcomes []scrapeOutcome, targets []kubemeta.ScrapeTarget, targetsOK bool, completed time.Time) {
-	// The merge identity is the SAME one the schedule uses (scheduleKey):
-	// keying by pipeline|URL alone re-introduced the collision that key exists
-	// for — the metadata service dedupes same-URL targets only within a pod,
-	// so two hostNetwork pods sharing the node's IP and an annotated port
-	// yield identical URLs with different pod documents, and one row's
-	// standing failure alternately masked the other's on the debug page. The
-	// kubelet pipelines have no target document and keep pipeline|URL.
+	// Keyed like the schedule: two hostNetwork pods can share a URL, and one
+	// row would mask the other (see scheduleKey).
 	key := func(pipeline, id string) string { return pipeline + "|" + id }
 	prev := map[string]TargetStatus{}
 	if old := s.status.Load(); old != nil {
@@ -118,10 +101,8 @@ func (s *Scraper) publishStatus(outcomes []scrapeOutcome, targets []kubemeta.Scr
 		})
 	}
 
-	// Everything else the previous snapshot knew: the kubelet pipelines
-	// (whose endpoints are fixed while enabled, and which scrape on their own
-	// cadence), plus — only when this cycle could not fetch the list — the
-	// annotation/monitor targets the failure hid.
+	// The kubelet pipelines, which have their own cadence, and the discovered
+	// targets when this cycle could not fetch the list.
 	for k, ts := range prev {
 		if seen[k] {
 			continue
@@ -155,8 +136,7 @@ func sortTargets(ts []TargetStatus) {
 	})
 }
 
-// Status returns the merged per-target outcomes (nil before the first cycle
-// finishes).
+// Status returns the per-target outcomes, nil before the first cycle finishes.
 func (s *Scraper) Status() *CycleStatus {
 	return s.status.Load()
 }

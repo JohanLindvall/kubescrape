@@ -11,15 +11,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
-// The explain functions MUST give the same verdict as the derivation they
-// describe. The degenerate port annotations —
-// present but splitting to zero entries (","), or present but all-blank
-// (" ") — are where the two predicates once disagreed: the derivation falls
-// back to declared ports only for an ABSENT or all-blank annotation, while
-// explain fell back whenever the split was empty and so affirmed targets the
-// server never serves for "prometheus.io/port: \",\"".
+// Only an absent or all-blank port annotation falls back to the declared ports.
+// One that is non-blank but splits to no entries (",") serves nothing, and
+// explain must say so.
 
-// resolvedPorts counts the pod ports the explain verdicts claim resolve.
 func resolvedPorts(verdicts []PortVerdict) int {
 	n := 0
 	for _, v := range verdicts {
@@ -29,8 +24,6 @@ func resolvedPorts(verdicts []PortVerdict) int {
 }
 
 func TestExplainPodPortsParityOnDegenerateAnnotations(t *testing.T) {
-	// Entry-less but non-blank: the derivation serves ZERO targets, so explain
-	// must claim zero resolving entries and say why.
 	for _, ann := range []string{",", ", ,", ",,,", " , "} {
 		pod := basePod()
 		pod.Annotations[AnnotationPort] = ann
@@ -50,7 +43,6 @@ func TestExplainPodPortsParityOnDegenerateAnnotations(t *testing.T) {
 		}
 	}
 
-	// Absent or all-blank: BOTH fall back to the declared container ports.
 	for _, tc := range []struct {
 		name string
 		ann  *string
@@ -78,7 +70,6 @@ func TestExplainPodPortsParityOnDegenerateAnnotations(t *testing.T) {
 func TestExplainServicePortsParityOnDegenerateAnnotations(t *testing.T) {
 	pod := basePod()
 
-	// Entry-less but non-blank: selectServicePorts selects NOTHING.
 	for _, ann := range []string{",", ", ,", ",,,"} {
 		svc := baseService()
 		svc.Annotations[AnnotationPort] = ann
@@ -98,7 +89,6 @@ func TestExplainServicePortsParityOnDegenerateAnnotations(t *testing.T) {
 		}
 	}
 
-	// Absent or all-blank: BOTH select every service port.
 	for _, tc := range []struct {
 		name string
 		ann  *string
@@ -123,9 +113,8 @@ func TestExplainServicePortsParityOnDegenerateAnnotations(t *testing.T) {
 }
 
 func TestExplainServicePortsParityOnSharedPodPort(t *testing.T) {
-	// Two service ports translating to the SAME pod port: ServiceTargets'
-	// seen-port dedup serves ONE target, so explain must claim exactly one
-	// resolving entry and say why the later one adds nothing.
+	// Two service ports with one pod port: the derivation serves one target, so
+	// explain must claim one and say why the later adds nothing.
 	pod := basePod()
 	svc := baseService()
 	svc.Ports = []services.Port{
@@ -150,8 +139,7 @@ func TestExplainServicePortsParityOnSharedPodPort(t *testing.T) {
 		t.Errorf("second entry = %+v, want no ports and the already-claimed note", verdicts[1])
 	}
 
-	// The dedup spans annotation entries too — same two ports, selected
-	// explicitly.
+	// The dedup spans annotation entries too.
 	svc.Annotations[AnnotationPort] = "80, 443"
 	if targets := ServiceTargets(pod, svc); len(targets) != 1 {
 		t.Fatalf("annotated: derivation served %+v, want one target", targets)
@@ -168,10 +156,8 @@ func TestExplainServicePortsParityOnSharedPodPort(t *testing.T) {
 	}
 }
 
-// A pod that is not Scrapeable yields NO target through either annotation door
-// — PodTargets and ServiceTargets return nil before resolving a port — so
-// explain must claim none either. An entry that would resolve says the POD is excluded; one that
-// resolves to nothing keeps its own, sharper note.
+// A pod that is not scrapeable yields no target through either door. An entry
+// that would resolve blames the pod; one that would not keeps its own note.
 func TestExplainPortsOfAnExcludedPodClaimNoPort(t *testing.T) {
 	now := time.Now()
 	for _, ex := range []struct {
@@ -190,8 +176,8 @@ func TestExplainPortsOfAnExcludedPodClaimNoPort(t *testing.T) {
 				pod.Annotations[AnnotationPort] = *ann
 				svc.Annotations[AnnotationPort] = *ann
 			}
-			// The same doors on a scrapeable pod resolve, so the retraction is
-			// what the assertions below observe — not a door that was broken.
+			// Both doors resolve on a scrapeable pod, so the exclusion below is
+			// what the assertions observe.
 			podV, _ := ExplainPodPorts(pod)
 			svcV, _ := ExplainServicePorts(pod, svc)
 			if resolvedPorts(podV) == 0 || resolvedPorts(svcV) == 0 {

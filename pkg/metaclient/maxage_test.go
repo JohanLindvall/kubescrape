@@ -2,11 +2,8 @@
 
 package metaclient
 
-// The Cache-Control max-age is the SERVER's number, and time.Duration is int64
-// NANOseconds: `secs * time.Second` wraps from ~1.845e10 seconds up. This
-// package is public — Config.Base points wherever the embedder says — and it
-// already bounds the response body and the ETag path against an endpoint that
-// is not kubescrape's, so the freshness lifetime is bounded too.
+// max-age is the server's number, and `secs * time.Second` overflows int64 nanoseconds.
+// Config.Base may point at any server, so the lifetime must be clamped.
 
 import (
 	"context"
@@ -27,15 +24,11 @@ func TestMaxAgeIsClamped(t *testing.T) {
 		{"max-age=60", time.Minute, "an ordinary value passes through"},
 		{"max-age=86400", maxCacheTTL, "exactly the cap"},
 		{"max-age=86401", maxCacheTTL, "one second past the cap"},
-		// The two overflow shapes the finding names. Unclamped, the first wraps
-		// POSITIVE to ~49 years (an entry that is never revalidated again) and
-		// the second wraps NEGATIVE (ttl > 0 is false, so caching is silently
-		// off — the opposite of what the header asked for).
+		// Unclamped, the first wraps positive to ~49 years, never revalidated, and
+		// the second wraps negative, which turns caching off.
 		{"max-age=20000000000", maxCacheTTL, "wraps positive to ~49 years unclamped"},
 		{"max-age=9300000000", maxCacheTTL, "wraps negative unclamped"},
 		{"max-age=9223372036854775807", maxCacheTTL, "int64 max"},
-		// Unchanged behaviour, asserted here so the clamp cannot be read as
-		// having widened anything.
 		{"max-age=0", 0, "zero is not a TTL"},
 		{"max-age=-5", 0, "negative is not a TTL"},
 		{"max-age=99999999999999999999999", 0, "past int64: Atoi fails, no TTL"},
@@ -52,14 +45,8 @@ func TestMaxAgeIsClamped(t *testing.T) {
 	}
 }
 
-// Directive names are case-insensitive (RFC 9111 §5.2) and a repeated
-// Cache-Control header is one list (RFC 9110 §5.3). The doc's promise — no-store
-// or no-cache ALWAYS beats a max-age — held only for the lowercase, single-line
-// spelling kubescrape's own server writes, and this package is public: a
-// foreign or proxied Config.Base was cached in the unsafe direction.
-//
-// Reverse-patch check: the old first-line, exact-compare loop fails every row
-// but the last.
+// Directive names are case-insensitive (RFC 9111 §5.2) and a repeated Cache-Control
+// header is one list (RFC 9110 §5.3), so no-store must beat a max-age in any spelling.
 func TestMaxAgeDirectivesAreCaseInsensitiveAndMultiLine(t *testing.T) {
 	for _, tc := range []struct {
 		lines []string
@@ -115,9 +102,8 @@ func TestMaxAgeSubtractsAge(t *testing.T) {
 	}
 }
 
-// The clamp seen from the outside: an entry stored under a wrapped-positive
-// max-age is never revalidated again, because it is fresh for ~49 years and the
-// idle sweep cannot reclaim an entry that is being read.
+// The clamp seen from the outside: an entry must not stay fresh for decades, since the
+// idle sweep never reclaims one that is being read.
 func TestOverflowingMaxAgeDoesNotPinAnEntryForever(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -142,8 +128,6 @@ func TestOverflowingMaxAgeDoesNotPinAnEntryForever(t *testing.T) {
 	if n := hits.Load(); n != 1 {
 		t.Fatalf("hits = %d, want 1: the entry is cached for the clamped lifetime", n)
 	}
-	// A day and an hour later the entry must be revalidated. Unclamped it is
-	// still fresh — for another 49 years.
 	now = now.Add(maxCacheTTL + time.Hour)
 	if _, err := c.PodByUID(ctx, "u1"); err != nil {
 		t.Fatal(err)
@@ -154,8 +138,7 @@ func TestOverflowingMaxAgeDoesNotPinAnEntryForever(t *testing.T) {
 	}
 }
 
-// The mirror case: a max-age that wraps NEGATIVE disabled caching entirely, so
-// every lookup went to the wire — the opposite of what the header asked for.
+// A max-age that wraps negative must not turn caching off.
 func TestNegativelyOverflowingMaxAgeStillCaches(t *testing.T) {
 	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

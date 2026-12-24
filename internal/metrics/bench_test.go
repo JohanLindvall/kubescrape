@@ -59,8 +59,8 @@ func benchResource() pcommon.Map {
 	return m
 }
 
-// BenchmarkDynamicAddAttrs measures Add when the caller's lookup resolves the
-// keys (record/resource attributes), the tailer's common case.
+// BenchmarkDynamicAddAttrs measures Add when the caller's lookup resolves the keys,
+// the tailer's common case.
 func BenchmarkDynamicAddAttrs(b *testing.B) {
 	setTimeForTest(time.Unix(1_700_400_000, 0))
 	defer testEpoch.Store(0)
@@ -97,9 +97,8 @@ func BenchmarkDynamicAddJSONLine(b *testing.B) {
 	}
 }
 
-// BenchmarkDynamicAddLogfmtLine measures Add when keys resolve from a logfmt
-// line (the other line-fields format; the JSON sibling above shares the
-// KeyIndex/Fields machinery but not its per-key storage path).
+// BenchmarkDynamicAddLogfmtLine measures Add when keys resolve from a logfmt line,
+// whose per-key storage path differs from JSON's.
 func BenchmarkDynamicAddLogfmtLine(b *testing.B) {
 	setTimeForTest(time.Unix(1_700_400_100, 0))
 	defer testEpoch.Store(0)
@@ -112,8 +111,7 @@ func BenchmarkDynamicAddLogfmtLine(b *testing.B) {
 	}
 }
 
-// benchHistogramRules is a histogram log-metric with the default 14 bounds, so
-// one matched line touches 15 bucket streams.
+// benchHistogramRules is a histogram log-metric with the default 14 bounds.
 func benchHistogramRules(b testing.TB) *DynamicMetricSet {
 	b.Helper()
 	set, err := newTestSet([]Dynamic{{
@@ -129,9 +127,8 @@ func benchHistogramRules(b testing.TB) *DynamicMetricSet {
 	return set
 }
 
-// BenchmarkDynamicAddHistogram measures a matched line against a histogram
-// metric: one hash and one map probe like every other kind, plus the
-// per-bound counts fold (one sample per label set carries the distribution).
+// BenchmarkDynamicAddHistogram measures a matched line against a histogram metric:
+// one hash, one map probe and the per-bound counts fold.
 func BenchmarkDynamicAddHistogram(b *testing.B) {
 	setTimeForTest(time.Unix(1_700_400_400, 0))
 	defer testEpoch.Store(0)
@@ -168,12 +165,9 @@ func BenchmarkDynamicAddNoMatch(b *testing.B) {
 	}
 }
 
-// BenchmarkMaskPattern measures the label mask against the LENGTH of the value
-// it reads. The mask overlays at most len(pattern) bytes, so the cost must be a
-// function of the pattern, not of the value: a label may read the synthetic
-// __line__ key, or any JSON/logfmt field, so the value is a whole log line
-// whenever an operator writes one — up to MaxEntryBytes — and this runs on the
-// single sweep goroutine that serves every log file on the node.
+// BenchmarkMaskPattern measures the label mask against the LENGTH of the value it
+// reads. The cost must be a function of the pattern: a label may read __line__, so
+// the value can be a whole log line of up to MaxEntryBytes.
 func BenchmarkMaskPattern(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
@@ -217,11 +211,9 @@ func BenchmarkExport(b *testing.B) {
 	}
 }
 
-// BenchmarkDynamicAddBound measures the path the tailer flush actually takes:
-// the resource is hashed once per flush via Bind, and every line of that file
-// reuses it. The unbound Add benchmarks re-hash the resource per line, which no
-// production caller does, so they understate the share of the remaining work
-// that the data-point label hashing represents.
+// BenchmarkDynamicAddBound measures the path the tailer flush takes: Bind hashes the
+// resource once per flush, and every line of that file reuses it. The unbound
+// benchmarks re-hash it per line.
 func BenchmarkDynamicAddBound(b *testing.B) {
 	setTimeForTest(time.Unix(1_700_400_300, 0))
 	defer testEpoch.Store(0)
@@ -245,12 +237,9 @@ func BenchmarkDynamicAddBound(b *testing.B) {
 	}
 }
 
-// benchResourceLabelRules is the shape that pays for the override cancel: a
-// rule lifting log-derived labels ONTO the resource, one of them REPLACING a
-// key the resource already carries (service.name) and one it does not
-// (tenant). The replaced key's rendered value has to be resolved for every
-// observation, so this is the only config shape that exercises resLabelsAccum's
-// cancel — and there was no benchmark for it.
+// benchResourceLabelRules is a rule lifting log-derived labels ONTO the resource,
+// one REPLACING a key it already carries (service.name) and one it does not
+// (tenant). Only this config shape exercises resLabelsAccum's cancel.
 func benchResourceLabelRules(b testing.TB) *DynamicMetricSet {
 	b.Helper()
 	set, err := newTestSet([]Dynamic{{
@@ -276,10 +265,8 @@ func resourceLabelLookup() func(string) string {
 	return func(k string) string { return attrs[k] }
 }
 
-// wideResource is benchResource plus filler attributes, for measuring what
-// scales with a resource's WIDTH. A tailer resource carries a dozen or so;
-// static/template attributes from resourceAttributes push it further, and the
-// ingest path allows up to maxObservedResourceAttrs (64).
+// wideResource is benchResource plus filler attributes, for measuring what scales
+// with a resource's WIDTH. The ingest path allows maxObservedResourceAttrs (64).
 func wideResource(n int) pcommon.Map {
 	m := benchResource()
 	for i := m.Len(); i < n; i++ {
@@ -288,12 +275,9 @@ func wideResource(n int) pcommon.Map {
 	return m
 }
 
-// BenchmarkDynamicAddResourceLabels measures the bound path for a config using
-// resourceLabels. The resource fold itself is once per Bind; what is measured
-// here is the PER-LINE remainder — the cancel of every resource key an extra
-// label replaces. It is run against resources of several widths on purpose:
-// resolving the replaced key by walking the resource map makes a per-line cost
-// out of a per-resource fact, so the widths are where that shows.
+// BenchmarkDynamicAddResourceLabels measures the PER-LINE cost of resourceLabels:
+// the cancel of every resource key an extra label replaces. Several widths show
+// whether that cost scales with the resource, which it must not.
 func BenchmarkDynamicAddResourceLabels(b *testing.B) {
 	for _, n := range []int{7, 16, 32, 64} {
 		b.Run(fmt.Sprintf("attrs=%d", n), func(b *testing.B) {
@@ -311,17 +295,14 @@ func BenchmarkDynamicAddResourceLabels(b *testing.B) {
 	}
 }
 
-// BenchmarkDynamicAddValueFromLine is the shape where the observed value is NOT
-// an attribute: the label keys resolve through the caller's closures and the
-// value comes off the line. It is a common tailer shape, and the one that pays
-// for every walk of the attribute ranks the value tier makes before it gives up
-// and reads the line — so the closures here walk pcommon maps rank by rank, the
-// way logchain's resolver does, rather than hitting a Go map.
+// BenchmarkDynamicAddValueFromLine is the shape where the label keys resolve through
+// the caller's closures but the value comes off the line, so it pays for every walk
+// of the attribute ranks first. The closures walk pcommon maps rank by rank, as
+// logchain's resolver does.
 func BenchmarkDynamicAddValueFromLine(b *testing.B) {
 	setTimeForTest(time.Unix(1_700_400_400, 0))
 	defer testEpoch.Store(0)
-	// One rule, so the measurement is the resolution tiers rather than the
-	// selector and label work the multi-rule benchmarks above already cover.
+	// One rule, so the measurement is the resolution tiers.
 	set, err := newTestSet([]Dynamic{{
 		Name: "latency_avg_ms", Type: GaugeType, Action: "avg",
 		Value: "latency_ms", Match: []string{"level=info"},
@@ -344,10 +325,9 @@ func BenchmarkDynamicAddValueFromLine(b *testing.B) {
 	}
 }
 
-// resolverLike is logchain.Resolver's record-then-resource ranking, spelled out
-// here because this package cannot import the agent's resolver (it imports
-// this one). The label closure returns the first PRESENT rank's rendering; the
-// value closure answers numerically and reports presence from the same walk.
+// resolverLike is logchain.Resolver's record-then-resource ranking, repeated because
+// that package imports this one. The value closure reports presence from the same
+// walk.
 func resolverLike(rec, res pcommon.Map) (func(string) string, ValueFunc) {
 	label := func(k string) string {
 		if v, ok := rec.Get(k); ok {
@@ -372,19 +352,14 @@ func resolverLike(rec, res pcommon.Map) (func(string) string, ValueFunc) {
 	return label, value
 }
 
-// The benchmarks above REPORT the per-line budget; a benchmark cannot fail a
-// build, so these are what hold it. Add runs on the tailer's and journald's
-// per-line path for every log line on every node, and the whole pooled-context /
-// bound-closure / precomputed-KeyIndex design exists to keep it near zero. A
-// per-line closure, a map literal, a fmt call or an interface boxing in the
-// observe path costs one allocation each and nothing else would notice.
+// Add runs per log line on every node, so its allocations are budgeted: a per-line
+// closure, map literal, fmt call or interface boxing costs one each and nothing
+// else would notice.
 func TestDynamicAddAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
 	}
-	// Bound once, outside every measured call, exactly as the tailer's flush
-	// binds them once per flush. Building them inside the measured closure
-	// would measure the test harness.
+	// Bound once, outside every measured call, as the tailer's flush does.
 	infoAttrs := map[string]string{
 		"level": "info", "http_status": "200", "method": "GET", "latency_ms": "42.5",
 	}
@@ -403,9 +378,8 @@ func TestDynamicAddAllocationBudget(t *testing.T) {
 		ceiling float64
 		add     func(set *DynamicMetricSet, res pcommon.Map) func()
 	}{
-		// The tailer's shape: keys resolve from record/resource attributes
-		// through the caller's bound closures. AGENTS.md's "matched-line
-		// ~1 alloc".
+		// The tailer's shape: keys resolve from record/resource attributes through
+		// the caller's bound closures.
 		{"attrs", 1.5, func(set *DynamicMetricSet, res pcommon.Map) func() {
 			return func() { set.Add(infoValues, infoLookup, res, `GET /api/v1/orders 200 42.5ms`) }
 		}},
@@ -421,16 +395,15 @@ func TestDynamicAddAllocationBudget(t *testing.T) {
 				set.Add(nil, nil, res, `level=info http_status=200 method=GET latency_ms=42.5 msg="handled request"`)
 			}
 		}},
-		// The JSON fallback decodes through GetPaths into the reused Fields
-		// buffer; it pays a little more than logfmt but must stay a small
-		// constant, not a function of the line's field count.
+		// The JSON fallback decodes through GetPaths into the reused Fields buffer;
+		// its cost must stay a small constant, not a function of the field count.
 		{"json", 3.5, func(set *DynamicMetricSet, res pcommon.Map) func() {
 			return func() {
 				set.Add(nil, nil, res, `{"level":"info","http_status":200,"method":"GET","latency_ms":42.5,"msg":"handled request"}`)
 			}
 		}},
-		// The fast path: a line matching no rule must allocate NOTHING. It is
-		// the overwhelmingly common case on a busy node.
+		// The fast path: a line matching no rule must allocate NOTHING. It is the
+		// common case on a busy node.
 		{"nomatch", 0, func(set *DynamicMetricSet, res pcommon.Map) func() {
 			return func() { set.Add(nil, debugLookup, res, `debug: cache refresh completed in 3ms`) }
 		}},
@@ -448,8 +421,7 @@ func TestDynamicAddAllocationBudget(t *testing.T) {
 	}
 }
 
-// A histogram observation folds into one sample's per-bucket counts. It must
-// not allocate — per bucket or otherwise.
+// A histogram observation must not allocate, per bucket or otherwise.
 func TestDynamicAddHistogramAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -485,12 +457,8 @@ func TestDynamicAddHistogramAllocationBudget(t *testing.T) {
 	}
 }
 
-// A config using resourceLabels pays the override cancel on EVERY line, so it
-// gets its own budget rather than riding on the shapes above (none of which
-// declares one). The cancel resolves the value each replaced resource key
-// renders; resolving it by walking the resource map per line would still be
-// allocation-free, so the ceiling here is what keeps the LOOKUP off the heap,
-// and BenchmarkDynamicAddResourceLabels is what reports its cost.
+// A config using resourceLabels pays the override cancel on EVERY line. This keeps
+// its lookup off the heap; BenchmarkDynamicAddResourceLabels reports its cost.
 func TestDynamicAddResourceLabelsAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -507,9 +475,7 @@ func TestDynamicAddResourceLabelsAllocationBudget(t *testing.T) {
 	}
 }
 
-// emitDirectFixture is a transform script's emit_metric into an EXISTING
-// series: three labels and a three-attribute resource, the shape the Starlark
-// bridge hands EmitDirect once per call.
+// emitDirectFixture is a transform script's emit_metric into an EXISTING series.
 func emitDirectFixture(tb testing.TB) (*DynamicMetricSet, map[string]string, pcommon.Map) {
 	tb.Helper()
 	set, err := newTestSet([]Dynamic{{Name: "script_events_total", Type: CounterType, Value: "1"}})
@@ -527,8 +493,8 @@ func emitDirectFixture(tb testing.TB) (*DynamicMetricSet, map[string]string, pco
 	return set, lbls, res
 }
 
-// BenchmarkEmitDirect reports what one emit_metric costs the store once the
-// series exists. TestEmitDirectAllocationBudget is what holds it.
+// BenchmarkEmitDirect reports what one emit_metric costs once the series exists;
+// TestEmitDirectAllocationBudget enforces it.
 func BenchmarkEmitDirect(b *testing.B) {
 	setTimeForTest(time.Unix(1_700_600_300, 0))
 	defer testEpoch.Store(0)
@@ -539,10 +505,9 @@ func BenchmarkEmitDirect(b *testing.B) {
 	}
 }
 
-// EmitDirect's identity is order-independent (the label fold is an XOR and the
-// stored rendering sorts), so the label map is copied in map order into one
-// presized slice: that slice is the only allocation. It used to sort the keys
-// first, for a determinism nothing read, at 8 of the call's 9 allocations.
+// EmitDirect copies the label map into one presized slice, its only allocation. No
+// sorting is needed: the label fold is an order-independent XOR and the stored
+// rendering sorts.
 func TestEmitDirectAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -566,9 +531,7 @@ func benchLabels() labels {
 	return l
 }
 
-// BenchmarkLabelsAccums measures the series-identity fold directly, undiluted
-// by the rest of Add: this is the per-observation string hashing and folding
-// that a change of hash function moves.
+// BenchmarkLabelsAccums measures the series-identity fold alone.
 func BenchmarkLabelsAccums(b *testing.B) {
 	l := benchLabels()
 	b.ReportAllocs()
@@ -579,9 +542,8 @@ func BenchmarkLabelsAccums(b *testing.B) {
 	sinkAccum(h)
 }
 
-// BenchmarkResourceAccum measures the resource half of the same key. The
-// resource is hashed once per flush by Bind, but a resource carries more (and
-// longer) pairs than the data-point labels do.
+// BenchmarkResourceAccum measures the resource half of the same key, hashed once
+// per flush by Bind.
 func BenchmarkResourceAccum(b *testing.B) {
 	res := benchResource()
 	b.ReportAllocs()
@@ -592,14 +554,11 @@ func BenchmarkResourceAccum(b *testing.B) {
 	sinkAccum(rk)
 }
 
-// BenchmarkResLabelsAccum measures the override cancel alone, which is the half
-// of the resource key that runs per OBSERVATION rather than per Bind: for each
-// resourceLabel it folds the replaced pair back out and the new one in. The
-// widths are the point — the value a replaced key renders is a fact about the
-// RESOURCE, so this must not scale with the resource's attribute count.
+// BenchmarkResLabelsAccum measures the override cancel alone, which runs per
+// OBSERVATION. It must not scale with the resource's attribute count, hence the
+// widths.
 func BenchmarkResLabelsAccum(b *testing.B) {
-	// One label replacing a key the resource carries, one that is new: the two
-	// branches of the cancel.
+	// One label replacing a key the resource carries, one that is new.
 	extra := labels{{"service.name", "payments-api"}, {"tenant", "acme-corp"}}
 	for _, n := range []int{7, 16, 32, 64} {
 		b.Run(fmt.Sprintf("attrs=%d", n), func(b *testing.B) {

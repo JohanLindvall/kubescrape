@@ -2,18 +2,16 @@
 
 package scrape
 
-// appendTargetURL restates net.JoinHostPort's rule rather than calling it, to
-// save the strconv.Itoa allocation JoinHostPort's string port forces. A URL is
-// a scrape target's IDENTITY — the server dedups on it and the agent keys a
-// scrape by it — so a restatement that differs from the original in ANY shape
-// silently splits one target into two, or merges two into one. This is the test
-// that keeps the copy honest.
+// appendTargetURL restates net.JoinHostPort to avoid its allocation. The URL is
+// a target's identity, so any difference would split one target in two or merge
+// two into one.
 
 import (
 	"net"
 	"strconv"
 	"testing"
 
+	"github.com/JohanLindvall/kubescrape/internal/testrace"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
@@ -46,8 +44,6 @@ func TestTargetURLMatchesNetJoinHostPort(t *testing.T) {
 					if got := targetURL(pod, scheme, path, port); got != want {
 						t.Fatalf("targetURL(%q, %q, %q, %d) = %q, want %q", ip, scheme, path, port, got, want)
 					}
-					// makeTarget must name the same URL AND expose the
-					// host:port half of it as Address.
 					tgt := makeTarget(pod, scheme, path, port)
 					if tgt.URL != want {
 						t.Fatalf("makeTarget URL = %q, want %q", tgt.URL, want)
@@ -61,10 +57,12 @@ func TestTargetURLMatchesNetJoinHostPort(t *testing.T) {
 	}
 }
 
-// The URL render is the MARGINAL cost of one more monitor endpoint resolving to
-// a pod — the whole reason the server's merge resolves a URL before building a
-// target — so it is held to one allocation: the returned string.
+// The URL is rendered for every monitor endpoint resolving to a pod, before any
+// target is built, so it may allocate only the returned string.
 func TestTargetURLIsOneAllocation(t *testing.T) {
+	if testrace.Enabled {
+		t.Skip("allocation budgets are meaningless under -race")
+	}
 	pod := kubemeta.Pod{PodIP: "10.244.3.17"}
 	if got := testing.AllocsPerRun(200, func() {
 		urlSink = targetURL(pod, "http", "/metrics", 9090)
@@ -73,8 +71,7 @@ func TestTargetURLIsOneAllocation(t *testing.T) {
 			"net.JoinHostPort + strconv.Itoa + concatenation is three; an alloc profile of a "+
 			"colliding-monitor derivation found those at 78%% of every object it allocated.", got)
 	}
-	// A pod address alone (an IPv6 literal, which takes the bracketing branch)
-	// is one allocation too.
+	// An IPv6 literal takes the bracketing branch.
 	pod6 := kubemeta.Pod{PodIP: "fd00::7"}
 	if got := testing.AllocsPerRun(200, func() {
 		urlSink = targetURL(pod6, "https", "/metrics", 8443)

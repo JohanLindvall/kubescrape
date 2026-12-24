@@ -46,16 +46,10 @@ func scrapeHistogram(t *testing.T, body string) pmetric.HistogramDataPoint {
 	return found[0]
 }
 
-// A cumulative bucket sequence that contradicts itself, or contradicts the
-// _count beside it, must still convert to a VALID OTLP point:
-// sum(bucket_counts) == count. Both shapes below are what a hand-rolled
-// exporter — or a client library reading its count and its buckets from
-// separate atomics while an observation lands between them — actually serves,
-// and both used to ship a point OTLP forbids, with nothing counted anywhere.
-//
-// The clamp is the conservative reading of a self-contradicting exposition, not
-// a repair: the population _count declares bounds what any single bucket may
-// claim, and a cumulative count is never allowed to go backwards.
+// Buckets that contradict themselves or _count must still convert to a VALID OTLP point:
+// sum(bucket_counts) == count. Hand-rolled exporters and clients reading count and buckets
+// from separate atomics serve both shapes. No bucket may claim more than _count declares,
+// and a cumulative count never goes backwards.
 func TestInconsistentHistogramStillEmitsAValidPoint(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -65,9 +59,8 @@ func TestInconsistentHistogramStillEmitsAValidPoint(t *testing.T) {
 		wantCount  uint64
 	}{
 		{
-			// A bucket claiming 9 observations under a _count of 3. (The two le
-			// spellings are one bound: labelFloat reads both as 1, and the dedupe
-			// keeps the last.) Shipped counts=[9 0] against count=3.
+			// The two le spellings are one bound (labelFloat reads both as 1) and the
+			// dedupe keeps the last, so a bucket claims 9 under a _count of 3.
 			name: "bucket over the declared count",
 			body: "# TYPE h histogram\n" +
 				"h_bucket{le=\"1\"} 5\n" +
@@ -79,10 +72,8 @@ func TestInconsistentHistogramStillEmitsAValidPoint(t *testing.T) {
 			wantCount:  3,
 		},
 		{
-			// A cumulative count that DECREASES. Shipped counts=[10 0 5] = 15
-			// against count=10: the zero-width clamp was taken against the
-			// exposition's own previous cum, so the discarded 5 came back in the
-			// overflow bucket.
+			// The clamp must be taken against what the point has emitted so far, not the
+			// exposition's previous value, or the discarded 5 comes back in the overflow.
 			name: "decreasing cumulative counts",
 			body: "# TYPE h2 histogram\n" +
 				"h2_bucket{le=\"1\"} 10\n" +
@@ -118,9 +109,7 @@ func TestInconsistentHistogramStillEmitsAValidPoint(t *testing.T) {
 	}
 }
 
-// The clamps must be invisible to a well-formed histogram: same bounds, same
-// counts, same total as before they existed. Without this, "make it consistent"
-// could be satisfied by quietly rewriting everyone's data.
+// The clamps must not touch a well-formed histogram.
 func TestWellFormedHistogramIsUnchangedByTheClamps(t *testing.T) {
 	dp := scrapeHistogram(t, "# TYPE d histogram\n"+
 		"d_bucket{le=\"0.1\"} 100\n"+
@@ -139,11 +128,8 @@ func TestWellFormedHistogramIsUnchangedByTheClamps(t *testing.T) {
 	}
 }
 
-// A histogram with no _count line at all takes its total from the last
-// cumulative bucket, so the same identity has to hold there — that is the arm
-// the fuzz corpus trips (a decreasing sequence with no _count), and it is the
-// arm where "clamp to total" is clamping to a number the buckets themselves
-// produced.
+// With no _count line the total comes from the last cumulative bucket, and the same
+// identity has to hold.
 func TestHistogramWithoutCountLineIsConsistent(t *testing.T) {
 	dp := scrapeHistogram(t, "# TYPE n histogram\n"+
 		"n_bucket{le=\"1\"} 7\n"+

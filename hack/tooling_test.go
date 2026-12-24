@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-// Package hack holds the tests for the repository's build and development
-// tooling — the Makefile and the hack/*.sh scripts — which have no Go package
-// of their own to sit beside. Each test runs the REAL file: `make -n` from the
-// repository root, and each script as a copy in a temporary directory (the
-// scripts locate hack/bin from their own path, so the checkout's hack/bin is
-// never touched) against stub tools on a PATH that holds nothing else. It also
-// holds the one repository-wide rule about every source file, the license
-// header (spdx_test.go).
+// Package hack tests the build and development tooling: the Makefile and the
+// hack/*.sh scripts. Each test runs the real file. A script runs as a copy in a
+// temporary directory, because it finds hack/bin from its own path, with stub
+// tools as the only PATH.
 package hack
 
 import (
@@ -24,12 +20,9 @@ import (
 	"testing"
 )
 
-// TestImageTargetsBuildTheDockerfileTheirTagsNeed pins which Dockerfile each
-// image target reaches. `image` follows journald to the cgo Dockerfile, and
-// `image-static` is `image` with TAGS_STATIC and a `-static` tag, so a
-// TAGS_STATIC carrying journald would build the distroless/base image under a
-// `-static` name without Dockerfile.static's own refusal ever running. The
-// Makefile refuses that before delegating.
+// image-static is image with TAGS_STATIC and a -static tag, so TAGS_STATIC with
+// journald would build the cgo image under a -static name. The Makefile must
+// refuse it.
 func TestImageTargetsBuildTheDockerfileTheirTagsNeed(t *testing.T) {
 	makeBin := lookPathOrSkip(t, "make")
 	for _, tc := range []struct {
@@ -48,9 +41,8 @@ func TestImageTargetsBuildTheDockerfileTheirTagsNeed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(makeBin, append([]string{"-n", "IMAGE=img", "TAG=t"}, tc.args...)...)
 			cmd.Dir = ".."
-			// A `make test` running this test exports its own MAKEFLAGS — its
-			// jobserver, and command-line variables such as CI's `TAGS=` — which
-			// the child would otherwise inherit as if they were typed here.
+			// Under `make test` the child would inherit MAKEFLAGS, including command-line
+			// variables such as TAGS=.
 			cmd.Env = withoutEnv(os.Environ(), "MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "TAGS", "TAGS_STATIC", "IMAGE", "TAG", "VERSION")
 			out, err := cmd.CombinedOutput()
 			builds := dockerBuilds(string(out))
@@ -74,18 +66,15 @@ func TestImageTargetsBuildTheDockerfileTheirTagsNeed(t *testing.T) {
 	}
 }
 
-// TestClusterUpTreatsAnUnrunnableToolAsAMismatch: ensure_tool promises that a
-// kind or kubectl which is not the pinned version is replaced by a download.
-// A tool that cannot run its version subcommand AT ALL — a wrong-architecture
-// copy in hack/bin, a version-manager shim on PATH with no version selected —
-// is the same case, and under errexit + pipefail a failing probe used to end
-// the script at the assignment with 126 and no message.
+// A tool that cannot run its version command, such as a wrong-architecture copy,
+// must count as a version mismatch and be replaced. Under errexit and pipefail the
+// failing probe would otherwise end the script without a message.
 func TestClusterUpTreatsAnUnrunnableToolAsAMismatch(t *testing.T) {
 	const kindV, kubectlV = "v0.99.0", "v1.33.1"
 	for _, tc := range []struct {
 		name string
-		// broken is the tool that cannot run; inBin places it in hack/bin
-		// (checked first) rather than on the caller's PATH.
+		// broken is the tool that cannot run; inBin places it in hack/bin instead of on
+		// PATH.
 		broken string
 		inBin  bool
 		want   []string
@@ -107,9 +96,7 @@ func TestClusterUpTreatsAnUnrunnableToolAsAMismatch(t *testing.T) {
 				writeFile(t, filepath.Join(hackDir, f), "", 0o644)
 			}
 
-			// Every pinned tool the stub curl "downloads", and every working one
-			// the case starts with: answers `version` at the pin, succeeds at
-			// everything else.
+			// A working tool: answers `version` at the pin and succeeds at everything else.
 			good := filepath.Join(root, "good-tool")
 			writeFile(t, good, fmt.Sprintf(`#!/bin/sh
 case "${0##*/} $1" in
@@ -124,13 +111,12 @@ exit 0
 			brokenAt := filepath.Join(stubDir, tc.broken)
 			if tc.inBin {
 				brokenAt = filepath.Join(binDir, tc.broken)
-				// An ELF header the kernel refuses (ENOEXEC): bash reports
-				// "cannot execute binary file" and exits 126 — the wrong-arch case.
+				// An ELF header the kernel refuses, so bash exits 126.
 				writeFile(t, brokenAt, "\x7fELF\x02\x01\x01"+strings.Repeat("\x00", 57), 0o755)
 			} else {
 				writeFile(t, brokenAt, "#!/bin/sh\necho \"No version is set for command ${0##*/}\" >&2\nexit 126\n", 0o755)
 			}
-			// The other tool starts out working, on PATH.
+			// The other tool works and is on PATH.
 			other := map[string]string{"kind": "kubectl", "kubectl": "kind"}[tc.broken]
 			copyFile(t, good, filepath.Join(stubDir, other), 0o755)
 
@@ -151,7 +137,6 @@ exit 0
 					t.Errorf("output lacks %q:\n%s", want, out)
 				}
 			}
-			// The download replaced the broken tool in hack/bin.
 			got, err := os.ReadFile(filepath.Join(binDir, tc.broken))
 			want, _ := os.ReadFile(good)
 			if err != nil || !bytes.Equal(got, want) {
@@ -161,11 +146,8 @@ exit 0
 	}
 }
 
-// TestEnsureHelmTreatsAnUnrunnableHelmAsAMismatch is the same property for
-// hack/ensure-helm.sh, whose `path_version="$(helm_version_of ...)"` had the
-// same errexit trap: a helm shim on PATH that cannot answer `version` must
-// read as "unknown" and take the download path (here, a failed download, so
-// the documented fallback to the PATH helm with a warning).
+// The same for hack/ensure-helm.sh: with an unrunnable helm and a failed
+// download, it falls back to the helm on PATH with a warning.
 func TestEnsureHelmTreatsAnUnrunnableHelmAsAMismatch(t *testing.T) {
 	bash := lookPathOrSkip(t, "bash")
 	root := t.TempDir()
@@ -201,7 +183,6 @@ func TestEnsureHelmTreatsAnUnrunnableHelmAsAMismatch(t *testing.T) {
 	}
 }
 
-// dockerBuilds returns the `docker build` lines of a `make -n` run.
 func dockerBuilds(out string) []string {
 	var builds []string
 	for line := range strings.SplitSeq(out, "\n") {
@@ -234,10 +215,9 @@ func lookPathOrSkip(t *testing.T, name string) string {
 	return p
 }
 
-// systemTools returns a directory holding a link to each named system utility
-// and nothing else, so the script under test cannot find the machine's own
-// kind, kubectl, helm or curl on its PATH. A link keeps the tool's name, which
-// multi-call binaries (busybox, uutils coreutils) dispatch on.
+// systemTools returns a directory linking only the named utilities, so the script
+// cannot find the machine's own kind, kubectl, helm or curl. Links keep the names
+// that multi-call binaries dispatch on.
 func systemTools(t *testing.T, root string, names ...string) string {
 	t.Helper()
 	dir := filepath.Join(root, "tools")
@@ -285,9 +265,8 @@ func mustMkdir(t *testing.T, dir string) {
 	}
 }
 
-// TestCheckAllStopsBeforeTheSlowStage pins check-all's two promises: a failure
-// in the first stage is reported and keeps the second from starting, and a
-// failure in the second still fails the run.
+// A failure in the first stage must keep the second from starting, and one in the
+// second must fail the run.
 func TestCheckAllStopsBeforeTheSlowStage(t *testing.T) {
 	bash := lookPathOrSkip(t, "bash")
 	for _, tc := range []struct {
@@ -332,8 +311,7 @@ func TestCheckAllStopsBeforeTheSlowStage(t *testing.T) {
 	}
 }
 
-// TestVulncheckKeepsAdvisoriesAndDropsTraces: the advisory and its fixed
-// version print, the traces go to the log (all of it prints in CI), and the
+// The advisories print, the traces go to the log (in CI both print), and the
 // scan's failure is the script's.
 func TestVulncheckKeepsAdvisoriesAndDropsTraces(t *testing.T) {
 	bash := lookPathOrSkip(t, "bash")
@@ -369,8 +347,7 @@ exit 1
 	}
 }
 
-// TestDockerfilesBuildWithGoModsVersion keeps the images on the toolchain CI
-// tests, which setup-go installs from go.mod.
+// CI installs Go from go.mod, so the images must use the same version.
 func TestDockerfilesBuildWithGoModsVersion(t *testing.T) {
 	read := func(path string, re string) string {
 		b, err := os.ReadFile(filepath.Join("..", path))
@@ -391,8 +368,8 @@ func TestDockerfilesBuildWithGoModsVersion(t *testing.T) {
 	}
 }
 
-// TestFlakeNamesTheTestsThatFailed covers the three ways a run can name one: a
-// FAIL line, the running tests of a timeout, and a crash's goroutine trace.
+// A run can name a failed test by a FAIL line, a timeout's running tests, or a
+// crash's goroutine trace.
 func TestFlakeNamesTheTestsThatFailed(t *testing.T) {
 	bash := lookPathOrSkip(t, "bash")
 	for _, tc := range []struct {
@@ -435,8 +412,8 @@ func TestFlakeNamesTheTestsThatFailed(t *testing.T) {
 	}
 }
 
-// TestBenchCompareRemovesItsWorktree: a comparison that fails after creating
-// BASE's worktree must not leave it registered in the developer's repository.
+// A failed comparison must not leave BASE's worktree registered in the
+// repository.
 func TestBenchCompareRemovesItsWorktree(t *testing.T) {
 	bash := lookPathOrSkip(t, "bash")
 	git := lookPathOrSkip(t, "git")

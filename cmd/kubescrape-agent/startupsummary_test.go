@@ -7,7 +7,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -15,12 +14,11 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/servicegraph"
 	"github.com/JohanLindvall/kubescrape/internal/cli"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// summaryLines renders the effective-configuration dump through the PRODUCTION
-// handler and returns one map of key/value pairs per line, keyed by its msg.
-// Through the real handler because the summary's whole job is to be greppable:
-// a line that only reads well in a Go string is not the deliverable.
+// summaryLines renders the configuration summary through the production handler
+// and returns each line's pairs, keyed by its msg.
 func summaryLines(t *testing.T, cfg agentConfig) map[string]map[string]string {
 	t.Helper()
 	var buf bytes.Buffer
@@ -62,10 +60,8 @@ func restoreSummaryFlags(t *testing.T) {
 	})
 }
 
-// The dump is what an operator has on a first live run, before any pipeline has
-// produced a byte: every destination it will talk to, every socket it will
-// bind, the identity it will stamp on its own series, and the cadences most
-// likely to be wrong. A missing line reads as "not configured".
+// On a first live run this summary is all an operator has, and a missing line
+// reads as "not configured".
 func TestEffectiveConfigDumpNamesDestinationsListenersIdentityAndLimits(t *testing.T) {
 	restoreSummaryFlags(t)
 	*nodeName = "node-1"
@@ -102,14 +98,13 @@ func TestEffectiveConfigDumpNamesDestinationsListenersIdentityAndLimits(t *testi
 	}
 }
 
-// The identity a cluster-scoped role stamps is its POD, not its node: two
-// workloads colliding on one (job, instance) interleave counters and render
-// perfectly while doing it. The summary is where that is caught before it ships.
+// A cluster-scoped role must use its pod as the instance: two workloads on one
+// (job, instance) interleave their counters.
 func TestEffectiveIdentityFollowsTheDeploymentRole(t *testing.T) {
 	restoreSummaryFlags(t)
 	*nodeName = "node-1"
 
-	// A node agent: every per-node pipeline on, instance = the node.
+	// A node agent.
 	*logsOn, *metricsOn = true, true
 	*serviceGraphOn, *eventsOn = false, false
 	lines := summaryLines(t, agentConfig{})
@@ -117,7 +112,7 @@ func TestEffectiveIdentityFollowsTheDeploymentRole(t *testing.T) {
 		t.Errorf("node agent: role/instance = %q/%q, want node-agent/node-1", role, inst)
 	}
 
-	// The trace tier: every per-node pipeline off, instance = the pod.
+	// The trace tier.
 	*logsOn, *metricsOn, *cadvisorOn, *nodeOn, *summaryOn = false, false, false, false, false
 	*journaldOn, *ingestOn, *cgroupStatsOn = false, false, false
 	*serviceGraphOn = true
@@ -133,12 +128,9 @@ func TestEffectiveIdentityFollowsTheDeploymentRole(t *testing.T) {
 	}
 }
 
-// The identity line is the resource the self-metrics carry, READ BACK — not a
-// second derivation of the role rule and of attrs.Identity's node fallback kept
-// beside agentSelfResource, which is what it was: the two agreed only because
-// nothing had changed one without the other yet. Pinned per role against
-// agentSelfResource itself, including the hostNetwork singleton with no
-// $POD_NAME, whose resource leaves the instance to Identity's node fallback.
+// The identity line must be read back from agentSelfResource, not derived a
+// second time. Includes the hostNetwork singleton with no $POD_NAME, whose
+// instance falls back to the node.
 func TestEffectiveIdentityIsTheStampedResource(t *testing.T) {
 	restoreSummaryFlags(t)
 	old := selfInstanceName
@@ -184,8 +176,7 @@ func TestEffectiveIdentityIsTheStampedResource(t *testing.T) {
 	}
 }
 
-// The summary reports credential FILES, never credentials: it is emitted at
-// Info on every start, and a token in a log aggregator is there forever.
+// The summary is logged on every start, so it must never hold a credential.
 func TestEffectiveConfigDumpCarriesPathsNotCredentials(t *testing.T) {
 	restoreSummaryFlags(t)
 	tokenFile, ca := *otlpBearer, *otlpCAFile
@@ -197,7 +188,6 @@ func TestEffectiveConfigDumpCarriesPathsNotCredentials(t *testing.T) {
 	if dest["otlpBearerTokenFile"] != "/var/run/secrets/otlp/token" {
 		t.Errorf("otlpBearerTokenFile = %q, want the path", dest["otlpBearerTokenFile"])
 	}
-	// Every key that can carry credential-adjacent material must name a file.
 	for k, v := range dest {
 		if strings.Contains(strings.ToLower(k), "token") && !strings.HasSuffix(k, "File") {
 			t.Errorf("destination key %q=%q looks like a credential rather than a path to one", k, v)
@@ -205,12 +195,8 @@ func TestEffectiveConfigDumpCarriesPathsNotCredentials(t *testing.T) {
 	}
 }
 
-// The ingest admission bounds are printed RESOLVED — the value in force, not
-// the value typed. Both flags' stock value is 0 ("the built-in default"), so
-// the raw flag put ingestMaxInFlight=0 on every default deployment beside a
-// shed running at 32, reading as "unbounded"; and the per-message gRPC cap was
-// not printed at all. They govern the trace tier's application ports too, so
-// the tier reports them — it used to print neither, being -ingest=false.
+// The bounds are printed as in force, not as typed: 0 means "the default" and
+// would read as unbounded. They also govern the tier's application ports.
 func TestEffectiveLimitsReportTheIngestBoundsInForce(t *testing.T) {
 	restoreSummaryFlags(t)
 	inflight, recv := *ingestMaxInFlight, *ingestGRPCMaxRecv
@@ -230,35 +216,28 @@ func TestEffectiveLimitsReportTheIngestBoundsInForce(t *testing.T) {
 		}
 	}
 
-	// The DaemonSet receiver at the stock values: the built-in defaults.
 	*ingestOn, *serviceGraphOn = true, false
 	*ingestMaxInFlight, *ingestGRPCMaxRecv = 0, 0
 	check("default -ingest", "32", "4194304")
 
-	// An explicit value is what is in force, so it is what is printed.
 	*ingestMaxInFlight, *ingestGRPCMaxRecv = 8, 16<<20
 	check("explicit -ingest", "8", "16777216")
 
-	// The trace tier: -ingest off, application ports on — the same knobs
-	// govern them (startServiceGraphIngest), so the same line reports them.
+	// The trace tier: -ingest is off, but the same bounds apply.
 	*ingestOn, *serviceGraphOn = false, true
 	*ingestMaxInFlight, *ingestGRPCMaxRecv = 0, 0
 	*serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP = true, ":4317", ":4318"
 	check("trace tier", "32", "4194304")
 
-	// A tier serving no application port, and no -ingest: nothing these bounds
-	// govern is running, so they are not reported.
+	// No listener these bounds govern.
 	*serviceGraphIngest = false
 	if limits := summaryLines(t, agentConfig{})["effective limits"]; limits["ingestMaxInFlight"] != "" || limits["ingestGRPCMaxRecvBytes"] != "" {
 		t.Errorf("no ingest listener runs, yet the ingest bounds were reported: %v", limits)
 	}
 }
 
-// The forwarding line names the ring THIS process re-shards onto, so it is
-// printed on the tier only. Off it, a serviceGraphShards section in the shared
-// ConfigMap is inert — nothing but the tier forwards traces, applications push
-// to it — and the same dry run's tier-only-sections line says so; printing
-// "service-graph forwarding shards=3" beside that contradicted it.
+// Only the tier re-shards. Elsewhere the section is inert, and reporting a ring
+// would contradict the tier-only-sections line.
 func TestServiceGraphForwardingIsReportedOnlyOnTheTier(t *testing.T) {
 	restoreSummaryFlags(t)
 	cfg := agentConfig{ServiceGraphShards: &servicegraph.ReshardConfig{
@@ -286,30 +265,8 @@ func TestServiceGraphForwardingIsReportedOnlyOnTheTier(t *testing.T) {
 	}
 }
 
-// syncBuffer is a bytes.Buffer a watchdog goroutine writes while the test reads
-// it. The handler writes from another goroutine, so the buffer needs the lock —
-// the race detector is right about that, and a sleep-then-read test would only
-// hide it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// A gate that never clears is the worst first-run experience there is: the
-// rollout stops at the first node and the process says nothing. The watchdog is
-// what breaks that silence, and it must name the gate.
+// A gate that never clears stops the rollout silently, so the watchdog must name
+// it.
 func TestReadinessWatchWarnsAboutAGateThatWillNotClear(t *testing.T) {
 	grace, rewarn := readinessGrace, readinessReWarn
 	readinessGrace, readinessReWarn = 10*time.Millisecond, 20*time.Millisecond
@@ -317,7 +274,7 @@ func TestReadinessWatchWarnsAboutAGateThatWillNotClear(t *testing.T) {
 
 	r := newReadiness()
 	r.require(gateMetadata)
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -342,8 +299,7 @@ func TestReadinessWatchWarnsAboutAGateThatWillNotClear(t *testing.T) {
 	}
 }
 
-// The other half: it says so ONCE when the agent becomes ready, and then stops
-// — Info has to stay quiet in steady state.
+// Info stays quiet in steady state.
 func TestReadinessWatchReportsReadyOnceAndReturns(t *testing.T) {
 	grace, rewarn := readinessGrace, readinessReWarn
 	readinessGrace, readinessReWarn = 10*time.Millisecond, 20*time.Millisecond
@@ -352,7 +308,7 @@ func TestReadinessWatchReportsReadyOnceAndReturns(t *testing.T) {
 	r := newReadiness()
 	done := r.gate(gateMetadata)
 	done()
-	var buf syncBuffer
+	var buf testsupport.LogBuffer
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -371,8 +327,7 @@ func TestReadinessWatchReportsReadyOnceAndReturns(t *testing.T) {
 	}
 }
 
-// states() is what obs.RegisterReadiness publishes, so an unready fleet is
-// visible to an alert and not only to whoever can curl a pod.
+// states() is what obs.RegisterReadiness publishes for alerting.
 func TestReadinessStatesReportEveryGate(t *testing.T) {
 	r := newReadiness()
 	r.require("a")
@@ -386,11 +341,8 @@ func TestReadinessStatesReportEveryGate(t *testing.T) {
 	}
 }
 
-// -listen empty takes /readyz with it, so a rolling update has nothing to gate
-// on and marches across the fleet whatever each agent's state. Legal, but it
-// must not be silent — this is the flag that turns the readiness work off. And
-// it is a configWarnings entry, not a start-path Warn, so -check-config says it
-// too: the start-only line meant a dry run described a different agent.
+// An empty -listen also removes /readyz, so nothing gates a rolling update. It is
+// legal, but both a start and -check-config must warn.
 func TestEmptyListenIsWarnedAboutRatherThanSilent(t *testing.T) {
 	addr := *listen
 	t.Cleanup(func() { *listen = addr })
@@ -405,8 +357,6 @@ func TestEmptyListenIsWarnedAboutRatherThanSilent(t *testing.T) {
 	}
 }
 
-// Same for the trace tier with no application port: a start used to warn and
-// -check-config did not.
 func TestTierWithoutApplicationPortsIsWarnedByTheDryRun(t *testing.T) {
 	withServiceGraph(t)
 	on, g, h := *serviceGraphIngest, *serviceGraphIngestGRPC, *serviceGraphIngestHTTP

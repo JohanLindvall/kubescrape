@@ -14,9 +14,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// orderedResource builds a resource from an ORDERED attribute list, which is
-// what the OTLP wire carries and what pdata's public Map API cannot express: a
-// repeated key. dupKeyResource is the two-entry special case of this.
+// orderedResource builds a resource from an ORDERED attribute list, which can repeat
+// a key, as the OTLP wire can and pdata's Map API cannot.
 func orderedResource(t *testing.T, kv ...string) pcommon.Map {
 	t.Helper()
 	if len(kv)%2 != 0 {
@@ -41,29 +40,18 @@ func orderedResource(t *testing.T, kv ...string) pcommon.Map {
 	return md.ResourceMetrics().At(0).Resource().Attributes()
 }
 
-// seriesKeyFor is the resource half of the key series.observeFold computes: the
-// identity fold of the resource plus its extra resource labels. A test that
-// asserts on this asserts on the map key an observation actually lands under.
-//
-// It composes the two halves the way the store does — the one-pass fold for the
-// resource, the materialized identity for the cancel to resolve against — so
-// the assertions below also hold the two definitions to each other.
+// seriesKeyFor is the resource half of the key series.observeFold computes. It
+// composes the one-pass fold and the materialized identity the way the store does,
+// so the assertions below also hold the two definitions to each other.
 func seriesKeyFor(res pcommon.Map, extra labels) xxh3.Uint128 {
 	ident := resourceIdentity(res, make(labels, 0, res.Len()))
 	return mixHash(xor128(resourceAccum(res), resLabelsAccum(ident, extra)))
 }
 
-// TestResourceIdentityIsWhatItRenders is the whole invariant in one statement:
-// two resources land in the SAME series exactly when they RENDER the same
-// resource. The hash is the map key and the string is what the sample carries
-// into the export, so a disagreement is a lookup that succeeds on a key naming
-// something else — two live samples sharing one serialized identity, which is
-// duplicate same-timestamp points every export and, for a histogram, one merged
-// point whose buckets summed both. Nothing counts it and nothing logs it.
-//
-// Every case here involves a resource that REPEATS a key, which is legal OTLP
-// (attributes are a repeated KeyValue and pdata does not dedupe on decode) and
-// therefore reachable from the unauthenticated ingest listeners.
+// Two resources land in the SAME series exactly when they RENDER the same resource.
+// Otherwise two live samples share one serialized identity: duplicate
+// same-timestamp points every export, uncounted. A resource may REPEAT a key, which
+// is legal OTLP and reachable from the unauthenticated ingest listeners.
 func TestResourceIdentityIsWhatItRenders(t *testing.T) {
 	cases := []struct {
 		name string
@@ -106,11 +94,8 @@ func TestResourceIdentityIsWhatItRenders(t *testing.T) {
 	}
 }
 
-// The sharpest single case, called out because it is the one the XOR fold makes
-// worse than a wrapping sum would: an even multiplicity CANCELS, so a resource
-// repeating a pair used to fold to the accumulator of the EMPTY resource, bit
-// for bit — merging with whatever unrelated attribute-less resource happens to
-// be in the same store rather than merely minting a duplicate of itself.
+// An even multiplicity CANCELS under XOR, so a resource repeating a pair must not
+// fold to the EMPTY resource's accumulator and merge with an unrelated one.
 func TestARepeatedPairDoesNotCancelToTheEmptyResource(t *testing.T) {
 	dup := orderedResource(t, "service.name", "a", "service.name", "a")
 	if resourceAccum(dup) == resourceAccum(orderedResource(t)) {
@@ -121,16 +106,9 @@ func TestARepeatedPairDoesNotCancelToTheEmptyResource(t *testing.T) {
 	}
 }
 
-// TestOverrideCancelsTheValueTheResourceRenders pins the half of the invariant
-// that lived nowhere: resLabelsAccum cancels the resource pair a resourceLabel
-// replaces, and it must cancel the value the resource RENDERS. It used to read
-// that value with pcommon.Map.Get, which returns the FIRST match, while the
-// render is last-wins — so on a resource repeating the overridden key the
-// cancel folded out a pair that was never folded in.
-//
-// This is what made the old "call the dedup-ing fold on a resource of unknown
-// provenance" contract insufficient rather than merely fragile: it was wrong
-// even when followed, as soon as a rule declared resourceLabels.
+// resLabelsAccum cancels the resource pair a resourceLabel replaces, and must cancel
+// the value the resource RENDERS, which is last-wins. pcommon.Map.Get returns the
+// FIRST match and would fold out a pair that was never folded in.
 func TestOverrideCancelsTheValueTheResourceRenders(t *testing.T) {
 	dup := orderedResource(t, "svc", "p", "svc", "q") // renders svc="q"
 	override := labels{{"svc", "r"}}
@@ -143,7 +121,7 @@ func TestOverrideCancelsTheValueTheResourceRenders(t *testing.T) {
 		t.Fatal("a resourceLabel overriding a REPEATED key keys a different series than the identity it renders")
 	}
 
-	// And the ordinary case still holds: the cancel is not simply disabled.
+	// The ordinary case: the cancel is not simply disabled.
 	if seriesKeyFor(orderedResource(t, "svc", "p"), override) != seriesKeyFor(plain, nil) {
 		t.Fatal("the override cancel stopped keying the merged set")
 	}
@@ -153,10 +131,9 @@ func TestOverrideCancelsTheValueTheResourceRenders(t *testing.T) {
 	}
 }
 
-// The fast path in resourceAccum folds in one pass only while it can PROVE the
-// resource key-unique, and its proof table is finite. Past it the answer must
-// still be the identity the resource renders — a resource too wide to prove is
-// not a resource that may be hashed wrongly.
+// resourceAccum folds in one pass only while it can PROVE the resource key-unique,
+// and its proof table is finite. Past it the hash must still be the identity the
+// resource renders.
 func TestWideResourcesHashAsTheirRenderedIdentity(t *testing.T) {
 	build := func(n int, dupAt int) pcommon.Map {
 		var kv []string
@@ -173,8 +150,7 @@ func TestWideResourcesHashAsTheirRenderedIdentity(t *testing.T) {
 		if got, want := resourceAccum(clean), resourceIdentity(clean, nil).resAccum(); got != want {
 			t.Errorf("n=%d: the one-pass fold disagrees with the materialized identity", n)
 		}
-		// A duplicate PAST the proof table (the last key repeated) must still
-		// resolve last-wins.
+		// A duplicate PAST the proof table must still resolve last-wins.
 		dup := build(n, n-1)
 		last := fmt.Sprintf("attr.%03d", n-1)
 		want := build(n-1, -1)
@@ -185,15 +161,11 @@ func TestWideResourcesHashAsTheirRenderedIdentity(t *testing.T) {
 	}
 }
 
-// Bind resolves a resource one of two ways: a set whose rules lift labels ONTO
-// the resource materializes the identity (the override cancel needs the value
-// each key renders, and re-deriving that per line would make a per-observation
-// cost out of a per-resource fact), and every other set keeps the one-pass
-// fold. This is the wiring of that choice: the branch a set takes must decide
-// only what it SPENDS. The two must key the same series — a resource whose
-// series moved because a rule elsewhere in the config gained a resourceLabel
-// would break its continuity for no reason the operator could see — and the
-// cheap branch must genuinely stay cheap.
+// Bind materializes the identity only for a set whose rules lift labels ONTO the
+// resource, because the cancel needs each key's rendered value; every other set keeps
+// the one-pass fold. Both branches must key the same series, or adding a
+// resourceLabel elsewhere in the config breaks a series' continuity, and the cheap
+// branch must stay cheap.
 func TestBindKeysAResourceTheSameWhicheverBranchItTakes(t *testing.T) {
 	plain, err := newTestSet([]Dynamic{{Name: "m", Type: CounterType, Value: "1"}})
 	if err != nil {
@@ -220,9 +192,8 @@ func TestBindKeysAResourceTheSameWhicheverBranchItTakes(t *testing.T) {
 	}
 }
 
-// The fold runs once per file per flush and once per pushed resource; the
-// package's discipline is that it costs no allocation, and the proof is what
-// could have taken one away.
+// The fold runs once per file per flush and once per pushed resource, and must not
+// allocate.
 func TestResourceAccumIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -246,11 +217,8 @@ func TestResourceAccumIsAllocationFree(t *testing.T) {
 		}
 	}
 
-	// The override cancel runs per OBSERVATION, not per Bind. The identity it
-	// resolves replaced keys against is resolved once (Bind hands it forward),
-	// so what has to hold here is that reading it costs nothing: no allocation,
-	// and — the reason the identity is passed rather than the map — a lookup
-	// that stops at the first match instead of walking every attribute.
+	// The override cancel runs per OBSERVATION. Reading the identity Bind resolved
+	// must not allocate.
 	extra := labels{{"service.name", "override"}, {"tenant", "acme"}}
 	res := benchResource()
 	ident := resourceIdentity(res, make(labels, 0, res.Len()))
@@ -261,24 +229,16 @@ func TestResourceAccumIsAllocationFree(t *testing.T) {
 	sinkAccum(sink)
 }
 
-// FuzzResourceIdentityMatchesItsRender is the general form of the table above,
-// and it is what keeps the one-pass fold — and resLabelsAccum's cancel — from
-// drifting away from the identity definition they shortcut. labels.set decides
-// what a resource's identity IS (empty key or value dropped, value cut at
-// maxLabelValueBytes, repeated key last-wins); resourceString renders it and
-// the accumulators fold it, and this asserts on arbitrary inputs that the fold
-// keys the series the render NAMES, rather than on the shapes someone thought
-// of. A new rule in set() that a fold does not learn fails here.
+// FuzzResourceIdentityMatchesItsRender keeps the one-pass fold and resLabelsAccum's
+// cancel from drifting from the identity labels.set defines. A new rule in set()
+// that a fold does not learn fails here.
 //
-// The oracle is the rendered string itself, re-parsed into a clean key-unique
-// resource: a resource keys exactly as the resource it renders as. parseLabels
-// is String's declared inverse (FuzzLabelsParse pins that separately), so the
-// canonical form is built by a path that shares no arithmetic with the fold.
+// The oracle is the rendered string re-parsed into a key-unique resource, a path
+// that shares no arithmetic with the fold.
 func FuzzResourceIdentityMatchesItsRender(f *testing.F) {
-	// Seeds chosen to reach the two shapes the guards exist for, so the seed
-	// corpus alone fails when either is reverted: {svc=p, svc=p} (the pair that
-	// CANCELS under XOR) and {svc=p, svc=q} under an override (where the cancel
-	// used to read the FIRST value and the render the LAST).
+	// Seeds reach the two shapes the guards exist for: {svc=p, svc=p}, which CANCELS
+	// under XOR, and {svc=p, svc=q} under an override, where first-wins and last-wins
+	// differ.
 	f.Add([]byte{0, 0, 0, 0}, []byte(nil))
 	f.Add([]byte{0, 0, 0, 1}, []byte{0, 0, 0})
 	f.Add([]byte{0, 1, 0, 0}, []byte{0, 1, 0})
@@ -310,11 +270,9 @@ func FuzzResourceIdentityMatchesItsRender(f *testing.F) {
 	})
 }
 
-// A deliberately small alphabet: repeated keys and colliding renders are the
-// interesting half of the property, and random strings produce neither. The
-// entries are chosen for the identity rules they exercise — an empty key, an
-// empty value, a key needing escapes, values that differ only past the
-// truncation bound.
+// A deliberately small alphabet, because random strings produce neither repeated keys
+// nor colliding renders: an empty key, an empty value, a key needing escapes, and
+// values that differ only past the truncation bound.
 var (
 	fuzzKeys   = []string{"svc", "node", "", "k8s.pod.name", "svc ", "a=b"}
 	fuzzValues = []string{"p", "q", "", "a", strings.Repeat("x", maxLabelValueBytes+3) + "1", strings.Repeat("x", maxLabelValueBytes+3) + "2"}

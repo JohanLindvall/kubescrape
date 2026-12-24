@@ -11,16 +11,9 @@ import (
 	"testing"
 )
 
-// Defers run LIFO, so run()'s registration order IS its shutdown order,
-// reversed: everything registered BEFORE the producer drain runs AFTER it. That
-// is the whole point of the drain — stop and join every started goroutine
-// before the exporter, the spools and the sibling-shard clients are closed
-// under it — and it is enforced by nothing but where a line sits. The
-// resharder's Close was registered below the drain and so ran FIRST, which any
-// new early return between building it and starting the receivers would turn
-// into a close under a live goroutine.
-//
-// Source order is the property, so the test reads the source.
+// Defers run LIFO, so a Close registered after the producer drain would run
+// before the goroutines using it have stopped. Source order is the property, so
+// the test reads the source.
 func TestEveryCloseIsRegisteredBeforeTheProducerDrain(t *testing.T) {
 	const file = "main.go"
 	src, err := os.ReadFile(file)
@@ -66,9 +59,8 @@ func TestEveryCloseIsRegisteredBeforeTheProducerDrain(t *testing.T) {
 	if len(closes) == 0 {
 		t.Fatal("no Close defers found in run(); the check would pass vacuously")
 	}
-	// The drain is the EARLY RETURN's join. On the normal path the sequence has
-	// joined inline, and waiting for a wedged producer a second time spent the
-	// rest of the deadline after "shutdown complete" had been logged.
+	// The drain is for early returns. After a normal shutdown it must not wait a
+	// second time for a wedged producer.
 	if d := text(drain); !strings.Contains(d, "shutdown.Begun()") ||
 		strings.Index(d, "shutdown.Begun()") > strings.Index(d, "cli.WaitFor(&wg") {
 		t.Errorf("%s: the producer drain does not stand down once the shutdown sequence has begun:\n%s",
@@ -82,27 +74,9 @@ func TestEveryCloseIsRegisteredBeforeTheProducerDrain(t *testing.T) {
 	}
 }
 
-// The other half of the same invariant, and the half the comment above the
-// drain defer asserted while the code broke it: nothing may be STARTED above
-// that defer either.
-//
-// The disk buffer's Run and the transform watcher used to be spawned where they
-// are built, which is above the route-client and transform-compile early
-// returns. Those returns then ran the exporter and spool Close defers under two
-// live goroutines and cancelled their context only afterwards (`defer stop()`
-// is registered far higher, so LIFO runs it last) — a startup that failed on an
-// unreadable route CA file narrated a collector outage instead.
-//
-// Source order is the property, so the test reads the source. A start is any
-// of the three spellings run() has for one: a `go` statement, a
-// sync.WaitGroup.Go call (`wg.Go(...)`, which the hand-rolled Add/go/Done
-// blocks became) and a `p.spawn(...)`. Counting only `go` statements would
-// have made the conversion to WaitGroup.Go disarm this check — first by
-// tripping the vacuity guard below, and then, once someone "fixed" that,
-// silently. Two more shapes can hand a goroutine to the producer wg WITHOUT
-// any of those appearing in run() — `wg.Add(1)` followed by a helper that
-// does the `go` itself, and a helper that is simply given `&wg` — so both
-// count as starts too: each is a producer join entered above the drain.
+// Nothing may start above the drain either: an early return below it would close
+// the exporter and spools under a live goroutine. A start is a `go` statement, a
+// WaitGroup.Go, a p.spawn, a wg.Add, or a helper given &wg.
 func TestNoGoroutineIsStartedBeforeTheProducerDrainIsRegistered(t *testing.T) {
 	const file = "main.go"
 	src, err := os.ReadFile(file)
@@ -127,8 +101,7 @@ func TestNoGoroutineIsStartedBeforeTheProducerDrainIsRegistered(t *testing.T) {
 	text := func(n ast.Node) string {
 		return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
 	}
-	// isWG reports whether e names the producer WaitGroup (run()'s `wg`, or a
-	// field such as p.wg).
+	// isWG reports whether e names the producer WaitGroup.
 	isWG := func(e ast.Expr) bool {
 		switch x := e.(type) {
 		case *ast.Ident:
@@ -155,8 +128,7 @@ func TestNoGoroutineIsStartedBeforeTheProducerDrainIsRegistered(t *testing.T) {
 					starts = append(starts, s)
 					return true
 				case sel.Sel.Name == "Add" && isWG(sel.X):
-					// wg.Add(n) — never time.Now().Add(...), whose receiver
-					// is not the producer group.
+					// Not time.Now().Add(...).
 					starts = append(starts, s)
 					return true
 				}
@@ -184,15 +156,9 @@ func TestNoGoroutineIsStartedBeforeTheProducerDrainIsRegistered(t *testing.T) {
 	}
 }
 
-// ACQUIRE BEFORE SERVING, run()'s half (startServiceGraph's half is
-// TestServiceGraphReceiverIsNotServedWhenTheResharderFails). The debug token's
-// read is FATAL, and it used to happen inside startDebugServer — the last start,
-// after the ingest listeners and the trace tier's receivers were already
-// acking pushes. An unreadable token file then returned out of run() with the
-// tier's tail buffer still holding spans its senders had been told had landed,
-// and the only Flush is in the shutdown sequence that early return skips.
-//
-// Source order is the property, so the test reads the source.
+// The debug token's read is fatal, so it must come before any pipeline acks a
+// push: a return from run() skips the shutdown Flush of the tail buffer. See also
+// TestServiceGraphReceiverIsNotServedWhenTheResharderFails.
 func TestDebugGuardIsAcquiredBeforeAnyPipelineStarts(t *testing.T) {
 	const file = "main.go"
 	src, err := os.ReadFile(file)

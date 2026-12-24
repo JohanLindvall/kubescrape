@@ -10,9 +10,8 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/cli"
 )
 
-// Every flag of the shared block lands on the Config field of the same name:
-// a field added to cli.OTLPFlags and not mapped here would otherwise be a flag
-// both binaries accept and neither exporter reads.
+// A field added to cli.OTLPFlags and not mapped here would be a flag that both
+// binaries accept and neither exporter reads.
 func TestConfigFromFlagsMapsEveryFlag(t *testing.T) {
 	fs := flag.NewFlagSet("otlp", flag.ContinueOnError)
 	f := cli.RegisterOTLPFlags(fs, "")

@@ -12,8 +12,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
 
-// Run must flush once more on shutdown (with a fresh context): spans consumed
-// after the last tick would otherwise be silently lost.
+// Run must flush once more on shutdown, with a fresh context, or spans consumed
+// after the last tick are lost.
 func TestRunFinalFlushOnShutdown(t *testing.T) {
 	g := New(Config{})
 	g.Consume(traces("svc", spanSpec{name: "op", kind: ptrace.SpanKindServer, status: ptrace.StatusCodeOk, dur: 0.01}))
@@ -21,8 +21,7 @@ func TestRunFinalFlushOnShutdown(t *testing.T) {
 	exp := &capExporter{}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	// A long interval guarantees the ticker never fires; only the shutdown
-	// flush can export.
+	// The ticker never fires, so only the shutdown flush can export.
 	go func() {
 		defer close(done)
 		g.Run(ctx, exp, time.Hour, pcommon.NewResource(), nil)
@@ -41,7 +40,6 @@ func TestRunFinalFlushOnShutdown(t *testing.T) {
 	}
 }
 
-// An idle generator's Export sends nothing (no empty payloads on quiet cycles).
 func TestExportIdleSendsNothing(t *testing.T) {
 	g := New(Config{})
 	exp := &capExporter{}
@@ -87,9 +85,8 @@ type contextError struct{}
 
 func (contextError) Error() string { return "transient forward failure" }
 
-// The tap must aggregate only AFTER a successful forward: a transient failure
-// surfaces retryable to the sender, whose re-push would otherwise aggregate the
-// same spans twice and permanently inflate the cumulative counters.
+// A failed forward is re-pushed by the sender, so aggregating before it succeeded
+// would count the same spans twice.
 func TestTapDoesNotDoubleCountOnRetry(t *testing.T) {
 	g := New(Config{})
 	inner := &failNTraces{fail: 1}
@@ -99,7 +96,7 @@ func TestTapDoesNotDoubleCountOnRetry(t *testing.T) {
 	if err := tp.ExportTraces(context.Background(), td); err == nil {
 		t.Fatal("first forward should have failed")
 	}
-	// Sender retries the SAME batch; this time the forward succeeds.
+	// The sender retries the same batch; this time the forward succeeds.
 	if err := tp.ExportTraces(context.Background(), td); err != nil {
 		t.Fatal(err)
 	}

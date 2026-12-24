@@ -19,12 +19,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/agent/tracesample"
 )
 
-// The span-metrics generator and the service-graph Registry sit ABOVE the head
-// sampler in the owner chain so they count every request, and both attach
-// exemplars — links to traces. buildOwnerChain is what hands each of them the
-// sampler's decision; without it, at probability 0.1, nine exemplars in ten
-// named a trace the sampler dropped. This drives the REAL chain, so a lost
-// wiring line fails here even though both packages' own tests still pass.
+// Both aggregators sit above the head sampler and attach exemplars, so
+// buildOwnerChain must give each the sampler's decision, or exemplars name
+// traces that were dropped.
 func TestOwnerChainGivesBothAggregatorsTheSamplersExemplarDecision(t *testing.T) {
 	oldSM := *spanMetrics
 	*spanMetrics = true
@@ -91,9 +88,8 @@ func TestOwnerChainGivesBothAggregatorsTheSamplersExemplarDecision(t *testing.T)
 	}
 }
 
-// clientServerPair is one request of trace tid: a CLIENT span in checkout and
-// the SERVER span it called in orders, which the pairing store completes into
-// an edge.
+// clientServerPair is one request of trace tid, which the pairing store completes
+// into an edge.
 func clientServerPair(tid pcommon.TraceID) ptrace.Traces {
 	td := ptrace.NewTraces()
 	start := pcommon.NewTimestampFromTime(time.Unix(1, 0))
@@ -117,7 +113,6 @@ func clientServerPair(tid pcommon.TraceID) ptrace.Traces {
 	return td
 }
 
-// exemplarTraceIDs is every exemplar's trace id on every histogram point in md.
 func exemplarTraceIDs(md pmetric.Metrics) []pcommon.TraceID {
 	var out []pcommon.TraceID
 	rms := md.ResourceMetrics()

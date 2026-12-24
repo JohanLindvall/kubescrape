@@ -9,17 +9,14 @@ import (
 	"time"
 )
 
-// newCID is a container incarnation the fake metadata source does not know —
-// the just-restarted container whose id the kubelet has not posted yet.
+// newCID is a container the fake metadata source does not know, such as a just-restarted
+// one whose id the kubelet has not posted yet.
 const newCID = "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"
 
-// A cadvisor row whose cgroup names a container id the store cannot resolve
-// must keep its OWN identity. Resolving the POD and matching its current
-// container by NAME stamps a DIFFERENT incarnation's container.id, image and
-// restart_count (hence service.instance.id) onto the row: the dead
-// incarnation's identity on the live one's cumulative counters, and — while
-// cadvisor still exports the exited container's cgroup — two ResourceMetrics
-// with byte-identical attributes in one payload.
+// A cadvisor row whose container id the store cannot resolve must keep its OWN identity.
+// Matching the pod's current container by NAME would stamp another incarnation's
+// container.id, image and restart_count onto the row, and could put two ResourceMetrics
+// with identical attributes in one payload.
 func TestCadvisorUnknownContainerIDKeepsRowIdentity(t *testing.T) {
 	body := "# TYPE container_cpu_usage_seconds_total counter\n" +
 		`container_cpu_usage_seconds_total{namespace="ns1",pod="pod1",container="app",` +
@@ -48,8 +45,7 @@ func TestCadvisorUnknownContainerIDKeepsRowIdentity(t *testing.T) {
 	if got := attrStr(res, "container.image.name"); got != "img:2" {
 		t.Errorf("container.image.name = %q, want the row's own img:2", got)
 	}
-	// The pod half must still be enriched: only the container identity is
-	// unknown.
+	// Only the container identity is unknown, so the pod half is still enriched.
 	if got := attrStr(res, "k8s.deployment.name"); got != "dep1" {
 		t.Errorf("k8s.deployment.name = %q, want dep1 (pod enrichment lost)", got)
 	}
@@ -107,10 +103,8 @@ func TestSplitterUnknownContainerIDKeepsRowIdentity(t *testing.T) {
 	}
 }
 
-// A split rule that asked for enrichment and did not get it must still carry a
-// service.name: without one the series has no `job` label at all, so the SAME
-// series becomes unselectable whenever the metadata lookup blips (and the miss
-// is negative-cached for a minute).
+// A split rule whose enrichment failed must still carry a service.name: without one the
+// series has no `job` label and becomes unselectable whenever the metadata lookup blips.
 func TestSplitterUnresolvedEnrichKeepsServiceName(t *testing.T) {
 	srv := serveBody(t, ksmBody)
 	target := testTarget(srv.URL)
@@ -144,9 +138,9 @@ func TestSplitterUnresolvedEnrichKeepsServiceName(t *testing.T) {
 	}
 }
 
-// A rule that never asked for enrichment keeps its label-only shape: minting a
-// job label there would change series identity for a shape that never flapped,
-// and an explicit `attributes` fallback must still win over the compensation.
+// A rule that never asked for enrichment keeps its label-only shape, since minting a job
+// label would change its series identity, and an explicit `attributes` fallback wins over
+// the compensating service.name.
 func TestSplitterServiceNameFallbackScope(t *testing.T) {
 	body := "# TYPE kube_pod_info gauge\n" +
 		`kube_pod_info{namespace="ns2",pod="ghost"} 1` + "\n" +
@@ -193,10 +187,8 @@ func TestSplitterServiceNameFallbackScope(t *testing.T) {
 	}
 }
 
-// A groupBy entry mapping a label to an EMPTY attribute name is a silent
-// dimension loss (the label leaves the data points, its value lands under an
-// unqueryable empty resource key), so it must be refused where the sibling
-// regexes are — inside -check-config.
+// Mapping a groupBy label to an EMPTY attribute name silently loses the dimension, so it
+// must be refused at construction, inside -check-config.
 func TestNewSplittersRejectsEmptyGroupByAttribute(t *testing.T) {
 	_, err := NewSplitters([]SplitterConfig{{
 		Match: SplitterMatch{PodLabels: map[string]string{"app.kubernetes.io/name": "kube-state-metrics"}},

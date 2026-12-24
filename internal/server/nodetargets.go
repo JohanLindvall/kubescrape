@@ -2,11 +2,6 @@
 
 package server
 
-// GET /v1/nodes/{node}/targets: the node-local scrape-target derivation and
-// the memoised inputs it reads (the monitor→Service and PodMonitor snapshots).
-// The per-pod accumulator is targetdedup.go; the throttled warnings the
-// derivation raises are targetwarn.go.
-
 import (
 	"net/http"
 	"slices"
@@ -28,29 +23,14 @@ func (s *Server) handleNodeTargets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	node := r.PathValue("node")
-	// A conditional GET answered from the ETag memo never builds the response
-	// at all — see nodeTargetsNotModified. With every source's change token
-	// wired (targetsValidity), a DaemonSet agent polling on its scrape interval
-	// reaches it on every poll while nothing its node's list reads has changed;
-	// only the wall-clock fallback (an unwired source) is out of reach at that
-	// cadence, since its window is the max-age the agent was handed.
 	if s.nodeTargetsNotModified(w, r, node) {
 		return
 	}
-	// Every answer that is not the memo's is a derivation, and the pair is
-	// what says whether the memo reaches the fleet (obs.NodeTargetsBuilds).
+	// With "memo_hit", this shows whether the memo reaches the fleet.
 	obs.NodeTargetsBuilds.WithLabelValues("built").Inc()
-	// Sampled before the derivation reads a single source (see targetsValidity).
+	// Must be sampled before the derivation reads any source (targetsValidity).
 	valid := s.targetsValidity(node)
 	targets, built := s.nodeTargets(node)
-	// Cached like the other metadata 200s (Cache-Control max-age + ETag): every
-	// agent re-fetches its target list every cycle, and the response embeds the
-	// COMPLETE pod document per target — without revalidation that is the whole
-	// node's pod set re-sent 30x/min regardless of change, the one metadata
-	// route that had no 304 path. Staleness is bounded by the TTL (default 10s,
-	// under the default scrape interval and additive to the agent's own polling
-	// lag); the server-side list itself still drops deleted/finished/terminating
-	// pods immediately (the invariant is about what a fresh response contains).
 	doc := kubemeta.NodeTargets{Node: node, Targets: targets}
 	if s.cacheTTL <= 0 {
 		s.writeCached(w, r, doc, false) // the plain uncached write
@@ -60,9 +40,8 @@ func (s *Server) handleNodeTargets(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Memoised BEFORE the response is written: the client may revalidate the
-	// instant it holds the ETag, and remembering afterwards leaves a window in
-	// which the tag this server just handed out is one it cannot recognise.
+	// Memoised before the response is written: the client may revalidate as soon
+	// as it holds the ETag.
 	if built {
 		s.rememberNodeTargets(node, etag, valid)
 	}
@@ -70,8 +49,8 @@ func (s *Server) handleNodeTargets(w http.ResponseWriter, r *http.Request) {
 }
 
 // nodeTargets derives the scrape targets of every scrapeable pod on a node,
-// deduped and in a deterministic order. built reports whether the node has pods
-// at all — the ETag memo is only for nodes that do (see rememberNodeTargets).
+// deduped and in a deterministic order. built is false when the node has no
+// pods, and such a node must not be memoised (maxNodeTargetETags).
 func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, built bool) {
 	s.targetBuilds.Add(1)
 	pods := s.store.PodsOnNode(node)
@@ -80,38 +59,24 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 		return targets, false
 	}
 	monitored := s.monitoredServices()
-	// Hoisted out of the per-pod loop: PodMonitors() copies and SORTS the whole
-	// monitor list on every call, so a node with 110 pods and 200 monitors did
-	// 110 sorts and 22k selector evaluations per request, per agent, per scrape
-	// cycle. The sibling ServiceMonitor match is memoised for the same reason.
+	// Taken once per request, not per pod.
 	allPodMonitors := s.allPodMonitors()
-	// ONE snapshot of each namespace's Services for the whole request, NARROWED
-	// to the ones that can opt a pod in. The per-pod Matching() call the
-	// snapshot replaced took the index RLock and walked every Service in the
-	// pod's namespace, so a 1,000-Service namespace cost 110 lock round trips
-	// and 110 map walks per request; the narrowing is what takes the remaining
-	// per-pod WALK off the same shape (see optInServices).
+	// One snapshot of the opt-in Services for the whole request: a per-pod
+	// lookup would lock the index and walk the namespace's Services every time.
 	optIn := optInServices(s.services.InNamespaces(podNamespaces(pods)), monitored)
 
 	var sweep podSweep
 	var matched []*services.Service
 	var podMonitors []podMonitorRef
-	// enrich is memoised for the request: a node's pods share a handful of
-	// owner chains and one or two namespaces (see enrichCache).
 	var enr enrichCache
-	// unresolved decides the unresolved-endpoint warning per POD and asks the
-	// throttle at most once per monitor per request (see unresolvedReports).
 	var unresolved unresolvedReports
 	var evals int64
 	for _, np := range pods {
 		if !scrape.Scrapeable(np.Pod) {
 			continue // finished/deleted pods can never yield targets
 		}
-		// Cheap pre-check before the (per-pod) enrichment work: does the pod
-		// or any service selecting it opt into scraping? matched holds only
-		// opt-in Services, so its emptiness IS "no Service opts this pod in" —
-		// the separate scan for an annotated-or-monitored member is what the
-		// narrowing above replaced.
+		// Decide before the per-pod enrichment whether anything opts the pod in.
+		// matched holds only opt-in Services (optInServices).
 		inNamespace := optIn[np.Pod.Namespace]
 		evals += int64(len(inNamespace))
 		matched = matchingServices(inNamespace, np.Pod.Labels, matched[:0])
@@ -128,51 +93,38 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 			case sweepServiceMonitor:
 				switch {
 				case !st.offer.resolved:
-					// The endpoint names a port THIS Service does not carry
-					// through to the pod (or it was refused at parse). That is
-					// not yet a verdict on the pod: the monitor may select a
-					// second Service in front of it that does — a ClusterIP and
-					// a headless Service sharing labels is the ordinary shape —
-					// and then the pod IS in the target list. Decided once the
-					// pod's every matched Service has offered, below.
+					// Not yet a verdict on the pod: another matched Service may
+					// carry the port (a ClusterIP and a headless Service sharing
+					// labels). Decided below, once every Service has offered.
 					unresolved.failed(monitorEndpoint{monitor: st.monitor, endpoint: st.endpoint})
 				case st.offer.merged:
-					// Only auth/TLS material both monitors declare differently
-					// is a loss worth reporting, attributed to the monitor whose
-					// material is actually served (which may be a merged
-					// contributor's, not the URL holder's).
 					s.reportMerge(&sweep.d, "servicemonitor", st.monitor, st.offer.url, st.offer.held, st.offer.rep)
 				}
 			case sweepPodMonitor:
 				switch {
 				case !st.offer.resolved:
-					// A PodMonitor selects the pod directly — no enclosing
-					// per-Service loop — so a failure here IS the pod's verdict.
+					// A PodMonitor selects the pod directly, so this is its verdict.
 					s.noteUnresolved(&unresolved, "podmonitor", st.monitor, st.endpoint, &np.Pod)
 				case st.offer.merged:
 					s.reportMerge(&sweep.d, "podmonitor", st.monitor, st.offer.url, st.offer.held, st.offer.rep)
 				}
 			case sweepPodDoor, sweepServiceDoor:
-				// Nothing to report per door: a refused port is counted where it
-				// is refused (targetDedup.refuse) and reported per pod, below.
+				// A refused port is counted in targetDedup.refuse and reported per
+				// pod below.
 			}
 		})
-		// An endpoint that failed on one matched Service and resolved through
-		// another is honoured — it is in the sweep's offers — so only one that
-		// resolved through NONE of them leaves the pod out of the list.
+		// Only an endpoint that resolved through none of the matched Services leaves
+		// the pod out of the list.
 		for _, sme := range unresolved.pending {
-			// The asked set first: once a monitor has been put to the throttle
-			// this request, every later pod's answer is already known.
+			// done first: it is the cheaper test, and settles a monitor already
+			// reported in this request.
 			if unresolved.done("servicemonitor", sme.monitor) || unresolved.resolved(&sweep.offers, sme.endpoint) {
 				continue
 			}
 			s.noteUnresolved(&unresolved, "servicemonitor", sme.monitor, sme.endpoint, &np.Pod)
 		}
-		// After every door has offered: the ceiling binds across all of them,
-		// so no single door can report it (targetDedup.capped's own comment).
-		// Reported HERE and not inside add, so /v1/explain — which derives
-		// through the same accumulator — stays read-only, like the two sibling
-		// decision signals it suppresses by not calling them.
+		// After every door has offered, because the ceiling binds across all of
+		// them. Reported here and not in add, so /v1/explain stays read-only.
 		if sweep.d.capped > 0 {
 			s.reportPodCapped(&np.Pod, &sweep.d)
 		}
@@ -181,51 +133,23 @@ func (s *Server) nodeTargets(node string) (targets []kubemeta.ScrapeTarget, buil
 		}
 	}
 	s.svcSelectorEvals.Add(evals)
-	// Deterministic order: PodsOnNode iterates a map, and writeCached's ETag is
-	// a body hash — an order that shuffled per request would mint a fresh ETag
-	// every time and defeat the 304 revalidation entirely. URL first, then
-	// monitor/source, then the embedded pod's UID: the UID tiebreak is what
-	// makes the order TOTAL in the one case URL+monitor+source cannot separate
-	// (two hostNetwork pods sharing the node IP with the same annotated port —
-	// identical URL, empty Monitor, Source "pod", but different pod documents).
-	//
-	// Sorted through an index PERMUTATION rather than by moving the targets
-	// themselves. A ScrapeTarget is 616 bytes and embeds the whole pod
-	// document by value, so a comparison sort over the elements does its
-	// ~n log n swaps as 616-byte typedmemmoves — every one of them a write
-	// barrier, taken while this same request is allocating the pod copies that
-	// keep the GC marking. Sorting int32 indices does those swaps 8 bytes at a
-	// time and applies the result in n element moves, and it drops sort.Slice's
-	// reflect swapper (3 allocs) with it.
+	// PodsOnNode iterates a map and the ETag is a body hash, so an unstable
+	// order would defeat every 304.
 	sortTargets(targets)
-	// Every declaration on the node has been offered, so the served list is
-	// final and the identities it exports can be checked against each other.
-	// AFTER the sort, so the members of a group are listed in the order the
-	// response lists them and one collision reads the same way on every request.
+	// After the sort, so one collision lists its members in the same order on
+	// every request.
 	for _, c := range sweep.d.inst.Collisions(targets) {
 		s.reportInstanceCollision(c)
 	}
 	return targets, true
 }
 
-// sortTargets orders a node's target list by (URL, Monitor, Source, pod UID)
-// — the total order handleNodeTargets' ETag depends on — without ever moving a
-// ScrapeTarget through a comparison sort.
+// sortTargets orders a node's target list by (URL, Monitor, Source, pod UID).
+// The UID makes the order total: two hostNetwork pods can agree on the rest.
 //
-// The element is 616 bytes and embeds the pod document, so sorting the slice
-// directly pays ~n log n write-barriered 616-byte moves; sorting a permutation
-// of int32 indices pays them 8 bytes at a time and then applies the answer in
-// n moves. The MACHINE-INDEPENDENT half of that, which is what this repo quotes:
-// 3 allocations (sort.Slice's reflect swapper) become 1, pinned by
-// TestSortTargetsDoesNotAllocateAReflectSwapper. A CPU profile of the route put
-// sort.Slice at 9.1% of handleNodeTargets with 7.0 points of that in
-// typedmemmove and write-barrier flushing, and an isolated single-run
-// comparison at n=110 read 62 µs against 19 µs — indicative only, on a machine
-// whose demonstrated benchmark noise floor is far larger than that gap.
-//
-// slices.SortFunc over the targets THEMSELVES is not the fix and measured worse
-// than sort.Slice: its comparator takes the element BY VALUE, so every
-// comparison copies 616 bytes.
+// It sorts an index permutation because a ScrapeTarget is over 600 bytes and
+// embeds the pod document: sorting the elements directly costs a write-barriered
+// move per swap, and slices.SortFunc would also copy them on every comparison.
 func sortTargets(targets []kubemeta.ScrapeTarget) {
 	if len(targets) < 2 {
 		return
@@ -235,9 +159,6 @@ func sortTargets(targets []kubemeta.ScrapeTarget) {
 		idx[i] = int32(i)
 	}
 	slices.SortFunc(idx, func(a, b int32) int {
-		// One Compare per field, not an inequality test followed by a Compare:
-		// the URLs of two targets usually DIFFER, so the guard form paid the
-		// string comparison twice on the field that decides almost every call.
 		x, y := &targets[a], &targets[b]
 		if c := strings.Compare(x.URL, y.URL); c != 0 {
 			return c
@@ -254,9 +175,8 @@ func sortTargets(targets []kubemeta.ScrapeTarget) {
 }
 
 // permuteTargets rewrites s so that s[i] becomes the element idx[i] named,
-// following each cycle of the permutation with one element of scratch. It
-// CONSUMES idx (visited slots are marked -1), which is why it is unexported and
-// called only from sortTargets.
+// following each cycle with one element of scratch. It consumes idx: visited
+// slots are marked -1.
 func permuteTargets(s []kubemeta.ScrapeTarget, idx []int32) {
 	for i := range idx {
 		if idx[i] < 0 {
@@ -277,8 +197,7 @@ func permuteTargets(s []kubemeta.ScrapeTarget, idx []int32) {
 	}
 }
 
-// podNamespaces lists the distinct namespaces of a node's pods, for the one
-// Services snapshot the whole request works from.
+// podNamespaces lists the distinct namespaces of a node's pods.
 func podNamespaces(pods []store.NodePod) []string {
 	seen := make(map[string]struct{}, 8)
 	out := make([]string, 0, 8)
@@ -292,36 +211,14 @@ func podNamespaces(pods []store.NodePod) []string {
 	return out
 }
 
-// optInServices narrows each namespace's Service snapshot to the Services that
-// can OPT A POD IN — scrape-annotated, or selected by a ServiceMonitor.
+// optInServices narrows each namespace's Service snapshot to those that can opt
+// a pod in: scrape-annotated, or selected by a ServiceMonitor. Without it every
+// pod is matched against its namespace's whole Service population. It must
+// preserve the snapshot's name order, which decides which monitor names a merged
+// target and which Service donates its view.
 //
-// It is the difference between O(pods × services) and O(services) per request.
-// The selector scan below runs per pod, and it ran over the namespace's ENTIRE
-// Service population before deciding the pod was uninteresting: a node whose
-// pods are neither annotated nor selected by anything paid the whole scan on
-// every request of every scrape cycle — measured at 110 pods, on the derivation
-// alone: 26 µs with no Services in the namespace, 8.0 ms at 1,000, 18.5 ms at
-// 2,000 and 38 ms at 4,000, for a response of `{"node":"node1","targets":[]}`.
-// A Service population is a namespace-wide property while the pods on a node
-// are a sliver of it, so the term that grows is the one that had no business
-// being inside the loop.
-//
-// Narrowing here cannot change what is served, because a Service that opts into
-// nothing contributes nothing downstream: scrape.ServiceTargets returns nil
-// unless the Service carries prometheus.io/scrape="true", and the monitor sweep
-// iterates monitored[svc.UID], which is empty by construction for the rest. It
-// cannot reorder anything either — the snapshot is sorted by name and filtering
-// preserves order, which is what keeps the encounter order (hence which monitor
-// names a merged target, and which Service the dedup's carryForward donates)
-// deterministic.
-//
-// /v1/explain deliberately does NOT narrow: it reports every Service whose
-// selector matches, annotated or not, because "this Service selects your pod
-// and opts into nothing" is exactly the answer an operator came for. It bounds
-// how many it LISTS instead (maxExplainServices, with the remainder counted
-// into servicesNotShown) — an unnarrowed walk over a tenant-grown population
-// is the right answer; materialising all of it into an unauthenticated
-// response is not.
+// /v1/explain does not narrow: "this Service selects your pod and opts into
+// nothing" is an answer it must give.
 func optInServices(byNamespace map[string][]*services.Service, monitored map[string][]monitorEndpoint) map[string][]*services.Service {
 	var out map[string][]*services.Service
 	for ns, list := range byNamespace {
@@ -332,9 +229,6 @@ func optInServices(byNamespace map[string][]*services.Service, monitored map[str
 			}
 		}
 		if len(kept) == 0 {
-			// A namespace with no opt-in Service is absent rather than empty:
-			// reading a missing key yields the nil slice the loop wants, and
-			// most namespaces on most nodes are this case.
 			continue
 		}
 		if out == nil {
@@ -345,21 +239,15 @@ func optInServices(byNamespace map[string][]*services.Service, monitored map[str
 	return out
 }
 
-// serviceOptsIn reports whether a Service can opt a pod it selects into
-// scraping at all: it is scrape-annotated (the Service door) or a ServiceMonitor
-// selects it (the monitor door). The ONE spelling of the question, asked by
-// optInServices to narrow the derivation's snapshot and by /v1/explain for its
-// "nothing opts this pod in" hint, so the two cannot disagree about which
-// Services count.
+// serviceOptsIn reports whether a Service can opt a pod it selects into scraping:
+// it is scrape-annotated, or a ServiceMonitor selects it.
 func serviceOptsIn(svc *services.Service, monitored map[string][]monitorEndpoint) bool {
 	return scrape.OptedIn(svc.Annotations) || len(monitored[svc.UID]) > 0
 }
 
-// matchingServices filters a namespace's Services down to the ones selecting a
-// pod, appending into a caller-owned scratch slice (one per request, not one
-// per pod). The snapshot is already sorted by name, so the result is too: map
-// iteration order must not decide which Service a URL-deduped target is
-// attributed to.
+// matchingServices filters a namespace's Services down to those selecting a pod,
+// appending to a caller-owned scratch slice. It keeps the snapshot's name order,
+// which decides which Service a deduped target is attributed to.
 func matchingServices(inNamespace []*services.Service, podLabels map[string]string, out []*services.Service) []*services.Service {
 	for _, svc := range inNamespace {
 		if svc.Selects(podLabels) {
@@ -369,10 +257,8 @@ func matchingServices(inNamespace []*services.Service, podLabels map[string]stri
 	return out
 }
 
-// serviceDoors memoises scrape.ServiceDoor per Service for ONE derivation.
-// Services in a request's snapshot are immutable, so a pointer is the key; a
-// Service that does not opt in yields a closed door that costs one map slot.
-// Lazily allocated: a node with no matched Service never builds it.
+// serviceDoors memoises scrape.ServiceDoor per Service for one derivation. A
+// pointer is a valid key because a request's Services are immutable.
 type serviceDoors map[*services.Service]scrape.ServiceDoor
 
 // targets is scrape.ServiceTargets(pod, svc), resolving the Service's half once.
@@ -388,52 +274,39 @@ func (m *serviceDoors) targets(pod kubemeta.Pod, svc *services.Service) []kubeme
 	return door.Targets(pod)
 }
 
-// monitorEndpoint pairs a ServiceMonitor endpoint with its monitor name.
-//
-// The endpoint is a POINTER into the indexed monitor, which is treat-as-
-// immutable and outlives this map; stampEndpoint only reads it. By value the
-// pair was 304 bytes and the memo holds one per (monitor, service, endpoint) —
-// a cluster-wide 50 monitors over 2,000 Services is 100,000 pairs, measured at
-// 40.2 MB resident for as long as the memo lives, with both the old and the new
-// map alive across a rebuild (an 80 MB transient peak) against a 128Mi request.
+// monitorEndpoint pairs a ServiceMonitor endpoint with its monitor's name. The
+// endpoint points into the immutable indexed monitor: the memo holds one pair
+// per (monitor, Service, endpoint), so copies would cost tens of megabytes.
 type monitorEndpoint struct {
 	monitor  string
 	endpoint *servicemonitors.Endpoint
 }
 
-// monitoredServices maps Service UIDs to the ServiceMonitor endpoints
-// selecting them. It is rebuilt only when the monitor or Service index has
-// changed since the last build; callers must treat it as read-only.
+// monitoredServices maps Service UIDs to the ServiceMonitor endpoints selecting
+// them, rebuilt only when either index has changed. The result is shared and
+// read-only.
 func (s *Server) monitoredServices() map[string][]monitorEndpoint {
 	if s.monitors == nil {
 		return nil
 	}
-	// Read the change tokens BEFORE the build: a change landing during it is
-	// then recorded as unbuilt and rebuilds on the next call, rather than being
-	// stamped as already-included and lost until the next unrelated change.
+	// The tokens must be read before the build: a change landing during it then
+	// causes a rebuild on the next call and is not lost.
 	return s.monitoredServicesAt(s.monitors.Generation(), s.services.Generation())
 }
 
 // monitoredServicesAt is monitoredServices for a caller that sampled the two
-// change tokens as monGen and svcGen — split out so a test can be the caller
-// whose sample is OLDER than the memo's stamp, which is the case the ordering
-// below exists for and which otherwise needs a lock-queue race to reach.
+// change tokens as monGen and svcGen; split out for tests.
 func (s *Server) monitoredServicesAt(monGen, svcGen uint64) map[string][]monitorEndpoint {
 	s.monMu.Lock()
 	defer s.monMu.Unlock()
-	// ORDER, not equality: both tokens only ever advance (every writer is
-	// gen.Add(1)), so a cache stamped AT OR PAST the caller's sample already
-	// includes everything that caller could have seen. An equality test made a
-	// caller that sampled just before a change — and then queued behind the
-	// build that included it — rebuild and stamp its OLDER token, which forced
-	// the next current caller to rebuild again: two extra full cross products
-	// under monMu (20-89 ms each at scale, with every node-targets and explain
-	// request waiting on the lock) for every request straddling a change.
+	// By order, not equality: tokens only advance, so a cache stamped at or past
+	// the caller's sample already includes it. With equality, a caller that
+	// queued behind a newer build would rebuild and stamp its older token,
+	// forcing yet another rebuild.
 	if !s.monValid || s.monGen < monGen || s.svcGen < svcGen {
 		s.monCache = s.buildMonitoredServices()
-		// The componentwise max of the old stamp and this caller's sample: both
-		// were taken before this build started, so the build includes both,
-		// and a stamp may never move backwards.
+		// Both the old stamp and this sample predate this build, so it includes
+		// both. A stamp may never move backwards.
 		s.monGen, s.svcGen, s.monValid = max(s.monGen, monGen), max(s.svcGen, svcGen), true
 	}
 	return s.monCache
@@ -441,33 +314,13 @@ func (s *Server) monitoredServicesAt(monGen, svcGen uint64) map[string][]monitor
 
 // buildMonitoredServices resolves the monitor→services match from scratch.
 //
-// The Service snapshot is taken once per RUN of monitors sharing a namespace
-// set, not once per monitor. services.All allocates and fills a slice of every
-// Service in the named namespaces, and the shape this cross product exists for
-// is a fleet of cluster-wide monitors (`namespaceSelector.any: true`, what
-// kube-prometheus-stack ships): 200 of them over 2,000 Services took 200 copies
-// of the same 2,000-element list — measured 41.5 MB and ~89 ms per rebuild, of
-// which the snapshots are the overwhelming majority, and a rebuild is triggered
-// by ANY Service change while monMu is held against every concurrent poll.
+// The Service snapshot is taken once per run of monitors sharing a namespace
+// set, because services.All copies every Service and monMu is held throughout.
+// A one-entry cache is enough: Index.All's (namespace, name) order puts such
+// monitors next to each other in the common cases.
 //
-// ONE entry rather than a map of them, deliberately: Index.All returns monitors
-// in (namespace, name) order, which puts monitors sharing a namespace set in a
-// run for both shapes that matter — every monitor cluster-wide (one run), and
-// monitors selecting their own namespace (one run per namespace) — so a
-// one-entry cache collapses the repeats without ever holding more than a single
-// snapshot alive. A map keyed by the namespace set would retain one snapshot
-// per distinct set for the whole build, which on a heavily overlapping set of
-// matchNames is the same 41.5 MB, live at once instead of collectable.
-//
-// The monitor ORDER is untouched, and must be: the order endpoints land in
-// out[uid] is the encounter order MergeMonitorEndpoint folds in, so grouping
-// monitors by namespace set — the obvious alternative — would silently change
-// which monitor names a merged target and how its relabel chains concatenate.
-//
-// The monitors of one run now see ONE point-in-time view of their namespaces
-// instead of a fresh read apiece, which is if anything more coherent; a Service
-// change arriving mid-build is handled where it always was, by monitoredServices
-// reading the change tokens BEFORE the build and rebuilding on the next call.
+// Monitors must stay in that order: it is the order MergeMonitorEndpoint folds
+// in, which decides which monitor names a merged target.
 func (s *Server) buildMonitoredServices() map[string][]monitorEndpoint {
 	s.monBuilds.Add(1)
 	out := map[string][]monitorEndpoint{}
@@ -498,12 +351,9 @@ func (s *Server) buildMonitoredServices() map[string][]monitorEndpoint {
 	return out
 }
 
-// appendNamespaceSetKey renders a monitor's resolved namespace set into dst.
-//
-// nil means EVERY namespace and is not the same question as any explicit list,
-// so it gets its own marker byte rather than an empty join — otherwise a
-// cluster-wide monitor and one naming no namespace at all would share a
-// snapshot, and the cluster-wide one would be answered with nothing.
+// appendNamespaceSetKey renders a monitor's resolved namespace set into dst. nil
+// means every namespace, so it gets its own marker: otherwise it would share a
+// snapshot with a monitor that names none.
 func appendNamespaceSetKey(dst []byte, namespaces []string) []byte {
 	if namespaces == nil {
 		return append(dst, 0x01)
@@ -516,33 +366,23 @@ func appendNamespaceSetKey(dst []byte, namespaces []string) []byte {
 	return dst
 }
 
-// podMonitorRef is one indexed PodMonitor with its "namespace/name" already
-// rendered: the name is stamped on every target the monitor produces, and
-// building it per (pod, monitor) is one allocation per pair on the targets path.
+// podMonitorRef is one indexed PodMonitor with its "namespace/name" rendered
+// once, not per (pod, monitor) pair.
 type podMonitorRef struct {
 	monitor *servicemonitors.PodMonitor
 	name    string
-	// namespaces is monitor.PodNamespaces() resolved ONCE per request: the
-	// common no-namespaceSelector shape allocates a one-element slice per
-	// call, and podMonitorsFor runs per (pod, monitor) pair on the targets
-	// hot path — the same per-pair cost `name` was hoisted for.
+	// namespaces is monitor.PodNamespaces(), resolved once because it can
+	// allocate per call.
 	namespaces []string
 }
 
 // allPodMonitors returns the indexed PodMonitors, rendered once per change of
-// the monitor index rather than once per request (see pmMu).
-//
-// THE RESULT IS SHARED AND MUST BE TREATED AS READ-ONLY — the same contract
-// monitoredServices and servicemonitors.PodMonitors already carry.
-// podMonitorsFor only reads it, copying the refs it keeps into a caller-owned
-// slice.
+// the monitor index. The result is shared and read-only.
 func (s *Server) allPodMonitors() []podMonitorRef {
 	if s.monitors == nil {
 		return nil
 	}
-	// The token BEFORE the lock, exactly as monitoredServices does: a change
-	// landing during the render is then recorded as unbuilt and re-rendered on
-	// the next call, rather than stamped as already-included.
+	// The token before the lock, as in monitoredServices.
 	return s.allPodMonitorsAt(s.monitors.Generation())
 }
 
@@ -551,8 +391,7 @@ func (s *Server) allPodMonitors() []podMonitorRef {
 func (s *Server) allPodMonitorsAt(gen uint64) []podMonitorRef {
 	s.pmMu.Lock()
 	defer s.pmMu.Unlock()
-	// By ORDER, for monitoredServices' reason: a snapshot stamped at or past
-	// this caller's sample already includes what it could have seen.
+	// By order, as in monitoredServicesAt.
 	if s.pmValid && s.pmGen >= gen {
 		return s.pmCache
 	}
@@ -566,8 +405,8 @@ func (s *Server) allPodMonitorsAt(gen uint64) []podMonitorRef {
 	return out
 }
 
-// podMonitorsFor filters the request's PodMonitors down to the ones selecting a
-// pod (namespace + label selector), appending into a caller-owned scratch slice.
+// podMonitorsFor filters PodMonitors down to those selecting a pod, appending to
+// a caller-owned scratch slice.
 func podMonitorsFor(pod kubemeta.Pod, all []podMonitorRef, out []podMonitorRef) []podMonitorRef {
 	for _, ref := range all {
 		if ref.namespaces != nil && !slices.Contains(ref.namespaces, pod.Namespace) {

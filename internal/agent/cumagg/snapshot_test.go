@@ -28,9 +28,8 @@ type histSlot struct {
 	lat    HistSnap
 }
 
-// snapHarness drives a Store through Snapshotter.Take exactly as spanmetrics'
-// and servicegraph's renders do, so the one implementation is tested once for
-// both.
+// snapHarness drives a Store through Snapshotter.Take exactly as spanmetrics' and
+// servicegraph's renders do.
 type snapHarness struct {
 	store  *Store[*histSeries]
 	snaps  Snapshotter[*histSeries, histSlot]
@@ -113,9 +112,8 @@ func (h *snapHarness) export(t *testing.T) {
 	}
 }
 
-// arrayCap totals the bucket and exemplar slots the whole scratch holds — its
-// capacity, not its current length, which is the memory that stays reachable
-// between renders.
+// arrayCap totals the bucket and exemplar capacity the whole scratch holds, which
+// is the memory that stays reachable between renders.
 func (h *snapHarness) arrayCap() int {
 	whole := h.snaps.snap[:cap(h.snaps.snap)]
 	n := 0
@@ -125,15 +123,10 @@ func (h *snapHarness) arrayCap() int {
 	return n
 }
 
-// The render scratch is REUSED across renders, and a later, smaller render
-// reslices it. The tail past the new length keeps its bucket and exemplar
-// capacity on purpose — that reuse is what the scratch is for — but it must not
-// keep the LABELS of series that are gone: those alias the label sets of
-// evicted series, so a burst up to the cardinality cap followed by mass stale
-// eviction would pin every one of them (a slice each, plus their retained
-// strings) for the process' life. Both aggregators' scratches are this one; the
-// Release callback each one passes is pinned in its own package, since this
-// harness supplies its own.
+// The scratch is REUSED across renders. The tail past a smaller render keeps its
+// bucket and exemplar capacity, but must not keep the LABELS, which alias those of
+// evicted series: a burst would pin every one for the process' life. Each
+// aggregator's own Release callback is pinned in its own package.
 func TestSnapshotDoesNotPinTheLabelsOfEvictedSeries(t *testing.T) {
 	const peak = 64
 	h := newSnapHarness(peak+8, time.Minute)
@@ -162,14 +155,10 @@ func TestSnapshotDoesNotPinTheLabelsOfEvictedSeries(t *testing.T) {
 	}
 }
 
-// Clearing the tail's labels bounds the STRINGS but not the ARRAYS: every
-// unused slot keeps its bucket and exemplar slices, and an Exemplar is 48 B —
-// 24.3 MB still reachable in servicegraph after one burst to the 20000-series
-// cap and a mass stale eviction that left ONE series. The reuse is worth having
-// for the steady state, not for a peak the process saw once, so a scratch that
-// stays far under its capacity for snapShrinkRuns renders is rebuilt at the
-// live size — and only then, because an oscillating workload must keep its
-// capacity.
+// The unused tail also keeps its bucket and exemplar arrays (tens of MB after a
+// burst to the cap), so a scratch far under its capacity for snapShrinkRuns
+// renders is rebuilt at the live size. Not sooner: an oscillating workload must
+// keep its capacity.
 func TestSnapshotShrinksBackAfterACardinalityBurst(t *testing.T) {
 	const peak = 2000
 	h := newSnapHarness(peak+8, time.Minute)
@@ -205,12 +194,9 @@ func TestSnapshotShrinksBackAfterACardinalityBurst(t *testing.T) {
 	}
 }
 
-// The snapshot's value copy is the render's chunked pass, and the one both
-// aggregators' render-stall tests could not see: they gate on the pdata BUILD
-// moving under the lock, and passed unchanged with the copy taken in one hold
-// across the whole cardinality cap. Same shape as the delivery-mark test: park
-// the copy inside its first chunk, queue a waiter, and require that it is served
-// while series are still uncopied.
+// The snapshot's value copy must release the lock between chunks: park the copy
+// inside its first chunk, queue a waiter, and require that it is served while
+// series are still uncopied. See TestDeliveryMarkReleasesTheLockBetweenChunks.
 func TestSnapshotReleasesTheLockBetweenChunks(t *testing.T) {
 	const series = 8 * snapChunk
 	h := newSnapHarness(series+1, 0)
@@ -256,11 +242,10 @@ func TestSnapshotReleasesTheLockBetweenChunks(t *testing.T) {
 	}
 }
 
-// The snapshot carries only the SET exemplars, in bucket order — the render
-// writes nothing else, and copying every per-bucket slot put ~34 MB of memcpy
-// under the series mutex at the cardinality cap — and an unobserved histogram
-// (a virtual-node edge's missing side) is not Present, so it renders no
-// zero-count point for a measurement nobody took.
+// The snapshot carries only the SET exemplars, in bucket order: copying every slot
+// is tens of MB under the series mutex at the cap. An unobserved histogram (a
+// virtual-node edge's missing side) is not Present, so it renders no zero-count
+// point.
 func TestHistSnapCopiesOnlySetExemplarsAndPresence(t *testing.T) {
 	bounds := []float64{0.1, 1, 10}
 	nb := len(bounds) + 1

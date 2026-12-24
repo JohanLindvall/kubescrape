@@ -8,10 +8,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
-// enable/disable moved from comma-separated flags into the config section, as
-// LISTS — so a pattern may itself contain a comma, which the flag form could
-// never express (commas split it, and the fragments still compiled as literal
-// braces, silently dropping every intended attribute).
+// enable and disable are lists so that a pattern may itself contain a comma.
 func TestConfigFilterListsAllowCommasInPatterns(t *testing.T) {
 	f, err := NewFilterFromLists(nil, []string{`k8s\.pod\.label\..{1,40}`})
 	if err != nil {
@@ -33,8 +30,7 @@ func TestConfigFilterListsAllowCommasInPatterns(t *testing.T) {
 	}
 }
 
-// The filter is shared by every pipeline, so a pipeline section cannot have its
-// own. Rejecting beats silently ignoring it.
+// The filter is shared by every pipeline, so a section cannot have its own.
 func TestPipelineSectionRejectsEnableDisable(t *testing.T) {
 	for _, cfg := range []*Config{
 		{Pipelines: map[string]*Config{"logs": {Enable: []string{"a"}}}},
@@ -44,7 +40,6 @@ func TestPipelineSectionRejectsEnableDisable(t *testing.T) {
 			t.Error("a pipeline section setting enable/disable must be rejected")
 		}
 	}
-	// Top level is fine.
 	if _, err := NewBuilders(&Config{Disable: []string{"a"}}, nil); err != nil {
 		t.Errorf("top-level enable/disable must be accepted: %v", err)
 	}

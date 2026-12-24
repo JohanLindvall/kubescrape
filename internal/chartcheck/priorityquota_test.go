@@ -12,14 +12,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/manifestcheck"
 )
 
-// Some clusters (GKE among them) refuse a system-node-critical or
-// system-cluster-critical pod outside kube-system unless a ResourceQuota in its
-// namespace covers the class — and then a default install creates no agent and
-// no metadata-service pod at all, with a FailedCreate event as the only symptom.
-// The chart renders that quota, and this pins the RULE it must follow: the
-// quota covers EXACTLY the system-* classes the rendered workloads schedule at,
-// derived rather than listed beside them, so turning a class off (or a workload
-// on) cannot leave the two disagreeing.
+// Some clusters, GKE among them, refuse system-* priority classes outside
+// kube-system unless a ResourceQuota covers them, and then no pod is created. The
+// quota must cover exactly the system classes the rendered workloads use.
 func TestPriorityClassQuotaCoversExactlyTheSystemClassesInUse(t *testing.T) {
 	helm := helmBin(t)
 	for _, tc := range []struct {
@@ -86,7 +81,6 @@ func TestPriorityClassQuotaCoversExactlyTheSystemClassesInUse(t *testing.T) {
 	}
 }
 
-// renderedObject is the slice of a rendered manifest these checks read.
 type renderedObject struct {
 	Kind     string `json:"kind"`
 	Metadata struct {

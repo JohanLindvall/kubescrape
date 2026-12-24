@@ -107,8 +107,7 @@ func TestGetPodByUID(t *testing.T) {
 		t.Fatal("unknown uid resolved")
 	}
 
-	// Deleted pods stay resolvable until the tombstone expires (as the
-	// container endpoint does), then disappear.
+	// Deleted pods stay resolvable until the tombstone expires, then disappear.
 	s.DeletePod("uid1")
 	if _, ok := s.GetPodByUID("uid1"); !ok {
 		t.Fatal("deleted pod not resolvable within TTL")
@@ -152,8 +151,8 @@ func TestGetPodByIP(t *testing.T) {
 		t.Fatalf("new IP: %+v, %v", np, ok)
 	}
 
-	// Deleted pods stop resolving immediately (their IP is recycled), even
-	// though the tombstone keeps other lookups alive.
+	// A deleted pod stops resolving by IP immediately, since its IP is recycled,
+	// even though the tombstone keeps other lookups alive.
 	s.DeletePod("u1")
 	if _, ok := s.GetPodByIP("10.0.0.6"); ok {
 		t.Fatal("deleted pod must not resolve by IP")
@@ -163,12 +162,8 @@ func TestGetPodByIP(t *testing.T) {
 	}
 }
 
-// The index is keyed by peerip.Canonical and every lookup arrives in that same
-// form (/v1/self from the connection's source address, the agent's fallback
-// through metaclient.PodByIP). A kubelet or CNI spelling an address differently
-// — IPv4-mapped, uppercase, uncompressed, zoned — must therefore still resolve:
-// keying it verbatim indexed the pod under something no lookup ever forms, and
-// the 404 that produced was indistinguishable from an unknown address.
+// The index is keyed by peerip.Canonical and lookups arrive in that form, so an
+// address the kubelet or CNI spells differently must still resolve.
 func TestGetPodByIPCanonicalizesBothSides(t *testing.T) {
 	for _, tc := range []struct{ name, reported, asked string }{
 		{"ipv4-mapped in status", "::ffff:10.0.0.5", "10.0.0.5"},
@@ -186,14 +181,14 @@ func TestGetPodByIPCanonicalizesBothSides(t *testing.T) {
 			if np, ok := s.GetPodByIP(tc.asked); !ok || np.Pod.Name != "p1" {
 				t.Fatalf("status %q looked up as %q: %+v ok=%v", tc.reported, tc.asked, np.Pod, ok)
 			}
-			// The SERVED model keeps what the kubelet reported; only the key is
+			// The served model keeps what the kubelet reported; only the key is
 			// normalised.
 			np, _ := s.GetPodByIP(tc.asked)
 			if np.Pod.PodIP != tc.reported {
 				t.Fatalf("served PodIP = %q, want the verbatim %q", np.Pod.PodIP, tc.reported)
 			}
-			// And the claim is released under the same key, or the entry
-			// outlives the pod (sweep never revisits byPodIP).
+			// The claim must be released under the same key, or the entry outlives
+			// the pod (sweep never revisits byPodIP).
 			s.DeletePod("u1")
 			if _, ok := s.GetPodByIP(tc.asked); ok {
 				t.Fatal("deleted pod still resolves: the release keyed a different form than the claim")
@@ -205,9 +200,8 @@ func TestGetPodByIPCanonicalizesBothSides(t *testing.T) {
 	}
 }
 
-// A hostNetwork pod must not claim the node address however the two are
-// spelled: the backstop compares status.podIP with status.hostIP, and the
-// comparison misses if only one side is canonicalised.
+// The backstop comparing status.podIP with status.hostIP misses if only one side
+// is canonicalised.
 func TestPodAddressesComparesHostIPInTheSameForm(t *testing.T) {
 	s := New(time.Minute)
 	s.UpsertPod(&corev1.Pod{
@@ -227,8 +221,8 @@ func TestGetPodByIPIgnoresFinishedPods(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "ns", UID: "live-uid", ResourceVersion: "1"},
 		Status:     corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.7", HostIP: "192.168.1.1"},
 	})
-	// A Succeeded Job pod whose upsert arrives later, still reporting the
-	// same (recycled) IP, must not displace the live owner.
+	// A finished pod's later upsert, still reporting the recycled IP, must not
+	// displace the live owner.
 	s.UpsertPod(&corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "done", Namespace: "ns", UID: "done-uid", ResourceVersion: "1"},
 		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded, PodIP: "10.0.0.7", HostIP: "192.168.1.1"},
@@ -263,10 +257,8 @@ func TestGetPodByIPIgnoresFinishedPods(t *testing.T) {
 	}
 }
 
-// runningPod builds a Running pod. created varies across the pods so the
-// tests can model an IP being released by one pod and handed to another; the
-// claim itself is ordered by acquisition, the later one winning (creation
-// time deliberately does NOT order it, and neither does the terminating bit).
+// runningPod builds a Running pod. Claims are ordered by acquisition, the later one
+// winning; neither created nor the terminating bit orders them.
 func runningPod(uid, name, rv, podIP string, created time.Time) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -277,9 +269,8 @@ func runningPod(uid, name, rv, podIP string, created time.Time) *corev1.Pod {
 	}
 }
 
-// terminatingPod is a Running pod that has been marked for deletion (graceful
-// teardown in progress): its status still reports podIP, but a deletionTimestamp
-// is set.
+// terminatingPod is a runningPod marked for deletion; its status still reports
+// podIP.
 func terminatingPod(uid, name, rv, podIP string, created time.Time) *corev1.Pod {
 	p := runningPod(uid, name, rv, podIP, created)
 	dt := metav1.NewTime(created.Add(time.Hour))
@@ -292,56 +283,40 @@ var (
 	tNew = time.Date(2026, 7, 14, 11, 0, 0, 0, time.UTC)
 )
 
-// A pod IP is recycled to a new pod while the old pod is still Running per a
-// stale informer view. The new claimant wins the index (last upsert), and —
-// critically — deleting the OLD pod must not clear the index entry out from
-// under the live owner. This is the guarded path (byPodIP[ip] == rec) and it
-// holds.
+// Deleting the old claimant of a recycled IP must not clear the index entry out
+// from under the live owner.
 func TestDeleteOfStaleIPClaimantKeepsLiveMapping(t *testing.T) {
 	s := New(time.Minute)
 	s.UpsertPod(runningPod("a-uid", "old", "1", "10.0.0.5", tOld))
-	// CNI hands 10.0.0.5 to the new pod before the old pod's delete arrives.
 	s.UpsertPod(runningPod("b-uid", "new", "1", "10.0.0.5", tNew))
 	if np, ok := s.GetPodByIP("10.0.0.5"); !ok || np.Pod.UID != "b-uid" {
 		t.Fatalf("recycled IP should resolve to the newest claimant: %+v ok=%v", np.Pod, ok)
 	}
-	// The old pod's delete event finally lands: it no longer owns the index
-	// entry and must not clear it.
+	// The old pod no longer owns the entry when its delete lands.
 	s.DeletePod("a-uid")
 	if np, ok := s.GetPodByIP("10.0.0.5"); !ok || np.Pod.UID != "b-uid" {
 		t.Fatalf("deleting the stale claimant cleared the live mapping: %+v ok=%v", np.Pod, ok)
 	}
 }
 
-// Regression guard: same scenario, but the STALE pod receives one more
-// unrelated update (any status/condition change bumps ResourceVersion —
-// routine while a pod terminates) after the new pod claimed the IP. UpsertPod
-// used to unconditionally re-stamp byPodIP[ip] for a Running-phase pod, so
-// the stale pod stole the mapping back from the live owner and its later
-// deletion removed the entry entirely. The fix: the LATER acquirer holds the
-// address, so a re-assert by the earlier one decides nothing.
+// A terminating pod keeps getting status updates that carry its recycled IP. The
+// later acquirer holds the address, so such a re-assert must not take it back.
 func TestStaleUpdateCannotReclaimRecycledIP(t *testing.T) {
 	s := New(time.Minute)
 	s.UpsertPod(runningPod("a-uid", "old", "1", "10.0.0.5", tOld))
-	// IP recycled to the new pod.
 	s.UpsertPod(runningPod("b-uid", "new", "1", "10.0.0.5", tNew))
-	// Stale-but-Running update for the old pod (a condition change while it
-	// drains, deletionTimestamp now set) tries to re-claim the index entry.
+	// A condition change on the old pod while it drains.
 	s.UpsertPod(terminatingPod("a-uid", "old", "2", "10.0.0.5", tOld))
 	if np, ok := s.GetPodByIP("10.0.0.5"); !ok || np.Pod.UID != "b-uid" {
 		t.Errorf("stale update shadowed the live IP owner: got %q ok=%v, want b-uid", np.Pod.UID, ok)
 	}
-	// The old pod's deletion now clears the mapping even though a live
-	// Running pod still owns the IP.
 	s.DeletePod("a-uid")
 	if np, ok := s.GetPodByIP("10.0.0.5"); !ok || np.Pod.UID != "b-uid" {
 		t.Errorf("live pod lost its IP mapping after the stale claimant's deletion: got %q ok=%v, want b-uid", np.Pod.UID, ok)
 	}
 }
 
-// A pod whose nodeName changes between upserts (informer replay after a
-// forced delete/re-create with the same UID is the only realistic path) must
-// leave exactly one node-index entry.
+// A nodeName that changes between upserts must leave exactly one node-index entry.
 func TestNodeIndexFollowsNodeNameChange(t *testing.T) {
 	s, _ := newTestStore(time.Minute)
 	s.UpsertPod(makePod("uid1", "pod1", "node1", "1", map[string]string{"app": "id1"}))
@@ -360,11 +335,9 @@ func TestNodeIndexFollowsNodeNameChange(t *testing.T) {
 	}
 }
 
-// A hostNetwork pod must never claim its IP in the byPodIP index even when the
-// upsert carries status.podIP before status.hostIP is populated: the value
-// comparison (PodIP == HostIP) misses then, and only spec.hostNetwork tells
-// the truth. Peer-IP fallback would otherwise attribute any hostNetwork sender
-// on that node to this pod for a status-update window.
+// Before status.hostIP is populated the PodIP == HostIP comparison misses, and only
+// spec.hostNetwork says so. Peer-IP fallback would otherwise attribute any
+// hostNetwork sender on the node to this pod.
 func TestHostNetworkPodNeverClaimsIPEvenBeforeHostIPSet(t *testing.T) {
 	s := New(time.Minute)
 	p := runningPod("u1", "hostnet", "1", "192.168.1.1", tOld)
@@ -377,26 +350,20 @@ func TestHostNetworkPodNeverClaimsIPEvenBeforeHostIPSet(t *testing.T) {
 	}
 }
 
-// TestLateScheduledPodClaimsRecycledIP: the live owner of a recycled IP is
-// not necessarily the newest pod. A pod may be created long before it is
-// scheduled (unschedulable, waiting on a PVC or a node scale-up) and only then
-// get an IP from the CNI — an IP a just-died pod was holding, still in the
-// index with phase Running and a LATER CreatedAt. A CreatedAt-ordered claim
-// refused the live owner here (answering the ingest peer-IP fallback with the
-// dead pod), which is why that design was abandoned: a pod's age says nothing
-// about who currently holds the address. This pins the last-write-wins claim.
+// A pod can be created long before it is scheduled and gets an IP, so its age says
+// nothing about who holds the address: ordering claims by CreatedAt would refuse
+// the live owner here.
 func TestLateScheduledPodClaimsRecycledIP(t *testing.T) {
 	s := New(time.Minute)
 
-	// A pod created at 10:00, stuck Pending for an hour (no IP yet).
+	// Created first, but Pending with no IP yet.
 	pending := runningPod("old-uid", "pending", "1", "", tOld)
 	s.UpsertPod(pending)
 
-	// A pod created at 11:00 holds 10.0.0.5 and is now terminating (phase stays
-	// Running, deletionTimestamp set, until the delete lands).
+	// Created later, holds 10.0.0.5 and is now terminating.
 	s.UpsertPod(terminatingPod("dying-uid", "dying", "1", "10.0.0.5", tNew))
 
-	// The pending pod is finally scheduled and the CNI hands it the freed IP.
+	// The pending pod is finally scheduled onto the freed IP.
 	s.UpsertPod(runningPod("old-uid", "pending", "2", "10.0.0.5", tOld))
 
 	np, ok := s.GetPodByIP("10.0.0.5")
@@ -407,10 +374,9 @@ func TestLateScheduledPodClaimsRecycledIP(t *testing.T) {
 	}
 }
 
-// Deleting a STALE claimant (force-deleted/node-lost: Running, never marked
-// terminating, its last-write-wins claim shadowing the live holder) must
-// promote the surviving live owner — not orphan the IP until the live pod's
-// next real update (a same-RV resync short-circuits before re-claiming).
+// Deleting a stale claimant must promote the live owner: a same-RV resync
+// short-circuits before re-claiming, so the IP would stay orphaned until the live
+// pod's next real update.
 func TestDeleteOfStaleClaimantPromotesLiveOwner(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	live := runningPod("live-uid", "live", "1", "10.0.0.5", clk.Now())
@@ -429,10 +395,8 @@ func TestDeleteOfStaleClaimantPromotesLiveOwner(t *testing.T) {
 	}
 }
 
-// A live pod shadowed on a recycled IP must be promoted not only when the
-// shadowing pod is DELETED, but also when it transitions to a finished phase
-// (Running->Succeeded), goes hostNetwork, or changes IP — all of which release
-// its claim via claimPodIPLocked, symmetric with DeletePod.
+// Going finished or hostNetwork, or changing IP, releases a claim just as
+// DeletePod does, and must promote the shadowed live pod too.
 func TestClaimReleasePromotesLiveOwner(t *testing.T) {
 	s, clk := newTestStore(time.Minute)
 	live := runningPod("live-uid", "live", "1", "10.0.0.5", clk.Now())
@@ -440,7 +404,7 @@ func TestClaimReleasePromotesLiveOwner(t *testing.T) {
 	shadow := runningPod("shadow-uid", "shadow", "1", "10.0.0.5", clk.Now()) // shadows the claim
 	s.UpsertPod(shadow)
 
-	// shadow transitions Running->Succeeded (keeps its stale PodIP in status).
+	// The finished pod keeps its stale PodIP in status.
 	done := runningPod("shadow-uid", "shadow", "2", "10.0.0.5", clk.Now())
 	done.Status.Phase = corev1.PodSucceeded
 	s.UpsertPod(done)

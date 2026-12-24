@@ -9,13 +9,9 @@ import (
 	"github.com/JohanLindvall/haste/xxh3"
 )
 
-// series.db is bucketed by the LOW HALF of the 128-bit series key, with the
-// full key kept on the sample and the rare collision chained. That chain is
-// the entire reason the narrow bucket does not narrow IDENTITY, and no input a
-// test can write reaches it — two label combinations agreeing on 64 hash bits
-// is the event the width exists to make impossible. So the chain is exercised
-// here through link/find/unlink with hand-made colliding keys: without these
-// tests the correctness argument for the map's shape is unexecuted code.
+// series.db is bucketed by the LOW HALF of the 128-bit series key, with the full
+// key on the sample and collisions chained. No input a test can write reaches the
+// chain, so it is exercised through link/find/unlink with hand-made keys.
 
 // collide builds n keys sharing a low half.
 func collide(n int) []xxh3.Uint128 {
@@ -60,8 +56,8 @@ func TestCollidingKeysStayDistinctSeries(t *testing.T) {
 			t.Fatalf("find(%v) returned the wrong sample: value %v, want %v", k, got.value, i+1)
 		}
 	}
-	// A key that merely shares the low half resolves to nothing, which is the
-	// property that makes the bucket an index rather than the identity.
+	// A key that merely shares the low half resolves to nothing: the bucket is an
+	// index, not the identity.
 	if got := s.find(xxh3.Uint128{Hi: 99, Lo: keys[0].Lo}); got != nil {
 		t.Fatalf("find returned %v for a key no sample holds", got.labels)
 	}
@@ -106,8 +102,8 @@ func TestUnlinkKeepsTheRestOfTheChain(t *testing.T) {
 		}
 		s.mu.Unlock()
 	}
-	// Emptying the chain removes the bucket, so a series that churns keys does
-	// not retain a map entry per bucket it ever used.
+	// Emptying the chain removes the bucket, so a series that churns keys does not
+	// retain a map entry per bucket it ever used.
 	s := newTestSeries(seriesSpec{name: "c", kind: kindCounter, maxSize: 10, expiration: time.Hour})
 	for i, k := range keys {
 		linkSample(t, s, k, `{i="`+string(rune('a'+i))+`"}`, float64(i+1))
@@ -122,11 +118,9 @@ func TestUnlinkKeepsTheRestOfTheChain(t *testing.T) {
 	s.mu.Unlock()
 }
 
-// snapshot unlinks the sample it is looking at (the grace-period delete) while
-// all() is walking the chain, so all() must read next BEFORE it yields. Read
-// after, the walk ends at the first expired sample and every sample behind it
-// in the bucket silently stops being exported — a data loss that only a
-// collision could ever expose.
+// snapshot unlinks the sample it is looking at while all() is walking the chain, so
+// all() must read next BEFORE it yields. Read after, every sample behind the first
+// expired one silently stops being exported.
 func TestExpiryOfAChainedSampleDoesNotStrandItsNeighbours(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_000_000, 0))
 	defer testEpoch.Store(0)
@@ -160,7 +154,7 @@ func TestExpiryOfAChainedSampleDoesNotStrandItsNeighbours(t *testing.T) {
 }
 
 // The cardinality cap counts SERIES, and a chain is several series in one map
-// entry — so the cap must read count, never len(db).
+// entry, so the cap must read count, never len(db).
 func TestCardinalityCapCountsChainedSeries(t *testing.T) {
 	setTimeForTest(time.Unix(1_700_000_000, 0))
 	defer testEpoch.Store(0)

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-// Tests for the status snapshot (status.go).
 package tailer
 
 import (
@@ -19,9 +18,9 @@ import (
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
 
-// Status reports per-file positions and lag for /debug/tailer.
 func TestStatus(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
@@ -31,16 +30,16 @@ func TestStatus(t *testing.T) {
 	defer stop()
 
 	rateLines(t, dir, 0, 3)
-	waitFor(t, func() bool { return len(exp.get()) == 3 }, "3 records")
+	testsupport.WaitFor(t, "3 records", func() bool { return len(exp.get()) == 3 })
 
-	waitFor(t, func() bool {
+	testsupport.WaitFor(t, "a caught-up file status", func() bool {
 		for _, fs := range tl.Status() {
 			if fs.Path != "" && fs.Committed > 0 && fs.Lag == 0 && fs.Resolved {
 				return true
 			}
 		}
 		return false
-	}, "a caught-up file status")
+	})
 
 	st := tl.Status()
 	if len(st) != 1 || st[0].ContainerID == "" || st[0].Size != st[0].Committed {
@@ -48,21 +47,17 @@ func TestStatus(t *testing.T) {
 	}
 }
 
-// TestStatusConcurrentScrape hammers the /debug/tailer serving path (an HTTP
-// handler JSON-encoding Tailer.Status, exactly as cmd/kubescrape-agent wires
-// it) from 16 goroutines while the tailer tails a live, growing file. The
-// snapshot is published through an atomic pointer from the sweep goroutine;
-// this is the -race exerciser proving readers never observe a torn snapshot
-// and the handler stays alive under scrape pressure.
+// The -race exerciser for the published snapshot: concurrent /debug/tailer requests while
+// the sweep goroutine publishes and the file grows.
 func TestStatusConcurrentScrape(t *testing.T) {
 	dir := t.TempDir()
 	exp := &fakeExporter{}
 	tl := newTestTailer(dir, "", exp)
-	tl.statusEvery = 10 * time.Millisecond // publish aggressively
+	tl.statusEvery = 10 * time.Millisecond // publish often
 	stop := startTailer(t, tl)
 	defer stop()
 
-	// The exact handler shape from cmd/kubescrape-agent's mux.
+	// The handler as cmd/kubescrape-agent wires it.
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /debug/tailer", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -79,7 +74,7 @@ func TestStatusConcurrentScrape(t *testing.T) {
 	}
 	done := make(chan struct{})
 
-	// Writer: keep the file growing so positions/lag churn under the scrapes.
+	// Keep the file growing, so positions and lag change under the scrapes.
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		i := 0
@@ -95,14 +90,8 @@ func TestStatusConcurrentScrape(t *testing.T) {
 		}
 	})
 
-	// One client with an idle pool as wide as the scraper fleet. The default
-	// transport keeps MaxIdleConnsPerHost=2, so 16 goroutines looping without
-	// pause close and redial ~14 connections per round and burn the ephemeral
-	// port range (~16k ports) within the second this test runs — the GETs then
-	// fail "can't assign requested address" and are counted as scrape failures,
-	// which is a property of the local port table, not of Status(). The failure
-	// is machine-speed dependent: it appears exactly when the box is fast
-	// enough to complete the range inside `duration`.
+	// The default transport keeps 2 idle connections per host, so 16 looping goroutines
+	// would redial constantly and exhaust the ephemeral ports, failing the GETs.
 	client := &http.Client{Transport: &http.Transport{MaxIdleConns: 64, MaxIdleConnsPerHost: 64}}
 	defer client.CloseIdleConnections()
 
@@ -147,17 +136,12 @@ func TestStatusConcurrentScrape(t *testing.T) {
 	if scrapes.Load() == 0 {
 		t.Fatal("no scrapes completed")
 	}
-	waitFor(t, func() bool { return len(tl.Status()) == 1 }, "status to include the file")
+	testsupport.WaitFor(t, "status to include the file", func() bool { return len(tl.Status()) == 1 })
 	t.Logf("status scrapes: %d in %v (%.0f/s)", scrapes.Load(), duration, float64(scrapes.Load())/duration.Seconds())
 }
 
-// kubescrape_log_segments_stalled (and FileStatus.Stalled) is the signal for a
-// rotated segment whose replay CANNOT PROCEED — the one state where a file
-// stops collecting without losing anything, and the thing its documented
-// sustained-nonzero alert selects for. A replay that is merely UNFINISHED is
-// not that: a 10 MiB rotated log walked at MaxBytesPerSweep is unfinished for
-// its whole healthy duration, so counting it held the gauge up for every
-// outage recovery and paged on a node that was working.
+// Stalled means a segment's replay cannot proceed, and an alert selects on it. A large
+// segment being replayed one byte budget at a time is healthy and must not raise it.
 func TestStalledIsNotRaisedForAHealthyBudgetCutReplay(t *testing.T) {
 	dir := t.TempDir()
 	ctx := context.Background()
@@ -165,9 +149,8 @@ func TestStalledIsNotRaisedForAHealthyBudgetCutReplay(t *testing.T) {
 	path := filepath.Join(dir, logName)
 
 	rot := path + ".1"
-	// Fixed-WIDTH timestamps: RFC3339Nano trims trailing zeros, so
-	// timeNowCRI() lines vary in length and a per-line byte budget derived
-	// from the first one lets two short lines through a pass.
+	// Fixed-width timestamps, so that the byte budget from the first line admits one line
+	// per pass; RFC3339Nano trims zeros.
 	var lines []string
 	for i := range 8 {
 		lines = append(lines, fmt.Sprintf("2026-07-05T10:00:%02dZ stdout F seg-%d", i, i))
@@ -211,15 +194,14 @@ func TestStalledIsNotRaisedForAHealthyBudgetCutReplay(t *testing.T) {
 		}
 	}
 
-	// Control: a segment whose source will not read is exactly what the gauge
-	// is for, and it must light up.
+	// Control: an unreadable source raises it.
 	wo, err := os.OpenFile(rot, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = wo.Close() })
 	f.segments[0].fd = wo
-	tl.stallLimit = time.Hour // stay stalled rather than being given up on
+	tl.stallLimit = time.Hour // stay stalled instead of giving up
 	for range 3 {
 		tl.sweep(ctx, true)
 		tl.flush(ctx)

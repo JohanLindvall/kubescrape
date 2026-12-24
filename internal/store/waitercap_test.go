@@ -10,31 +10,15 @@ import (
 	"time"
 )
 
-// The blocked-lookup cap is a MEMORY budget expressed in waiters, and what THIS
-// package can check about it is that the number the budget derives is the number
-// the store APPLIES — through the real admission path, at the real default, in
-// both directions: the derived number of lookups must all park, and the next one
-// must be shed retryably.
-//
-// What it deliberately does NOT do is assert the derivation against itself.
-// Its predecessor did, three times over: `DefaultMaxWaiters ==
-// WaiterBudgetBytes/WaiterCostBytes` is how the constant is DECLARED, and both
-// "n x cost fits the budget" and "(n+1) x cost does not" follow from integer
-// division over an exact multiple. None of the three could fail for any edit to
-// either constant, including the "not hand-placed under its own derivation"
-// direction they were written to cover — which the loop below covers for real,
-// because a cap one below the derivation leaves the last lookup shed instead of
-// parked.
-//
-// The per-waiter COST is measured elsewhere and has to be: none of it is
-// allocated in this package (it is a parked net/http handler). See
+// The store must apply the default cap its memory budget derives: that many lookups
+// all park, and the next is shed retryably. The cost per waiter is measured by
 // internal/server's TestParkedLookupCostFitsItsBudget.
 func TestTheDefaultCapIsTheCapTheStoreApplies(t *testing.T) {
 	s := New(time.Minute)
 
 	ctx := t.Context()
-	// Distinct, well-formed IDs no upsert will ever supply: each parks on its
-	// own waiter, and cancelling the context at the end releases them all.
+	// Distinct IDs no upsert will supply, so each parks on its own waiter until
+	// the context ends.
 	for i := range DefaultMaxWaiters {
 		go func() { _, _, _ = s.GetContainer(ctx, fmt.Sprintf("%064x", i)) }()
 	}
@@ -48,9 +32,7 @@ func TestTheDefaultCapIsTheCapTheStoreApplies(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	// …and the next one over is shed, retryably. The deadline is what turns "the
-	// default was never applied" into a failure rather than a hang: without a
-	// cap this lookup simply parks alongside the others.
+	// The deadline turns a missing cap into a failure rather than a hang.
 	shedCtx, shedCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer shedCancel()
 	before := s.ShedLookups()
@@ -64,12 +46,9 @@ func TestTheDefaultCapIsTheCapTheStoreApplies(t *testing.T) {
 	}
 }
 
-// A container lookup parks in TWO places — the waiter here and, while the
-// caches are still syncing, internal/server's readiness wait — and they cost
-// the same parked handler on the same unauthenticated route. So they spend ONE
-// budget, in BOTH directions: a slot taken by TryPark denies a waiter, and a
-// waiter denies a TryPark. Either half alone would let the documented cap be
-// exceeded by exactly the number of lookups sitting in the other spot.
+// A lookup can park here or in internal/server's readiness wait, at the same cost,
+// so both spend one budget. Counting only one would let the documented cap be
+// exceeded.
 func TestTheTwoParkingSpotsShareOneBudget(t *testing.T) {
 	t.Run("an external park denies a waiter", func(t *testing.T) {
 		s := New(time.Minute, WithMaxWaiters(2))
@@ -82,9 +61,8 @@ func TestTheTwoParkingSpotsShareOneBudget(t *testing.T) {
 			t.Fatalf("BlockedLookups = %d with two external parks held, want 2: the gauge is blind to "+
 				"the spot that is full", got)
 		}
-		// The budget is spent, so the store's own waiter is refused — retryably,
-		// never as a miss. The timeout is what turns "the external parks were
-		// not counted" into a failure rather than a five-second park.
+		// Refused retryably, never as a miss. The timeout turns uncounted external
+		// parks into a failure rather than a hang.
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		before := s.ShedLookups()
@@ -96,7 +74,6 @@ func TestTheTwoParkingSpotsShareOneBudget(t *testing.T) {
 		if got := s.ShedLookups() - before; got != 1 {
 			t.Fatalf("ShedLookups moved by %d, want 1", got)
 		}
-		// …and a returned slot is usable again.
 		s.Unpark()
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		defer cancel2()
@@ -129,9 +106,7 @@ func TestTheTwoParkingSpotsShareOneBudget(t *testing.T) {
 	})
 }
 
-// The cap is settable at construction, and a Store built without the option
-// starts at the default. This is the wiring -max-blocked-lookups rides on;
-// without it the documented knob would be a flag that changes nothing.
+// The option is what -max-blocked-lookups rides on.
 func TestNewStoreStartsAtTheDefaultCapAndTheOptionOverridesIt(t *testing.T) {
 	if s := New(0); s.maxWaiters != DefaultMaxWaiters {
 		t.Fatalf("New store maxWaiters = %d, want DefaultMaxWaiters = %d", s.maxWaiters, DefaultMaxWaiters)

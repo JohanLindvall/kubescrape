@@ -20,7 +20,6 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// sgSpan is one span in a test batch.
 type sgSpan struct {
 	name     string
 	kind     ptrace.SpanKind
@@ -32,7 +31,6 @@ type sgSpan struct {
 	attrs    map[string]string
 }
 
-// sgTraces builds a single-resource trace batch under service.
 func sgTraces(service string, spans ...sgSpan) ptrace.Traces {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -58,11 +56,10 @@ func sgTraces(service string, spans ...sgSpan) ptrace.Traces {
 	return td
 }
 
-// pairSink collects the edges a processor produces.
 type pairSink struct{ edges []Edge }
 
-// The sink RETAINS every edge, so it must clone: the Edge's dimension slice
-// belongs to the pairing store, which recycles it as soon as RecordAt returns.
+// The dimension slice belongs to the pairing store, which recycles it as soon as
+// RecordAt returns, so a sink that retains edges must clone them.
 func (s *pairSink) RecordAt(e Edge, _ time.Time) { s.edges = append(s.edges, cloneEdge(e)) }
 
 func (s *pairSink) only(t *testing.T) Edge {
@@ -73,7 +70,6 @@ func (s *pairSink) only(t *testing.T) Edge {
 	return s.edges[0]
 }
 
-// newTestProcessor returns a processor whose clock the test drives.
 func newTestProcessor(t *testing.T, cfg Config) (*Processor, *pairSink, *time.Time) {
 	t.Helper()
 	sink := &pairSink{}
@@ -83,8 +79,8 @@ func newTestProcessor(t *testing.T, cfg Config) (*Processor, *pairSink, *time.Ti
 	return p, sink, &clock
 }
 
-// clientSpan/serverSpan are one request's two halves: the server's parent is
-// the client's own span id, which is the only id the two agree on.
+// clientSpan and serverSpan are one request's two halves: the server's parent is
+// the client's span id.
 func clientSpan(dur float64, attrs map[string]string) sgSpan {
 	return sgSpan{name: "GET /orders", kind: ptrace.SpanKindClient, dur: dur,
 		traceID: traceID(1), spanID: spanID(1), attrs: attrs}
@@ -95,9 +91,8 @@ func serverSpan(dur float64, attrs map[string]string) sgSpan {
 		traceID: traceID(1), spanID: spanID(2), parentID: spanID(1), attrs: attrs}
 }
 
-// producerSpan/consumerSpan are a messaging hop's two halves, keyed exactly
-// like clientSpan/serverSpan (a producer is the client side, a consumer the
-// server side).
+// producerSpan and consumerSpan are a messaging hop's two halves, keyed like
+// clientSpan and serverSpan.
 func producerSpan(dur float64, attrs map[string]string) sgSpan {
 	return sgSpan{name: "publish orders", kind: ptrace.SpanKindProducer, dur: dur,
 		traceID: traceID(1), spanID: spanID(1), attrs: attrs}
@@ -143,13 +138,11 @@ func TestConsumePairsAcrossBatches(t *testing.T) {
 	}
 }
 
-// Both halves in ONE batch is the common shape when a shard owns a whole trace.
 func TestConsumePairsWithinOneBatch(t *testing.T) {
 	p, sink, _ := newTestProcessor(t, Config{})
 	td := sgTraces("checkout", clientSpan(0.1, nil), serverSpan(0.05, nil))
 	p.Consume(td)
-	// Both spans came from ONE resource here, so the edge is checkout->checkout;
-	// what matters is that the pairing happened without a second Consume.
+	// Both spans came from one resource, so the edge is checkout->checkout.
 	if e := sink.only(t); !e.HaveClient || !e.HaveServer {
 		t.Fatalf("edge = %+v, want both halves", e)
 	}
@@ -171,8 +164,8 @@ func TestConsumeProducerConsumerIsMessaging(t *testing.T) {
 	}
 }
 
-// A consumer whose producer never arrives still pairs with a virtual node, and
-// keeps the messaging classification (the deviation documented in promote).
+// A consumer whose producer never arrives pairs with a virtual node and keeps the
+// messaging classification.
 func TestConsumeConsumerOnlyKeepsMessaging(t *testing.T) {
 	p, sink, clock := newTestProcessor(t, Config{Wait: "1s"})
 	p.Consume(sgTraces("shipping", sgSpan{kind: ptrace.SpanKindConsumer, dur: 0.02,
@@ -201,50 +194,36 @@ func TestConsumeDatabaseClassification(t *testing.T) {
 		{"db.name on the client", ptrace.SpanKindClient, map[string]string{"db.name": "orders"}, ConnectionDatabase},
 		{"current semconv db.system.name", ptrace.SpanKindClient, map[string]string{"db.system.name": "postgresql"}, ConnectionDatabase},
 		{
-			// peer.service wins the NAMING (it is first in precedence) but the
-			// db.* attributes still classify the edge.
+			// peer.service names the node; the db.* attributes still classify it.
 			name: "peer.service plus db.system", kind: ptrace.SpanKindClient,
 			attrs: map[string]string{"peer.service": "orders-db", "db.system": "postgresql"}, want: ConnectionDatabase,
 		},
 		{
-			// A SERVER span carrying db.* is a service that talks to a
-			// database, not the database itself: classifying it would label
-			// every application edge into it as a database call.
+			// A SERVER span carrying db.* is a service that talks to a database, not
+			// the database itself.
 			name: "db.system on the server", kind: ptrace.SpanKindServer,
 			attrs: map[string]string{"db.system": "postgresql"}, want: ConnectionUnknown,
 		},
 		{"no database attributes", ptrace.SpanKindClient, nil, ConnectionUnknown},
 
-		// PRODUCER spans arrive kind-classified messaging_system, and any
-		// databaseAttrs attribute overrides that default UNIFORMLY. These three
-		// are the same statement — "my callee is a database" — in three
-		// spellings, and they used to classify three different ways (db.name
-		// alone → database, the other two → messaging survived): which
-		// connection_type an edge got depended on which attribute the SDK
-		// happened to spell it with.
+		// Any databaseAttrs attribute overrides a producer's kind-derived
+		// messaging_system, whichever spelling the SDK uses.
 		{"db.name alone on a producer", ptrace.SpanKindProducer, map[string]string{"db.name": "orders"}, ConnectionDatabase},
 		{
 			name: "peer.service plus db.system on a producer", kind: ptrace.SpanKindProducer,
 			attrs: map[string]string{"peer.service": "orders-db", "db.system": "postgresql"}, want: ConnectionDatabase,
 		},
 		{"db.system.name alone on a producer", ptrace.SpanKindProducer, map[string]string{"db.system.name": "postgresql"}, ConnectionDatabase},
-		// The kind's default stands where nothing overrides it.
 		{"no database attributes on a producer", ptrace.SpanKindProducer, nil, ConnectionMessagingSystem},
 		{
-			// The server-side exclusion read through the messaging kinds: a
-			// CONSUMER carrying db.* keeps its kind's classification — the
-			// side it is missing is its CALLER, and no database ever calls in.
+			// A CONSUMER is missing its caller, and no database ever calls in, so
+			// db.* does not reclassify it.
 			name: "db.system on the consumer", kind: ptrace.SpanKindConsumer,
 			attrs: map[string]string{"db.system": "postgresql"}, want: ConnectionMessagingSystem,
 		},
 	} {
-		// The attribute-carrying half under test pairs with a bare partner,
-		// and every case runs in BOTH arrival orders: the classification is a
-		// property of the request, so it must not depend on which half reached
-		// the shard first. (It did, for a producer carrying db.*: merge kept
-		// the first non-empty classification, so a consumer arriving first
-		// made the edge messaging_system and one request split across two
-		// connection_type series.)
+		// Both arrival orders: a classification that depended on which half
+		// arrived first would split one edge across two connection_type series.
 		for _, partnerFirst := range []bool{false, true} {
 			order := "under test first"
 			if partnerFirst {
@@ -278,8 +257,7 @@ func TestConsumeDatabaseClassification(t *testing.T) {
 	}
 }
 
-// The peer attributes are consulted in configured order, and the first present
-// one names the far side.
+// Peer attributes are consulted in configured order; the first present one wins.
 func TestConsumeVirtualNodePeerPrecedence(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -291,10 +269,8 @@ func TestConsumeVirtualNodePeerPrecedence(t *testing.T) {
 		{"db.name", map[string]string{"db.name": "orders"}, "orders", ConnectionDatabase},
 		{"db.system", map[string]string{"db.system": "postgresql"}, "postgresql", ConnectionDatabase},
 		{
-			name:  "peer.service beats db.name and db.system",
-			attrs: map[string]string{"db.system": "postgresql", "db.name": "orders", "peer.service": "orders-db"},
-			// peer.service named it, but the db.* attributes still say what
-			// kind of thing it is.
+			name:     "peer.service beats db.name and db.system",
+			attrs:    map[string]string{"db.system": "postgresql", "db.name": "orders", "peer.service": "orders-db"},
 			wantPeer: "orders-db", wantConn: ConnectionDatabase,
 		},
 		{
@@ -327,8 +303,7 @@ func TestConsumeVirtualNodePeerPrecedence(t *testing.T) {
 }
 
 func TestConsumeVirtualNodesDisabled(t *testing.T) {
-	// An empty (non-nil) list disables promotion entirely, per the Config
-	// contract: nil takes the default, []string{} means "no virtual nodes".
+	// nil takes the default list; an empty one disables virtual nodes.
 	p, sink, clock := newTestProcessor(t, Config{Wait: "1s", VirtualNodePeerAttributes: []string{}})
 	p.Consume(sgTraces("checkout", clientSpan(0.1, map[string]string{"peer.service": "stripe-api"})))
 	*clock = t0.Add(time.Second)
@@ -360,8 +335,8 @@ func TestConsumeExpiryUnpaired(t *testing.T) {
 	}
 }
 
-// Consume itself expires incrementally, so a shard that is only being pushed
-// spans never grows to MaxItems between a caller's Sweep ticks.
+// Consume itself expires, so a busy shard does not grow to MaxItems between Sweep
+// ticks.
 func TestConsumeExpiresIncrementally(t *testing.T) {
 	p, _, clock := newTestProcessor(t, Config{Wait: "1s"})
 	p.Consume(sgTraces("checkout", clientSpan(0.1, nil)))
@@ -406,17 +381,15 @@ func TestConsumeFailedFromEitherSide(t *testing.T) {
 
 func TestConsumeDimensions(t *testing.T) {
 	p, sink, _ := newTestProcessor(t, Config{Dimensions: []string{"http.method", "k8s.cluster.name", "absent"}})
-	// http.method on the span, k8s.cluster.name only on the RESOURCE (the
-	// documented fallback).
+	// k8s.cluster.name is only on the resource, the documented fallback.
 	td := sgTraces("checkout", clientSpan(0.1, map[string]string{"http.method": "GET"}))
 	td.ResourceSpans().At(0).Resource().Attributes().PutStr("k8s.cluster.name", "prod")
 	p.Consume(td)
 	p.Consume(sgTraces("orders", serverSpan(0.05, map[string]string{"http.method": "GET"})))
 
 	e := sink.only(t)
-	// The ORDER is the contract, not just the set: the client half's
-	// dimensions in the configured order, then the server half's (see
-	// joinDims — the metric layer keys a series on this sequence).
+	// The order is part of the contract (the metric layer keys a series on it):
+	// the client half's dimensions in configured order, then the server half's.
 	want := []EdgeDimension{
 		{"client_http.method", "GET"},
 		{"client_k8s.cluster.name", "prod"},
@@ -427,11 +400,8 @@ func TestConsumeDimensions(t *testing.T) {
 	}
 }
 
-// The ids an exemplar needs reach the Edge: the trace id both halves share
-// (they cannot pair without it) and each half's OWN span id. The server half's
-// is emphatically NOT the id it paired on — that is its PARENT's, the client's
-// span — or the exemplar on the server-latency histogram would point at the
-// span that measured the other side.
+// Each half carries its own span id. The server half's is not the id it paired on:
+// that is its parent's, the client's span.
 func TestConsumeCarriesExemplarIDs(t *testing.T) {
 	p, sink, _ := newTestProcessor(t, Config{})
 	p.Consume(sgTraces("checkout", clientSpan(0.30, nil)))
@@ -449,9 +419,7 @@ func TestConsumeCarriesExemplarIDs(t *testing.T) {
 	}
 }
 
-// A promoted virtual-node edge keeps the surviving half's ids — the one side
-// that was measured is the one an exemplar can point at, and the missing side
-// contributes no histogram observation to attach one to.
+// A promoted edge keeps the ids of the half that was measured.
 func TestConsumeVirtualNodeCarriesTheObservedHalfsIDs(t *testing.T) {
 	p, sink, clock := newTestProcessor(t, Config{Wait: "1s"})
 	p.Consume(sgTraces("checkout", clientSpan(0.30, map[string]string{"peer.service": "orders-db"})))
@@ -489,8 +457,8 @@ func TestConsumeTruncatesLabelValues(t *testing.T) {
 	}
 }
 
-// INTERNAL/UNSPECIFIED spans are not a call between two services, and a span
-// with no trace id cannot be keyed at all.
+// INTERNAL and UNSPECIFIED spans are not a call between services, and a span with
+// no trace id cannot be keyed.
 func TestConsumeIgnoresUnpairableSpans(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -515,18 +483,14 @@ func TestConsumeIgnoresUnpairableSpans(t *testing.T) {
 	}
 }
 
-// A resource with no service.name — or an empty one — has nothing to name a
-// graph node with: its spans are skipped for the graph at the RESOURCE level,
-// counted into kubescrape_service_graph_unnamed_spans_total, and never reach
-// the pairing store (a nameless half-edge could only ever mint a ""-labeled
-// vertex shared by every unattributable sender). Consume does not consume the
-// payload — forwarding is the tap's, and happens regardless — so the batch is
-// untouched.
+// A resource without a service.name has no graph node to name: storing its spans
+// would mint a ""-labeled vertex shared by every such sender. They are skipped and
+// counted, and the batch itself is left untouched for forwarding.
 func TestConsumeSkipsResourcesWithoutServiceName(t *testing.T) {
 	p, sink, _ := newTestProcessor(t, Config{})
 
-	// One NAMED resource carrying a complete pair, one resource with NO
-	// service.name (two spans), one with an EMPTY service.name (one span).
+	// A named resource with a complete pair, one with no service.name (two spans)
+	// and one with an empty service.name (one span).
 	td := sgTraces("checkout", clientSpan(0.1, nil), serverSpan(0.05, nil))
 	anon := td.ResourceSpans().AppendEmpty().ScopeSpans().AppendEmpty().Spans()
 	for i := range byte(2) {
@@ -550,27 +514,21 @@ func TestConsumeSkipsResourcesWithoutServiceName(t *testing.T) {
 	if got := obs.ServiceGraphUnnamed.Value() - before; got != 3 {
 		t.Errorf("unnamed counter delta = %v, want 3 (every span of both nameless resources)", got)
 	}
-	// The named resource still paired into its edge.
 	if e := sink.only(t); e.ClientService != "checkout" || !e.HaveClient || !e.HaveServer {
 		t.Fatalf("edge = %+v, want the named resource's pair", e)
 	}
-	// Nothing of the nameless resources reached the store: their client halves
-	// would otherwise sit pending (and later expire into anonymous edges), and
-	// none of them is unkeyable — the ids are fine, the resource is nameless,
-	// and the two counters must not blur.
+	// Nothing from the nameless resources reached the store, and none of it counts
+	// as unkeyable: their ids are fine.
 	if st := p.Stats(); st.Items != 0 || st.Unkeyable != 0 {
 		t.Fatalf("stats = %+v, want no half-edge and no unkeyable count from the skipped resources", st)
 	}
-	// The payload is neither consumed nor trimmed — only the graph goes
-	// without these spans.
 	if n := td.SpanCount(); n != 5 {
 		t.Fatalf("SpanCount = %d after Consume, want 5 (Consume must not mutate the batch)", n)
 	}
 }
 
-// A root server span (no parent) keys under the zero span id: no client half
-// can ever arrive, so it must promote against its peer attribute — that is the
-// graph's entry edge from outside the mesh.
+// A root server span keys under the zero span id, where no client half can arrive.
+// It must promote against its peer attribute: the graph's entry edge.
 func TestConsumeRootServerSpanBecomesEntryEdge(t *testing.T) {
 	p, sink, clock := newTestProcessor(t, Config{Wait: "1s"})
 	p.Consume(sgTraces("frontend", sgSpan{kind: ptrace.SpanKindServer, dur: 0.2,
@@ -597,30 +555,21 @@ func TestConsumeMaxItemsDrops(t *testing.T) {
 	}
 }
 
-// One ticker Sweep must retire everything DUE, not expirePerHold of it.
-//
-// The cadence its caller picks is a promise: sweepInterval takes wait/2 so a
-// promotable half-edge reaches the graph within 1.5x wait. One bounded pass per
-// tick keeps that promise only while fewer than expirePerHold halves are pending —
-// past that the sweep is a RATE, and the delay grows with the backlog: a full
-// default store (MaxItems 10,000, expirePerHold 1,024) is ten ticks, so at the
-// default 5s cadence its last due half-edge waits 45s against a promised 15s.
-// The quiet shard this entry point exists for is where nothing else corrects it.
+// One Sweep must retire everything due, not expirePerHold of it. The tick interval
+// promises a promotable half-edge reaches the graph within 1.5x wait; a bounded
+// pass per tick would make that delay grow with the backlog.
 func TestSweepDrainsEverythingDue(t *testing.T) {
 	p, sink, clock := newTestProcessor(t, Config{Wait: "1s", MaxItems: expirePerHold * 4})
 	total := expirePerHold*2 + 100
 	spans := make([]sgSpan, total)
 	for i := range spans {
-		// Both ids start at 1: a zero trace id is unkeyable by design, and so is
-		// a zero SPAN id on a client half (it would key where every root server
-		// span of its trace keys). Either would be skipped rather than stored.
-		// peer.service makes each half PROMOTABLE, so the drain is observable as
-		// virtual-node edges reaching the sink and not merely as an empty store.
+		// Both ids start at 1, since a zero trace or span id is unkeyable.
+		// peer.service makes each half promotable, so the drain is observable as
+		// edges reaching the sink.
 		spans[i] = sgSpan{kind: ptrace.SpanKindClient, dur: 0.1,
 			traceID: traceID(byte(i/200) + 1), spanID: spanID(byte(i%200) + 1),
 			attrs: map[string]string{"peer.service": "orders"}}
 	}
-	// Distinct keys: 200 span ids x ceil(total/200) trace ids.
 	p.Consume(sgTraces("checkout", spans...))
 	if s := p.Stats(); s.Items != total {
 		t.Fatalf("items = %d, want %d distinct keys", s.Items, total)
@@ -638,24 +587,12 @@ func TestSweepDrainsEverythingDue(t *testing.T) {
 	}
 }
 
-// …and the drain it does that with is spent in bounded LOCK HOLDS. The mutex
-// sweepDue takes is the one every concurrent Consume needs and the one the sink
-// runs under, so the drain above may not become one long hold: an operator who
-// raises MaxItems would otherwise be lengthening a stall on the ingest path.
+// sweepDue's drain must release the mutex every budget: every concurrent Consume
+// needs it, so one long hold would stall ingest in proportion to MaxItems.
 //
-// It is pinned by OBSERVING THE RELEASE, not by calling expire with a budget and
-// checking that expire honours it — that is expire's own contract and
-// TestStoreExpireIsBounded already owns it, and a test spelled that way passes
-// unchanged when sweepDue stops passing a budget at all (which is exactly how
-// this test's predecessor failed to police the thing it was named after).
-//
-// The observable is kubescrape_service_graph_expired_total, and it is exact
-// rather than timing-dependent: expire bumps it with the pass's count AFTER
-// sweep has returned, i.e. strictly between two holds and never inside one. So
-// the value the sink reads while an edge is being emitted names the hold that
-// edge belongs to, and the edge index at which it first moves IS the size of the
-// first hold. A drain that never released the mutex would emit every edge under
-// one unchanged reading.
+// The release is observed through kubescrape_service_graph_expired_total, which
+// expire bumps strictly between two holds. The edge index at which the sink first
+// sees it move is the size of the first hold.
 func TestSweepReleasesTheMutexEveryBudget(t *testing.T) {
 	total := expirePerHold*2 + 100
 	sink := &passWatchSink{}
@@ -676,8 +613,8 @@ func TestSweepReleasesTheMutexEveryBudget(t *testing.T) {
 	if len(sink.seen) != total {
 		t.Fatalf("sink saw %d edges, want %d", len(sink.seen), total)
 	}
-	// seen[i] is the counter as edge i+1 was emitted, so the first index whose
-	// reading has moved off `base` is the number of edges the first hold retired.
+	// The first index whose reading has moved off base is the number of edges the
+	// first hold retired.
 	first := len(sink.seen)
 	for i, v := range sink.seen {
 		if v != base {
@@ -695,9 +632,8 @@ func TestSweepReleasesTheMutexEveryBudget(t *testing.T) {
 	}
 }
 
-// passWatchSink records, for every edge the store emits, the expiry counter as
-// it stood inside that hold. Called only from the sweeping goroutine, under the
-// pairing mutex.
+// passWatchSink records the expiry counter at each emitted edge. It is called only
+// from the sweeping goroutine, under the pairing mutex.
 type passWatchSink struct {
 	watch bool
 	seen  []float64
@@ -709,9 +645,8 @@ func (s *passWatchSink) RecordAt(Edge, time.Time) {
 	}
 }
 
-// A sweep retires only what is DUE. The FIFO is expiry-ordered, so the pass
-// stops at the first entry whose wait has not elapsed — draining past it would
-// destroy half-edges whose partner is still legitimately in flight.
+// A sweep retires only what is due: draining further would destroy half-edges
+// whose partner is still in flight.
 func TestSweepLeavesUndueHalvesAlone(t *testing.T) {
 	p, sink, clock := newTestProcessor(t, Config{Wait: "10s", MaxItems: 100})
 	p.Consume(unpairableClientSpans(0, 10))
@@ -728,19 +663,11 @@ func TestSweepLeavesUndueHalvesAlone(t *testing.T) {
 	}
 }
 
-// TestExpiryKeepsUpAtRealisticRates: incremental expiry must keep pace with the
-// SPAN rate, not with the BATCH rate.
+// Incremental expiry must keep pace with the span rate. The batch size is the
+// sender's choice, so a fixed budget per Consume falls behind on large batches and
+// fills the store; the budget must scale with the batch's span count.
 //
-// A fixed per-Consume budget is a per-BATCH bound, and the batch size is the
-// SENDER's choice, not this shard's: at 1000 unpairable half-edges/s a fixed 32
-// drained comfortably when senders pushed 20 spans at a time and fell far
-// behind at 200, filling the store to maxItems and dropping spans — a memory
-// bound that moved when someone tuned an SDK's batch processor. Since a span
-// creates at most one half-edge, a budget that scales with the batch's span
-// count can always keep pace whatever the batching.
-//
-// Sweep is deliberately never called here: the ticker covers a QUIET shard, and
-// what is under test is that a BUSY one needs no help.
+// Sweep is deliberately never called: a busy shard must need no help from it.
 func TestExpiryKeepsUpAtRealisticRates(t *testing.T) {
 	const (
 		spansPerBatch = 200                    // a large but ordinary OTLP push
@@ -755,9 +682,7 @@ func TestExpiryKeepsUpAtRealisticRates(t *testing.T) {
 	for range batches {
 		spans := make([]sgSpan, spansPerBatch)
 		for i := range spans {
-			// Every span its own trace: unpairable, so every one becomes a
-			// half-edge that only expiry can retire — the worst case, and the
-			// ordinary one for a service calling anything uninstrumented.
+			// Every span its own trace: each becomes a half-edge only expiry can retire.
 			spans[i] = sgSpan{kind: ptrace.SpanKindClient, dur: 0.01,
 				traceID: fwdTraceID(n), spanID: spanID(1)}
 			n++
@@ -782,22 +707,17 @@ func TestExpiryKeepsUpAtRealisticRates(t *testing.T) {
 	}
 }
 
-// TestZeroClientSpanIDCannotCrossPair: a CLIENT half with no span id of its own
-// would key under (trace, zero) — exactly where every ROOT SERVER span of that
-// trace keys, since a root has no parent. One malformed SDK would then pair its
-// zero-id client spans with unrelated ingress hops and INVENT edges between
-// services that never called each other, which is the worst failure this
-// package has: a wrong graph is worse than a missing one, and nothing about the
-// resulting edge looks wrong.
+// A client half with a zero span id would key under (trace, zero), where every
+// root server span of that trace keys, and invent an edge between services that
+// never called each other. Nothing about such an edge looks wrong.
 func TestZeroClientSpanIDCannotCrossPair(t *testing.T) {
 	for _, kind := range []ptrace.SpanKind{ptrace.SpanKindClient, ptrace.SpanKindProducer} {
 		t.Run(kind.String(), func(t *testing.T) {
 			p, sink, clock := newTestProcessor(t, Config{Wait: "1s"})
-			// Malformed: a real trace id, a ZERO span id.
+			// Malformed: a real trace id, a zero span id.
 			p.Consume(sgTraces("checkout", sgSpan{kind: kind, dur: 0.1,
 				traceID: traceID(1), spanID: spanID(0)}))
-			// A legitimate ROOT server span in the SAME trace — an ingress hop,
-			// which is the graph's entry edge and must keep working.
+			// A legitimate root server span in the same trace: the entry edge.
 			p.Consume(sgTraces("orders", sgSpan{kind: ptrace.SpanKindServer, dur: 0.2,
 				traceID: traceID(1), spanID: spanID(9),
 				attrs: map[string]string{"peer.service": "browser"}}))
@@ -808,8 +728,7 @@ func TestZeroClientSpanIDCannotCrossPair(t *testing.T) {
 			if s := p.Stats(); s.Unkeyable != 1 {
 				t.Errorf("stats = %+v, want the zero-id half counted unkeyable", s)
 			}
-			// The root server span is untouched: it still expires into the
-			// entry edge its peer attribute names.
+			// The root server span still expires into its entry edge.
 			*clock = t0.Add(time.Second)
 			p.Sweep()
 			e := sink.only(t)
@@ -820,9 +739,8 @@ func TestZeroClientSpanIDCannotCrossPair(t *testing.T) {
 	}
 }
 
-// A processor with no sink still pairs and counts — metrics.go is wired after
-// construction, and a span arriving in that window must not panic the ingest
-// goroutine.
+// The sink is wired after construction; a span arriving in that window must not
+// panic the ingest goroutine.
 func TestConsumeWithoutSink(t *testing.T) {
 	p := NewProcessor(Config{}, nil, nil)
 	p.now = func() time.Time { return t0 }
@@ -833,8 +751,7 @@ func TestConsumeWithoutSink(t *testing.T) {
 	}
 }
 
-// Consume runs on the concurrent ingest handler goroutines, so the store's
-// mutex is the only thing between two RPCs pairing at once. Run under -race.
+// Consume runs on concurrent ingest handlers; run under -race.
 func TestConsumeConcurrent(t *testing.T) {
 	sink := &lockedSink{}
 	p := NewProcessor(Config{MaxItems: 1 << 16}, sink, nil)
@@ -848,8 +765,7 @@ func TestConsumeConcurrent(t *testing.T) {
 			for i := range requests {
 				tid := traceID(byte(g + 1))
 				sid := spanID(byte(i%200 + 1))
-				// Halves in separate batches, so the two goroutines' inserts
-				// and completions interleave.
+				// Separate batches, so the goroutines' inserts and completions interleave.
 				p.Consume(sgTraces("checkout", sgSpan{kind: ptrace.SpanKindClient, dur: 0.1,
 					traceID: tid, spanID: sid}))
 				p.Consume(sgTraces("orders", sgSpan{kind: ptrace.SpanKindServer, dur: 0.05,
@@ -871,9 +787,8 @@ func TestConsumeConcurrent(t *testing.T) {
 	}
 }
 
-// lockedSink counts edges from the concurrent Consume goroutines. The sink is
-// called with the store's mutex held, but that is an implementation detail a
-// sink must not rely on.
+// lockedSink locks for itself: that the store calls it with its mutex held is an
+// implementation detail.
 type lockedSink struct {
 	mu    sync.Mutex
 	count int
@@ -891,16 +806,13 @@ func (s *lockedSink) n() int {
 	return s.count
 }
 
-// countSink is the benchmark's sink: pairSink RETAINS every edge, so its
-// growing slice would be charged to Consume and hide the pairing path's own
-// (zero) allocation cost.
+// countSink retains nothing: pairSink's growing slice would be charged to Consume.
 type countSink struct{ n int }
 
 func (c *countSink) RecordAt(Edge, time.Time) { c.n++ }
 
-// BenchmarkConsumePair is the warm path: one request's two halves, i.e. one
-// insert and one completion per iteration. It must stay allocation-free — the
-// free list and the array key exist for exactly this.
+// BenchmarkConsumePair is the warm path: one insert and one completion per
+// iteration.
 func BenchmarkConsumePair(b *testing.B) {
 	p := NewProcessor(Config{}, &countSink{}, nil)
 	td := sgTraces("checkout", clientSpan(0.30, nil), serverSpan(0.25, nil))
@@ -911,8 +823,6 @@ func BenchmarkConsumePair(b *testing.B) {
 	}
 }
 
-// With dimensions configured, the per-span extraction uses a stack scratch and
-// the completed edge pays one map: the cost must be per EDGE, not per span.
 func BenchmarkConsumePairWithDimensions(b *testing.B) {
 	p := NewProcessor(Config{Dimensions: []string{"http.method", "http.route"}}, &countSink{}, nil)
 	attrs := map[string]string{"http.method": "GET", "http.route": "/api/v1/orders"}
@@ -924,11 +834,8 @@ func BenchmarkConsumePairWithDimensions(b *testing.B) {
 	}
 }
 
-// The benchmark REPORTS the budget; this fails when it is broken. A completed
-// request used to pay a map for its dimensions (two allocations per edge, on
-// the shard's per-request path); an ordered slice built in the store's own
-// recycled buffers pays none. A closure, a sort or a per-edge slice in this
-// path would silently put it back.
+// Dimensions are joined in the store's recycled buffers. A closure, a sort or a
+// per-edge slice in this path would cost an allocation per request.
 func TestConsumeWithDimensionsIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -942,11 +849,8 @@ func TestConsumeWithDimensionsIsAllocationFree(t *testing.T) {
 			attrs := map[string]string{"http.method": "GET", "http.route": "/api/v1/orders"}
 			return sgTraces("checkout", clientSpan(0.30, attrs), serverSpan(0.25, attrs))
 		}()},
-		// An INT dimension — the status code every HTTP span carries — is
-		// rendered to the string a half-edge holds. pdata's AsString
-		// allocated for every value outside 0-99, i.e. one allocation per
-		// half; cumagg.ValueStr serves the common range from static strings,
-		// which is also what makes RETAINING one free.
+		// pdata's AsString allocates for integers outside 0-99; cumagg.ValueStr
+		// must serve the common range, status codes included, from static strings.
 		{"int", []string{"http.response.status_code"}, func() ptrace.Traces {
 			td := sgTraces("checkout", clientSpan(0.30, nil), serverSpan(0.25, nil))
 			spans := td.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
@@ -967,13 +871,9 @@ func TestConsumeWithDimensionsIsAllocationFree(t *testing.T) {
 	}
 }
 
-// A dimension value past cumagg.MaxLabelBytes has to be cut WITH A COPY where
-// it is kept — a half-edge held for a Wait would otherwise pin the sender's
-// whole string. But only the half that is HELD is kept: the half that completes
-// the pair is emitted on the spot, and its values are cut again by the sink
-// (the key by Trunc, a new series' labels by Retain). Cloning on every arrival
-// paid that copy on both halves of every request; cloning where the store keeps
-// the value pays it once.
+// A long dimension value must be copied where it is held for a Wait, or it pins the
+// sender's whole string. The half that completes the pair is emitted at once and
+// must not pay that copy.
 func TestOnlyTheHeldHalfCopiesALongDimension(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -988,10 +888,8 @@ func TestOnlyTheHeldHalfCopiesALongDimension(t *testing.T) {
 	}
 }
 
-// A 100-span batch of client halves whose partners never arrive: the store
-// holds them all, so every span pays a lookup against a populated map. This is
-// the shape a shard sees when it owns one side of many requests, and the
-// per-batch clock read is amortized across 100 spans rather than 2.
+// A batch of client halves whose partners never arrive, so every span pays a
+// lookup against a populated map.
 func BenchmarkConsumeUnpaired(b *testing.B) {
 	p := NewProcessor(Config{MaxItems: 1 << 20}, &countSink{}, nil)
 	spans := make([]sgSpan, 100)
@@ -1007,10 +905,7 @@ func BenchmarkConsumeUnpaired(b *testing.B) {
 	}
 }
 
-// TestConsumeWithDimensionsIsAllocationFree covers the completed edge; this
-// covers the OTHER half of the shard's steady state — a span whose partner has
-// not arrived, which is what every span costs until it pairs. A per-span map,
-// a fmt call or a slice built per lookup would each land here.
+// The other half of the steady state: a span whose partner has not arrived.
 func TestConsumeUnpairedIsAllocationFree(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("-race perturbs allocation counts")
@@ -1028,39 +923,33 @@ func TestConsumeUnpairedIsAllocationFree(t *testing.T) {
 	}
 }
 
-// expirePerHold is a PER-LOCK-HOLD ceiling, not a total budget. Spending
-// only that much of a larger batch-scaled budget made the scaling a lie: a
-// batch carrying more unpairable half-edges than the ceiling expired fewer than
-// it added, so occupancy climbed past the honest rate x wait working set and
-// pinned at MaxItems — after which the store refuses arriving spans.
+// expirePerHold is a ceiling per lock hold, not a total budget. Truncating the
+// batch-scaled budget to it lets occupancy climb to MaxItems, after which the
+// store refuses spans.
 func TestConsumeSweepsItsWholeBatchBudget(t *testing.T) {
 	const n = expirePerHold * 3
 	p := NewProcessor(Config{Wait: "1s", MaxItems: n * 4}, nil, discardLog())
 	base := t0
 	p.now = func() time.Time { return base }
 
-	// n unpairable half-edges (client spans whose server half never arrives).
 	p.Consume(unpairableClientSpans(0, n))
 	if got := p.Stats().Items; got != n {
 		t.Fatalf("setup: store holds %d, want %d", got, n)
 	}
 
-	// Everything is now due. One more batch of the same size must be able to
-	// expire all of it: its budget is its own span count.
+	// Everything is now due, and the next batch's budget is its own span count.
 	p.now = func() time.Time { return base.Add(time.Hour) }
 	p.Consume(unpairableClientSpans(n, n)) // a DISJOINT set of traces
 
-	// The n new half-edges remain (they are not due yet at this clock); the n
-	// old ones must all be gone. A per-hold-capped sweep leaves ~n-1024.
+	// Only the n new half-edges remain.
 	if got := p.Stats().Items; got != n {
 		t.Errorf("store holds %d after a batch whose budget covers the backlog, want %d — "+
 			"the batch-scaled budget is being truncated to one lock-hold ceiling", got, n)
 	}
 }
 
-// The SHUTDOWN sweep is the last chance to promote half-edges whose wait
-// elapsed, and the shutdown path claims to emit them. A bounded pass silently
-// discarded the remainder on a busy tier.
+// The shutdown sweep is the last chance to promote due half-edges, so it must not
+// stop at one bounded pass.
 func TestSweepAllDrainsEverythingDue(t *testing.T) {
 	const n = expirePerHold * 3
 	p := NewProcessor(Config{Wait: "1s", MaxItems: n * 2}, nil, discardLog())
@@ -1075,10 +964,9 @@ func TestSweepAllDrainsEverythingDue(t *testing.T) {
 	}
 }
 
-// unpairableClientSpans builds n client spans on DISTINCT traces starting at
-// `from`, so none of them can ever pair and each becomes one expiring
-// half-edge. The offset matters: reusing ids UPSERTS the existing half-edges
-// instead of adding new ones, which silently makes an occupancy test vacuous.
+// unpairableClientSpans builds n client spans on distinct traces starting at
+// `from`. Reusing ids would upsert the existing half-edges instead of adding new
+// ones, making an occupancy test vacuous.
 func unpairableClientSpans(from, n int) ptrace.Traces {
 	td := ptrace.NewTraces()
 	rs := td.ResourceSpans().AppendEmpty()
@@ -1101,12 +989,8 @@ func unpairableClientSpans(from, n int) ptrace.Traces {
 	return td
 }
 
-// namesDatabase gates its comparison on the "db." prefix so a realistic span's
-// attributes are walked once instead of four times. That gate is only correct
-// while every member of databaseAttrs actually carries the prefix: one that did
-// not would be unreachable, and the symptom — a database edge rendered as an
-// ordinary service-to-service call — is invisible rather than loud. Same
-// contract as agent/logscrub's prefilters, and the same reason it is a test.
+// namesDatabase skips keys without the "db." prefix, so a databaseAttrs member
+// without it would be unreachable and its edges silently unclassified.
 func TestDatabaseAttrsAllCarryThePrefix(t *testing.T) {
 	for _, a := range databaseAttrs {
 		if len(a) <= len(dbAttrPrefix) || a[:len(dbAttrPrefix)] != dbAttrPrefix {
@@ -1115,11 +999,8 @@ func TestDatabaseAttrsAllCarryThePrefix(t *testing.T) {
 	}
 }
 
-// The same contract end to end, through the gate that runs rather than through
-// the constant: every databaseAttrs member, ALONE among otelhttp-shaped
-// neighbours, classifies the span. A gate that drifted from the list — the
-// prefix bytes edited without the constant, or a member respelled — fails here
-// whichever of the two moved.
+// The same contract through the gate itself: every member, alone among ordinary
+// attributes, classifies the span.
 func TestEveryDatabaseAttrClassifiesAlone(t *testing.T) {
 	for _, a := range databaseAttrs {
 		m := pcommon.NewMap()
@@ -1140,9 +1021,8 @@ func TestEveryDatabaseAttrClassifiesAlone(t *testing.T) {
 	}
 }
 
-// Tap must feed the pairing store only after a SUCCESSFUL export: a failed one
-// is retried by the application with the identical batch, and an edge counted
-// before the export would be counted again on every retry.
+// A failed export is retried with the identical batch, so pairing before the
+// export succeeded would count its edges again on every retry.
 func TestTapPairsOnlyAfterASuccessfulExport(t *testing.T) {
 	p := NewProcessor(Config{}, nil, discardLog())
 	inner := &captureExporter{err: errors.New("nope")}

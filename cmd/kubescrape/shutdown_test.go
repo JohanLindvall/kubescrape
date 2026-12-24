@@ -15,8 +15,8 @@ import (
 )
 
 // parkedServer starts an HTTP server whose handler blocks until release is
-// closed, and returns its URL plus a func that waits for a request to be
-// inside the handler.
+// closed. It returns the server, its URL and a func that waits until a request is
+// in the handler.
 func parkedServer(t *testing.T, release <-chan struct{}) (*http.Server, string, func()) {
 	t.Helper()
 	entered := make(chan struct{})
@@ -45,15 +45,9 @@ func parkedServer(t *testing.T, release <-chan struct{}) (*http.Server, string, 
 	}
 }
 
-// The drain must run BEFORE srv.Shutdown, not after it: Shutdown waits for
-// in-flight handlers, so a release that happens afterwards is a release that
-// happens too late — the handler is still parked when the budget runs out,
-// Shutdown returns without closing anything, and the process exit that follows
-// cuts the connection with no response at all.
-//
-// The ordering is what this asserts: the drain here is what lets the parked
-// handler finish, so Shutdown returns cleanly inside the budget. Run after
-// Shutdown, the budget would expire instead.
+// The drain must run before srv.Shutdown, which waits for in-flight handlers:
+// released any later, a parked handler would exhaust the budget and the process
+// exit would cut its connection.
 func TestShutdownHTTPDrainsBeforeShuttingDown(t *testing.T) {
 	release := make(chan struct{})
 	srv, url, waitEntered := parkedServer(t, release)
@@ -81,13 +75,8 @@ func TestShutdownHTTPDrainsBeforeShuttingDown(t *testing.T) {
 	}
 }
 
-// A shutdown that runs out of budget leaves requests in flight, and the
-// process exit that follows cuts them without a response (Shutdown itself
-// closes no active connection — TestShutdownDeadlineDoesNotCloseConnections
-// pins that, because the WARN's wording depends on it). It used to happen
-// silently — the observed run exited 0 at exactly the 10s step with four INFO
-// lines and no mention of the request it dropped — so the deadline is now a
-// WARN naming the budget and what was still in flight.
+// Requests still in flight when the budget expires are cut by the process exit,
+// so a WARN must name the budget and their number.
 func TestShutdownHTTPWarnsWhenTheBudgetExpires(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
@@ -97,14 +86,12 @@ func TestShutdownHTTPWarnsWhenTheBudgetExpires(t *testing.T) {
 	waitEntered()
 
 	log, h := newCapturingLogger()
-	// Nothing to drain (this handler is not a store waiter), so the request
-	// stays parked and the budget expires.
+	// Nothing to drain, so the request stays parked.
 	err := shutdownHTTP(context.Background(), srv,
 		func() int { return 0 },
 		func() int64 { return 3 },
 		100*time.Millisecond, log)
-	// A missed deadline is not a startup-level failure: the process is exiting
-	// either way, and returning an error here would mask the real runErr.
+	// Returning an error here would mask the real runErr.
 	if err != nil {
 		t.Fatalf("shutdownHTTP returned %v, want nil for a missed deadline", err)
 	}
@@ -118,24 +105,14 @@ func TestShutdownHTTPWarnsWhenTheBudgetExpires(t *testing.T) {
 	if got := h.attr(slog.LevelWarn, "budget"); got == "" {
 		t.Error("the warning does not name the budget it exceeded")
 	}
-	// A drain that releases nothing must not log a line claiming it did.
 	if infos := h.at(slog.LevelInfo); len(infos) != 0 {
 		t.Fatalf("infos = %v, want none", infos)
 	}
 }
 
-// What the missed deadline actually does, pinned — because the WARN, the
-// store's Drain and four comments describe this sequence, and the obvious
-// reading of Shutdown ("it closes the connections") is WRONG.
-//
-// http.Server.Shutdown closes the listeners and the IDLE connections, then
-// WAITS for the active handlers; at its deadline it returns
-// context.DeadlineExceeded and touches nothing (only srv.Close closes an active
-// connection). The client stays attached and still gets the handler's response.
-// The cut an operator sees comes later, from the PROCESS EXITING.
-//
-// If a future Go release changes this, the wording above it is what has to
-// change with it — which is the whole reason this test exists.
+// At its deadline http.Server.Shutdown returns without closing active
+// connections; only the process exit cuts them. The WARN's wording relies on
+// that, so update it if Go changes this.
 func TestShutdownDeadlineDoesNotCloseConnections(t *testing.T) {
 	release := make(chan struct{})
 	srv, url, waitEntered := parkedServer(t, release)
@@ -164,14 +141,13 @@ func TestShutdownDeadlineDoesNotCloseConnections(t *testing.T) {
 		t.Fatalf("shutdownHTTP: %v", err)
 	}
 
-	// The deadline has passed. Nothing was closed: the request is still parked.
+	// Nothing was closed: the request is still parked.
 	select {
 	case got := <-done:
 		t.Fatalf("the client finished at the shutdown deadline (%+v); Shutdown is not supposed to close an active connection", got)
 	case <-time.After(200 * time.Millisecond):
 	}
 
-	// And when the handler finally answers, the answer still arrives.
 	close(release)
 	select {
 	case got := <-done:
@@ -186,14 +162,9 @@ func TestShutdownDeadlineDoesNotCloseConnections(t *testing.T) {
 	}
 }
 
-// The deferred backstop join must be a TRUE no-op once run()'s inline join has
-// run. It used to call stepBudget() regardless, and on a shutdown whose inline
-// steps spent the shared deadline exactly (a hanging collector: the join spends
-// Registry.Run's export timeout, FinalExport the rest) that call emitted the
-// one-time "shutdown deadline exceeded ... final exports are lost" WARN after
-// "shutdown complete ... deadlineExceeded=false" — contradicting it, from a join
-// with nothing left to join. On an early return it is the only join and must
-// still stop and wait.
+// After the inline join the deferred one must not ask for a budget: past a spent
+// deadline stepBudget logs that exports were lost, after "shutdown complete". On
+// an early return it is the only join and must stop and wait.
 func TestTheBackstopJoinIsANoOpAfterTheInlineJoin(t *testing.T) {
 	var wg sync.WaitGroup
 	stops, budgets := 0, 0

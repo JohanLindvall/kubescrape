@@ -9,9 +9,8 @@ import (
 	"time"
 )
 
-// A source's ignoreOlder cutoff keeps stale files out at DISCOVERY — they are
-// never opened, tracked or read — while never abandoning a file we have
-// already read from.
+// ignoreOlder keeps stale files out at discovery, but never abandons a file already read
+// from.
 func TestIgnoreOlderSkipsStaleButNeverTrackedOrCheckpointed(t *testing.T) {
 	dir := t.TempDir()
 	stale := filepath.Join(dir, "stale.log")
@@ -37,9 +36,8 @@ func TestIgnoreOlderSkipsStaleButNeverTrackedOrCheckpointed(t *testing.T) {
 			IgnoreOlder: "24h",
 		}},
 	})
-	// resumed.log carries a stored offset: however stale it looks, dropping it
-	// would abandon the bytes past that offset and re-ingest the file whole if
-	// it were ever appended to again.
+	// resumed.log has a stored offset: dropping it would abandon the bytes past the offset
+	// and read the whole file again after an append.
 	tl.scanDir(map[string]checkpoint{resumed: {Offset: 2, Inode: 1}}, true)
 
 	if _, ok := tl.files[stale]; ok {
@@ -52,8 +50,8 @@ func TestIgnoreOlderSkipsStaleButNeverTrackedOrCheckpointed(t *testing.T) {
 		t.Error("a checkpointed file was dropped by ignoreOlder — its unshipped tail is lost")
 	}
 
-	// A tracked file that goes idle past the cutoff must not be dropped (that
-	// would delete its checkpoint and re-ingest it from zero on the next write).
+	// A tracked file going stale must be kept: dropping it would delete its checkpoint and
+	// re-read it from zero on the next write.
 	if err := os.Chtimes(fresh, old, old); err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +59,6 @@ func TestIgnoreOlderSkipsStaleButNeverTrackedOrCheckpointed(t *testing.T) {
 	if f, ok := tl.files[fresh]; !ok || f.gone {
 		t.Error("an idle tracked file was dropped by ignoreOlder")
 	}
-	// The stale file stays out on every later scan, without churn.
 	if _, ok := tl.files[stale]; ok {
 		t.Error("stale file appeared on a later scan")
 	}

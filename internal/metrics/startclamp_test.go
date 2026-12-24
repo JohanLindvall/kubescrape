@@ -2,22 +2,13 @@
 
 package metrics
 
-// A cumulative point's StartTimeUnixNano must never be AFTER its own
-// TimeUnixNano. Both exports here read their clock once, before the first
-// snapshot, so a sample admitted in that window carries a start stamped from a
-// LATER clock read on a producer goroutine — see startOf, and
-// internal/agent/cumagg's ClampStart, which is the same fix on the two
-// aggregators this package could not be reached from.
+// A cumulative point's StartTimeUnixNano must never be AFTER its TimeUnixNano. An
+// export reads its clock once, before the first snapshot, so a sample admitted after
+// that carries a LATER start (see startOf, and cumagg's ClampStart).
 //
-// Counters hid it: streamStart backdates their stream three minutes
-// (counterBaselineSeconds), so the inversion needs a window three minutes wide.
-// A gauge, histogram or summary stamps the admission instant, so a window of
-// microseconds is enough — which is why these tests pin every kind, not the one
-// that broke.
-//
-// The window is reproduced here by pinning the series clock AHEAD of the wall
-// clock the exports read rather than by racing it: the invariant is what is
-// under test, and a microsecond race cannot be asserted on.
+// Every kind is pinned: a counter's start is backdated three minutes
+// (counterBaselineSeconds), which hides the inversion. The window is reproduced by
+// pinning the series clock AHEAD of the wall clock the exports read.
 
 import (
 	"context"
@@ -28,9 +19,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// forEachPointStart visits (start, timestamp) of every data point of every
-// kind — number, histogram and summary alike, which the number-only helper in
-// starttime_test.go does not reach.
+// forEachPointStart visits (start, timestamp) of every data point of every kind.
 func forEachPointStart(exp *capExporter, fn func(name string, start, ts pcommon.Timestamp)) {
 	for _, md := range exp.md {
 		rms := md.ResourceMetrics()
@@ -68,13 +57,10 @@ func forEachPointStart(exp *capExporter, fn func(name string, start, ts pcommon.
 	}
 }
 
-// A sample admitted after the export read its clock must not render a start
-// ahead of the point it is stamped beside: OTLP requires a cumulative point's
-// start at or before its time, and a consumer may reject the payload or read
-// the inversion as a reset of a series that never reset.
+// OTLP requires a cumulative point's start at or before its time; a consumer may
+// reject the payload or read the inversion as a reset.
 func TestStartNeverExceedsThePointTimestamp(t *testing.T) {
-	// The series clock runs an hour ahead of the wall clock Export reads, which
-	// is the admitted-after-ts window widened until it is deterministic.
+	// The series clock runs an hour ahead of the wall clock Export reads.
 	setTimeForTest(time.Now().Add(time.Hour))
 	defer testEpoch.Store(0)
 
@@ -107,22 +93,21 @@ func TestStartNeverExceedsThePointTimestamp(t *testing.T) {
 	}
 }
 
-// The self-metrics Registry renders through the same startOf and reads its
-// clock in the same place (Registry.Export), so it gets the same guarantee.
+// The self-metrics Registry renders through the same startOf and reads its clock in
+// the same place.
 func TestRegistryStartNeverExceedsThePointTimestamp(t *testing.T) {
 	setTimeForTest(time.Now().Add(time.Hour))
 	defer testEpoch.Store(0)
 
 	r := NewRegistry()
-	// A histogram, because it is a non-counter: the counter's three-minute
-	// backdate would hide the inversion at anything under that offset.
+	// A histogram, because a counter's three-minute backdate would hide the
+	// inversion.
 	h := r.HistogramVec("kubescrape_test_seconds", "help", []float64{1, 10}, "kind")
 	h.WithLabelValues("x").Observe(2)
 	g := r.Gauge("kubescrape_test_gauge", "help")
 	g.Set(1)
 
-	// A Registry series takes the coarse clock, not the injected one, so pin
-	// each one's clock directly — the field newSeries fills from seriesSpec.
+	// A Registry series takes the coarse clock, so pin each one's directly.
 	for _, s := range r.series {
 		s.now = testNow
 		s.mu.Lock()

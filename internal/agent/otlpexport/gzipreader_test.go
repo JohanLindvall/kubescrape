@@ -2,16 +2,10 @@
 
 package otlpexport
 
-// The gRPC gzip codec pools its READERS as well as its writers. A gzip reader
-// is 36.7 kB and 5 allocations (a fixed 32 KiB LZ77 window plus the huffman
-// tables), measured, and one was minted per RECEIVED message on both halves of
-// every gRPC hop — the ingest receiver's pushes and, because grpc-go compresses responses
-// too, the two-byte ExportResponse that answers every export.
-//
-// Pooling a reader is only safe while nothing can still read from one that has
-// gone back, so the tests here pin the release rules rather than the saving:
-// released exactly once, never under a live reader, and carrying none of the
-// last message's sender-controlled header into the pool.
+// The gRPC gzip codec pools its readers. That is safe only while nothing can
+// still read from one that has gone back, so these tests pin the release rules:
+// exactly once, never under a live reader, and holding nothing of the last
+// message.
 
 import (
 	"bytes"
@@ -35,11 +29,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
-// requirePoolIdentity guards the assertions that follow one reader from a Put
-// to the next Get. The race detector makes that unobservable on purpose:
-// sync.Pool DELIBERATELY drops one Put in four when built with -race, to shake
-// out exactly the assumption these tests make deliberately. They run in the
-// ordinary build, which is what `go test ./...` is.
+// requirePoolIdentity guards assertions that follow one reader from a Put to
+// the next Get. Under -race sync.Pool deliberately drops one Put in four, so
+// identity is not observable there.
 func requirePoolIdentity(t *testing.T) {
 	t.Helper()
 	if testrace.Enabled {
@@ -48,11 +40,9 @@ func requirePoolIdentity(t *testing.T) {
 	withSingleP(t)
 }
 
-// withSingleP makes the codec's sync.Pool deterministic for the reader-identity
-// assertions below: Put fills the CURRENT P's private slot and Get reads the
-// current P's (a private slot cannot be stolen), so with several Ps a test
-// goroutine that migrates between the two would miss the pooled reader and fail
-// for a scheduling reason rather than a pooling one.
+// withSingleP makes sync.Pool deterministic: Put and Get use the current P's
+// private slot, so a goroutine that migrates between Ps would miss the pooled
+// reader.
 func withSingleP(t *testing.T) {
 	t.Helper()
 	prev := runtime.GOMAXPROCS(1)
@@ -88,8 +78,7 @@ func decompressTest(tb testing.TB, c *gzipCodec, gz []byte) (*pooledGzipReader, 
 	return p, p.z
 }
 
-// The saving itself: a reader that has ended goes back and the next message
-// reuses it, window and all.
+// A reader that has ended goes back to the pool and the next message reuses it.
 func TestGzipReaderIsPooledAndReused(t *testing.T) {
 	requirePoolIdentity(t)
 	c := &gzipCodec{}
@@ -113,10 +102,8 @@ func TestGzipReaderIsPooledAndReused(t *testing.T) {
 	}
 }
 
-// grpc-go Closes the reader (`defer closer.Close()` in its decompress) on a
-// reader a terminal Read has usually already released. A second Put would hand
-// ONE reader to two consumers, whose messages would then interleave through a
-// single 32 KiB window — corruption, not a leak.
+// grpc-go closes a reader that a terminal Read has usually already released. A
+// second Put would hand one reader to two consumers and corrupt both messages.
 func TestGzipReaderIsReleasedExactlyOnce(t *testing.T) {
 	requirePoolIdentity(t)
 	c := &gzipCodec{}
@@ -130,8 +117,8 @@ func TestGzipReaderIsReleasedExactlyOnce(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// Two readers held at the SAME time: if the double release pooled one
-	// reader twice, these are the same object.
+	// Two readers held at the same time are the same object if one was pooled
+	// twice.
 	_, za := decompressTest(t, c, gz)
 	_, zb := decompressTest(t, c, gz)
 	if za == zb {
@@ -142,10 +129,9 @@ func TestGzipReaderIsReleasedExactlyOnce(t *testing.T) {
 	}
 }
 
-// grpc-go stops reading SHORT of EOF whenever a message exceeds the receive
-// limit (it reads through a LimitReader of max+1) — precisely the payloads a
-// hostile sender picks. Releasing on EOF alone would send those readers to the
-// GC, so the Close gate is what covers them.
+// grpc-go stops short of EOF when a message exceeds the receive limit, so
+// releasing on EOF alone would let a hostile sender drain the pool. Close must
+// release too.
 func TestGzipReaderClosedShortOfEOFIsPooled(t *testing.T) {
 	requirePoolIdentity(t)
 	c := &gzipCodec{}
@@ -168,8 +154,7 @@ func TestGzipReaderClosedShortOfEOFIsPooled(t *testing.T) {
 }
 
 // A handle whose reader has gone back to the pool must answer from its own
-// recorded end. Reading through to the pooled reader would consume bytes that
-// now belong to whoever holds it.
+// recorded end: reading through would consume the next holder's bytes.
 func TestGzipReadAfterReleaseDoesNotTouchThePooledReader(t *testing.T) {
 	requirePoolIdentity(t)
 	c := &gzipCodec{}
@@ -198,8 +183,8 @@ func TestGzipReadAfterReleaseDoesNotTouchThePooledReader(t *testing.T) {
 	}
 }
 
-// A message closed before it ended must not later read as a clean EOF: a
-// truncated payload reported as a whole one decodes as a whole one.
+// A message closed before it ended must not later read as a clean EOF, or a
+// truncated payload decodes as a whole one.
 func TestGzipReadAfterCloseIsNotReportedAsEOF(t *testing.T) {
 	c := &gzipCodec{}
 	p, _ := decompressTest(t, c, gzipTestBytes(t, bytes.Repeat([]byte("x"), 100000), nil))
@@ -215,10 +200,8 @@ func TestGzipReadAfterCloseIsNotReportedAsEOF(t *testing.T) {
 	}
 }
 
-// The gzip header is SENDER-CONTROLLED — FEXTRA up to 64 KiB, FNAME and
-// FCOMMENT up to 512 bytes each — and it is allocated per message. A reader
-// pooled with its header intact parks that memory for as long as the pool
-// holds it, on listeners that are unauthenticated by design.
+// The gzip header is sender-controlled (FEXTRA up to 64 KiB) and the listeners
+// are unauthenticated by design, so a pooled reader must not keep it.
 func TestPooledGzipReaderHoldsNoSenderMemory(t *testing.T) {
 	c := &gzipCodec{}
 	extra := bytes.Repeat([]byte{7}, 8192)
@@ -240,9 +223,9 @@ func TestPooledGzipReaderHoldsNoSenderMemory(t *testing.T) {
 	}
 }
 
-// The idle stream is hard-coded, so the parser it has to satisfy is what pins
-// it. putGzipReader treats a failed Reset as unreachable and DROPS the reader;
-// a wrong byte here would quietly turn pooling off for the whole process.
+// putGzipReader treats a failed Reset onto the hard-coded idle stream as
+// unreachable and drops the reader, so a wrong byte here would silently turn
+// pooling off.
 func TestIdleGzipStreamParses(t *testing.T) {
 	zr, err := gzip.NewReader(bytes.NewReader(idleGzipStream[:]))
 	if err != nil {
@@ -255,28 +238,16 @@ func TestIdleGzipStreamParses(t *testing.T) {
 	if len(b) != 0 {
 		t.Fatalf("the idle stream decodes to %d bytes, want 0", len(b))
 	}
-	// The scrub only ever runs readHeader, which is the part that must not need
-	// optional fields: FLG must be zero.
+	// Any flag would make readHeader read optional fields.
 	if flg := idleGzipStream[3]; flg != 0 {
 		t.Fatalf("FLG = %#x, want 0 (any flag makes readHeader read sender-shaped optional fields)", flg)
 	}
 }
 
-// The OTHER thing a pooled reader must not park, and the one a Reset onto an
-// empty source does NOT release: the message's own source. gzip re-points its
-// flate decompressor at the last statement of readHeader, so a Reset whose
-// header read fails leaves the decompressor — and any bufio.Reader gzip had to
-// wrap the source in — pointing at the message that just finished, for as long
-// as the pool holds the reader.
-//
-// This measures the RETENTION and not a byte count, deliberately: how much a
-// retained source holds is the source's business, and on the gRPC path it is a
-// drained reader holding nothing (TestGRPCSourceIsDrainedWhenTheReaderIsPooled
-// measures that separately). What the release buys is that the pooled reader
-// keeps no pointer into the last message whatever the source turns out to be.
-//
-// Both source shapes are here because they are retained through different
-// fields and only one of them is reachable from a ByteReader idle source.
+// A pooled reader must not keep a pointer to the message's source. gzip
+// re-points its flate decompressor only at the end of readHeader, so a Reset
+// whose header read fails leaves the old source, or the bufio.Reader wrapping
+// it, referenced. The two source shapes are retained through different fields.
 func TestPooledGzipReaderReleasesTheMessagesSource(t *testing.T) {
 	requirePoolIdentity(t)
 	for _, byteReader := range []bool{true, false} {
@@ -287,8 +258,8 @@ func TestPooledGzipReaderReleasesTheMessagesSource(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := &gzipCodec{}
 			var collected atomic.Bool
-			// In a function of its own so no live stack slot in the test frame
-			// can keep the source reachable on its own.
+			// A function of its own, so no live stack slot keeps the source
+			// reachable.
 			func() {
 				gz := gzipTestBytes(t, []byte("a message"), nil)
 				var src io.Reader = &plainSource{r: bytes.NewReader(gz)}
@@ -305,25 +276,20 @@ func TestPooledGzipReaderReleasesTheMessagesSource(t *testing.T) {
 					t.Fatalf("read %q: %v", got, err)
 				}
 			}()
-			// Taking the reader back out is what makes the measurement mean
-			// something: the source must be unreachable while the reader that
-			// read it is still alive.
+			// The source must be unreachable while the reader that read it is
+			// alive, so take the reader back out.
 			z := c.readers.get()
 			if z == nil {
 				t.Fatal("the reader never reached the pool; this test would prove nothing")
 			}
 			// A finalizer runs on its own goroutine after the collection that
-			// queued it, so the wait is for the SCHEDULER, not for the GC. A
-			// source that is still referenced is never collected however long
-			// this loop runs, so the retries cost nothing but a failing test's
-			// patience.
+			// queued it, so allow it time to be scheduled.
 			for i := 0; i < 50 && !collected.Load(); i++ {
 				runtime.GC()
 				time.Sleep(time.Millisecond)
 			}
-			// The pooled reader is held ALIVE for the whole check: without this
-			// the source could be collected because the READER was, which is
-			// not what is being measured.
+			// Otherwise the source could be collected only because the reader
+			// was.
 			runtime.KeepAlive(z)
 			if !collected.Load() {
 				t.Fatal("a pooled reader still references the message's source, and it holds that reference for as long as the pool holds the reader")
@@ -332,22 +298,14 @@ func TestPooledGzipReaderReleasesTheMessagesSource(t *testing.T) {
 	}
 }
 
-// What the retained reference is actually worth on the path this codec serves,
-// stated as a measurement because the comment on putGzipReader used to state it
-// as "up to MaxRecvMsgSize per pooled reader" and that was not measured — and
-// is not true. grpc-go hands the codec a *mem.Reader over the message's buffers
-// and frees each buffer as it is read, so by the time the gzip reader is pooled
-// its source is drained: a reference, not a message.
-//
-// This pins a DEPENDENCY's behaviour on purpose. If grpc-go stops freeing as it
-// reads, the release in putGzipReader starts holding real bytes and this test
-// is the alarm that says so — which is the point of writing the claim down as
-// an assertion rather than as prose.
+// grpc-go frees each buffer of a message as it is read, so the source is
+// drained by the time its reader is pooled. This pins that dependency
+// behaviour: if it changes, a source retained by a pooled reader would hold
+// real bytes.
 func TestGRPCSourceIsDrainedWhenTheReaderIsPooled(t *testing.T) {
 	c := &gzipCodec{}
 	gz := gzipTestBytes(t, bytes.Repeat([]byte("a message worth compressing "), 100), nil)
-	// Exactly what rpc_util.go's decompress passes: BufferSlice.Reader() over
-	// the received message.
+	// What rpc_util.go's decompress passes.
 	src := mem.BufferSlice{mem.SliceBuffer(gz)}.Reader()
 	if got := src.Remaining(); got != len(gz) {
 		t.Fatalf("the source holds %d of %d compressed bytes before the read; the assertion below would pass vacuously", got, len(gz))
@@ -365,20 +323,20 @@ func TestGRPCSourceIsDrainedWhenTheReaderIsPooled(t *testing.T) {
 	}
 }
 
-// plainSource is an io.Reader and nothing more: gzip has to wrap it in a
-// bufio.Reader, which is the field the retained reference hides in.
+// plainSource is only an io.Reader, so gzip wraps it in a bufio.Reader, the
+// field a retained reference can hide in.
 type plainSource struct{ r *bytes.Reader }
 
 func (s *plainSource) Read(p []byte) (int, error) { return s.r.Read(p) }
 
-// byteSource is what grpc-go hands the codec: a reader gzip stores directly.
+// byteSource is an io.ByteReader, which gzip stores directly, as it does
+// grpc-go's source.
 type byteSource struct{ plainSource }
 
 func (s *byteSource) ReadByte() (byte, error) { return s.r.ReadByte() }
 
-// A malformed header is what an unauthenticated sender produces at will. If
-// that path dropped the reader instead of pooling it, a stream of junk would
-// turn pooling off for the whole process.
+// An unauthenticated sender can produce malformed headers at will. Dropping the
+// reader on that path would let junk turn pooling off for the process.
 func TestMalformedGzipHeaderKeepsTheReaderInThePool(t *testing.T) {
 	requirePoolIdentity(t)
 	c := &gzipCodec{}
@@ -396,9 +354,8 @@ func TestMalformedGzipHeaderKeepsTheReaderInThePool(t *testing.T) {
 	}
 }
 
-// Close may come from a different goroutine than the reads. Run with -race:
-// without the mutex the detector reports the concurrent access, and the reader
-// could go back to the pool underneath an in-flight Read.
+// Close may come from a different goroutine than the reads, and must not pool
+// the reader under an in-flight Read. Run with -race.
 func TestGzipReaderCloseIsSafeAgainstAnInFlightRead(t *testing.T) {
 	c := &gzipCodec{}
 	gz := gzipTestBytes(t, bytes.Repeat([]byte("concurrent close. "), 200000), nil)
@@ -427,12 +384,7 @@ func TestGzipReaderCloseIsSafeAgainstAnInFlightRead(t *testing.T) {
 	}
 }
 
-// The budget the pooling exists for, ENFORCED rather than only reported by the
-// benchmark: one allocation, the per-message wrapper. Unpooled — Decompress as
-// it was, `return gzip.NewReader(r)` — this same function measures 17: the
-// reader's own five (one of them the 32 KiB window, and the figure the 2-byte
-// response benchmark isolates), plus twelve a fresh decompressor makes while
-// reading a 460 KB body.
+// One allocation, the per-message wrapper; an unpooled reader costs 17 here.
 func TestGzipDecompressAllocationBudget(t *testing.T) {
 	if testrace.Enabled {
 		t.Skip("the race detector's bookkeeping allocations make the ceiling meaningless")
@@ -460,10 +412,8 @@ func TestGzipDecompressAllocationBudget(t *testing.T) {
 	}
 }
 
-// End-to-end over real gRPC with gzip: many concurrent exports whose bodies the
-// server verifies byte for byte. A reader shared by two in-flight messages
-// yields a corrupt protobuf or the wrong records, which surfaces here as a
-// failed export rather than as a subtle accounting difference.
+// Concurrent exports over real gRPC, with bodies the server verifies. A reader
+// shared by two in-flight messages would corrupt them and fail an export.
 func TestGRPCGzipConcurrentRoundTripIsIntact(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -507,9 +457,8 @@ func TestGRPCGzipConcurrentRoundTripIsIntact(t *testing.T) {
 
 const verifiableRecords = 200
 
-// verifiableLogs builds a payload every record of which names its sender and
-// its index, so the server can prove the decompressed bytes are the ones this
-// sender wrote.
+// verifiableLogs names the sender and the index in every record, so the server
+// can check that the bytes are the ones this sender wrote.
 func verifiableLogs(tag string) plog.Logs {
 	ld := plog.NewLogs()
 	lrs := ld.ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty().LogRecords()

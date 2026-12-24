@@ -10,11 +10,9 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/logline"
 )
 
-// A rules-only config (no LogMetrics) must still dedupe duplicate resource keys
-// before the rules resolver reads them: the resolver reads FIRST-wins while the
-// store/downstream render LAST-wins, so a drop rule keyed on the last-wins value
-// would silently fail to drop. Regression for the dedupe being gated on
-// metric-observation eligibility.
+// A rules-only config must still dedupe duplicate resource keys before the
+// rules read them: the resolver reads first-wins while everything downstream
+// renders last-wins, so a drop rule on the last value would not match.
 func TestRulesOnlyDedupesResourceKeys(t *testing.T) {
 	rules, err := logline.NewLineFilter([]logline.LineRule{
 		{Action: "drop", MatchRegexp: []string{"service.name=winner"}},
@@ -26,7 +24,7 @@ func TestRulesOnlyDedupesResourceKeys(t *testing.T) {
 	s := NewServer(ServerConfig{
 		Enricher: newEnricher(newMeta(), MetricsAuto),
 		Exporter: exp,
-		Rules:    rules, // NO LogMetrics
+		Rules:    rules, // no LogMetrics
 	})
 
 	raw := []byte(`{"resourceLogs":[{"resource":{"attributes":[
@@ -44,9 +42,7 @@ func TestRulesOnlyDedupesResourceKeys(t *testing.T) {
 	if err := grpcExportLogs(s, ld); err != nil {
 		t.Fatal(err)
 	}
-	// The record's resource renders last-wins "winner"; the rule drops it, so
-	// nothing is forwarded. Before the fix the resolver read first-wins "loser"
-	// and the record shipped.
+	// The resource renders last-wins "winner", so the rule drops the record.
 	forwarded := 0
 	for _, l := range exp.logs {
 		forwarded += l.LogRecordCount()

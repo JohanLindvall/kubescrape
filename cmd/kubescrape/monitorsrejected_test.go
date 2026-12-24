@@ -24,10 +24,8 @@ func brokenSM(ns, name, rv string) *unstructured.Unstructured {
 	}}
 }
 
-// The hook is what turns the index's two counts into the exposition's kind
-// label set, and its one rule is that an UNWATCHED kind is ABSENT — not a
-// forever-0 series claiming a CRD nobody serves is clean. A published 0 must
-// always mean "watched, and none rejected".
+// An unwatched kind must be absent, so that a published 0 always means "watched,
+// and none rejected".
 func TestMonitorsRejectedHookEmitsOnlyWatchedKinds(t *testing.T) {
 	ix := servicemonitors.NewIndex()
 	if _, _, err := ix.UpsertChanged(brokenSM("team-a", "web", "1")); err == nil {
@@ -48,10 +46,7 @@ func TestMonitorsRejectedHookEmitsOnlyWatchedKinds(t *testing.T) {
 	}
 }
 
-// End to end through the registry: RegisterMonitorsRejected must publish the
-// hook's map as kubescrape_monitors_rejected{kind}, live — the gauge is a
-// func, so a later state change must be visible on the next read without any
-// re-registration.
+// The registered gauge must follow the index live, without re-registration.
 func TestMonitorsRejectedGaugePublishesTheIndexState(t *testing.T) {
 	ix := servicemonitors.NewIndex()
 	obs.RegisterMonitorsRejected(monitorsRejectedHook(ix, true, false))

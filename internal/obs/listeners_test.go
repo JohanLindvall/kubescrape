@@ -5,8 +5,10 @@ package obs
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"strings"
@@ -112,10 +114,16 @@ func TestListenersStoppedImmediatelyRefuseConnections(t *testing.T) {
 }
 
 // freeLoopbackAddr returns a loopback address that was free a moment ago: the
-// listeners take an address, and a :0 bind would hide the port they got.
+// listeners take an address, and a :0 bind would hide the port they got. The host is
+// random so that another process is unlikely to take the port. Where only 127.0.0.1 is
+// configured, as on macOS, that is more likely.
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	octet := func() int { return 1 + rand.IntN(254) }
+	ln, err := net.Listen("tcp", fmt.Sprintf("127.%d.%d.%d:0", octet(), octet(), octet()))
+	if err != nil {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

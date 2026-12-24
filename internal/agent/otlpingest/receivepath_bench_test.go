@@ -19,6 +19,8 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
+
+	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 )
 
 // sdkResourceAttrs is a typical set for an OpenTelemetry-Operator-instrumented
@@ -272,6 +274,37 @@ func BenchmarkEnrichLogs(b *testing.B) {
 		ld := sdkLogs(4, 8, 32)
 		b.StartTimer()
 		e.EnrichLogs(ctx, ld)
+	}
+}
+
+// An exporter describing one pod per data point, so every point needs a metric
+// shell of its own.
+func BenchmarkEnrichMetricsByPoint(b *testing.B) {
+	const pods = 20
+	meta := newMeta()
+	for p := range pods {
+		uid := fmt.Sprintf("pod-uid-%d", p)
+		meta.pods[uid] = &kubemeta.Pod{Name: "web", Namespace: "default", UID: uid, NodeName: "node1"}
+	}
+	src := sdkMetrics(1, 50, pods)
+	ms := src.ResourceMetrics().At(0).ScopeMetrics().At(0).Metrics()
+	for m := range ms.Len() {
+		dps := ms.At(m).Sum().DataPoints()
+		for p := range dps.Len() {
+			dps.At(p).Attributes().PutStr("k8s.pod.uid", fmt.Sprintf("pod-uid-%d", p))
+		}
+	}
+	e := newEnricher(meta, MetricsDatapoint)
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		b.StopTimer()
+		md := pmetric.NewMetrics()
+		src.CopyTo(md)
+		b.StartTimer()
+		if out := e.EnrichMetrics(ctx, md); out.MetricCount() != 50*pods {
+			b.Fatalf("got %d metrics, want one per metric and pod", out.MetricCount())
+		}
 	}
 }
 

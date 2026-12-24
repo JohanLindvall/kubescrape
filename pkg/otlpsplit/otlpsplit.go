@@ -459,7 +459,7 @@ func splitBigResourceMetrics(rm pmetric.ResourceMetrics, maxBytes int, out *[]pm
 // resource/scope framing; newChunk yields an empty chunk carrying it.
 func splitBigMetric(m pmetric.Metric, base, maxBytes int, rep *Report, newChunk func() (pmetric.Metrics, pmetric.MetricSlice), out *[]pmetric.Metrics) {
 	shell := pmetric.NewMetric()
-	copyMetricShell(m, shell)
+	CopyMetricShell(m, shell)
 	metricBase := base + metricMarshaler.MetricSize(shell) + elemOverhead
 	b := chunkBudget{max: maxBytes, rep: rep}
 	// The shell is re-copied per chunk too, and its description is sender-chosen.
@@ -496,9 +496,13 @@ func splitBigMetric(m pmetric.Metric, base, maxBytes int, rep *Report, newChunk 
 	}
 }
 
-// copyMetricShell copies m's identity and type-level fields into dst, without data
-// points.
-func copyMetricShell(m, dst pmetric.Metric) {
+// CopyMetricShell copies everything of m except its data points into dst: name,
+// description, unit, metadata, type, temporality and monotonicity. Append the points
+// that belong under the shell to dst afterwards. m is not modified.
+//
+// Pass a new, empty dst. Data points it already holds are dropped, unless m is untyped
+// (pmetric.MetricTypeEmpty): then dst keeps its own type and points.
+func CopyMetricShell(m, dst pmetric.Metric) {
 	dst.SetName(m.Name())
 	dst.SetDescription(m.Description())
 	dst.SetUnit(m.Unit())

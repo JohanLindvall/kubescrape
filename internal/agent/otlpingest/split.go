@@ -212,24 +212,7 @@ func (g *metricGrouper) metric(sm pmetric.ScopeMetrics, scopeIdx int, m pmetric.
 	}
 	scope := g.scope(sm, scopeIdx, id)
 	dst := scope.Metrics().AppendEmpty()
-	dst.SetName(m.Name())
-	dst.SetDescription(m.Description())
-	dst.SetUnit(m.Unit())
-	m.Metadata().CopyTo(dst.Metadata())
-	switch m.Type() {
-	case pmetric.MetricTypeGauge:
-		dst.SetEmptyGauge()
-	case pmetric.MetricTypeSum:
-		s := dst.SetEmptySum()
-		s.SetAggregationTemporality(m.Sum().AggregationTemporality())
-		s.SetIsMonotonic(m.Sum().IsMonotonic())
-	case pmetric.MetricTypeHistogram:
-		dst.SetEmptyHistogram().SetAggregationTemporality(m.Histogram().AggregationTemporality())
-	case pmetric.MetricTypeExponentialHistogram:
-		dst.SetEmptyExponentialHistogram().SetAggregationTemporality(m.ExponentialHistogram().AggregationTemporality())
-	case pmetric.MetricTypeSummary:
-		dst.SetEmptySummary()
-	}
+	otlpsplit.CopyMetricShell(m, dst)
 	g.cache.splitCopied += metricShellSize(m)
 	g.metByID[mk] = dst
 	return dst

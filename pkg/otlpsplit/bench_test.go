@@ -162,3 +162,26 @@ func BenchmarkSplitLogs(b *testing.B) {
 		}
 	}
 }
+
+// Both shapes cut every metric by data point: one family over the default cap,
+// and many small ones under a tight cap, where copying the metric shell weighs most.
+func BenchmarkSplitMetrics(b *testing.B) {
+	for _, bc := range []struct {
+		name     string
+		md       pmetric.Metrics
+		maxBytes int
+	}{
+		{"big_family", benchMetrics(1, 1, 100_000), DefaultMaxBytes},
+		{"small_families", benchMetrics(1, 256, 32), 1536},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(metricMarshaler.MetricsSize(bc.md)))
+			for b.Loop() {
+				if parts := Metrics(bc.md, bc.maxBytes); len(parts) < 2 {
+					b.Fatalf("expected a split, got %d part(s)", len(parts))
+				}
+			}
+		})
+	}
+}

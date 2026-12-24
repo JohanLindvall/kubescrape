@@ -44,7 +44,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		return err
 	}
 	t.feedSegments(ctx, f)
-	if len(f.segments) > 0 && !f.segmentsFed {
+	if !f.replayDone() {
 		// Reading the tail before the replay finishes would feed newer lines first,
 		// and the joiner would fuse fragments across the gap. Rotation is still
 		// detected, without draining the tail.
@@ -52,7 +52,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		if err != nil {
 			return err
 		}
-		t.handleRotation(ctx, f, st, 0, f.readPos, false)
+		t.handleRotation(ctx, f, st, 0, f.readPos)
 		f.lastMod = st.ModTime()
 		return nil
 	}
@@ -62,42 +62,43 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 	//
 	// An fstat of our fd suffices for an in-place rewrite, and is about three
 	// times cheaper than a path stat through the symlink.
-	if f.readPos > 0 {
+	if f.fp.Len > 0 {
 		if st, err := f.f.Stat(); err == nil &&
 			st.Size() >= f.readPos &&
 			!st.ModTime().Equal(f.lastMod) && f.rewrittenInPlace() {
-			t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
-				"inode", f.inode, "bytes", st.Size(), "readPos", f.readPos)
-			t.reopen(ctx, f, false, true)
-			f.lastMod = st.ModTime()
-			if err := t.ensureOpen(f); err != nil {
-				return err
+			if f.atPath() {
+				t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
+					"inode", f.inode, "bytes", st.Size(), "readPos", f.readPos)
+				t.reopen(ctx, f, false, true)
+				if err := t.ensureOpen(f); err != nil {
+					return err
+				}
+			} else {
+				t.restartRewritten(ctx, f)
 			}
+			f.lastMod = st.ModTime()
 		}
 	}
 
+	// A rewind moves f.readPos back; readFrom+read does not follow.
+	readFrom := f.readPos
+	// After a rewind, reading would only yield the same bytes. Still check for rotation
+	// below, or a second one during the outage loses the file in between.
+	rewound := false
 	// A paused file resumes reading only once its pending bytes drain.
 	if f.limited {
-		if t.consume(ctx, f, false) {
-			return nil // a batch flush failed and rewound; retry from committed
-		}
+		rewound = t.consume(ctx, f, false)
 	}
 	budget := t.cfg.MaxBytesPerSweep
 	buf := t.scratch()
 	read := 0
-	// A mid-read rewind moves f.readPos back; readFrom+read does not follow.
-	readFrom := f.readPos
-	rewound := false
-	for budget > 0 && !f.limited {
+	for budget > 0 && !f.limited && !rewound {
 		limit := min(len(buf), budget)
 		n, err := f.f.Read(buf[:limit])
 		if n > 0 {
 			budget -= n
 			read += n
 			if t.ingestChunk(ctx, f, buf[:n], false) {
-				// The rewound file would only yield the same bytes. Still check for
-				// rotation below, or a second one during the outage loses the file in
-				// between.
 				rewound = true
 				break
 			}
@@ -106,7 +107,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 			if !errors.Is(err, io.EOF) {
 				// A file that cannot be read must not hide its replacement.
 				if st, moved := f.replacedAtPath(); moved {
-					t.handleRotation(ctx, f, st, read, readFrom+int64(read), true)
+					t.handleRotation(ctx, f, st, read, readFrom+int64(read))
 					f.lastMod = st.ModTime()
 				}
 				return err
@@ -133,7 +134,7 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 	}
 	// Compare with how far this pass read, not f.readPos: after a mid-read
 	// rewind, a truncation to a size above committed would go unnoticed.
-	t.handleRotation(ctx, f, st, read, readFrom+int64(read), true)
+	t.handleRotation(ctx, f, st, read, readFrom+int64(read))
 	if !rewound {
 		// After a rewind lastMod stays unstamped, so the next sweep verifies the
 		// head: a rewrite meanwhile may show in nothing but the mtime.
@@ -156,10 +157,42 @@ func (f *file) replacedAtPath() (os.FileInfo, bool) {
 func (f *file) rewrittenInPlace() bool {
 	same, err := f.fp.check(f.f)
 	if err != nil {
-		st, statErr := os.Stat(f.path)
-		return statErr == nil && inodeOf(st) == f.inode
+		return f.atPath()
 	}
 	return !same
+}
+
+// atPath reports whether the path still names the open file.
+func (f *file) atPath() bool {
+	st, err := os.Stat(f.path)
+	return err == nil && inodeOf(st) == f.inode
+}
+
+// restartRewritten starts a new incarnation on the open descriptor if its content was
+// rewritten in place. Call it before draining or recording a file that the path no longer
+// names: reopen would close the only handle to the new content, and reading on would
+// start in the middle of it.
+func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
+	st, err := f.f.Stat()
+	if err != nil || st.Size() >= f.readPos && !f.rewrittenInPlace() {
+		return
+	}
+	if _, err := f.f.Seek(0, io.SeekStart); err != nil {
+		return // the drain fails too, and counts it
+	}
+	obs.LogRotations.Inc()
+	t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
+		"inode", f.inode, "bytes", st.Size(), "readPos", f.readPos)
+	// As reopen does for a truncation.
+	if len(f.pending) > 0 {
+		t.consume(ctx, f, true)
+	}
+	t.stopPipeline(ctx, f)
+	t.rebuildPipeline(f)
+	f.newIncarnation()
+	f.beginIncarnation()
+	f.fp = fingerprint{}
+	t.extendFingerprint(f)
 }
 
 // handleRotation classifies what happened to the file since the last read
@@ -167,21 +200,22 @@ func (f *file) rewrittenInPlace() bool {
 // shows) and recovers from it.
 //
 // readTo is the offset the read pass reached, above f.readPos if a flush
-// failure rewound the file. drain is false while a segment replay is
-// unfinished: the renamed-away tail is then recorded as an open-ended segment
-// instead of being drained out of order.
-func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, read int, readTo int64, drain bool) {
+// failure rewound the file.
+func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, read int, readTo int64) {
 	// Each case logs its reason, because the counter cannot tell a rename from a
 	// truncation, which loses data. Do not repeat the switch for logging: the last
 	// case reads and hashes the file's head.
 	switch {
 	case inodeOf(st) != f.inode:
 		t.log.Debug("log file rotated", "path", f.path, "reason", "rename",
-			"inode", f.inode, "newInode", inodeOf(st), "committed", f.committed, "readPos", f.readPos)
+			"inode", f.inode, "newInode", inodeOf(st), "committed", f.frontier(), "readPos", f.readPos)
 		// Complete the rotation even after an unfinished drain: staying on the old
 		// inode would lose the new file if a second rotation came first. reopen
 		// records the remainder as an open-ended segment.
-		drained := drain && t.drainFile(ctx, f)
+		t.restartRewritten(ctx, f)
+		// While a replay is unfinished, draining would deliver the tail ahead of the
+		// segments. A flush that failed in this same pass re-arms one.
+		drained := f.replayDone() && t.drainFile(ctx, f)
 		t.reopen(ctx, f, true, drained)
 		// Now, because without an fd or identity another rotation would lose the
 		// new file uncounted.
@@ -242,9 +276,9 @@ func (t *Tailer) ensureOpen(f *file) error {
 		return err
 	}
 	inode := inodeOf(st)
-	start := f.committed
+	start := f.frontier()
 	replaced := f.identityChanged(inode, fh)
-	oldInode, oldFp, oldCommitted := f.inode, f.fp, f.committed
+	oldInode, oldFp, oldCommitted := f.inode, f.fp, f.frontier()
 	// The same inode with another head was rewritten in place. No rotated copy
 	// exists, so recording a segment would only report a false loss.
 	inPlace := replaced && oldInode == inode
@@ -304,9 +338,7 @@ func (t *Tailer) ensureOpen(f *file) error {
 		obs.LogRotations.Inc()
 		t.log.Debug("log file was replaced while no descriptor was held; recording its unread remainder for replay",
 			"path", f.path, "inode", oldInode, "newInode", inode, "committed", oldCommitted)
-		f.segments = append(f.segments, &segment{
-			id: f.tail, inode: oldInode, fp: oldFp, committed: oldCommitted, to: -1, fed: false,
-		})
+		f.rotateUnread(oldInode, oldFp)
 		hop = true
 	}
 	if truncated {
@@ -317,18 +349,23 @@ func (t *Tailer) ensureOpen(f *file) error {
 	}
 	switch {
 	case replaced || truncated:
-		// A stale high would advance committed past bytes never read.
-		f.exportedHighs = nil
-		f.beginIncarnation(start)
-		t.newPipeline(f) // fresh stages; its purge re-arms the segment replay
+		if !hop {
+			f.newIncarnation()
+		}
+		f.beginIncarnation()
+		t.newPipeline(f) // fresh stages; its rewind re-arms the segment replay
 	case !resumeDiscard:
-		f.restartAt(start)
-		f.committed = start
+		f.restart()
 	}
-	if hop {
+	switch {
+	case hop:
 		// After the reset, because noteHop may save at once: the new inode with the
 		// old committed offset would make a restart skip the new file's prefix.
 		t.noteHop(f)
+	case oldInode == 0:
+		// After a rotation. Not noteHop, which would save at once if reopen has just
+		// recorded a segment, and again at the end of the sweep.
+		t.markHopUnsaved(f)
 	}
 	t.watchTarget(f)
 	return nil

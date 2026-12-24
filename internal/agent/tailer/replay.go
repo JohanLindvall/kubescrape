@@ -23,12 +23,15 @@ import (
 // first, before anything newer. Lines are fed under their segment's id, so that
 // their commits reach that segment.
 func (t *Tailer) feedSegments(ctx context.Context, f *file) {
-	if len(f.segments) == 0 || f.segmentsFed {
+	if f.replayDone() {
 		return
 	}
 	// A clone, because retire compacts f.segments in place.
 	allDone := true
 	for _, sg := range slices.Clone(f.segments) {
+		if sg.fed {
+			continue // its lines are live: reading them again would deliver them twice
+		}
 		f.feeding = sg.id
 		gen, progressBefore := f.rewindGen, max(sg.fedTo, sg.skipTo)
 		if t.replaySegment(ctx, f, sg) {
@@ -209,8 +212,8 @@ func (t *Tailer) replaySegment(ctx context.Context, f *file, p *segment) bool {
 			return false
 		}
 	}
-	if budget <= 0 && remaining > 0 {
-		return false
+	if lastErr == nil && remaining > 0 {
+		return false // the budget is spent, short of the end
 	}
 	if lastErr != nil && !errors.Is(lastErr, io.EOF) {
 		// Or the completion below would take the error for EOF and lose the

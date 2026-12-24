@@ -501,7 +501,7 @@ func TestScanDirTransientStatFailureKeepsFile(t *testing.T) {
 	if f == nil || !slices.Contains(exp.get(), "committed-line") {
 		t.Fatal("precondition: file not shipped")
 	}
-	committed := f.committed
+	committed := f.frontier()
 
 	// A symlink loop fails stat with ELOOP while the glob still lists the name.
 	if err := os.Rename(path, path+".save"); err != nil {
@@ -515,8 +515,8 @@ func TestScanDirTransientStatFailureKeepsFile(t *testing.T) {
 	if f.gone {
 		t.Fatal("transient stat failure marked a tracked file gone")
 	}
-	if _, tracked := tl.files[path]; !tracked || f.committed != committed {
-		t.Fatalf("file dropped or checkpoint reset (tracked=%v committed=%d)", tracked, f.committed)
+	if _, tracked := tl.files[path]; !tracked || f.frontier() != committed {
+		t.Fatalf("file dropped or checkpoint reset (tracked=%v committed=%d)", tracked, f.frontier())
 	}
 }
 

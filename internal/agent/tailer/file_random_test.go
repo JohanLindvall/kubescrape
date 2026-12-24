@@ -91,6 +91,8 @@ const (
 	opStop
 	opHideRotated
 	opWait
+	// opFailSaves is not in the deck (newFilePlan).
+	opFailSaves
 )
 
 // fileOpWeights are how often each operation is drawn.
@@ -123,6 +125,7 @@ type filePlan struct {
 	saveOften      bool          // so that no wrong position goes unseen
 	ops            []fileOp
 	finishLastLine bool
+	failSaves      bool // at times
 }
 
 func pick[T any](rnd *rand.Rand, from ...T) T { return from[rnd.IntN(len(from))] }
@@ -155,12 +158,19 @@ func newFilePlan(seed int64) filePlan {
 	for range 10 + rnd.IntN(50) {
 		p.ops = append(p.ops, fileOp{pick(rnd, deck...), rnd.Uint64()})
 	}
+	// From its own source, so that the other seeds keep the operations they had before.
+	rnd = newRand(uint64(seed) ^ 1<<63)
+	if p.failSaves = rnd.IntN(6) == 0; p.failSaves {
+		for range 1 + rnd.IntN(4) {
+			p.ops = slices.Insert(p.ops, rnd.IntN(len(p.ops)+1), fileOp{kind: opFailSaves})
+		}
+	}
 	return p
 }
 
 func (p filePlan) String() string {
-	return fmt.Sprintf("containerd=%v multiline=%v symlinked=%v batch=%d bytes-per-sweep=%d drain-cap=%d fingerprint=%d rate=%v drop=%v pace=%v save-often=%v",
-		p.containerd, p.multiline, p.symlinked, p.batchSize, p.bytesPerSweep, p.drainCap, p.fingerprint, p.rateLimit, p.rateDrop, p.pace, p.saveOften)
+	return fmt.Sprintf("containerd=%v multiline=%v symlinked=%v batch=%d bytes-per-sweep=%d drain-cap=%d fingerprint=%d rate=%v drop=%v pace=%v save-often=%v fail-saves=%v",
+		p.containerd, p.multiline, p.symlinked, p.batchSize, p.bytesPerSweep, p.drainCap, p.fingerprint, p.rateLimit, p.rateDrop, p.pace, p.saveOften, p.failSaves)
 }
 
 // run executes the plan under a fake clock, so that every timeout is an operation.
@@ -246,6 +256,8 @@ type incarnation struct {
 	stored bool
 	// storedTo is the highest position of it in the positions file.
 	storedTo int64
+	// saveFailed: it was at the path during a saveOutage, so a crash can lose its identity.
+	saveFailed bool
 	// readTo is how much the tailer must have read, and holds in memory if not
 	// delivered. A truncation can lose everything past it.
 	readTo      int64
@@ -282,12 +294,15 @@ type fileRun struct {
 	newest    map[string]int // by stream: the newest settled line
 	joinedGap []joinedGap
 
-	hidden           bool      // the rotated files are
-	stalledFrom      time.Time // when they were first hidden since a sweep could replay them
-	trackedFrom      time.Time // when the current agent discovered the path, zero while it is not tracked
-	opened           bool      // the current agent has read the path
-	discoveryUnsaved bool      // a crash now may lose the entry of the path (saveDiscovery)
-	discoveryLost    bool      // the last restart did
+	hidden           bool           // the rotated files are
+	savesFail        bool           // the positions file cannot be written
+	saveOutage       bool           // no save has worked since then
+	writtenBefore    positionsWrite // positionsWritten when it began
+	stalledFrom      time.Time      // when they were first hidden since a sweep could replay them
+	trackedFrom      time.Time      // when the current agent discovered the path, zero while it is not tracked
+	opened           bool           // the current agent has read the path
+	discoveryUnsaved bool           // a crash now may lose the entry of the path (saveDiscovery)
+	discoveryLost    bool           // the last restart did
 	lossesAllowed    int
 	mayReappear      bool // the agent keeps the position of a path that is absent
 	before           fileMetrics
@@ -412,7 +427,47 @@ func (r *fileRun) noteTracked() {
 	}
 }
 
+// storedPositions returns what is on disk, which the store itself only knows as long as
+// its saves work.
+func (r *fileRun) storedPositions() map[string]checkpoint {
+	if r.plan.failSaves {
+		return mustOpenPositions(r.t, filepath.Join(r.dir, "positions.json")).Logs()
+	}
+	return r.tl.cfg.Positions.Logs()
+}
+
+// positionsWritten identifies the last write of the positions file.
+func (r *fileRun) positionsWritten() (w positionsWrite) {
+	if st, err := os.Stat(filepath.Join(r.dir, "positions.json")); err == nil {
+		w = positionsWrite{inodeOf(st), st.ModTime()}
+	}
+	return w
+}
+
+type positionsWrite struct {
+	inode uint64
+	at    time.Time
+}
+
+// failSaves makes the directory of the positions file read-only, or writable again.
+func (r *fileRun) failSaves(on bool) {
+	if on == r.savesFail {
+		return
+	}
+	mode := os.FileMode(0o755)
+	if on {
+		mode = 0o555
+	}
+	if on && !r.saveOutage {
+		r.writtenBefore = r.positionsWritten()
+	}
+	r.must(os.Chmod(r.dir, mode))
+	r.savesFail = on
+	r.note("saving positions fails=%v", on)
+}
+
 func (r *fileRun) close() {
+	r.failSaves(false)
 	r.releaseAgent()
 	r.must(os.RemoveAll(r.dir))
 }
@@ -468,6 +523,8 @@ func (r *fileRun) apply(op fileOp) {
 		} else {
 			r.showRotated()
 		}
+	case opFailSaves:
+		r.failSaves(!r.savesFail)
 	case opWait:
 		d := pick(rnd, 300*time.Millisecond, 1500*time.Millisecond, 11*time.Second, 2*defaultStallLimit)
 		r.note("%v pass", d)
@@ -778,7 +835,7 @@ func (r *fileRun) pass(scan, flush bool) {
 	}
 	r.tl.housekeeping(ctx)
 	if time.Since(r.trackedFrom) >= discoverySaveWindow {
-		r.discoveryUnsaved = false
+		r.noteDiscoverySaved()
 	}
 	r.noteTracked()
 	if flush {
@@ -786,6 +843,11 @@ func (r *fileRun) pass(scan, flush bool) {
 	}
 	if r.plan.saveOften {
 		r.savePositions()
+	}
+	// After a failure the tailer waits for its periodic save (identitySaveDue).
+	r.saveOutage = r.savesFail || r.saveOutage && r.positionsWritten() == r.writtenBefore
+	if r.at != nil && r.saveOutage {
+		r.at.saveFailed = true
 	}
 }
 
@@ -802,7 +864,15 @@ func (r *fileRun) caughtUp() bool {
 
 func (r *fileRun) savePositions() {
 	r.tl.saveCheckpoints()
+	r.noteDiscoverySaved()
+}
+
+func (r *fileRun) noteDiscoverySaved() {
 	r.discoveryUnsaved = r.trackedFrom.IsZero()
+	if r.plan.failSaves {
+		_, saved := r.storedPositions()[r.path]
+		r.discoveryUnsaved = !saved
+	}
 }
 
 // stop is what Tailer.Run does when its context ends.
@@ -842,7 +912,7 @@ func (r *fileRun) restart() {
 // drop marks content whose entry the next scan drops, because the path is gone. Behind a
 // dangling symlink the entry is kept (scanSets.unproven).
 func (r *fileRun) drop(in *incarnation) {
-	entry := r.tl.cfg.Positions.Logs()[r.path]
+	entry := r.storedPositions()[r.path]
 	switch {
 	case !in.stored:
 		in.forgotten = true
@@ -859,11 +929,11 @@ func (r *fileRun) drop(in *incarnation) {
 func (r *fileRun) orphan(in *incarnation) {
 	switch {
 	case in.stored:
-	case storesInode(r.tl.cfg.Positions.Logs()[r.path], in.inode):
+	case storesInode(r.storedPositions()[r.path], in.inode):
 		// The entry names what the inode held before a truncation, which is not
 		// saved at once. openSegmentSource counts that it is not found.
 		in.unreachable = true
-	case r.discoveryLost:
+	case r.discoveryLost, in.saveFailed:
 		in.forgotten = true
 	}
 }
@@ -983,7 +1053,9 @@ func (r *fileRun) settleLine(l *fileLine) {
 	case !l.settled:
 		// The limiter and the size cap may let a line through on a second reading,
 		// and a restart may find a file that no sweep noticed or that was given up.
-		if l.id < r.newest[l.stream] && l.in.seen && !l.in.unreachable && !l.oversized && !r.plan.rateDrop {
+		// A crash can lose the giving up too, if it could not be saved.
+		givenUp := l.in.unreachable || l.in.forgotten && r.plan.failSaves
+		if l.id < r.newest[l.stream] && l.in.seen && !givenUp && !l.oversized && !r.plan.rateDrop {
 			r.fail("lines of a stream arrive in order", "line %d first came after line %d", l.id, r.newest[l.stream])
 		}
 	case l.settledEpoch == r.epoch:
@@ -1011,7 +1083,7 @@ func (r *fileRun) noteGap(from, to *fileLine) {
 // checkStored checks that every line before a stored position is settled, and every
 // line of a file that the positions no longer name.
 func (r *fileRun) checkStored() {
-	entry, ok := r.tl.cfg.Positions.Logs()[r.path]
+	entry, ok := r.storedPositions()[r.path]
 	if ok {
 		r.checkFrontier(entry.Inode, fingerprint{entry.FingerprintLen, entry.FingerprintHash}, entry.Offset)
 		for _, p := range entry.Pending {
@@ -1083,6 +1155,7 @@ func (r *fileRun) settle() {
 	r.note("settle")
 	r.failNext, r.rejectNext = 0, 0
 	r.showRotated()
+	r.failSaves(false)
 	if r.at == nil && r.mayReappear {
 		// The agent waits for the path before it reads the rotated files.
 		r.write(newRand(uint64(r.plan.seed)))
@@ -1118,7 +1191,7 @@ func (r *fileRun) settle() {
 
 // unsettled says what the agent still owes or holds.
 func (r *fileRun) unsettled() string {
-	entry, stored := r.tl.cfg.Positions.Logs()[r.path]
+	entry, stored := r.storedPositions()[r.path]
 	open := openInodesIn(r.t, r.dir)
 	if r.at == nil {
 		if stored || len(open) > 0 {

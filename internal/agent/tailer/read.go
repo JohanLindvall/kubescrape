@@ -80,28 +80,25 @@ func (t *Tailer) readFile(ctx context.Context, f *file) error {
 		}
 	}
 
+	// A rewind moves f.readPos back; readFrom+read does not follow.
+	readFrom := f.readPos
+	// After a rewind, reading would only yield the same bytes. Still check for rotation
+	// below, or a second one during the outage loses the file in between.
+	rewound := false
 	// A paused file resumes reading only once its pending bytes drain.
 	if f.limited {
-		if t.consume(ctx, f, false) {
-			return nil // a batch flush failed and rewound; retry from committed
-		}
+		rewound = t.consume(ctx, f, false)
 	}
 	budget := t.cfg.MaxBytesPerSweep
 	buf := t.scratch()
 	read := 0
-	// A mid-read rewind moves f.readPos back; readFrom+read does not follow.
-	readFrom := f.readPos
-	rewound := false
-	for budget > 0 && !f.limited {
+	for budget > 0 && !f.limited && !rewound {
 		limit := min(len(buf), budget)
 		n, err := f.f.Read(buf[:limit])
 		if n > 0 {
 			budget -= n
 			read += n
 			if t.ingestChunk(ctx, f, buf[:n], false) {
-				// The rewound file would only yield the same bytes. Still check for
-				// rotation below, or a second one during the outage loses the file in
-				// between.
 				rewound = true
 				break
 			}

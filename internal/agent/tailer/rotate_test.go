@@ -1854,3 +1854,33 @@ func TestRotationDoesNotDrainAheadOfReArmedSegments(t *testing.T) {
 		t.Fatalf("exported %q, want %q", got, want)
 	}
 }
+
+// A file paused by the rate limit flushes before it reads. If that export fails, the pass
+// must still notice that the log was renamed, or a second rename loses the file in between.
+func TestFailedExportOfAPausedFileDoesNotHideARotation(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.cfg.RateLimit, tl.cfg.RateBurst = 0.001, 1
+	tl.scanDir(nil, true)
+
+	writeLog(t, dir, timeNowCRI()+" stdout F a-1", timeNowCRI()+" stdout F a-2")
+	tl.scanDir(nil, false)
+	tl.sweep(ctx, true) // a-1 spends the only token, a-2 waits
+
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F b-1")
+	tl.cfg.RateLimit = 0 // the pause ends
+	tl.cfg.BatchSize = 2
+	exp.fail = 3
+	tl.sweep(ctx, true) // a-2 completes the batch, whose export fails
+
+	rotateAway(t, dir, 2)
+	writeLog(t, dir, timeNowCRI()+" stdout F c-1")
+	pass(ctx, tl, 4)
+
+	if got, want := exp.get(), []string{"a-1", "a-2", "b-1", "c-1"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+}

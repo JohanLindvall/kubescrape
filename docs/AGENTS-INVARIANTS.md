@@ -51,9 +51,9 @@ refusal policies stay with the caller.
 - **Gauges.** Register an optional feature's gauge only when the feature runs, so that 0 means
   "running and empty" and an absent series means "off".
 - **Agent shutdown.** `internal/agent/lifecycle` owns the order, the budget and both exit
-  paths. Add every new part to the stage it stops in. Anything started outside it is not
-  waited for, so it must hold no data and use nothing the lifecycle closes. A `Run` loop
-  does not export when it is cancelled: the part's `Final` does, once.
+  paths. Add every new part to the stage it stops in. What may start outside it is
+  stated at `start` in `cmd/kubescrape-agent/main.go`. A `Run` loop does not export when it is
+  cancelled: the part's `Final` does, once.
 - **Shutdown.** Give a final flush `context.WithTimeout(context.WithoutCancel(ctx), ...)`, not
   `context.Background()`: the export markers below travel as context values.
 - **Log levels.** Error: a pipeline is dead and needs action. Warn: unexpected but handled.
@@ -120,8 +120,8 @@ refusal policies stay with the caller.
   the StatefulSet shares.
 - The internal hop keeps no copy, so an error must travel back to the application, which
   is the only one that can retry.
-- The internal hop's admission budget must stay separate from the application receiver's,
-  and refuse rather than wait: otherwise two full shards block each other.
+- The internal hop has its own admission budget; `otlpingest/hopadmit.go` says why and what it
+  may wait for.
 - Derive metrics above the samplers and only after a successful forward. Otherwise
   sampling lowers the request counts, and a retried push counts twice.
 

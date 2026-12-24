@@ -680,7 +680,7 @@ func TestArchiveReplacedWhileDownCountsLostRemainder(t *testing.T) {
 		t.Fatal(err)
 	}
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: int64(len("old-one\n")), Inode: oldIno,
 		FingerprintLen: fp.Len, FingerprintHash: fp.Hash,
 	}}); err != nil {

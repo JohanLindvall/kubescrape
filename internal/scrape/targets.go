@@ -82,24 +82,13 @@ func PodTargets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 	return targets
 }
 
-// ServiceTargets returns the scrape targets for a pod derived from the
-// annotations of a Service that selects it, or nil if the Service is not
-// annotated for scraping or the pod is not scrapeable.
+// ServiceDoor derives scrape targets from the annotations of a Service. It is the
+// pod-independent half, so that a caller can resolve it once for all pods behind the
+// Service: the port annotation is tenant-authored and can hold thousands of entries.
 //
-// Each entry of the port annotation is a service port number or name; without
-// one every TCP service port is used. Service ports are translated to pod ports
-// via their targetPort.
-func ServiceTargets(pod kubemeta.Pod, svc *services.Service) []kubemeta.ScrapeTarget {
-	if svc == nil || !Scrapeable(pod) {
-		return nil
-	}
-	door := NewServiceDoor(svc)
-	return door.Targets(pod)
-}
-
-// ServiceDoor is the pod-independent half of ServiceTargets, so that a caller can
-// resolve it once for all pods behind a Service: the port annotation is
-// tenant-authored and can hold thousands of entries.
+// Each entry of the port annotation is a service port number or name; without one
+// every TCP service port is used. Service ports are translated to pod ports via
+// their targetPort.
 //
 // It is immutable once built: every target it produces shares its Service view.
 type ServiceDoor struct {
@@ -135,7 +124,7 @@ func closedServiceDoor(svc *services.Service, tr *portTrace) ServiceDoor {
 	return ServiceDoor{ports: selectServicePorts(svc, tr), tcpOnly: !explicit}
 }
 
-// Targets derives the door's targets on one pod.
+// Targets derives the door's targets on one pod, or nil if the pod is not scrapeable.
 func (d *ServiceDoor) Targets(pod kubemeta.Pod) []kubemeta.ScrapeTarget {
 	if !d.open || !Scrapeable(pod) {
 		return nil

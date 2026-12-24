@@ -143,7 +143,7 @@ func TestOneMonitorsRelabelChainCannotInflateTheNodeTargetsDocument(t *testing.T
 	}
 	// A refused rule means series the operator asked to drop keep arriving, so
 	// it must be reported.
-	ignored := strings.Join(servicemonitors.IgnoredFields(monitors.Endpoints("default", "sm-bomb")), ",")
+	ignored := strings.Join(servicemonitors.IgnoredFields(monitors.All()[0].Endpoints), ",")
 	if !strings.Contains(ignored, "metricRelabelings") {
 		t.Errorf("the refused rules are not reported: ignored fields = %q", ignored)
 	}

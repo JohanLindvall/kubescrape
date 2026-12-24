@@ -17,13 +17,10 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/peerip"
 )
 
-// GRPCForwardStatus is grpcForwardStatus for the trace tier's internal receiver.
-func GRPCForwardStatus(err error) error { return grpcForwardStatus(err) }
-
-// grpcForwardStatus maps a forwarding failure onto a gRPC status the sender's SDK
+// GRPCForwardStatus maps a forwarding failure onto a gRPC status the sender's SDK
 // retries correctly. A bare error would surface as codes.Unknown, which is
 // non-retryable, so senders would drop batches on transient conditions.
-func grpcForwardStatus(err error) error {
+func GRPCForwardStatus(err error) error {
 	code := grpcForwardCode(err)
 	// Already that status: relay it verbatim. Re-wrapping would bury its message
 	// and drop its details, RetryInfo included.
@@ -78,7 +75,7 @@ func forwardFailureText(err error) string {
 	return "could not forward the payload; retry"
 }
 
-// redactedForwardStatus is grpcForwardStatus with the fixed sender-facing message
+// redactedForwardStatus is GRPCForwardStatus with the fixed sender-facing message
 // and every upstream status detail dropped except RetryInfo. The other details are
 // the destination's own text. RetryInfo must survive, or the sender treats a
 // ResourceExhausted as permanent and drops the batch.

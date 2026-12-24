@@ -766,7 +766,7 @@ func TestCompressedFileRestoresNoPendingSegments(t *testing.T) {
 	writeGzip(t, path, "arc-one", "arc-two")
 
 	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: 0, Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: 424242, From: 0, To: 100}},
 	}}); err != nil {
@@ -856,7 +856,7 @@ func TestDiscoveryConsumesTheStoredCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pos.SetLogs(map[string]positions.LogPos{link: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{link: {
 		Offset: st.Size(), Inode: inodeOfPath(t, link),
 	}}); err != nil {
 		t.Fatal(err)

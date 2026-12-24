@@ -94,17 +94,23 @@ func ServeMetrics(addr string, internal bool, log *slog.Logger) (func(), error) 
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", RuntimeHandler(internal))
-	// Bounded because every pod can reach this port, and a client that never
-	// finishes or closes holds a file descriptor the tailer needs.
-	srv := &http.Server{
+	srv := newServer(addr, mux)
+	srv.WriteTimeout = 30 * time.Second
+	return serve(srv, "metrics", "/metrics", log)
+}
+
+// newServer returns a server with every timeout but WriteTimeout, which would cut a
+// long pprof profile?seconds=N short. Bounded because every pod can reach these
+// ports, and a client that never finishes or closes holds a file descriptor the
+// tailer needs.
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	return serve(srv, "metrics", "/metrics", log)
 }
 
 // serve binds srv.Addr and serves srv on it in the background, returning its
@@ -156,13 +162,5 @@ func ServePprof(addr string, log *slog.Logger) (func(), error) {
 	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
-	// No WriteTimeout: it would cut a long profile?seconds=N short.
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-	return serve(srv, "pprof", "/debug/pprof/", log)
+	return serve(newServer(addr, mux), "pprof", "/debug/pprof/", log)
 }

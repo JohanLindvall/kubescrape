@@ -166,8 +166,8 @@ func TestRateDroppedLineAdmittedLaterIsStillObserved(t *testing.T) {
 	exp.fail = 4 // exhaust exportWithRetry's budget: the file rewinds to 0
 	exp.mu.Unlock()
 	tl.flush(ctx)
-	if f.committed != 0 {
-		t.Fatalf("precondition: want a rewind to offset 0, committed = %d", f.committed)
+	if f.frontier() != 0 {
+		t.Fatalf("precondition: want a rewind to offset 0, committed = %d", f.frontier())
 	}
 
 	// The bucket is refilled, so the re-read admits the dropped line, at a position the

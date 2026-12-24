@@ -46,7 +46,7 @@ func (t *Tailer) saveCheckpoints() {
 	for path, f := range t.files {
 		t.extendFingerprint(f)
 		cp := checkpoint{
-			Offset: f.committed, Inode: f.inode,
+			Offset: f.frontier(), Inode: f.inode,
 			FingerprintLen: f.fp.Len, FingerprintHash: f.fp.Hash,
 		}
 		for _, c := range f.segments {

@@ -143,11 +143,11 @@ func FuzzIngestChunk(f *testing.F) {
 				if fl.lineStart+int64(len(fl.pending)) != fl.readPos {
 					t.Fatalf("%s: lineStart %d + pending %d != readPos %d", when, fl.lineStart, len(fl.pending), fl.readPos)
 				}
-				if fl.skipEnd > fl.lineStart || !boundary(fl.skipEnd) {
-					t.Fatalf("%s: skipEnd %d (lineStart %d) is not a line boundary at or below lineStart", when, fl.skipEnd, fl.lineStart)
+				if skipped := fl.skipped(); skipped > fl.lineStart || !boundary(skipped) {
+					t.Fatalf("%s: skipEnd %d (lineStart %d) is not a line boundary at or below lineStart", when, fl.skipped(), fl.lineStart)
 				}
-				if fl.committed > fl.lineStart || !boundary(fl.committed) {
-					t.Fatalf("%s: committed %d (lineStart %d) is not a line boundary at or below lineStart", when, fl.committed, fl.lineStart)
+				if fl.frontier() > fl.lineStart || !boundary(fl.frontier()) {
+					t.Fatalf("%s: committed %d (lineStart %d) is not a line boundary at or below lineStart", when, fl.frontier(), fl.lineStart)
 				}
 				if wm, ok := fl.watermark(); ok && wm.off > fl.lineStart {
 					t.Fatalf("%s: watermark %d above lineStart %d", when, wm.off, fl.lineStart)

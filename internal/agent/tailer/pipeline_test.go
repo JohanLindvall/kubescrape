@@ -347,8 +347,8 @@ func TestOversizedUnterminatedLineKeepsOffsetsExact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.committed != st.Size() {
-		t.Fatalf("committed = %d, want file size %d (offset invariant broken by the discard)", f.committed, st.Size())
+	if f.frontier() != st.Size() {
+		t.Fatalf("committed = %d, want file size %d (offset invariant broken by the discard)", f.frontier(), st.Size())
 	}
 	idx := slices.Index(got, "tail")
 	rec, ok := exp.record(idx)
@@ -405,9 +405,9 @@ func TestSegmentReplayCarryBufferIsReused(t *testing.T) {
 	}
 	defer func() { _ = fh.Close() }()
 
-	f.newTail()
+	f.newIncarnation()
 	p := &segment{id: f.tail, to: int64(len(data)), fd: fh, fed: true}
-	f.newTail()
+	f.newIncarnation()
 	f.segments = []*segment{p}
 	f.feeding = p.id
 
@@ -815,7 +815,7 @@ func TestNeverCompletingGroupIsBounded(t *testing.T) {
 	if len(exp.get()) == 0 {
 		t.Fatal("no truncated entry emitted for the bounded group")
 	}
-	if f.committed == 0 {
+	if f.frontier() == 0 {
 		t.Fatal("committed still pinned at the group start after the bound flush")
 	}
 }
@@ -847,7 +847,7 @@ func TestEndlessFragmentRunDoesNotWedgeTheCheckpoint(t *testing.T) {
 	if f == nil {
 		t.Fatal("file not tracked")
 	}
-	if f.committed == 0 {
+	if f.frontier() == 0 {
 		t.Fatal("committed still pinned at the run start: the endless P-run wedged the checkpoint")
 	}
 	if len(exp.get()) == 0 {

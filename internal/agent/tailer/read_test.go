@@ -146,7 +146,7 @@ func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 	tl.flush(ctx) // the three old lines are committed
 
 	f := tl.files[path]
-	if f.committed == 0 {
+	if f.frontier() == 0 {
 		t.Fatal("setup: nothing committed")
 	}
 
@@ -158,8 +158,8 @@ func TestCopyTruncateRefillPastOffsetKeepsPrefix(t *testing.T) {
 		lines = append(lines, "2026-07-05T10:00:0"+string(rune('0'+i%10))+"Z stdout F new-"+string(rune('0'+i/10))+string(rune('0'+i%10)))
 	}
 	writeLog(t, dir, lines...)
-	if st, err := os.Stat(path); err != nil || st.Size() <= f.committed {
-		t.Fatalf("setup: refilled size must exceed the committed offset (%d)", f.committed)
+	if st, err := os.Stat(path); err != nil || st.Size() <= f.frontier() {
+		t.Fatalf("setup: refilled size must exceed the committed offset (%d)", f.frontier())
 	}
 
 	for range 3 {
@@ -615,8 +615,13 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 	}
 	_ = f.f.Close()
 	f.f = nil
-	f.committed = 401
-	f.exportedHighs = map[int]int64{f.tail: 401}
+	f.restore(301, nil)
+	// A line delivered while an earlier one is still buffered.
+	f.stStdout.push(logItem{start: pos{f.tail, 301}, end: pos{f.tail, 350}})
+	f.settle(claims{f.tail: 401})
+	if !f.withholds() {
+		t.Fatal("setup: no withheld high")
+	}
 	tailBefore := f.tail
 
 	// Below the committed offset with the head intact, so only the size shows the
@@ -629,18 +634,18 @@ func TestAnInPlaceTruncationFoundAtOpenStartsANewIncarnation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if f.committed != 0 || f.readPos != 0 {
+	if f.frontier() != 0 || f.readPos != 0 {
 		t.Fatalf("committed=%d readPos=%d, want 0/0 after an in-place truncation below the commit frontier",
-			f.committed, f.readPos)
+			f.frontier(), f.readPos)
 	}
 	if f.tail == tailBefore {
 		t.Fatalf("tail id %d reused across a truncation: the replacement's bytes are attributed to the "+
 			"incarnation that is gone, so a batched entry (or a withheld high) from it still commits against them",
 			f.tail)
 	}
-	if len(f.exportedHighs) != 0 {
-		t.Fatalf("exportedHighs = %v, want empty: those positions name bytes the truncation destroyed, and "+
-			"re-offering them advances `committed` past content this file never read", f.exportedHighs)
+	if f.withholds() {
+		t.Fatalf("the withheld highs survived: those positions name bytes the truncation destroyed, and " +
+			"re-offering them advances `committed` past content this file never read")
 	}
 	if got := obs.LogRotations.Value() - rotations; got != 1 {
 		t.Fatalf("kubescrape_log_rotations_total moved by %v, want 1: handleRotation's truncated arm counts the "+

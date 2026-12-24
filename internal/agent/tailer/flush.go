@@ -7,7 +7,6 @@ package tailer
 
 import (
 	"context"
-	"maps"
 	"path/filepath"
 	"time"
 
@@ -202,30 +201,6 @@ func (t *Tailer) buildRecord(b *recordBuilder, e entry) {
 	}
 }
 
-// proposeCandidates folds one entry's end into the per-segment commit candidates.
-// Segments the entry traversed are proposed through their recorded end, but only
-// when fed: a budget-cut replay leaves part of one unread, and committing it would
-// lose those lines. Test segment.fed, not segmentsFed, which is false during every
-// mid-replay flush: the claim is never offered again, so the segment could not
-// retire.
-func proposeCandidates(cands map[*file]map[int]int64, e entry) {
-	c := cands[e.file]
-	if c == nil {
-		c = make(map[int]int64)
-		cands[e.file] = c
-	}
-	if e.end.off > c[e.end.seg] {
-		c[e.end.seg] = e.end.off
-	}
-	if e.start.seg != e.end.seg {
-		for _, sg := range e.file.segments {
-			if sg.id >= e.start.seg && sg.id < e.end.seg && sg.fed && sg.to > c[sg.id] {
-				c[sg.id] = sg.to
-			}
-		}
-	}
-}
-
 // maybeFlush ships the batch once it has reached Config.BatchSize, and reports
 // whether that flush failed and rewound f. The caller must then stop its read loop,
 // which would only re-feed the same bytes to a failing exporter.
@@ -245,43 +220,22 @@ func (t *Tailer) flush(ctx context.Context) {
 	}
 	ld := plog.NewLogs()
 	b := t.newRecordBuilder(ld)
-	cands := make(map[*file]map[int]int64)
+	claimed := make(map[*file]claims)
 	for _, e := range t.batch {
 		t.buildRecord(b, e)
-		proposeCandidates(cands, e)
+		c := claimed[e.file]
+		if c == nil {
+			c = make(claims)
+			claimed[e.file] = c
+		}
+		e.file.claim(c, e.start, e.end)
 	}
 	if b.materialised {
 		logchain.Prune(ld)
 	}
 	kept := b.kept
 
-	// Clamp to the watermark: a newer segment commits nothing yet, the same one
-	// clamps to its offset, older ones are unconstrained.
-	highs := make(map[*file]map[int]int64, len(cands))
-	for f, c := range cands {
-		for seg, off := range f.exportedHighs {
-			if off > c[seg] {
-				c[seg] = off
-			}
-		}
-		// Before the clamp rewrites c in place.
-		highs[f] = maps.Clone(c)
-		if wm, buffered := f.watermark(); buffered {
-			for seg, off := range c {
-				switch {
-				case wm.seg < seg:
-					delete(c, seg)
-				case wm.seg == seg && wm.off < off:
-					c[seg] = wm.off
-				}
-			}
-		}
-	}
-
-	inf := &batchInfo{
-		kept:  kept,
-		cands: cands, highs: highs,
-	}
+	inf := &batchInfo{kept: kept, claimed: claimed}
 	// Swap rather than copy: callers append to t.batch once flush returns, while
 	// file.observe still needs the entries.
 	t.flushed, t.batch = t.batch, t.flushed[:0]
@@ -323,7 +277,7 @@ func (t *Tailer) flush(ctx context.Context) {
 		t.failBatch(inf, err)
 	}
 	// After the outcome, because reReadable reads the frontiers just moved.
-	for f := range inf.cands {
+	for f := range inf.claimed {
 		f.pruneObserved()
 	}
 	for i := range t.flushed {
@@ -351,12 +305,8 @@ func (t *Tailer) exportWithRetry(ctx context.Context, ld plog.Logs) error {
 
 type batchInfo struct {
 	kept int
-	// cands maps each file to its per-segment commit candidates, clamped to the
-	// watermark. A segment id that no longer resolves commits nothing.
-	cands map[*file]map[int]int64
-	// highs is the same before the clamp: what could commit once nothing is
-	// buffered (see file.exportedHighs).
-	highs map[*file]map[int]int64
+	// claimed holds what the batch covers of each file with entries in it.
+	claimed map[*file]claims
 }
 
 // commitBatch counts a delivered batch and advances its offsets.
@@ -372,37 +322,10 @@ func (t *Tailer) commitBatch(inf *batchInfo) {
 // advanceBatch moves a settled batch's offsets without counting its records as
 // exported, and retires segments whose whole range is committed.
 func (t *Tailer) advanceBatch(inf *batchInfo) {
-	for f, c := range inf.cands {
-		for seg, off := range c {
-			if seg == f.tail {
-				if off > f.committed {
-					f.committed = off
-				}
-				continue
-			}
-			if s := f.segmentByID(seg); s != nil && off > s.committed {
-				s.committed = off
-				// to < 0 is open-ended. Without this check the first commit would
-				// retire the segment and lose the rest of its range.
-				if s.to >= 0 && s.committed >= s.to {
-					f.retire(s)
-				}
-			}
+	for f, c := range inf.claimed {
+		for _, sg := range f.settle(c) {
+			sg.closeFd()
 		}
-		// Withheld positions are offered again by a later flush.
-		f.exportedHighs = nil
-		for seg, off := range inf.highs[f] {
-			// Drop dead ids, or they would be re-offered forever.
-			if committed, ok := f.committedIn(seg); ok && off > committed {
-				if f.exportedHighs == nil {
-					f.exportedHighs = make(map[int]int64, 1)
-				}
-				f.exportedHighs[seg] = off
-			}
-		}
-		// This commit may have covered the last fed line ahead of skipped bytes.
-		// On a quiet file nothing else would move committed past them.
-		f.absorbSkipped()
 	}
 }
 
@@ -415,13 +338,13 @@ func (t *Tailer) failBatch(inf *batchInfo, err error) {
 	switch first, loud := t.exportOutage.Fail(now, exportWarnEvery); {
 	case first:
 		t.log.Error("exporting logs failed, rewinding", "records", inf.kept, "error", err,
-			"files", len(inf.cands))
+			"files", len(inf.claimed))
 	case loud:
 		t.log.Error("exporting logs is still failing, rewinding", "records", inf.kept, "error", err,
-			"files", len(inf.cands), "failures", t.exportOutage.Failures(),
+			"files", len(inf.claimed), "failures", t.exportOutage.Failures(),
 			"outage", t.exportOutage.Lasted(now))
 	}
-	for f := range inf.cands {
+	for f := range inf.claimed {
 		t.rewind(f)
 	}
 }

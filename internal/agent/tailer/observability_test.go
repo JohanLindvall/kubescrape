@@ -155,7 +155,7 @@ func TestUnresolvedFilesAreGaugedAndWarnedOnceTheyAreOld(t *testing.T) {
 func TestExportFailureLogsTheTransitionAndTheRecovery(t *testing.T) {
 	tl := newTestTailer(t.TempDir(), "", &fakeExporter{})
 	logs := logTo(tl, slog.LevelInfo)
-	inf := &batchInfo{kept: 3, cands: map[*file]map[int]int64{}}
+	inf := &batchInfo{kept: 3, claimed: map[*file]claims{}}
 
 	tl.failBatch(inf, os.ErrDeadlineExceeded)
 	if n := strings.Count(logs.String(), "exporting logs failed, rewinding"); n != 1 {

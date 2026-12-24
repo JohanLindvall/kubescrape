@@ -189,7 +189,8 @@ func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
 	}
 	t.stopPipeline(ctx, f)
 	t.rebuildPipeline(f)
-	f.beginIncarnation(0)
+	f.newIncarnation()
+	f.beginIncarnation()
 	f.fp = fingerprint{}
 	t.extendFingerprint(f)
 }
@@ -207,7 +208,7 @@ func (t *Tailer) handleRotation(ctx context.Context, f *file, st os.FileInfo, re
 	switch {
 	case inodeOf(st) != f.inode:
 		t.log.Debug("log file rotated", "path", f.path, "reason", "rename",
-			"inode", f.inode, "newInode", inodeOf(st), "committed", f.committed, "readPos", f.readPos)
+			"inode", f.inode, "newInode", inodeOf(st), "committed", f.frontier(), "readPos", f.readPos)
 		// Complete the rotation even after an unfinished drain: staying on the old
 		// inode would lose the new file if a second rotation came first. reopen
 		// records the remainder as an open-ended segment.
@@ -275,9 +276,9 @@ func (t *Tailer) ensureOpen(f *file) error {
 		return err
 	}
 	inode := inodeOf(st)
-	start := f.committed
+	start := f.frontier()
 	replaced := f.identityChanged(inode, fh)
-	oldInode, oldFp, oldCommitted := f.inode, f.fp, f.committed
+	oldInode, oldFp, oldCommitted := f.inode, f.fp, f.frontier()
 	// The same inode with another head was rewritten in place. No rotated copy
 	// exists, so recording a segment would only report a false loss.
 	inPlace := replaced && oldInode == inode
@@ -337,9 +338,7 @@ func (t *Tailer) ensureOpen(f *file) error {
 		obs.LogRotations.Inc()
 		t.log.Debug("log file was replaced while no descriptor was held; recording its unread remainder for replay",
 			"path", f.path, "inode", oldInode, "newInode", inode, "committed", oldCommitted)
-		f.segments = append(f.segments, &segment{
-			id: f.tail, inode: oldInode, fp: oldFp, committed: oldCommitted, to: -1, fed: false,
-		})
+		f.rotateUnread(oldInode, oldFp)
 		hop = true
 	}
 	if truncated {
@@ -350,13 +349,13 @@ func (t *Tailer) ensureOpen(f *file) error {
 	}
 	switch {
 	case replaced || truncated:
-		// A stale high would advance committed past bytes never read.
-		f.exportedHighs = nil
-		f.beginIncarnation(start)
-		t.newPipeline(f) // fresh stages; its purge re-arms the segment replay
+		if !hop {
+			f.newIncarnation()
+		}
+		f.beginIncarnation()
+		t.newPipeline(f) // fresh stages; its rewind re-arms the segment replay
 	case !resumeDiscard:
-		f.restartAt(start)
-		f.committed = start
+		f.restart()
 	}
 	switch {
 	case hop:

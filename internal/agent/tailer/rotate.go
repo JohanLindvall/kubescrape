@@ -98,61 +98,34 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 			_ = old.Close()
 		}
 	}()
+	var recorded *segment
+	if renamed {
+		recorded = f.rotate(f.inode, f.fp, drained)
+	} else {
+		f.newIncarnation()
+	}
 	// Capped, or an outage spanning many rotations would exhaust the fds and pin
 	// disk space. The oldest segments keep theirs, because the runtime deletes the
 	// oldest files first.
-	keep := func(sg *segment) *segment {
-		if f.retainedFds() >= maxCarriedFds {
-			return sg // over budget: leave old to the deferred Close
-		}
-		sg.fd, old = old, nil
-		return sg
-	}
-	// Not readPos: bytes never fed never commit, and the segment could then never
-	// retire.
-	fedEnd := f.fedEnd()
-	// An unfinished drain leaves the old inode's remainder unfed, so the replay must
-	// run.
-	aborted := renamed && !drained
-	wasFed := f.replayDone() && !aborted
-	hopAdded := false
-	if aborted {
-		// The end is unknown; the replay pins it at EOF. fedTo keeps the replay from
-		// delivering twice what a drain stopped by the cap has fed. After a flush
-		// failure fedEnd is back at committed.
-		f.segments = append(f.segments, keep(&segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed,
-			fedTo: fedEnd, to: -1, fed: false,
-		}))
-		hopAdded = true
-	} else if renamed && fedEnd > f.committed {
-		// The rotated file is the only copy of [committed, fedEnd) if the export fails.
-		f.segments = append(f.segments, keep(&segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed, to: fedEnd, fed: true,
-		}))
-		hopAdded = true
+	if recorded != nil && f.retainedFds() < maxCarriedFds {
+		recorded.fd, old = old, nil
 	}
 	// Only when all older segments are fed: otherwise the buffered fragments would
 	// precede older lines still to be replayed.
 	_, buffered := f.watermark()
-	carry := renamed && buffered && wasFed
+	carry := renamed && buffered && f.replayDone()
 	if !carry {
 		// stopPipeline emits the buffered lines, so they stay live. newPipeline's
-		// purge would make the replay deliver them twice.
+		// rewind would make the replay deliver them twice.
 		t.stopPipeline(ctx, f)
 		t.rebuildPipeline(f)
 	}
-	// Not simply true: after a failed export the older segments' lines are no longer
-	// live, and claiming otherwise would strand them. segment.fed stays as it is: what
-	// was live still is.
-	f.segmentsFed = wasFed
-	// exportedHighs is kept: it belongs to the segment recorded above.
-	f.beginIncarnation(0)
+	f.beginIncarnation()
 	f.inode, f.fp = 0, fingerprint{}
 	// The old watch stays until ensureOpen has the new one, or a second rotation in
 	// between goes unseen.
 	f.dirty = true
-	if hopAdded {
+	if recorded != nil {
 		t.noteHop(f)
 	}
 }
@@ -188,26 +161,23 @@ func (t *Tailer) markHopUnsaved(f *file) {
 // will be re-fed.
 func (t *Tailer) rewind(f *file) {
 	f.rewindGen++
-	// The re-read proposes these again. The tail id stays the same, so if the content
-	// were replaced in place now, a stale high would commit unexported bytes.
-	f.exportedHighs = nil
 	if f.compressed {
 		// gzip cannot seek back, so openArchive decompresses again. Keep the fd: the
 		// archive may be unlinked.
 		f.gz = nil
 		f.archiveEOF = false
-		f.restartAt(f.committed)
+		f.restart()
 		t.newPipeline(f)
 		return
 	}
 	// Even without an fd the pipeline must be reset: that re-arms the replay of
 	// segments whose lines were just discarded.
 	if f.f != nil {
-		if _, err := f.f.Seek(f.committed, 0); err != nil {
+		if _, err := f.f.Seek(f.frontier(), 0); err != nil {
 			_ = f.f.Close()
 			f.f = nil // the next ensureOpen reopens and re-verifies identity
 		}
 	}
-	f.restartAt(f.committed)
+	f.restart()
 	t.newPipeline(f)
 }

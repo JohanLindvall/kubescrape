@@ -202,6 +202,7 @@ func BenchmarkBatcherAdd(b *testing.B) {
 		}
 	}
 	exemplar := Exemplar{Value: 0.5, Labels: []Label{{Name: "trace_id", Value: strings.Repeat("ab", 16)}}}
+	exemplars := []Exemplar{exemplar, exemplar}
 	buckets := []cumBucket{{0.1, 1}, {0.5, 4}, {1, 8}, {5, 9}, {math.Inf(1), 10}}
 	quantiles := []quantileValue{{0.5, 1}, {0.9, 2}, {0.99, 3}}
 	kinds := []struct {
@@ -217,11 +218,17 @@ func BenchmarkBatcherAdd(b *testing.B) {
 		{"histogram", func(c chunker, labels []Label) {
 			c.addHistogram("kube_pod_h", &histAcc{labels: labels, buckets: buckets, sum: 9, hasSum: true, count: 10, hasCount: true})
 		}},
+		{"histogramExemplars", func(c chunker, labels []Label) {
+			c.addHistogram("kube_pod_h", &histAcc{labels: labels, buckets: buckets, exemplars: exemplars, sum: 9, hasSum: true, count: 10, hasCount: true})
+		}},
 		{"summary", func(c chunker, labels []Label) {
 			c.addSummary("kube_pod_s", &summAcc{labels: labels, quantiles: quantiles, sum: 9, hasSum: true, count: 10, hasCount: true})
 		}},
 		{"exponential", func(c chunker, labels []Label) {
 			c.(expSink).addExponential("kube_pod_e", expPoint{labels: labels, schema: 2, count: 7, sum: 9, hasSum: true, pos: []uint64{1, 2, 4}})
+		}},
+		{"exponentialExemplars", func(c chunker, labels []Label) {
+			c.(expSink).addExponential("kube_pod_e", expPoint{labels: labels, exemplars: exemplars, schema: 2, count: 7, sum: 9, hasSum: true, pos: []uint64{1, 2, 4}})
 		}},
 	}
 	for _, batcher := range []struct {
@@ -235,7 +242,7 @@ func BenchmarkBatcherAdd(b *testing.B) {
 		for _, kind := range kinds {
 			_, exp := batcher.c.(expSink)
 			// The kubelet scrape has neither native histograms nor exemplars.
-			if !exp && (kind.name == "exponential" || kind.name == "numberExemplar") {
+			if !exp && (kind.name == "exponential" || strings.Contains(kind.name, "Exemplar")) {
 				continue
 			}
 			b.Run(batcher.name+"/"+kind.name, func(b *testing.B) {

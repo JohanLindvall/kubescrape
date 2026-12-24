@@ -3,15 +3,14 @@
 package main
 
 import (
-	"os"
-	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
 // Each resource run() acquires at startup must refuse to start when it is unusable,
-// naming itself. It needs a child process, since run() parses the real flags.
+// naming itself.
 func TestStartRefusesAnUnusableResource(t *testing.T) {
 	dir := t.TempDir()
 	notADir := writeFile(t, dir, "file", "x")
@@ -39,13 +38,7 @@ func TestStartRefusesAnUnusableResource(t *testing.T) {
 		{"debug token", []string{"-listen=127.0.0.1:0", "-debug-token-file=" + missing}, "-debug-token-file: "},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			argv := append([]string{
-				"-node-name=test-node", "-metadata-endpoint=http://127.0.0.1:1", "-otlp-endpoint=127.0.0.1:1", "-otlp-insecure",
-				"-listen=", "-metrics-listen=", "-pprof-listen=", "-logs=false", "-metrics=false", "-self-metrics-interval=0",
-			}, tc.args...)
-			cmd := exec.Command(os.Args[0], "-test.run=TestCheckConfigChild")
-			cmd.Env = append(os.Environ(), checkConfigArgsEnv+"="+strings.Join(argv, " "))
-			out, err := cmd.CombinedOutput()
+			out, err := agentCommand(slices.Concat(idleAgentArgs, tc.args)...).CombinedOutput()
 			if err == nil {
 				t.Fatalf("started with %v:\n%s", tc.args, out)
 			}

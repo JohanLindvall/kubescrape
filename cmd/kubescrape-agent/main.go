@@ -541,15 +541,6 @@ func run() error {
 		// later push is decided at once instead of waiting for another flush.
 		step(shutdownStep, p.tailBuffer.Flush)
 	}
-	if logMetrics != nil {
-		// After the join, because the tailer's final flush feeds the set.
-		// DynamicMetricSet.Run does not export on cancel.
-		step(shutdownStep, func(sctx context.Context) {
-			if err := logMetrics.Export(transform.Handoff(sctx), out, *logsMetricsBytes); err != nil {
-				log.Warn("final log-metrics export failed", "error", err)
-			}
-		})
-	}
 	if p.cgroupSampler != nil {
 		// The last window holds the final seconds of an OOM-killed container.
 		// Sampler.Run does not export on cancel.
@@ -577,6 +568,17 @@ func run() error {
 		step(shutdownStep, func(sctx context.Context) {
 			if err := p.serviceGraphReg.Export(sctx, p.selfOut, p.serviceGraphRes); err != nil {
 				log.Warn("final service-graph export failed", "error", err)
+			}
+		})
+	}
+	if logMetrics != nil {
+		// After everything that feeds the set: the tailer's final flush, and the exports
+		// above, on which a transform script may emit_metric. Before the self-metrics,
+		// which carry this export's counters, so what a script emits on those is lost.
+		// DynamicMetricSet.Run does not export on cancel.
+		step(shutdownStep, func(sctx context.Context) {
+			if err := logMetrics.Export(transform.Handoff(sctx), out, *logsMetricsBytes); err != nil {
+				log.Warn("final log-metrics export failed", "error", err)
 			}
 		})
 	}

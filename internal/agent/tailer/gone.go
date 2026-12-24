@@ -7,6 +7,8 @@ package tailer
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -52,6 +54,38 @@ func (t *Tailer) countNeverOpened(f *file) {
 	obs.LogPrefixLost.Inc()
 	t.log.Warn("log file deleted before it was opened; its content is lost",
 		"path", f.path, "inode", f.inode, "committed", f.frontier())
+}
+
+// countDropped counts what a stored entry still owes when it is dropped because its path
+// is gone: nothing reads it afterwards.
+//
+// The entry does not say how long the live file was. It owed lines if it is found renamed
+// and longer than its offset, or if its fingerprint already covers more. Accepted: anything
+// else is not counted, or every pod deleted while the agent is down would look like a loss.
+func (t *Tailer) countDropped(path string, cp checkpoint) {
+	if _, err := os.Lstat(path); err == nil {
+		return // no source selects it any more, which is not a loss
+	}
+	f := &file{path: path, targetDir: filepath.Dir(path)}
+	f.restore(cp.Offset, cp.Pending)
+	rotated := len(f.segments)
+	f.rotateUnread(cp.Inode, fingerprint{Len: cp.FingerprintLen, Hash: cp.FingerprintHash})
+	for i, sg := range f.segments {
+		owed := sg.to > sg.committed
+		if fh, err := t.findRotated(f, sg); err == nil {
+			if st, err := fh.Stat(); err == nil && sg.to < 0 {
+				owed = st.Size() > sg.committed
+			}
+			_ = fh.Close()
+		} else if sg.to < 0 {
+			owed = i < rotated || sg.fp.Len > sg.committed
+		}
+		if owed {
+			obs.LogPrefixLost.Inc()
+			t.log.Warn("log file is gone since the last run; the lines it still owed are lost",
+				"path", path, "inode", sg.inode, "committed", sg.committed, "to", sg.to)
+		}
+	}
 }
 
 // drainGone reads what the vanished file still holds into the batch. The fd stays

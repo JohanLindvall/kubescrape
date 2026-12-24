@@ -253,7 +253,7 @@ type incarnation struct {
 	cleanSweeps int
 
 	// Reasons why undelivered lines may be missing at the end.
-	forgotten   bool // without a count: nothing on disk names it
+	forgotten   bool // without a count: nothing on disk shows it
 	unreachable bool // must be counted: the tailer owes it but cannot read it
 }
 
@@ -839,15 +839,29 @@ func (r *fileRun) restart() {
 			continue
 		}
 		if r.at == nil && !r.plan.symlinked {
-			// scanDir: a stored offset must not outlive its file. Behind a dangling
-			// symlink it is kept (scanSets.unproven).
-			in.forgotten = true
+			r.drop(in)
 		}
 		in.unreachable = in.unreachable || in.deleted
 		r.orphan(in)
 	}
 	r.mayReappear = r.at == nil && r.plan.symlinked
 	r.startAgent()
+}
+
+// drop marks content whose entry the next scan drops, because the path is gone. Behind a
+// dangling symlink the entry is kept (scanSets.unproven).
+func (r *fileRun) drop(in *incarnation) {
+	entry := r.tl.cfg.Positions.Logs()[r.path]
+	switch {
+	case !in.stored:
+		in.forgotten = true
+	case !storesInode(entry, in.inode):
+	case entry.Inode == in.inode && filepath.Dir(in.file) != r.logs && entry.FingerprintLen <= entry.Offset:
+		// countDropped: nothing shows that it was longer.
+		in.forgotten = true
+	default:
+		in.unreachable = true
+	}
 }
 
 // orphan marks content that the agent can no longer find through its positions.

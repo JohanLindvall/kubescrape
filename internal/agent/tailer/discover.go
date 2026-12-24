@@ -155,13 +155,14 @@ func (t *Tailer) scanDir(checkpoints map[string]checkpoint, initial bool) {
 		}
 		// A stored offset must not outlive its file: applied to a recreated path it
 		// would skip bytes that never shipped.
-		for path := range t.checkpoints {
+		for path, cp := range t.checkpoints {
 			if _, ok := sets.seen[path]; ok {
 				continue
 			}
 			if _, ok := sets.unproven[path]; ok {
 				continue
 			}
+			t.countDropped(path, cp)
 			delete(t.checkpoints, path)
 		}
 	}

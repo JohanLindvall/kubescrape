@@ -408,3 +408,89 @@ func TestUnsavedIdentitiesDoNotRetryAFailingStore(t *testing.T) {
 		}
 	}
 }
+
+// The entry of a path that is gone at a restart is dropped, so nothing will ever read
+// what it still owed. A pod deleted while the agent was down must not look like a loss.
+func TestEntryDroppedAtRestartCountsWhatItOwed(t *testing.T) {
+	remove := func(t *testing.T, dir string) {
+		if err := os.RemoveAll(filepath.Join(dir, logName)); err != nil {
+			t.Fatal(err)
+		}
+		rotated, err := filepath.Glob(filepath.Join(dir, logName) + ".*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range rotated {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rename := func(t *testing.T, dir string) { rotateAway(t, dir, 9) }
+	long := strings.Repeat("x", 2000) // longer than a fingerprint
+	for _, tc := range []struct {
+		name      string
+		delivered []string // before the crash
+		owed      []string // read before the crash, not delivered
+		rotated   bool     // before anything was exported
+		unread    []string // written while the agent is down
+		then      func(*testing.T, string)
+		want      float64
+	}{
+		{"renamed with undelivered lines", nil, []string{"one"}, false, nil, rename, 1},
+		{"renamed with unread lines", []string{long}, nil, false, []string{"one"}, rename, 1},
+		{"renamed with nothing owed", []string{"one"}, nil, false, nil, rename, 0},
+		{"deleted with undelivered lines", nil, []string{"one"}, false, nil, remove, 1},
+		{"deleted with two files owed", nil, []string{"one"}, true, nil, remove, 2},
+		{"deleted with nothing owed", []string{"one"}, nil, false, nil, remove, 0},
+		{"deleted without ever a line", nil, nil, false, nil, remove, 0},
+		{"no longer selected", nil, []string{"one"}, false, nil, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, ctx := t.TempDir(), context.Background()
+			posPath := filepath.Join(t.TempDir(), "pos.json")
+			start := func() *Tailer {
+				tl := driveTailer(dir, &fakeExporter{})
+				tl.cfg.Positions = mustOpenPositions(t, posPath)
+				return tl
+			}
+			write := func(lines []string) {
+				for _, l := range lines {
+					writeLog(t, dir, timeNowCRI()+" stdout F "+l)
+				}
+			}
+
+			tl := start()
+			tl.scanDir(tl.loadCheckpoints(), true)
+			writeLines(t, filepath.Join(dir, logName))
+			write(tc.delivered)
+			tl.scanDir(nil, false)
+			tl.sweep(ctx, true)
+			tl.flush(ctx)
+			write(tc.owed)
+			tl.sweep(ctx, true)
+			if tc.rotated {
+				rotateAway(t, dir, 1)
+				write(tc.owed)
+				tl.sweep(ctx, true)
+			}
+			tl.saveCheckpoints()
+
+			// A crash.
+			write(tc.unread)
+			if tc.then != nil {
+				tc.then(t, dir)
+			}
+			tl = start()
+			if tc.then == nil {
+				tl.sources = compileSources([]Source{{Name: "other", Include: []string{filepath.Join(dir, "other*")}}}, dir, false)
+			}
+			before := obs.LogPrefixLost.Value()
+			tl.scanDir(tl.loadCheckpoints(), true)
+			tl.scanDir(nil, false)
+			if got := obs.LogPrefixLost.Value() - before; got != tc.want {
+				t.Errorf("counted %v losses, want %v", got, tc.want)
+			}
+		})
+	}
+}

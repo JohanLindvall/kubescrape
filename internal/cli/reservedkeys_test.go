@@ -229,7 +229,8 @@ func forEachLogCall(t *testing.T, fn func(*token.FileSet, *ast.CallExpr)) {
 			return err
 		}
 		if d.IsDir() {
-			if n := d.Name(); n == "bin" || n == "testdata" || n == ".git" {
+			// Dot-directories hold .git and nested worktrees.
+			if n := d.Name(); n == "bin" || n == "testdata" || path != root && strings.HasPrefix(n, ".") {
 				return fs.SkipDir
 			}
 			return nil

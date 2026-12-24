@@ -1,6 +1,9 @@
 /bin/
 /dist/
 /hack/bin/
+
+# Nested agent worktrees
+/.claude/worktrees/
 *.test
 /kubescrape-agent
 /kubescrape

@@ -421,6 +421,12 @@ func TestServiceGraphFlagPairsMustBeComplete(t *testing.T) {
 		t.Fatalf("an endpoint with no shard count: err = %v, want one naming -service-graph-shards", err)
 	}
 
+	// The section's explicit endpoints are the whole ring, so no count is needed.
+	explicit := &servicegraph.ReshardConfig{Endpoints: []string{"sg-a:4319", "sg-b:4319"}}
+	if cfg, err := serviceGraphShardConfig(explicit); err != nil || !cfg.Enabled() {
+		t.Fatalf("explicit endpoints beside -service-graph-endpoint and no shard count: enabled = %v, err = %v; want accepted", cfg.Enabled(), err)
+	}
+
 	// A URL would end up inside a DNS name.
 	*serviceGraphShards = 2
 	*serviceGraphEndpoint = "http://sg.mon.svc:4319"

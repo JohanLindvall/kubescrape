@@ -292,7 +292,8 @@ decides later over the whole trace: under a tail sampler an exemplar can still
 name a trace it dropped.
 
 The `serviceGraphShards` section covers what the flags do not: explicit
-`endpoints` (a tier outside Kubernetes, or a test), `self`, `protocol`,
+`endpoints` (a tier outside Kubernetes, or a test; they are the whole shard set,
+so `-service-graph-shards` is not needed), `self`, `protocol`,
 `headers`, `caFile`/`insecureSkipVerify` for the hop, and `tokensPerShard` (part
 of the ring's definition — identical on every shard or nothing pairs). `port`
 defaults to **4319**, the internal receiver's own default listen port. With

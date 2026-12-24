@@ -814,6 +814,9 @@ by a working default, because a replacement is discovered mid-rollout if at all.
 Only what you *passed*: a flag you left alone is always its default, and a bound
 arriving programmatically still gets the constructor's safe substitute.
 
+Listen addresses are refused by flag name when the bind would reject them: no
+port, a port out of range or unknown, or surrounding whitespace.
+
 **Config unit tests** (`-test-config tests.yaml`). Goes one step further than
 `-check-config`: named sample lines run through the compiled pipeline in the
 tailer's order (scrub → logAttributes → enrich → logMetrics → `logs.rules` →

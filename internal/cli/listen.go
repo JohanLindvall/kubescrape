@@ -21,15 +21,23 @@ type Listener struct {
 const PprofNote = " -pprof-listen is its own port on purpose: profiles expose goroutine stacks and heap contents, so it is the port to firewall or bind to localhost."
 
 // CheckListeners refuses, by flag name, a non-empty address that is not host:port
-// and two listeners that would contend for one socket. An empty address disables
+// with a valid port, and two listeners that would contend for one socket. An empty address disables
 // its listener; whether that is legal for a flag is the caller's to decide.
 func CheckListeners(ls []Listener) error {
 	for _, l := range ls {
-		a := strings.TrimSpace(l.Addr)
-		if a == "" {
+		if l.Addr == "" {
 			continue
 		}
-		if _, _, err := net.SplitHostPort(a); err != nil {
+		// The bind uses the address as given, so trimming here would hide the failure.
+		if strings.TrimSpace(l.Addr) != l.Addr {
+			return fmt.Errorf("%s %q is not a listen address: remove the surrounding whitespace", l.Flag, l.Addr)
+		}
+		_, port, err := net.SplitHostPort(l.Addr)
+		if err == nil {
+			// net.Listen's own lookup, so a named port such as ":http" stays legal.
+			_, err = net.LookupPort("tcp", port)
+		}
+		if err != nil {
 			return fmt.Errorf("%s %q is not a listen address: %w (want host:port, or :port for every interface)", l.Flag, l.Addr, err)
 		}
 	}
@@ -70,10 +78,6 @@ func SameListenAddr(a, b string) bool {
 
 // splitListen splits a listen address into host and normalised port.
 func splitListen(addr string) (host, port string, ok bool) {
-	addr = strings.TrimSpace(addr)
-	if addr == "" {
-		return "", "", false
-	}
 	h, p, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", "", false

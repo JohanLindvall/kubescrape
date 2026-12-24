@@ -88,7 +88,7 @@ func checkFlagValues() error {
 // or that fail at bind without naming the flag (cli.CheckListeners).
 func checkListenAddrs() error {
 	// Empty means off for the observability listeners; -listen has no off.
-	if strings.TrimSpace(*listen) == "" {
+	if *listen == "" {
 		return errors.New("-listen is empty: net/http reads an empty address as \":http\", so the metadata API would bind port 80 " +
 			"while the manifests' probes, Service and agents all address the configured port. Pass a host:port (the default is :8080)")
 	}

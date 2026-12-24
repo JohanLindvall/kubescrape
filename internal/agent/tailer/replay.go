@@ -29,6 +29,9 @@ func (t *Tailer) feedSegments(ctx context.Context, f *file) {
 	// A clone, because retire compacts f.segments in place.
 	allDone := true
 	for _, sg := range slices.Clone(f.segments) {
+		if sg.fed {
+			continue // its lines are live: reading them again would deliver them twice
+		}
 		f.feeding = sg.id
 		gen, progressBefore := f.rewindGen, max(sg.fedTo, sg.skipTo)
 		if t.replaySegment(ctx, f, sg) {

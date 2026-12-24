@@ -6,6 +6,7 @@ package tailer
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -568,5 +569,49 @@ func TestUncheckableNeighbourDoesNotHideTheRotatedFile(t *testing.T) {
 	tl.flush(ctx)
 	if got := exp.get(); !slices.Equal(got, []string{"rotated-line", "tail-one"}) {
 		t.Fatalf("exported %v, want both files in one sweep", got)
+	}
+}
+
+// The budget may cut a replay after a record that spans two segments, and the file may
+// rotate in the same sweep. Only that record can claim the first segment, so the rotation
+// must leave it fed, or it stays pending for good.
+func TestRotationDuringABudgetCutReplayKeepsFedSegmentsClaimable(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	path := filepath.Join(dir, logName)
+	pos := mustOpenPositions(t, filepath.Join(t.TempDir(), "pos.json"))
+
+	const ts = "2026-07-05T10:00:00Z"
+	first := []string{ts + " stdout P split-"}
+	second := []string{ts + " stdout F record", ts + " stdout F rest-1", ts + " stdout F rest-2"}
+	var owed []positions.Prefix
+	for i, lines := range [][]string{first, second} {
+		rotated := fmt.Sprintf("%s.%d", path, i+1)
+		writeLines(t, rotated, lines...)
+		owed = append(owed, positions.Prefix{Inode: inodeOfPath(t, rotated), To: fileSize(t, rotated)})
+	}
+	writeLog(t, dir, ts+" stdout F live")
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {Inode: inodeOfPath(t, path), Pending: owed}}); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.cfg.Positions = pos
+	tl.cfg.MaxBytesPerSweep = len(first[0]) + 1 // one line per pass: all lines have the same length
+	tl.scanDir(tl.loadCheckpoints(), true)
+	tl.sweep(ctx, true) // opens the file; the replay ends after the spanning record
+	rotateAway(t, dir, 3)
+	writeLog(t, dir, ts+" stdout F next")
+	tl.sweep(ctx, true) // rest-1, then the rotation
+	tl.flush(ctx)       // settles the spanning record before the replay goes on
+	pass(ctx, tl, 6)
+	tl.saveCheckpoints()
+
+	if got, want := exp.get(), []string{"split-record", "rest-1", "rest-2", "live", "next"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+	if pending := pos.Logs()[path].Pending; len(pending) != 0 {
+		t.Fatalf("still owed after everything was delivered: %+v", pending)
 	}
 }

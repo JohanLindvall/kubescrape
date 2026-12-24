@@ -1398,8 +1398,8 @@ func TestRotationKeepsAnUnflushedReplayFeedFrontier(t *testing.T) {
 }
 
 // A rotation that does not carry the pipeline leaves older segments' replay frontiers
-// (fedTo, skipTo, discarding) alone, and sets `fed` on every segment, the new one
-// included, to the incoming wasFed. proposeCandidates reads those flags.
+// (fedTo, skipTo, discarding) and `fed` alone: what was live still is. The new segment's
+// lines were just fed, so it is fed either way. proposeCandidates reads those flags.
 func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 	for _, wasFed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("wasFed=%v", wasFed), func(t *testing.T) {
@@ -1439,10 +1439,11 @@ func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 				t.Fatalf("older segment's frontiers = fedTo %d skipTo %d discarding %v, want 40/60/true: "+
 					"a drained rebuild must not purge them", older.fedTo, older.skipTo, older.discarding)
 			}
-			for i, sg := range f.segments {
-				if sg.fed != wasFed {
-					t.Fatalf("segment %d fed = %v, want %v (the incoming wasFed)", i, sg.fed, wasFed)
-				}
+			if older.fed != wasFed {
+				t.Fatalf("older segment fed = %v, want %v as before the rotation", older.fed, wasFed)
+			}
+			if !f.segments[1].fed {
+				t.Fatal("the new segment is not fed, though its lines are in the batch")
 			}
 			if f.segmentsFed != wasFed {
 				t.Fatalf("segmentsFed = %v, want %v", f.segmentsFed, wasFed)

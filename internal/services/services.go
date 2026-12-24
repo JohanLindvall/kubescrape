@@ -111,8 +111,8 @@ func (ix *Index) Upsert(svc *corev1.Service) {
 		obs.MetadataAnnotationsOmitted.WithLabelValues("Service").Inc()
 	}
 	// A plain copy: the selector is matching input, so the annotation filter
-	// must not apply. An ExternalName Service has no endpoints: Kubernetes ignores
-	// its selector, which the API server keeps when a Service changes to that type.
+	// must not apply. Kubernetes' endpoint controllers ignore the selector of an
+	// ExternalName Service, and the API server keeps one from before a type change.
 	var selector map[string]string
 	if len(svc.Spec.Selector) > 0 && svc.Spec.Type != corev1.ServiceTypeExternalName {
 		selector = maps.Clone(svc.Spec.Selector)

@@ -151,7 +151,7 @@ func TestPermanentRejectionCountsMetricDataPoints(t *testing.T) {
 	if err := b.ExportMetrics(ctx, md); err != nil {
 		t.Fatal(err)
 	}
-	testsupport.WaitFor(t, "poison metric batch dropped from the spool", func() bool { return ms.Bytes() == 0 })
+	testsupport.WaitFor(t, "poison metric batch dropped from the spool", func() bool { return ms.stats().BacklogBytes == 0 })
 	if got := obs.BufferDroppedRecords.WithLabelValues("metrics").Value() - beforeRecords; got != want {
 		t.Fatalf("dropped metric data points = %v, want %v", got, want)
 	}

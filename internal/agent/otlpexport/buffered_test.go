@@ -210,7 +210,7 @@ func TestBufferedDropsPermanentRejection(t *testing.T) {
 		got := send.gotLogs()
 		return len(got) == 1 && got[0] == "good"
 	})
-	testsupport.WaitFor(t, "poison batch dropped from the spool", func() bool { return ls.Bytes() == 0 })
+	testsupport.WaitFor(t, "poison batch dropped from the spool", func() bool { return ls.stats().BacklogBytes == 0 })
 }
 
 // A batch failing with an ambiguous/transient error is rotated to the back of

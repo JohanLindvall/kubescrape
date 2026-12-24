@@ -220,7 +220,7 @@ func TestOutageNeverDropsBufferedData(t *testing.T) {
 		}
 	}
 	before := obs.BufferDroppedBatches.WithLabelValues("metrics").Value()
-	queued := ms.Bytes()
+	queued := ms.stats().BacklogBytes
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel() // stop Run BEFORE the queue Closes deferred above; t.Context() alone ends after them
@@ -240,8 +240,8 @@ func TestOutageNeverDropsBufferedData(t *testing.T) {
 		t.Errorf("dropped %v batches during an outage; buffered data must never be given up on "+
 			"while the collector is accepting nothing", got)
 	}
-	if ms.Bytes() < queued {
-		t.Errorf("spool shrank from %d to %d bytes during an outage: data was discarded", queued, ms.Bytes())
+	if ms.stats().BacklogBytes < queued {
+		t.Errorf("spool shrank from %d to %d bytes during an outage: data was discarded", queued, ms.stats().BacklogBytes)
 	}
 }
 

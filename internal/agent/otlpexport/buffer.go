@@ -81,9 +81,7 @@ func (b *Buffer) add(data []byte) error {
 	return err
 }
 
-// Bytes is the undelivered backlog in bytes, in-flight reservations included.
-func (b *Buffer) Bytes() int64 { return b.stats().BacklogBytes }
-
+// stats includes in-flight reservations in the backlog.
 func (b *Buffer) stats() diskqueue.Stats {
 	q, _ := b.handles()
 	return q.Stats()

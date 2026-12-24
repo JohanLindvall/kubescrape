@@ -113,24 +113,17 @@ func (s *Scraper) kubeletGet(ctx context.Context, url, accept string) (*http.Res
 	return resp, nil
 }
 
-// reportKubeletRefusal names the remedy behind a kubelet 401 (the token) or 403
-// (a missing ClusterRole rule, which differs per pipeline). Keyed by endpoint,
-// pipeline and code, so a 401 after a reported 403 still says so.
-func (s *Scraper) reportKubeletRefusal(pipeline, url string, err error) {
-	var se *statusError
-	if !errors.As(err, &se) || (se.code != http.StatusForbidden && se.code != http.StatusUnauthorized) {
-		return
+// kubeletRefusalNote is the remedy behind a kubelet 401 (the token) or 403 (a
+// missing ClusterRole rule, which differs per pipeline).
+func kubeletRefusalNote(pipeline string, err error) string {
+	if se, ok := errors.AsType[*statusError](err); ok && se.code == http.StatusUnauthorized {
+		return "the kubelet did not accept the token at -kubelet-token-file at all: check that the ServiceAccount token is projected and that the kubelet runs with --authentication-token-webhook"
 	}
 	note := `the agent ClusterRole needs {apiGroups: [""], resources: ["` + kubeletSubresource(pipeline) + `"], verbs: ["get"]}, bound to this agent's ServiceAccount`
 	if pipeline == pipelineSummary {
-		note += "; the kubelet authorizes /stats/summary against nodes/stats, not the nodes/metrics the cadvisor and node scrapes use"
+		note += "; the kubelet authorizes /stats/summary against nodes/stats"
 	}
-	if se.code == http.StatusUnauthorized {
-		note = "the kubelet did not accept the token at -kubelet-token-file at all: check that the ServiceAccount token is projected and that the kubelet runs with --authentication-token-webhook"
-	}
-	s.warnOnce("kubeletauth:"+s.cfg.Kubelet.Endpoint+":"+pipeline+":"+strconv.Itoa(se.code),
-		"the kubelet refused the scrape",
-		"pipeline", pipeline, "url", url, "status", se.code, "tokenFile", s.cfg.Kubelet.TokenFile, "note", note)
+	return note
 }
 
 // kubeletSubresource is the nodes subresource the kubelet authorizes a
@@ -183,7 +176,6 @@ func (s *Scraper) scrapeCadvisor(ctx context.Context) (int, error) {
 	url := s.kubeletURLs.cadvisor
 	resp, err := s.kubeletGet(ctx, url, acceptExposition)
 	if err != nil {
-		s.reportKubeletRefusal(pipelineCadvisor, url, err)
 		return 0, err
 	}
 	defer drainClose(resp.Body)
@@ -201,7 +193,6 @@ func (s *Scraper) scrapeNodeMetrics(ctx context.Context) (int, error) {
 	url := s.kubeletURLs.node
 	resp, err := s.kubeletGet(ctx, url, acceptExposition)
 	if err != nil {
-		s.reportKubeletRefusal(pipelineNode, url, err)
 		return 0, err
 	}
 	defer drainClose(resp.Body)

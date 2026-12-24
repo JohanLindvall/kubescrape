@@ -292,11 +292,11 @@ func TestKubeletTokenAuthFailureNamesTheTokenFile(t *testing.T) {
 	}
 
 	// A discovered target's unresolvable secret ref keeps its own remedy.
-	if note := failureNote(pipelineTargets, reasonAuth); !strings.Contains(note, "-scrape-auth-secrets") {
+	if note := failureNote(pipelineTargets, reasonAuth, nil); !strings.Contains(note, "-scrape-auth-secrets") {
 		t.Errorf("targets auth note = %q, want the secret-ref remedy", note)
 	}
 	for _, p := range []string{pipelineCadvisor, pipelineNode, pipelineSummary} {
-		if note := failureNote(p, reasonAuth); !strings.Contains(note, "-kubelet-token-file") {
+		if note := failureNote(p, reasonAuth, nil); !strings.Contains(note, "-kubelet-token-file") {
 			t.Errorf("%s auth note = %q, want the kubelet token remedy", p, note)
 		}
 	}

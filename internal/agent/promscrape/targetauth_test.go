@@ -365,8 +365,8 @@ func TestClientCertificateRefusalIsATLSFailure(t *testing.T) {
 	if got := failureReason(err); got != reasonTLS {
 		t.Errorf("reason = %q (%v), want %q", got, err, reasonTLS)
 	}
-	if !strings.Contains(failureNote(pipelineTargets, reasonTLS), "client certificate") {
-		t.Errorf("the tls note does not name the client certificate: %q", failureNote(pipelineTargets, reasonTLS))
+	if !strings.Contains(failureNote(pipelineTargets, reasonTLS, nil), "client certificate") {
+		t.Errorf("the tls note does not name the client certificate: %q", failureNote(pipelineTargets, reasonTLS, nil))
 	}
 }
 

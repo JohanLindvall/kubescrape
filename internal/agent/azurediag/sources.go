@@ -49,17 +49,14 @@ func ResolveSources(spec SourceSpec, log *slog.Logger) ([]KafkaConfig, error) {
 	}
 	namespaces := nonEmpty(spec.Namespaces)
 	files := nonEmpty(spec.ConnectionStringFiles)
+	if err := ValidateNamespaces(namespaces, files); err != nil {
+		return nil, err
+	}
 
 	var out []KafkaConfig
-	switch {
-	case len(files) > 0:
-		// One namespace overrides the Endpoint of the strings. Several cannot be matched to
-		// files without inventing a positional rule, so they are refused.
+	if len(files) > 0 {
+		// One namespace overrides the Endpoint of the strings.
 		override := ""
-		if len(namespaces) > 1 {
-			return nil, fmt.Errorf("-azure-eventhub-namespace lists %d namespaces alongside %d connection strings: a connection string names its own namespace in its Endpoint, so give at most one namespace (as an override) or none",
-				len(namespaces), len(files))
-		}
 		if len(namespaces) == 1 {
 			override = namespaces[0]
 		}
@@ -76,7 +73,7 @@ func ResolveSources(spec SourceSpec, log *slog.Logger) ([]KafkaConfig, error) {
 			}
 			out = append(out, k)
 		}
-	case len(namespaces) > 0:
+	} else {
 		for _, ns := range namespaces {
 			k := KafkaConfig{
 				Namespace: ns,
@@ -91,8 +88,6 @@ func ResolveSources(spec SourceSpec, log *slog.Logger) ([]KafkaConfig, error) {
 			}
 			out = append(out, k)
 		}
-	default:
-		return nil, errors.New("azure event hubs: set -azure-eventhub-namespace or -azure-eventhub-connection-string-file")
 	}
 
 	// An explicit topic list overrides every EntityPath, which collapses several
@@ -120,6 +115,20 @@ func ResolveSources(spec SourceSpec, log *slog.Logger) ([]KafkaConfig, error) {
 func ValidateGroup(group string) error {
 	if strings.TrimSpace(group) == "" {
 		return errors.New(`-azure-eventhub-group is empty: a consumer group is required (the flag's default "$Default" is the group every Event Hubs namespace is born with)`)
+	}
+	return nil
+}
+
+// ValidateNamespaces refuses namespaces and connection-string files that name no source, or
+// several namespaces beside connection strings: those cannot be matched to files without
+// inventing a positional rule. -check-config calls it too, so it must not read the files.
+func ValidateNamespaces(namespaces, files []string) error {
+	if len(namespaces) == 0 && len(files) == 0 {
+		return errors.New("azure event hubs: set -azure-eventhub-namespace or -azure-eventhub-connection-string-file")
+	}
+	if len(files) > 0 && len(namespaces) > 1 {
+		return fmt.Errorf("-azure-eventhub-namespace lists %d namespaces alongside %d connection strings: a connection string names its own namespace in its Endpoint, so give at most one namespace (as an override) or none",
+			len(namespaces), len(files))
 	}
 	return nil
 }

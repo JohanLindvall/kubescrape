@@ -39,10 +39,10 @@ var (
 	ScrapeTargets = Registry.Gauge("kubescrape_scrape_targets",
 		"Scrape targets the metadata service returned for THIS node on the last successful fetch, after the "+
 			"transforms file's targets: hook. Absent when annotation and monitor scraping is off (-metrics "+
-			"false); 0 means the fetch succeeded and returned nothing - no pod on this node carries "+
-			"prometheus.io/scrape, no annotated Service selects one, and no ServiceMonitor or PodMonitor "+
-			"resolves to one here. It does NOT count the kubelet pipelines, which are configured rather than "+
-			"discovered. A fetch that FAILS leaves the previous value standing; GET /debug/targets on the agent "+
+			"false); 0 means the fetch succeeded and left nothing to scrape: either the hook dropped every target, or "+
+			"none was discovered - no pod on this node carries prometheus.io/scrape, no annotated Service selects "+
+			"one, and no ServiceMonitor or PodMonitor resolves to one here. The agent's warning says which. It "+
+			"does NOT count the kubelet pipelines, which are configured rather than discovered. A fetch that FAILS leaves the previous value standing; GET /debug/targets on the agent "+
 			"is the per-target view behind this number.")
 	ScrapeSamples = Registry.CounterVec("kubescrape_scrape_samples_total",
 		"Samples parsed by pipeline (before filtering).", "pipeline")

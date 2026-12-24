@@ -107,8 +107,9 @@ func (s *Scraper) targetTimeout(t kubemeta.ScrapeTarget, interval time.Duration)
 }
 
 // dueNow reports whether key is due at now, and records its next due time in due,
-// this cycle's schedule, for setSchedule or setKubeletSchedule to commit.
-func (s *Scraper) dueNow(due map[string]time.Time, now time.Time, key string, iv time.Duration) bool {
+// this cycle's schedule, for setSchedule or setKubeletSchedule to commit. start is
+// when the cycle began, at or before now.
+func (s *Scraper) dueNow(due map[string]time.Time, start, now time.Time, key string, iv time.Duration) bool {
 	next, scheduled := s.dueAt(key)
 	if scheduled && now.Add(iv/10).Before(next) {
 		// Not due: the iv/10 slack absorbs a tick landing slightly early. A
@@ -125,9 +126,13 @@ func (s *Scraper) dueNow(due map[string]time.Time, now time.Time, key string, iv
 		// round would drift the target ~10% faster.
 		if n := next.Add(iv); n.After(now) {
 			due[key] = n
-		} else {
-			due[key] = now.Add(iv) // fell far behind: resynchronise
+			return true
 		}
+	}
+	// New, or fell far behind. Anchored on the cycle's start, which the ticks
+	// follow: anchored on now, a slow target fetch would leave the next tick "not due".
+	if n := start.Add(iv); n.After(now) {
+		due[key] = n
 	} else {
 		due[key] = now.Add(iv)
 	}

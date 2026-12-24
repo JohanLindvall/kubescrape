@@ -3,7 +3,6 @@
 package servicegraph
 
 import (
-	"context"
 	"log/slog"
 	"math"
 	"slices"
@@ -161,25 +160,10 @@ func (p *Processor) Consume(td ptrace.Traces) {
 	}
 }
 
-// Tap returns a TracesExporter that forwards each batch to inner first and feeds it
-// to Consume only on success: the sender re-pushes a failed batch, which would
-// otherwise pair twice and inflate the cumulative edge counters. (A retry after a
-// lost ack still double-counts.)
+// Tap returns a TracesExporter that feeds the batches inner accepts to Consume (see
+// cumagg.Tap).
 func (p *Processor) Tap(inner TracesExporter) TracesExporter {
-	return &pairTap{proc: p, inner: inner}
-}
-
-type pairTap struct {
-	proc  *Processor
-	inner TracesExporter
-}
-
-func (t *pairTap) ExportTraces(ctx context.Context, td ptrace.Traces) error {
-	if err := t.inner.ExportTraces(ctx, td); err != nil {
-		return err
-	}
-	t.proc.Consume(td)
-	return nil
+	return &cumagg.Tap{Inner: inner, Consume: p.Consume}
 }
 
 // edgeCapableSpans counts the spans pairing would have used.
@@ -231,16 +215,9 @@ func (p *Processor) reportUnnamed(attrs pcommon.Map, spans int) {
 //
 // It must retire everything due, not one pass's worth: the cadence promises
 // promotion within 1.5x Wait, which a bounded pass breaks once more than
-// expirePerHold are due. The mutex is released between passes.
-func (p *Processor) Sweep() { p.sweepDue(p.now()) }
-
-// SweepAll is Sweep for the shutdown path, its last chance to promote half-edges
-// whose wait has elapsed.
-func (p *Processor) SweepAll() { p.sweepDue(p.now()) }
-
-// sweepDue retires everything due at now. It terminates because wait is always
-// positive, so nothing inserted meanwhile becomes due at the same now.
-func (p *Processor) sweepDue(now time.Time) { p.store.expireInPasses(now, math.MaxInt) }
+// expirePerHold are due. The mutex is released between passes. It terminates because
+// wait is always positive, so nothing inserted meanwhile becomes due at the same now.
+func (p *Processor) Sweep() { p.store.expireInPasses(p.now(), math.MaxInt) }
 
 // spanSide classifies a span kind into the half of an edge it can be, and the
 // connection type the kind alone settles. ok is false for kinds that are not a call

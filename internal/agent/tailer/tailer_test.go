@@ -612,7 +612,7 @@ func TestIdleCloseKeepsTheFdWhileARotatedSegmentIsOwed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := pos.SetLogs(map[string]positions.LogPos{path: {
+	if err := pos.SetLogsOwned(map[string]positions.LogPos{path: {
 		Offset: tst.Size(), Inode: inodeOfPath(t, path),
 		Pending: []positions.Prefix{{Inode: rotIno, From: 0, To: rst.Size()}},
 	}}); err != nil {

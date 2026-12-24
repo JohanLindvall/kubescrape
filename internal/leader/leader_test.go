@@ -349,10 +349,3 @@ func TestConfigValidation(t *testing.T) {
 		t.Error("inverted durations must be rejected")
 	}
 }
-
-func TestNamespaceFromEnv(t *testing.T) {
-	t.Setenv("POD_NAMESPACE", " monitoring ")
-	if got := Namespace(); got != "monitoring" {
-		t.Fatalf("Namespace() = %q, want the trimmed env value", got)
-	}
-}

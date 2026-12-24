@@ -167,7 +167,7 @@ func TestDecidedKeepsSurviveACollectorOutageThroughTheDiskBuffer(t *testing.T) {
 	if lost := obs.TailSampleSpans.WithLabelValues("lost").Value() - lost0; lost != 0 {
 		t.Fatalf("the decision was counted lost (%v) even though a disk buffer took it", lost)
 	}
-	if tb.Bytes() == 0 {
+	if spool.Stats()["traces"].Backlog == 0 {
 		t.Fatal("the decided trace did not reach the traces spool")
 	}
 

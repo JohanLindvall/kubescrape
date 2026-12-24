@@ -136,9 +136,10 @@ const scrapeFailWarnEvery = 5 * time.Minute
 const maxScrapeFailKeys = 1024
 
 // reportScrapeFailure counts a failed scrape and names it, at most once per
-// (target, reason) per scrapeFailWarnEvery, so a failure that changes shape
-// reports at once. shuttingDown forces the reason to `canceled`: a target's
-// timeout or reset is then collateral of our shutdown, not its fault.
+// (target, reason, remedy) per scrapeFailWarnEvery, so a failure that changes
+// shape, a kubelet 403 turned 401 included, reports at once. shuttingDown forces
+// the reason to `canceled`: a target's timeout or reset is then collateral of our
+// shutdown, not its fault.
 func (s *Scraper) reportScrapeFailure(pipeline, url, warnKey string, err error, shuttingDown bool) {
 	reason := failureReason(err)
 	if shuttingDown {
@@ -151,11 +152,17 @@ func (s *Scraper) reportScrapeFailure(pipeline, url, warnKey string, err error, 
 		return
 	}
 
-	if !s.allowRepeatingWarn(pipeline + "\x00" + warnKey + "\x00" + reason) {
+	note := failureNote(pipeline, reason, err)
+	// The key holds the note, not the status: a target chooses its status codes and
+	// could fill the shared table with them.
+	if !s.allowRepeatingWarn(pipeline + "\x00" + warnKey + "\x00" + reason + "\x00" + note) {
 		return
 	}
 	args := []any{"pipeline", pipeline, "reason", reason, "url", url, "error", err}
-	if note := failureNote(pipeline, reason); note != "" {
+	if se, ok := errors.AsType[*statusError](err); ok {
+		args = append(args, "status", se.code)
+	}
+	if note != "" {
 		args = append(args, "note", note)
 	}
 	s.log.Warn("scrape failed", args...)
@@ -177,12 +184,11 @@ func (s *Scraper) allowRepeatingWarn(key string) bool {
 // enough to name, empty for the rest. `auth`, `unauthorized` and `tls` depend on
 // the pipeline: the agent's own flags and ServiceAccount token configure a
 // kubelet scrape, a monitor and its secret refs any other.
-func failureNote(pipeline, reason string) string {
+func failureNote(pipeline, reason string, err error) string {
 	switch reason {
 	case reasonUnauthorized:
 		if isKubeletPipeline(pipeline) {
-			return "the kubelet refused this agent's ServiceAccount token: a 403 means the agent ClusterRole lacks " +
-				kubeletSubresource(pipeline) + ", a 401 that the kubelet did not accept the token at -kubelet-token-file at all"
+			return kubeletRefusalNote(pipeline, err)
 		}
 		return "the target refused the credential: a monitor's bearerTokenSecret/basicAuth may be missing or wrong"
 	case reasonAuth:

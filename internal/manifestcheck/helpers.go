@@ -4,11 +4,9 @@ package manifestcheck
 
 import (
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -66,22 +64,12 @@ func opensBlock(body string) bool {
 // shared line, an unterminated define and a duplicate name are errors, since a
 // misread helper means flags checked wrong.
 func Helpers(dirs ...string) (map[string]Helper, error) {
-	var files []string
-	for _, dir := range dirs {
-		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if !d.IsDir() && (IsManifest(d.Name()) || filepath.Ext(d.Name()) == ".tpl") {
-				files = append(files, path)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", dir, err)
-		}
+	files, err := filesUnder(dirs, func(name string) bool {
+		return IsManifest(name) || filepath.Ext(name) == ".tpl"
+	})
+	if err != nil {
+		return nil, err
 	}
-	slices.Sort(files)
 	out := map[string]Helper{}
 	for _, f := range files {
 		b, err := os.ReadFile(f)

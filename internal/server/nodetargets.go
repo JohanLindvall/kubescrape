@@ -261,7 +261,7 @@ func matchingServices(inNamespace []*services.Service, podLabels map[string]stri
 // pointer is a valid key because a request's Services are immutable.
 type serviceDoors map[*services.Service]scrape.ServiceDoor
 
-// targets is scrape.ServiceTargets(pod, svc), resolving the Service's half once.
+// targets derives the targets of pod behind svc, resolving the Service's half once.
 func (m *serviceDoors) targets(pod kubemeta.Pod, svc *services.Service) []kubemeta.ScrapeTarget {
 	door, ok := (*m)[svc]
 	if !ok {

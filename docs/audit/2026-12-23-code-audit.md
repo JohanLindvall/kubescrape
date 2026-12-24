@@ -5,8 +5,9 @@ correctness and for opportunities to simplify. It is a snapshot, not a guide:
 line numbers refer to that commit.
 
 A row that starts with **Fixed** has been fixed since, and **Partly fixed** rows
-say what remains. The original text of both is kept, and line numbers still
-refer to `f5f4264`.
+say what remains. **Rejected** rows were considered and not taken, and say why.
+**Open** names the issue that tracks a row. The original text is kept, and line
+numbers still refer to `f5f4264`.
 
 Every row still open was checked again at `02c2399`, and all of them hold. Where
 that check corrected a claim or a suggested fix, the row ends with **Recheck**.
@@ -155,22 +156,22 @@ Each has callers in tests only, or none.
 
 | Where | What |
 |---|---|
-| `internal/agent/servicegraph/ring.go` | `Ring.Ownership`; `OwnerForTenant`'s tenant parameter (the sole caller passes `""`) |
-| `internal/agent/servicegraph/processor.go:376, 386` | `Sweep` and `SweepAll` have identical bodies; `SweepAll` has one caller |
-| `cmd/kubescrape-agent/buildtags.go:101-141` | `optionalPipelineFlags` |
-| `pkg/logattrs/logfmtvalue.go` | `DecodeLogfmtValue` |
-| `pkg/otlpsplit/otlpsplit.go:230, 397, 701` | The report-less `Logs`, `Metrics` and `Traces` wrappers |
-| `internal/logline/selector.go:95, 114` | `MatchContext.Cached` and `Store` |
-| `internal/agent/promscrape/summarybatch.go:205` | The `summaryMetrics` table |
-| `internal/agent/promscrape/split.go:132` | The field `groupMapping.attr`: written, never read |
-| `internal/agent/attrs/attrs.go:539` | `ReservedPlumbingKeys` |
-| `internal/agent/positions/positions.go:233` | `SetLogs` (production uses `SetLogsOwned`) |
-| `pkg/cgroupid/cgroupid.go:23` | `Identity` (public package, so removal is an API change) |
-| `internal/scrape/targets.go:137` | `ServiceTargets` |
-| `internal/servicemonitors` | `Index.Upsert`, `Index.UpsertPodMonitor`, `Index.Endpoints`, `AuthRefs.Len` |
-| **Partly fixed** `internal/agent/otlpexport/buffer.go:107`, `route/route.go:145` | `Buffer.Bytes`, `partialFailure.Errors` (the latter was named in the transport guide, since removed). `partialFailure.Errors` is removed; `Buffer.Bytes` remains |
-| `internal/leader/leader.go:79` | `Namespace` is a one-line pass-through to `selfmeta.Namespace` with one caller |
-| `internal/agent/otlpingest/forwardstatus.go:23` | `GRPCForwardStatus` wraps its unexported twin |
+| **Fixed** `internal/agent/servicegraph/ring.go` | `Ring.Ownership`; `OwnerForTenant`'s tenant parameter (the sole caller passes `""`). **Fixed** in #79: `Ownership` moved to a test file, and `OwnerForTenant` folded into `Owner`. `TokenFor` keeps its tenant parameter, because a test checks it against the standard library |
+| **Fixed** `internal/agent/servicegraph/processor.go:376, 386` | `Sweep` and `SweepAll` have identical bodies; `SweepAll` has one caller. **Fixed** in #79: `SweepAll` is removed |
+| **Fixed** `cmd/kubescrape-agent/buildtags.go:101-141` | `optionalPipelineFlags`. **Fixed** in #79: moved to a test file, not deleted, because it guards the flags of every build variant |
+| **Fixed** `pkg/logattrs/logfmtvalue.go` | `DecodeLogfmtValue`. **Fixed** in #79: removed; `LogfmtValueView` replaces it |
+| **Rejected** `pkg/otlpsplit/otlpsplit.go:230, 397, 701` | The report-less `Logs`, `Metrics` and `Traces` wrappers. **Rejected** in #79: they are a reasonable public API for callers that do not need the report |
+| **Fixed** `internal/logline/selector.go:95, 114` | `MatchContext.Cached` and `Store`. **Fixed** in #79: removed; the test uses `slot` and `claim`, as `Match` does |
+| **Fixed** `internal/agent/promscrape/summarybatch.go:205` | The `summaryMetrics` table. **Fixed** in #79: moved to a test file |
+| **Fixed** `internal/agent/promscrape/split.go:132` | The field `groupMapping.attr`: written, never read. **Fixed** in #79: removed |
+| **Fixed** `internal/agent/attrs/attrs.go:539` | `ReservedPlumbingKeys`. **Fixed** in #79: moved to `export_test.go`, so that the external test keeps checking the exact set |
+| **Fixed** `internal/agent/positions/positions.go:233` | `SetLogs` (production uses `SetLogsOwned`). **Fixed** in #79: removed |
+| **Fixed** `pkg/cgroupid/cgroupid.go:23` | `Identity` (public package, so removal is an API change). **Fixed** in #79: removed; `Parse` replaces it |
+| **Fixed** `internal/scrape/targets.go:137` | `ServiceTargets`. **Fixed** in #79: moved to a test file |
+| **Partly fixed** `internal/servicemonitors` | `Index.Upsert`, `Index.UpsertPodMonitor`, `Index.Endpoints`, `AuthRefs.Len`. **Partly fixed** in #79: `Endpoints` and `AuthRefs.Len` are removed. **Rejected** for `Upsert` and `UpsertPodMonitor`: they are three-line wrappers with about 90 test uses across packages |
+| **Fixed** `internal/agent/otlpexport/buffer.go:107`, `route/route.go:145` | `Buffer.Bytes`, `partialFailure.Errors` (the latter was named in the transport guide, since removed). `partialFailure.Errors` is removed; `Buffer.Bytes` remains. **Fixed** in #79: `Buffer.Bytes` is removed too |
+| **Fixed** `internal/leader/leader.go:79` | `Namespace` is a one-line pass-through to `selfmeta.Namespace` with one caller. **Fixed** in #79: inlined into its caller, with the warning that a wrong namespace elects a second leader |
+| **Fixed** `internal/agent/otlpingest/forwardstatus.go:23` | `GRPCForwardStatus` wraps its unexported twin. **Fixed** in #79: the twin is removed and the exported name stays, because the invariants page lists it |
 
 ### 5.2 Simplifications that also fix a defect above
 
@@ -181,79 +182,79 @@ Each has callers in tests only, or none.
 | **Fixed** `internal/agent/servicegraph/reshard.go:746` | Use the router's `joinExportErrs` | D1 |
 | **Fixed** `internal/agent/tailer/replay.go:144-180, 429-462` | `findRotated` returns the open, verified file and an error that separates "absent" from "could not look"; the file is no longer opened twice | D8 |
 | **Fixed** `internal/agent/tailer/archive.go:40-62, 245-290` | One `restartArchive` helper for the two hand-written "archive replaced" resets | D7 |
-| `cmd/kubescrape-agent/servicegraph.go:619-624` | Delete the flag-level refusal that `ReshardConfig.Validate` repeats. Loses the message that names the flag. **Recheck:** rejected, see C2 | C2 |
-| **Partly fixed** `internal/agent/promscrape` batchers | One point writer per kind in `otlppoint.go`, giving the start-time rule a single home. **Recheck:** the constructors in `otlppoint.go` can hold it without this change. The rule is there now; one writer per kind is not done | D20 |
+| **Rejected** `cmd/kubescrape-agent/servicegraph.go:619-624` | Delete the flag-level refusal that `ReshardConfig.Validate` repeats. Loses the message that names the flag. **Recheck:** rejected, see C2. **Rejected** in #79: a test requires the message that names the flag. C2 is fixed by exempting explicit endpoints | C2 |
+| **Partly fixed** `internal/agent/promscrape` batchers | One point writer per kind in `otlppoint.go`, giving the start-time rule a single home. **Recheck:** the constructors in `otlppoint.go` can hold it without this change. The rule is there now; one writer per kind is not done. **Open:** the writers are tracked in #80 | D20 |
 | **Fixed** `internal/regexcost` | One shared bounded regex cache for transform and attrs (`transform/builtins.go:92-215`, `attrs/builder.go:276-357`). **Recheck:** share only the estimate and the compile step; in one cache, scripts could evict template patterns. Both callers and relabelling now share `pkg/regexcost`, moved there so that `pkg/kubemeta` may import it | B4, B5, B8 |
 
 ### 5.3 Duplicates
 
 | Where | What |
 |---|---|
-| `internal/agent/spanmetrics/spanmetrics.go:553-583`, `servicegraph/processor.go:260-284` | `tap` and `pairTap` are the same type over a different consumer |
-| `internal/agent/servicegraph/reshard.go:479`, `internal/obs/metrics_tier.go:142` | `ReshardStats` and `obs.ServiceGraphReshardStat` have the same fields and are copied one by one; a conversion suffices |
-| `cmd/kubescrape-agent/main.go:981-992` | `transform.Parsed` and `tailer.ParsedLine` are identical structs copied field by field; a conversion suffices |
-| `internal/agent/promscrape/batch.go`, `splitbatch.go`, `cadvisorbatch.go`, `summarybatch.go` | The same `reset`/`take`/`count`/`size` lifecycle and near-identical `addNumber`/`addHistogram`/`addExponential`/`addSummary` bodies |
-| `internal/agent/promscrape/convert.go:139-181, 340-464` | `histAcc`/`summAcc`, `hist()`/`summ()` and their flush arms are parallel copies |
-| `internal/agent/promscrape/kubelet.go:151-186`, `failures.go:243-252` | A kubelet 401/403 is explained twice, by `reportKubeletRefusal` and by `failureNote` |
-| `internal/agent/promscrape/metaresolve.go:167-181, 234-250` | `resolveContext` and `fillIdentityResource` only forward to their `…Created` versions |
-| `internal/server/targetdedup.go:337-392` | `offerServiceMonitor` and `offerPodMonitor` share their tail |
-| `internal/scrape/targets.go:243-280, 381-400` | Each endpoint is resolved twice (`MonitorTargetURL`, then `MonitorTargets`) and a slice is returned for at most one target |
-| `internal/scrape/targets.go:353`, `servicemonitors/endpoint.go:434` | `monitorScheme` repeats `canonicalScheme`, which parse has already applied |
-| `internal/servicemonitors/index.go`, `podmonitors.go`, `parse.go:154` | The two monitor kinds are mirrored method by method, with a five-method `monitorSpec` interface bridging two near-identical spec structs |
-| `internal/agent/otlpingest/split.go:246-264`, `pkg/otlpsplit/otlpsplit.go:604` | A second copy of `copyMetricShell` |
-| `internal/agent/otlpingest/depth.go`, `decodedsize.go` | `nestingOver` repeats `wireFields.next`'s wire walk |
-| `internal/agent/route/route.go:456-567` | `ExportLogs`, `ExportMetrics` and `ExportTraces` differ only in pdata accessors (a generic helper must keep the uncopied fast path allocation-free) |
-| `internal/agent/otlpexport/otlpexport.go:658-870`, `rawsend.go:128-192` | Two send implementations per signal (benchmark before merging: hot path) |
-| route, transform, otlpingest, servicegraph, spanmetrics | The exporter interfaces are declared again in each package |
-| **Partly fixed** `internal/agent/otlpexport/report.go:98-203`, `azurediag/auth.go:169-256`, `promscrape/scraper.go:318-446` | Three hand-written copies of the first-loud, throttled, recovery-line shape `logdedupe.Outage` provides. **Partly fixed** in #68: `report.go` uses it; `auth.go` and `scraper.go` remain |
-| `internal/metrics/registry.go:640-660`, `internal/agent/cumagg/cumagg.go:507-523` | Outage narration around `logdedupe.Outage` written twice |
-| `internal/metrics/labels.go:45-89`, `internal/agent/cumagg/render.go:62-130` | Label truncation written twice |
-| `cmd/kubescrape-agent/main.go:108-150`, `cmd/kubescrape/main.go:83-104` | The self resource is built twice |
-| `cmd/kubescrape-agent/azure_enabled.go:37-53`, `azurediag/sources.go:69-72`, `kafka.go:99` | The namespace/connection-string rule and its message are written twice |
-| `internal/agent/journald/journalfiles.go:71-138`, `pkg/cgroupid/cgroupid.go:109-151` | Three hex-id validators |
-| `internal/agent/azurediag/auth.go:82-86`, `kafka.go:164-170` | `readTrimmed` twice; `decode.go:143` `skipWS` is `bytes.TrimLeft` |
-| `internal/agent/transform/engine.go:279-374` | Seven near-identical `RemoveIf` closures across the three prune helpers |
-| `internal/agent/transform/hostobj.go`, `hooks.go` | Sixteen types each hand-write `Freeze`/`Truth`/`Hash`; an embedded base would supply them |
+| **Fixed** `internal/agent/spanmetrics/spanmetrics.go:553-583`, `servicegraph/processor.go:260-284` | `tap` and `pairTap` are the same type over a different consumer. **Fixed** in #79: both use `cumagg.Tap` |
+| **Fixed** `internal/agent/servicegraph/reshard.go:479`, `internal/obs/metrics_tier.go:142` | `ReshardStats` and `obs.ServiceGraphReshardStat` have the same fields and are copied one by one; a conversion suffices. **Fixed** in #79: converted. Both types stay, because of the import direction |
+| **Fixed** `cmd/kubescrape-agent/main.go:981-992` | `transform.Parsed` and `tailer.ParsedLine` are identical structs copied field by field; a conversion suffices. **Fixed** in #79: converted. Both types stay, because of the import direction |
+| `internal/agent/promscrape/batch.go`, `splitbatch.go`, `cadvisorbatch.go`, `summarybatch.go` | The same `reset`/`take`/`count`/`size` lifecycle and near-identical `addNumber`/`addHistogram`/`addExponential`/`addSummary` bodies. **Open:** tracked in #80 |
+| **Rejected** `internal/agent/promscrape/convert.go:139-181, 340-464` | `histAcc`/`summAcc`, `hist()`/`summ()` and their flush arms are parallel copies. **Rejected** in #79: they differ in exemplars, sizing and memos, and merging them needs generics on a per-sample path |
+| **Fixed** `internal/agent/promscrape/kubelet.go:151-186`, `failures.go:243-252` | A kubelet 401/403 is explained twice, by `reportKubeletRefusal` and by `failureNote`. **Fixed** in #79: only the repeating `scrape failed` line remains, with the remedy for its status |
+| **Rejected** `internal/agent/promscrape/metaresolve.go:167-181, 234-250` | `resolveContext` and `fillIdentityResource` only forward to their `…Created` versions. **Rejected** in #79: without the wrappers, an already long positional call gets longer |
+| **Rejected** `internal/server/targetdedup.go:337-392` | `offerServiceMonitor` and `offerPodMonitor` share their tail. **Rejected** in #79: they already share `offerNew`. Sharing the rest needs a closure to save about 3 lines |
+| **Rejected** `internal/scrape/targets.go:243-280, 381-400` | Each endpoint is resolved twice (`MonitorTargetURL`, then `MonitorTargets`) and a slice is returned for at most one target. **Rejected** in #79: resolving the URL first is deliberate, so that a repeated endpoint costs no target with its pod document. Returning a single target would change about 45 test calls to save about 10 lines |
+| **Rejected** `internal/scrape/targets.go:353`, `servicemonitors/endpoint.go:434` | `monitorScheme` repeats `canonicalScheme`, which parse has already applied. **Rejected** in #79: it is unreachable today, but keeps a future caller that skips the parser from sending credentials in cleartext |
+| **Partly fixed** `internal/servicemonitors/index.go`, `podmonitors.go`, `parse.go:154` | The two monitor kinds are mirrored method by method, with a five-method `monitorSpec` interface bridging two near-identical spec structs. **Partly fixed** in #79: the two spec structs embed `specCommon`, and `monitorSpec` has three methods. The endpoint lists stay apart, because a struct with both would decode the other list without its cap. The index methods are still mirrored |
+| `internal/agent/otlpingest/split.go:246-264`, `pkg/otlpsplit/otlpsplit.go:604` | A second copy of `copyMetricShell`. **Open:** tracked in #80 |
+| `internal/agent/otlpingest/depth.go`, `decodedsize.go` | `nestingOver` repeats `wireFields.next`'s wire walk. **Open:** tracked in #80 |
+| **Rejected** `internal/agent/route/route.go:456-567` | `ExportLogs`, `ExportMetrics` and `ExportTraces` differ only in pdata accessors (a generic helper must keep the uncopied fast path allocation-free). **Rejected** in #79: `ExportTraces` also has errors for exporters without trace support, and a generic form needs about six accessors |
+| **Rejected** `internal/agent/otlpexport/otlpexport.go:658-870`, `rawsend.go:128-192` | Two send implementations per signal (benchmark before merging: hot path). **Rejected** in #79: they differ in codec check, splitting and buffering, on a hot path |
+| **Rejected** route, transform, otlpingest, servicegraph, spanmetrics | The exporter interfaces are declared again in each package. **Rejected** in #79: interfaces declared by their consumers are idiomatic Go |
+| **Partly fixed** `internal/agent/otlpexport/report.go:98-203`, `azurediag/auth.go:169-256`, `promscrape/scraper.go:318-446` | Three hand-written copies of the first-loud, throttled, recovery-line shape `logdedupe.Outage` provides. **Partly fixed** in #68: `report.go` uses it; `auth.go` and `scraper.go` remain. **Partly fixed** in #79: `scraper.go` uses it too. **Rejected** for `auth.go`: it saves nothing there, and one throttle could hide the change from a stale token to no authentication |
+| **Rejected** `internal/metrics/registry.go:640-660`, `internal/agent/cumagg/cumagg.go:507-523` | Outage narration around `logdedupe.Outage` written twice. **Rejected** in #79: the messages and the shutdown behaviour differ, and sharing saves about 5 lines |
+| `internal/metrics/labels.go:45-89`, `internal/agent/cumagg/render.go:62-130` | Label truncation written twice. **Open:** tracked in #80 |
+| **Rejected** `cmd/kubescrape-agent/main.go:108-150`, `cmd/kubescrape/main.go:83-104` | The self resource is built twice. **Rejected** in #79: the two differ on purpose in node name and instance |
+| **Fixed** `cmd/kubescrape-agent/azure_enabled.go:37-53`, `azurediag/sources.go:69-72`, `kafka.go:99` | The namespace/connection-string rule and its message are written twice. **Fixed** in #79: both use `azurediag.ValidateNamespaces` |
+| **Partly fixed** `internal/agent/journald/journalfiles.go:71-138`, `pkg/cgroupid/cgroupid.go:109-151` | Three hex-id validators. **Partly fixed** in #79: journald has one all-hex check. The one in `cgroupid` stays apart on purpose: a machine id is not a pod UID |
+| **Partly fixed** `internal/agent/azurediag/auth.go:82-86`, `kafka.go:164-170` | `readTrimmed` twice; `decode.go:143` `skipWS` is `bytes.TrimLeft`. **Partly fixed** in #79: `skipWS` is replaced. **Rejected** for `readTrimmed`: the claim is wrong, there is one function and one inline read |
+| **Rejected** `internal/agent/transform/engine.go:279-374` | Seven near-identical `RemoveIf` closures across the three prune helpers. **Rejected** in #79: the generic helper is harder to read and saves about 8 lines |
+| **Fixed** `internal/agent/transform/hostobj.go`, `hooks.go` | Sixteen types each hand-write `Freeze`/`Truth`/`Hash`; an embedded base would supply them. **Fixed** in #79: 14 types embed `hostValue`. `attrsView` and `roAttrsView` keep their own methods, because their `Hash` message differs |
 | **Fixed** `internal/cli/grpclog.go:155-219` | Fourteen logger methods; the Info and Warning trios are identical. **Fixed** in #68 |
-| `internal/obs/runtime.go:134, 227` | Two `http.Server` literals that differ in `WriteTimeout` |
-| `internal/manifestcheck/helpers.go:81`, `manifestcheck.go:162` | The same directory walk twice |
-| `internal/agent/logchain/resolver.go:126-237` | The record/lifted/resource rank order is spelled four times |
+| **Fixed** `internal/obs/runtime.go:134, 227` | Two `http.Server` literals that differ in `WriteTimeout`. **Fixed** in #79: both use `newServer`; only metrics sets a `WriteTimeout` |
+| **Fixed** `internal/manifestcheck/helpers.go:81`, `manifestcheck.go:162` | The same directory walk twice. **Fixed** in #79: both use `filesUnder` |
+| `internal/agent/logchain/resolver.go:126-237` | The record/lifted/resource rank order is spelled four times. **Open:** tracked in #80 |
 
 ### 5.4 Larger restructurings, each with a cost
 
 | Where | Change | Cost |
 |---|---|---|
-| `internal/agent/otlpingest/decodedsize.go` | 27 hand-written size walkers → one table-driven walk, as `promscrape/protoparse.go` `protoSizeWalk` does (~200 lines) | Must keep S1's fix and the estimator's "never under-count" property |
+| `internal/agent/otlpingest/decodedsize.go` | 27 hand-written size walkers → one table-driven walk, as `promscrape/protoparse.go` `protoSizeWalk` does (~200 lines) | Must keep S1's fix and the estimator's "never under-count" property. **Open:** tracked in #78 |
 | **Fixed** `pkg/metaclient/cache.go:216-232`, `client.go:543, 564` | Replace reflection with generics | None found; the coding standards ask for it. `otlpingest/decodedsize.go` and `cmd/kubescrape-agent/config.go` also import `reflect`. **Fixed** in #68, `config.go` included; `decodedsize.go` still imports it |
-| `internal/agent/transform/reload.go` | Drop fsnotify and keep the 30 s poll (~50 lines) | Pickup delayed to one poll interval; the transport guide, since removed, promised watching |
-| `internal/agent/transform/limits.go:838-936` | Upper bounds at the leaves instead of four exact render-length functions (~70 lines) | `str()` of a container near the ceiling is refused earlier than strictly needed |
-| `internal/agent/events/flush.go`, `events.go`, `replay.go` | Remove the bookmark machinery (~70 lines); the code's own comment says Event watches are not sent bookmarks | No position advance on an idle cluster if a server did send them; the optional-pipelines guide, since removed, stated a bookmark rule |
-| `internal/agent/events/flush.go:291-337` | Clamp `BatchSize` to `maxRetained` in `New` and drop `retainCap`/`flushAt` (~35 lines) | Batch sizes over 8,192 are clamped |
-| `internal/agent/positions/positions.go:347-382` | `json.Marshal` instead of hand-assembled JSON with a cached section (~50 lines). Its justification (a write per journald batch) is stale: `cursorPersistEvery` is 10 s | More allocation per cursor write at thousands of files |
-| `internal/agent/logchain/chain.go:193-292`, `tailer/flush.go:195-206` | Drop the `perRecordRules` promise and create the scratch state on first need (~50 lines) | Loses a drift warning for a condition the comment calls impossible |
-| `internal/agent/cgroupstats/readdir_linux.go` | `os.ReadDir` instead of the getdents64 parser (167 lines) | Loses a measured saving that a test pins. Probably leave |
-| `internal/agent/route/nsmemo.go` | Call the glob scan directly (~45 lines) | Per-resource hot path, no measurement either way. Measure first |
-| `internal/agent/promscrape/protoparse.go:970-1105` | Lower `maxProtoMessageBytes` and delete the decoded-size walker (~130 lines) | Refuses legitimate 1-4 MiB families. A product decision |
-| `internal/scrape/targets.go:978-1078` | Maps instead of `servicePortIndex`'s hand-built chains (~40 lines) | A few allocations per annotated Service |
-| `pkg/kubemeta/annotations.go:354-420` | One sorted pass for the over-budget path, shared with labels (~40-50 lines) | Loses a speed-up on a path only over-budget objects reach |
-| `cmd/kubescrape/trim.go:92-155` | A keep-list instead of a drop-list (~25 lines) | New upstream fields are dropped by default, which is the safer direction |
-| `cmd/kubescrape/startup.go:147-180` | `HasSyncedChecker().Done()` (client-go v0.38) instead of a 100 ms poll | None found |
+| **Rejected** `internal/agent/transform/reload.go` | Drop fsnotify and keep the 30 s poll (~50 lines) | Pickup delayed to one poll interval; the transport guide, since removed, promised watching. **Rejected** in #79: pickup goes from about 100 ms to up to 30 s, two documentation pages promise the watch, and the tailer needs the dependency anyway |
+| **Rejected** `internal/agent/transform/limits.go:838-936` | Upper bounds at the leaves instead of four exact render-length functions (~70 lines) | `str()` of a container near the ceiling is refused earlier than strictly needed. **Rejected** in #79: it could refuse values from about a quarter of the limit, and a test requires exact sizes |
+| **Fixed** `internal/agent/events/flush.go`, `events.go`, `replay.go` | Remove the bookmark machinery (~70 lines); the code's own comment says Event watches are not sent bookmarks | No position advance on an idle cluster if a server did send them; the optional-pipelines guide, since removed, stated a bookmark rule. **Fixed** in #79: removed. If a server did send bookmarks, an idle position could still age out; the next start then relists and filters by the watermark |
+| **Rejected** `internal/agent/events/flush.go:291-337` | Clamp `BatchSize` to `maxRetained` in `New` and drop `retainCap`/`flushAt` (~35 lines) | Batch sizes over 8,192 are clamped. **Rejected** in #79: it halves the documented limit of 16,384 and removes the room to buffer during an outage |
+| **Fixed** `internal/agent/positions/positions.go:347-382` | `json.Marshal` instead of hand-assembled JSON with a cached section (~50 lines). Its justification (a write per journald batch) is stale: `cursorPersistEvery` is 10 s | More allocation per cursor write at thousands of files. **Fixed** in #79. Accepted cost: each cursor save encodes the log section again |
+| **Fixed** `internal/agent/logchain/chain.go:193-292`, `tailer/flush.go:195-206` | Drop the `perRecordRules` promise and create the scratch state on first need (~50 lines) | Loses a drift warning for a condition the comment calls impossible. **Fixed** in #79: the promise, its warning and the scan over files on each flush are gone |
+| **Rejected** `internal/agent/cgroupstats/readdir_linux.go` | `os.ReadDir` instead of the getdents64 parser (167 lines) | Loses a measured saving that a test pins. Probably leave. **Rejected** in #79: it loses the measured, tested allocation saving |
+| `internal/agent/route/nsmemo.go` | Call the glob scan directly (~45 lines) | Per-resource hot path, no measurement either way. Measure first. **Open:** tracked in #80, which measures it |
+| **Rejected** `internal/agent/promscrape/protoparse.go:970-1105` | Lower `maxProtoMessageBytes` and delete the decoded-size walker (~130 lines) | Refuses legitimate 1-4 MiB families. A product decision. **Rejected** in #79: it refuses legitimate families, and each refusal fails the rest of that scrape |
+| **Rejected** `internal/scrape/targets.go:978-1078` | Maps instead of `servicePortIndex`'s hand-built chains (~40 lines) | A few allocations per annotated Service. **Rejected** in #79: it allocates per distinct name and number, and matches still need merging in port order |
+| `pkg/kubemeta/annotations.go:354-420` | One sorted pass for the over-budget path, shared with labels (~40-50 lines) | Loses a speed-up on a path only over-budget objects reach. **Open:** tracked in #80 |
+| **Fixed** `cmd/kubescrape/trim.go:92-155` | A keep-list instead of a drop-list (~25 lines) | New upstream fields are dropped by default, which is the safer direction. **Fixed** in #79: the pod spec has a keep-list. Object metadata is trimmed as before |
+| **Fixed** `cmd/kubescrape/startup.go:147-180` | `HasSyncedChecker().Done()` (client-go v0.38) instead of a 100 ms poll | None found. **Fixed** in #79: the self-pod lookup waits on the pod registration's channel. `waitForCaches` still polls, because that prints the pending-gate warnings |
 | **Fixed** `cmd/kubescrape-agent/config.go:194-290` | A table for the seven "must be positive" checks, as `cmd/kubescrape/validate.go` has | Each message is long and distinct, so the saving is small. **Fixed** in #68 |
-| `internal/config/duration.go:37-57` | Two functions instead of functional options for one boolean (~15 lines) | A few call sites change |
+| **Fixed** `internal/config/duration.go:37-57` | Two functions instead of functional options for one boolean (~15 lines) | A few call sites change. **Fixed** in #79: `Duration` and `PositiveDuration` |
 
 ### 5.5 Small leftovers
 
-- `internal/agent/tailer/read.go:424, 446`: `!f.compressed` is always true there.
-- `internal/agent/tailer/tailer.go:569-609`: the debounce timer can be a nil channel set by `time.After`.
-- `internal/agent/tailer/flush.go:29-92`: `logGrouper` keeps two maps where one keyed by scope covers both.
-- `internal/agent/otlpingest/httpbody.go:420-437`: `openGzip`'s fallback for a missing gzip compressor, which grpc registers in its own init.
-- `internal/agent/otlpingest/logchain.go:613-668`: `dedupeResourceKeys` builds two maps.
-- `internal/agent/otlpexport/otlpexport.go:493, 564`: a protocol default arm and a certificate-pair guard that `Validate` already refuses.
-- `internal/agent/logchain/resolver.go:282-335`: `LowerSeverity`'s ASCII loop repeats `strings.ToLower`.
-- `internal/agent/attrs/builder.go:214-250`: `overMap` and its closures go away if a nil config becomes `&Config{}`.
-- `internal/cli/cgroup.go:144-162`: `unescapeMountinfo`'s results are compared only with paths that contain nothing to unescape.
-- `internal/store/store.go:451-472`: `cloneOwnerRefs` against `OwnerReference.DeepCopyInto`.
-- `internal/agent/azurediag/sources.go:316-361`: `disambiguateGroups`' collision refusal is reached only by a test that calls it directly.
+- **Fixed** `internal/agent/tailer/read.go:424, 446`: `!f.compressed` is always true there. **Fixed** in #79: the checks are removed.
+- **Fixed** `internal/agent/tailer/tailer.go:569-609`: the debounce timer can be a nil channel set by `time.After`. **Fixed** in #79: done as described.
+- `internal/agent/tailer/flush.go:29-92`: `logGrouper` keeps two maps where one keyed by scope covers both. **Open:** tracked in #80.
+- **Rejected** `internal/agent/otlpingest/httpbody.go:420-437`: `openGzip`'s fallback for a missing gzip compressor, which grpc registers in its own init. **Rejected** in #79: it is unreachable today, but gives a safe default if the registration ever goes away.
+- `internal/agent/otlpingest/logchain.go:613-668`: `dedupeResourceKeys` builds two maps. **Recheck:** #79 rejected this because wide resources without duplicates would run the removal pass. That was wrong: comparing the map's length with the attribute count shows that no key repeats, so they need not run it. It needs a benchmark. **Open:** tracked in #80.
+- **Rejected** `internal/agent/otlpexport/otlpexport.go:493, 564`: a protocol default arm and a certificate-pair guard that `Validate` already refuses. **Rejected** in #79: they are unreachable today, but turn a future caller that skips `Validate` into a clear failure.
+- `internal/agent/logchain/resolver.go:282-335`: `LowerSeverity`'s ASCII loop repeats `strings.ToLower`. **Open:** tracked in #80.
+- **Fixed** `internal/agent/attrs/builder.go:214-250`: `overMap` and its closures go away if a nil config becomes `&Config{}`. **Fixed** in #79: `mergeConfig` replaces nil configs, and `overMap` is gone.
+- **Fixed** `internal/cli/cgroup.go:144-162`: `unescapeMountinfo`'s results are compared only with paths that contain nothing to unescape. **Fixed** in #79: removed. The shadowed-mount warning shows the path as the kernel escapes it.
+- **Fixed** `internal/store/store.go:451-472`: `cloneOwnerRefs` against `OwnerReference.DeepCopyInto`. **Fixed** in #79: it uses `DeepCopyInto`.
+- **Rejected** `internal/agent/azurediag/sources.go:316-361`: `disambiguateGroups`' collision refusal is reached only by a test that calls it directly. **Rejected** in #79: it is unreachable today, but turns a future mistake into a clear failure.
 
 ## 6. Where the proof tests are
 

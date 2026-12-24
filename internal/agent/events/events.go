@@ -106,10 +106,8 @@ type Reader struct {
 	// redelivers=false appends entries past it, which settle must keep: advancing the
 	// position over them would lose them.
 	rendered int
-	// committed is the position every exported batch has reached; pendingRV is the newest
-	// bookmark that no export has covered yet.
+	// committed is the position every exported batch has reached.
 	committed Position
-	pendingRV string
 	// seenRV is the highest revision this process has observed, acknowledged or not: the
 	// resume point of a restart before the first commit. It is never persisted, so the
 	// stored position stays ack-gated.
@@ -152,7 +150,7 @@ type Reader struct {
 	//
 	// The proof is the list's end with replayOwed at zero. It must not depend on a watch
 	// bookmark: kube-apiserver sends none for core/v1 events, so the position would be held
-	// forever. One that does arrive also secures the replay.
+	// forever.
 	replaySecured bool
 	// replayRV is the revision of the replay's list snapshot: what the replay commits, and
 	// where the watch after it starts. The items' maximum is no such boundary, because a
@@ -162,8 +160,8 @@ type Reader struct {
 	// settled. They are always a prefix, because the batch is emptied before the list
 	// starts.
 	replayOwed int
-	// heldWatermark is the watermark of what an unsecured replay has exported; secureReplay
-	// commits it. It survives stream restarts, because it covers only exported entries.
+	// heldWatermark is the watermark of what an unsecured replay has exported;
+	// maybeSecureReplay commits it. It survives stream restarts, because it covers only exported entries.
 	heldWatermark time.Time
 	// overflowWarned limits the shedOldest warning to one per outage; the flush that
 	// recovers re-arms it.
@@ -375,7 +373,6 @@ func (r *Reader) stream(ctx context.Context) error {
 		// The observed set is not cleared: it keeps the re-delivered entries from being
 		// counted again. forgetObserved retires them as they settle or are shed.
 		r.dropRendering()
-		r.pendingRV = "" // a bookmark from the dead stream vouches only for its own deliveries
 	}
 	rv := start.rv
 	if start.replay {
@@ -383,12 +380,7 @@ func (r *Reader) stream(ctx context.Context) error {
 			return err
 		}
 	}
-	w, err := r.cfg.Client.CoreV1().Events(r.cfg.Namespace).Watch(ctx, metav1.ListOptions{
-		ResourceVersion: rv,
-		// Bookmarks keep the position fresh on an idle cluster. Nothing may depend on one:
-		// core/v1 events get none (replaySecured).
-		AllowWatchBookmarks: true,
-	})
+	w, err := r.cfg.Client.CoreV1().Events(r.cfg.Namespace).Watch(ctx, metav1.ListOptions{ResourceVersion: rv})
 	if err != nil {
 		if isExpired(err) {
 			r.expire(stageWatch)
@@ -413,7 +405,8 @@ func (r *Reader) stream(ctx context.Context) error {
 			if len(r.batch) > 0 {
 				r.tryFlush(ctx)
 			}
-			// Also with an empty batch: a bookmark may have moved the position.
+			// Also with an empty batch: the flush that emptied it may have come within
+			// PersistInterval of the last write.
 			r.persist(ctx, false)
 		case ev, ok := <-w.ResultChan():
 			if !ok {
@@ -475,17 +468,6 @@ func (r *Reader) handle(ctx context.Context, ev watch.Event) error {
 			r.expire(stageWatch)
 		}
 		return fmt.Errorf("watch error: %w", err)
-	case watch.Bookmark:
-		// A bookmark is ahead of the buffered records, so with any buffered it must wait
-		// for the flush that covers them.
-		if o, ok := ev.Object.(*corev1.Event); ok && o.ResourceVersion != "" {
-			r.pendingRV = o.ResourceVersion
-			r.noteSeen(o.ResourceVersion)
-			if len(r.batch) == 0 {
-				r.applyPendingBookmark()
-			}
-		}
-		return nil
 	case watch.Deleted:
 		// TTL expiry, not an occurrence.
 		return nil

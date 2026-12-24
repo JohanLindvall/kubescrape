@@ -164,13 +164,3 @@ func (ix *Index) Rejected() (serviceMonitors, podMonitors int) {
 	defer ix.mu.RUnlock()
 	return len(ix.rejectedMonitors), len(ix.rejectedPodMonitors)
 }
-
-// Endpoints returns a stored ServiceMonitor's endpoints (nil when absent).
-func (ix *Index) Endpoints(namespace, name string) []Endpoint {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	if m := ix.monitors[namespace+"/"+name]; m != nil {
-		return m.Endpoints
-	}
-	return nil
-}

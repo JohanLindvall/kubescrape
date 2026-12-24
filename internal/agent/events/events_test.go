@@ -192,42 +192,6 @@ func TestModifiedIsAnOccurrence(t *testing.T) {
 	}
 }
 
-// A bookmark carries only a position. Applied while a batch is pending it would put
-// the committed position ahead of unexported records.
-func TestBookmarkNeverOvertakesUnexportedRecords(t *testing.T) {
-	exp := &captureExporter{}
-	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000}) // never auto-flushes
-	ctx := context.Background()
-	now := time.Now()
-
-	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("a", "Started", "m", "Normal", "10", 1, now)}); err != nil {
-		t.Fatal(err)
-	}
-	bookmark := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "99"}}
-	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: bookmark}); err != nil {
-		t.Fatal(err)
-	}
-	if r.committed.ResourceVersion == "99" {
-		t.Fatal("bookmark advanced the position past an unexported record")
-	}
-	if err := r.flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if r.committed.ResourceVersion != "99" {
-		t.Fatalf("after the flush the bookmark must apply, got %q", r.committed.ResourceVersion)
-	}
-
-	// With nothing buffered a bookmark applies at once, which keeps an idle
-	// cluster's position inside the API server's watch window.
-	bookmark2 := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "120"}}
-	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: bookmark2}); err != nil {
-		t.Fatal(err)
-	}
-	if r.committed.ResourceVersion != "120" {
-		t.Fatalf("idle bookmark not applied, got %q", r.committed.ResourceVersion)
-	}
-}
-
 // A failed export must not advance the position, so a process death replays from what
 // the collector last acknowledged.
 func TestPositionOnlyAdvancesAfterAck(t *testing.T) {
@@ -412,20 +376,12 @@ func TestExpiryClearsResourceVersionButKeepsWatermark(t *testing.T) {
 	r, _, _ := newReader(t, Config{})
 	mark := time.Now()
 	r.committed = Position{ResourceVersion: "10", Watermark: mark}
-	r.pendingRV = "12"
 	r.expire("watch")
 	if r.committed.ResourceVersion != "" {
 		t.Fatal("an expired position must be cleared so the next stream relists")
 	}
 	if !r.committed.Watermark.Equal(mark) {
 		t.Fatal("the watermark must survive to filter the replay")
-	}
-	// A pending bookmark that survived into the replay would be applied by the first
-	// flush that empties the batch, mid-walk, and secure a backlog only partly read.
-	// expire is the only path into a relist that can be carrying one.
-	if r.pendingRV != "" {
-		t.Fatalf("pendingRV = %q after an expiry; a dead stream's bookmark must not be able to secure the "+
-			"replay that follows", r.pendingRV)
 	}
 }
 
@@ -522,16 +478,15 @@ func TestRestartDropsRedeliveredBatch(t *testing.T) {
 		return client
 	}
 
-	// Redelivering restart (a committed position): batch and stale bookmark go.
+	// Redelivering restart (a committed position): the batch goes.
 	r := New(Config{Client: newStopped(), Exporter: &captureExporter{}})
 	r.committed.ResourceVersion = "77"
 	r.batch = []entry{{rv: "80"}, {rv: "81"}}
-	r.pendingRV = "99"
 	if err := r.stream(context.Background()); err == nil {
 		t.Fatal("the pre-stopped watch must end the stream")
 	}
-	if len(r.batch) != 0 || r.pendingRV != "" {
-		t.Fatalf("batch=%d pendingRV=%q, want the redelivered backlog dropped", len(r.batch), r.pendingRV)
+	if len(r.batch) != 0 {
+		t.Fatalf("batch=%d, want the redelivered backlog dropped", len(r.batch))
 	}
 
 	// Cold skip-the-backlog restart: the buffered entries are not re-delivered and
@@ -703,68 +658,6 @@ func TestSettleCommitsTheBatchMaximum(t *testing.T) {
 	}
 	if got := r.committed.ResourceVersion; got != "9900412" {
 		t.Fatalf("committed %q; want the batch maximum 9900412 — committing the last entry walks the position backwards", got)
-	}
-}
-
-// A bookmark observed before the last entries of a flush window is older than the
-// batch. Applied unconditionally it would roll the position back, and the next restart
-// would redeliver every event in between.
-func TestBookmarkNeverWalksThePositionBackwards(t *testing.T) {
-	exp := &captureExporter{}
-	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 1000}) // never auto-flushes
-	ctx := context.Background()
-	now := time.Now()
-
-	// A bookmark arrives mid-window, then events with higher revisions.
-	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("a", "Started", "m", "Normal", "9900100", 1, now)}); err != nil {
-		t.Fatal(err)
-	}
-	stale := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "9900150"}}
-	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: stale}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("b", "Started", "m", "Normal", "9900400", 1, now)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.committed.ResourceVersion; got != "9900400" {
-		t.Fatalf("committed %q; want 9900400 — a bookmark older than the batch it was interleaved with must not roll the position back, or the next restart redelivers everything after it", got)
-	}
-	if r.pendingRV != "" {
-		t.Errorf("pendingRV = %q; a consumed bookmark must be cleared either way", r.pendingRV)
-	}
-}
-
-// The bookmark arm handle() takes when nothing is buffered must apply the same guards
-// as settle: never backwards, and the pending copy is spent.
-func TestIdleBookmarkAppliesTheSameGuardsAsAFlush(t *testing.T) {
-	r, _, _ := newReader(t, Config{})
-	ctx := context.Background()
-	r.committed.ResourceVersion = "9900400"
-
-	stale := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "9900150"}}
-	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: stale}); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.committed.ResourceVersion; got != "9900400" {
-		t.Errorf("committed %q; a bookmark older than the committed position must not roll it back — a restart then redelivers everything after it", got)
-	}
-	if got := r.pendingRV; got != "" {
-		t.Errorf("pendingRV = %q; a bookmark this arm consumed must not be left for the next flush to apply again", got)
-	}
-
-	// A newer one still applies immediately.
-	fresh := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "9900500"}}
-	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: fresh}); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.committed.ResourceVersion; got != "9900500" {
-		t.Errorf("committed %q; an idle bookmark newer than the position must apply", got)
-	}
-	if got := r.pendingRV; got != "" {
-		t.Errorf("pendingRV = %q after an applied bookmark", got)
 	}
 }
 
@@ -1087,59 +980,6 @@ func TestColdRestartGrowthDoesNotCommitPastUnexported(t *testing.T) {
 	}
 	if r.committed.ResourceVersion != "11" {
 		t.Fatalf("committed=%q, want 11 after shipping B", r.committed.ResourceVersion)
-	}
-	if got := exp.records(); len(got) != 2 {
-		t.Fatalf("exported %d records, want 2 (A then B, each exactly once)", len(got))
-	}
-}
-
-// A bookmark's revision vouches for everything delivered before it, including entries
-// past the rendered prefix. Applied after a flush of only the prefix it would commit
-// past the unexported tail.
-func TestBookmarkStaysPendingWhileATailIsRetained(t *testing.T) {
-	exp := &captureExporter{failN: 1, err: context.DeadlineExceeded}
-	r, _, _ := newReader(t, Config{Exporter: exp, BatchSize: 100})
-	ctx := context.Background()
-	now := time.Now()
-
-	// Ingest A (rv 10); the first flush fails, so the batch and its rendering are
-	// retained.
-	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("a", "R", "m", "Normal", "10", 1, now)}); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.flush(ctx); err == nil {
-		t.Fatal("first flush should fail transiently")
-	}
-
-	// The new watch appends B (rv 11) past the frozen prefix, then a bookmark
-	// whose revision covers B.
-	if err := r.handle(ctx, watch.Event{Type: watch.Added, Object: event("b", "R", "m", "Normal", "11", 1, now.Add(time.Second))}); err != nil {
-		t.Fatal(err)
-	}
-	bm := &corev1.Event{ObjectMeta: metav1.ObjectMeta{ResourceVersion: "12"}}
-	if err := r.handle(ctx, watch.Event{Type: watch.Bookmark, Object: bm}); err != nil {
-		t.Fatal(err)
-	}
-
-	// This flush ships only [A], so the bookmark must not commit.
-	if err := r.flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.committed.ResourceVersion; got != "10" {
-		t.Fatalf("committed=%q, want 10 (A's rv) — a bookmark above the retained tail must not commit", got)
-	}
-	if r.pendingRV != "12" {
-		t.Fatalf("pendingRV=%q, want the bookmark kept pending for the flush that covers the tail", r.pendingRV)
-	}
-
-	if err := r.flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if got := r.committed.ResourceVersion; got != "12" {
-		t.Fatalf("committed=%q, want 12 once the tail shipped", got)
-	}
-	if r.pendingRV != "" {
-		t.Fatalf("pendingRV=%q, want cleared once applied", r.pendingRV)
 	}
 	if got := exp.records(); len(got) != 2 {
 		t.Fatalf("exported %d records, want 2 (A then B, each exactly once)", len(got))

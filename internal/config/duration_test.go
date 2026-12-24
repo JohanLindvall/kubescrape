@@ -21,7 +21,7 @@ func TestDurationDefaultsAndParses(t *testing.T) {
 	if got, err = Duration("x.y", "0", time.Hour); err != nil || got != 0 {
 		t.Fatalf("explicit 0 = %v, %v; want 0", got, err)
 	}
-	if got, err = Duration("x.y", "0s", time.Hour, ZeroDisables()); err != nil || got != 0 {
+	if got, err = Duration("x.y", "0s", time.Hour); err != nil || got != 0 {
 		t.Fatalf("explicit 0s = %v, %v; want 0", got, err)
 	}
 }
@@ -49,20 +49,23 @@ func TestDurationParseErrorNamesFieldAndValue(t *testing.T) {
 	}
 }
 
-// Positive's explanation must be in the error.
+// PositiveDuration's explanation must be in the error.
 func TestDurationPositive(t *testing.T) {
 	why := "a zero window decides every trace on its first span"
-	_, err := Duration("tailSampling.decisionWait", "0s", 5*time.Second, Positive(why))
+	_, err := PositiveDuration("tailSampling.decisionWait", "0s", 5*time.Second, why)
 	if err == nil {
-		t.Fatal("an explicit zero must be rejected for a Positive field")
+		t.Fatal("an explicit zero must be rejected for a positive field")
 	}
-	if !strings.Contains(err.Error(), why) || !strings.Contains(err.Error(), "tailSampling.decisionWait") {
-		t.Errorf("error must name the field and say why: %v", err)
+	if want := "tailSampling.decisionWait must be greater than zero (" + why + ")"; err.Error() != want {
+		t.Errorf("error = %q, want %q", err, want)
 	}
-	if _, err := Duration("tailSampling.decisionWait", "", 5*time.Second, Positive(why)); err != nil {
+	if _, err := PositiveDuration("tailSampling.decisionWait", "-1s", 5*time.Second, why); err == nil || err.Error() != `tailSampling.decisionWait "-1s" is negative` {
+		t.Errorf("negative: error = %v", err)
+	}
+	if _, err := PositiveDuration("tailSampling.decisionWait", "", 5*time.Second, why); err != nil {
 		t.Errorf("a positive default must pass: %v", err)
 	}
-	if got, err := Duration("tailSampling.decisionWait", "1ns", time.Second, Positive(why)); err != nil || got != time.Nanosecond {
+	if got, err := PositiveDuration("tailSampling.decisionWait", "1ns", time.Second, why); err != nil || got != time.Nanosecond {
 		t.Errorf("1ns = %v, %v; want it accepted", got, err)
 	}
 }

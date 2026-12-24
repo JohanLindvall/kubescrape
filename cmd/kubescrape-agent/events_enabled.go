@@ -18,6 +18,7 @@ import (
 	"github.com/JohanLindvall/kubescrape/internal/cli/kubecfg"
 	"github.com/JohanLindvall/kubescrape/internal/leader"
 	"github.com/JohanLindvall/kubescrape/internal/obs"
+	"github.com/JohanLindvall/kubescrape/internal/selfmeta"
 )
 
 const eventsBuilt = true
@@ -43,9 +44,10 @@ func (p *pipelines) startEvents(ctx context.Context) error {
 	}
 	ns := *eventsLeaseNS
 	if ns == "" {
-		ns = leader.Namespace()
+		ns = selfmeta.Namespace()
 	}
 	if ns == "" {
+		// Never guess one: a Lease in the wrong namespace elects a second leader.
 		return errors.New("events: no namespace for the lease and position ConfigMap; set -events-lease-namespace or $POD_NAMESPACE (downward API)")
 	}
 	// One renew deadline for both: the reader's final flush and position write must

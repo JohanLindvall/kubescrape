@@ -318,16 +318,8 @@ func cloneOwnerRefs(refs []metav1.OwnerReference) []metav1.OwnerReference {
 		return nil
 	}
 	out := make([]metav1.OwnerReference, len(refs))
-	for i, r := range refs {
-		out[i] = r
-		if r.Controller != nil {
-			c := *r.Controller
-			out[i].Controller = &c
-		}
-		if r.BlockOwnerDeletion != nil {
-			b := *r.BlockOwnerDeletion
-			out[i].BlockOwnerDeletion = &b
-		}
+	for i := range refs {
+		refs[i].DeepCopyInto(&out[i])
 	}
 	return out
 }

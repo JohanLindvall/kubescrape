@@ -119,46 +119,57 @@ func TestExactSelectorUnescapeSinglePass(t *testing.T) {
 // forget everything, including when the per-line stamp wraps.
 func TestMatchContextMemoizesEveryHashUntilReset(t *testing.T) {
 	t.Parallel()
+	cached := func(c *MatchContext, hash uint64) (result, known bool) {
+		s, known := c.slot(hash)
+		return known && s.hit, known
+	}
+	store := func(c *MatchContext, hash uint64, result bool) {
+		s, known := c.slot(hash)
+		if !known {
+			c.claim(s, hash)
+		}
+		s.hit = result
+	}
 	var c MatchContext
 	c.Reset()
 	const n = 1000
 	// All hashes share their low 16 bits, so they probe from one slot.
 	hash := func(i int) uint64 { return uint64(i+1)<<16 | 0x5a5a }
 	for i := range n {
-		if _, known := c.Cached(hash(i)); known {
+		if _, known := cached(&c, hash(i)); known {
 			t.Fatalf("hash %d known before it was stored", i)
 		}
-		c.Store(hash(i), i%3 == 0)
+		store(&c, hash(i), i%3 == 0)
 	}
 	for i := range n {
-		got, known := c.Cached(hash(i))
+		got, known := cached(&c, hash(i))
 		if !known || got != (i%3 == 0) {
 			t.Fatalf("hash %d: (%v, %v), want (%v, true)", i, got, known, i%3 == 0)
 		}
 	}
 	c.Reset()
 	for i := range n {
-		if _, known := c.Cached(hash(i)); known {
+		if _, known := cached(&c, hash(i)); known {
 			t.Fatalf("hash %d survived Reset", i)
 		}
 	}
 	// An entry written before the wrap must not read as current after it.
 	var w MatchContext
 	w.Reset() // stamp 1
-	w.Store(hash(7), true)
+	store(&w, hash(7), true)
 	w.gen = ^uint32(0)
 	w.Reset() // wraps back to stamp 1
-	w.Store(hash(9), false)
-	if _, known := w.Cached(hash(7)); known {
+	store(&w, hash(9), false)
+	if _, known := cached(&w, hash(7)); known {
 		t.Fatal("an entry from before the stamp's wrap reads as current")
 	}
-	if got, known := w.Cached(hash(9)); got || !known {
+	if got, known := cached(&w, hash(9)); got || !known {
 		t.Fatalf("hash 9 after the wrap: (%v, %v), want (false, true)", got, known)
 	}
 	// A context used without a Reset still memoizes.
 	var fresh MatchContext
-	fresh.Store(0, true)
-	if got, known := fresh.Cached(0); !got || !known {
+	store(&fresh, 0, true)
+	if got, known := cached(&fresh, 0); !got || !known {
 		t.Fatalf("un-Reset context: (%v, %v), want (true, true)", got, known)
 	}
 }

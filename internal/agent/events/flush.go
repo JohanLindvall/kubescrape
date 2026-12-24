@@ -110,7 +110,6 @@ func (r *Reader) flush(ctx context.Context) error {
 // covered entries. Entries past them are not exported yet and are kept.
 func (r *Reader) settle(high Position, covered int) {
 	covered = min(covered, len(r.batch))
-	emptied := covered == len(r.batch)
 	r.forgetObserved(r.batch[:covered])
 	// Clear the vacated slots, so that settled entries are not pinned.
 	n := copy(r.batch, r.batch[covered:])
@@ -122,22 +121,14 @@ func (r *Reader) settle(high Position, covered int) {
 	r.replayOwed -= min(covered, r.replayOwed)
 	r.maybeSecureReplay()
 	// An unsecured replay holds the position (replaySecured).
-	unsecured := !r.replaySecured
-	if !unsecured && high.ResourceVersion != "" && newerRV(high.ResourceVersion, r.committed.ResourceVersion) {
+	if r.replaySecured && high.ResourceVersion != "" && newerRV(high.ResourceVersion, r.committed.ResourceVersion) {
 		r.committed.ResourceVersion = high.ResourceVersion
 	}
-	// A bookmark covers everything the stream delivered before it, so it applies only when
-	// this flush emptied the batch: otherwise the position would pass the unexported tail.
-	// Applying it secures a replay, so unsecured is computed again.
-	if r.pendingRV != "" && emptied {
-		r.applyPendingBookmark()
-	}
-	unsecured = !r.replaySecured
 	// Clamp to the wall clock: a reporter with a fast clock would otherwise set a watermark
 	// in the future, and a replay would drop everything until real time caught up.
-	// secureReplay commits the held one as it is, so clamp that too.
+	// maybeSecureReplay commits the held one as it is, so clamp that too.
 	mark := &r.committed.Watermark
-	if unsecured {
+	if !r.replaySecured {
 		mark = &r.heldWatermark
 	}
 	if high.Watermark.After(*mark) {
@@ -159,21 +150,6 @@ func (r *Reader) settle(high Position, covered int) {
 func (r *Reader) dropRendering() {
 	r.pending.Discard()
 	r.rendered = 0
-}
-
-// applyPendingBookmark commits the pending bookmark, once the caller knows that everything
-// before it is exported.
-//
-// The position must only move forward: a bookmark seen before the last entries of a flush
-// is older than what that flush committed. It is cleared, so that it cannot secure a later
-// replay. It also proves the backlog delivered, so it secures the current one.
-func (r *Reader) applyPendingBookmark() {
-	if newerRV(r.pendingRV, r.committed.ResourceVersion) {
-		r.committed.ResourceVersion = r.pendingRV
-	}
-	r.pendingRV = ""
-	r.relist = false
-	r.secureReplay()
 }
 
 // maxRetained bounds the batch during a collector outage, when nothing settles. At up to ~2

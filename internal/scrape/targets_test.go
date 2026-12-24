@@ -32,6 +32,16 @@ func basePod() kubemeta.Pod {
 	}
 }
 
+// ServiceTargets derives the targets of a pod behind a Service through a door built
+// for that one call.
+func ServiceTargets(pod kubemeta.Pod, svc *services.Service) []kubemeta.ScrapeTarget {
+	if svc == nil || !Scrapeable(pod) {
+		return nil
+	}
+	door := NewServiceDoor(svc)
+	return door.Targets(pod)
+}
+
 func TestPodTargetsWithPortAnnotation(t *testing.T) {
 	pod := basePod()
 	pod.Annotations[AnnotationPort] = "9102"

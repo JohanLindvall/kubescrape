@@ -20,9 +20,9 @@ const maxWarnKeys = 1024
 // THE KEY RULE is a security boundary: build a key from IDENTITY (warnTarget, the
 // kubelet endpoint, a pipeline name), never from content a target supplies. Entries
 // never expire and a full table suppresses every new key, so whoever controls key
-// bytes could mint maxWarnKeys keys and silence all later warnings, the kubelet's
-// RBAC refusal included, for the life of the agent. Content still goes on the line,
-// through clipForLog.
+// bytes could mint maxWarnKeys keys and silence all later warnings, an
+// unreadable kubelet token's included, for the life of the agent. Content still
+// goes on the line, through clipForLog.
 //
 // Accepted residual: an owner object that is itself per-run (an Argo Workflow) is
 // still named by warnTarget, because the operator's fix is on that object. Filling

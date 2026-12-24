@@ -137,7 +137,7 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 	base := logchain.Config{Scrub: scrubber, LogAttrs: extractor, Enrich: *enrichOn}
 	observe := base
 	observe.LogMetrics = set
-	chain := logchain.NewChain[struct{}](observe, false)
+	chain := logchain.NewChain[struct{}](observe)
 
 	body, ext := chain.Line(tc.Line, false)
 	if tc.Expect.Body != "" && body != tc.Expect.Body {
@@ -182,7 +182,7 @@ func runConfigCase(cfg agentConfig, scrubber *logscrub.Scrubber, extractor *loga
 	if rules != nil {
 		ruled := base
 		ruled.Rules = rules
-		verdict := logchain.NewChain[struct{}](ruled, false)
+		verdict := logchain.NewChain[struct{}](ruled)
 		kept = verdict.Emit(&captureProducer{dest: plog.NewLogRecordSlice(), body: body}, in)
 	}
 	if kept && transforms != nil {

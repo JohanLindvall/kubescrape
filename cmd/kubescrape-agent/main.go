@@ -572,7 +572,7 @@ func run() error {
 		// As above, after one last sweep: a half-edge that came due during the
 		// shutdown is an edge. Those not yet due are lost, by design.
 		if p.serviceGraphProc != nil {
-			p.serviceGraphProc.SweepAll()
+			p.serviceGraphProc.Sweep()
 		}
 		step(shutdownStep, func(sctx context.Context) {
 			if err := p.serviceGraphReg.Export(sctx, p.selfOut, p.serviceGraphRes); err != nil {
@@ -740,15 +740,7 @@ func (p *pipelines) startLogs(ctx context.Context) *tailer.Tailer {
 		w := p.transforms
 		cfg.ParseLine = func(line string) (tailer.ParsedLine, bool) {
 			parsed, ok := w.ParseLine(line)
-			if !ok {
-				return tailer.ParsedLine{}, false
-			}
-			return tailer.ParsedLine{
-				Body:         parsed.Body,
-				HasBody:      parsed.HasBody,
-				SeverityText: parsed.SeverityText,
-				TimeUnixNano: parsed.TimeUnixNano,
-			}, true
+			return tailer.ParsedLine(parsed), ok
 		}
 	}
 	tl := tailer.New(cfg)

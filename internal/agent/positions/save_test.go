@@ -3,16 +3,11 @@
 package positions
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"syscall"
 	"testing"
-
-	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
 
 func inodeOf(t *testing.T, path string) uint64 {
@@ -36,13 +31,13 @@ func TestUnchangedDocumentIsNotRewritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	first := inodeOf(t, path)
 
 	for range 5 {
-		if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+		if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -84,7 +79,7 @@ func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	before := inodeOf(t, path)
@@ -93,7 +88,7 @@ func TestFirstSaveOfAProcessAlwaysWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s2.SetLogs(s2.Logs()); err != nil {
+	if err := s2.SetLogsOwned(s2.Logs()); err != nil {
 		t.Fatal(err)
 	}
 	if got := inodeOf(t, path); got == before {
@@ -114,7 +109,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 1}}); err != nil {
 		t.Fatal(err)
 	}
 	if !s.writtenValid {
@@ -125,7 +120,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 2}}); err == nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 2}}); err == nil {
 		t.Fatal("a save into a read-only directory reported success")
 	}
 	if s.writtenValid {
@@ -137,7 +132,7 @@ func TestAFailedSaveRecordsNoIdentity(t *testing.T) {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetLogs(map[string]LogPos{"/a.log": {Offset: 2}}); err != nil {
+	if err := s.SetLogsOwned(map[string]LogPos{"/a.log": {Offset: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	s2, err := Open(path)
@@ -182,80 +177,6 @@ func TestSetLogsOwnedTakesTheMapAndStillHandsOutCopies(t *testing.T) {
 	}
 }
 
-// The on-disk format and the identity skip depend on save writing exactly json.Marshal's
-// bytes, including after a cursor-only change that reuses the cached log section.
-func TestEncodeMatchesMarshal(t *testing.T) {
-	odd := `s=<a>&"b"\c;é` // HTML-escaped and quoted by encoding/json
-	logs := map[string]LogPos{
-		"/var/log/<pod>&a.log": {Offset: 7, Inode: 3, FingerprintLen: 5, FingerprintHash: 9},
-		"/var/log/b.log":       {Offset: 1, Pending: []Prefix{{Inode: 2, From: 0, To: 4}}},
-	}
-	s := &Store{logsDirty: true}
-	check := func(when string) {
-		t.Helper()
-		got, err := s.encode()
-		if err != nil {
-			t.Fatalf("%s: %v", when, err)
-		}
-		want, err := json.Marshal(&s.doc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("%s: encoded\n%s\nwant\n%s", when, got, want)
-		}
-	}
-	check("empty store")
-	s.doc.JournalCursor = odd
-	check("cursor only")
-	s.doc.Logs, s.logsDirty = logs, true
-	check("both sections")
-	s.doc.JournalCursor = "s=next"
-	check("cursor changed, log section reused")
-	s.doc.JournalCursor = ""
-	check("logs only")
-	s.doc.Logs, s.logsDirty = map[string]LogPos{}, true
-	check("emptied log section")
-	s.doc.Logs, s.logsDirty = nil, true
-	s.doc.JournalCursor = odd
-	check("nil log section")
-	s.doc.JournalStart = 1_700_000_000_000_000
-	check("cursor and start")
-	s.doc.JournalCursor = ""
-	check("start only")
-	s.doc.Logs, s.logsDirty = logs, true
-	check("logs and start")
-}
-
-// A cursor commit runs once per settled batch under the mutex the tailer's saves wait on,
-// so it must not re-marshal the unchanged log section.
-func TestCursorCommitDoesNotReencodeTheLogSection(t *testing.T) {
-	if testrace.Enabled {
-		t.Skip("-race perturbs allocation counts")
-	}
-	s, err := Open(filepath.Join(t.TempDir(), "positions.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	logs := make(map[string]LogPos, 1000)
-	for i := range 1000 {
-		logs[fmt.Sprintf("/var/log/containers/pod-%d_ns_app-%016x.log", i, i)] = LogPos{Offset: int64(i), Inode: uint64(i)}
-	}
-	if err := s.SetLogs(logs); err != nil {
-		t.Fatal(err)
-	}
-	s.doc.JournalCursor = "s=abc;i=1"
-	allocs := testing.AllocsPerRun(20, func() {
-		if _, err := s.encode(); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs > 5 {
-		t.Fatalf("encoding the document after a cursor-only change allocated %v times for 1000 unchanged "+
-			"log entries: the log section is being re-marshalled", allocs)
-	}
-}
-
 func TestAFailedRenameIsReported(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "positions.json")
@@ -273,5 +194,42 @@ func TestAFailedRenameIsReported(t *testing.T) {
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) != 1 {
 		t.Errorf("entries = %v, %v; want the temp file removed", entries, err)
+	}
+}
+
+// Upgrades and rollbacks share the positions file, so its bytes are fixed.
+func TestTheOnDiskFormatIsStable(t *testing.T) {
+	const want = `{"logs":{"/var/log/a.log":{"offset":7,"inode":3,"fpLen":5,"fpHash":9},` +
+		`"/var/log/b.log":{"offset":1,"inode":0,"pending":[{"inode":2,"from":0,"to":-1}]}},` +
+		`"journalCursor":"s=\u003ca\u003e\u0026;i=1","journalStart":1700000000000000}`
+	path := filepath.Join(t.TempDir(), "positions.json")
+	if err := os.WriteFile(path, []byte(want), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Corrupt() {
+		t.Fatal("the file was read as corrupt")
+	}
+	logs := s.Logs()
+	if got := logs["/var/log/a.log"]; got.Offset != 7 || got.Inode != 3 || got.FingerprintLen != 5 || got.FingerprintHash != 9 {
+		t.Errorf("a.log = %+v", got)
+	}
+	if got := logs["/var/log/b.log"].Pending; len(got) != 1 || got[0] != (Prefix{Inode: 2, To: -1}) {
+		t.Errorf("b.log pending = %+v", got)
+	}
+	if got := s.JournalCursor(); got != "s=<a>&;i=1" {
+		t.Errorf("cursor = %q", got)
+	}
+	if got := s.JournalStart(); got != 1700000000000000 {
+		t.Errorf("journal start = %d", got)
+	}
+	if err := s.SetLogsOwned(logs); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != want {
+		t.Errorf("rewritten as %s, %v\nwant %s", got, err, want)
 	}
 }

@@ -233,8 +233,10 @@ func namespaceRefusalIsReportedPerChangeNotPerResync(t *testing.T) {
 	awaitMove(counted, "a refused monitor deleted and re-created was not reported: the delete arm left its "+
 		"record behind, which also grows by one entry per refused monitor ever seen")
 
-	if eps := index.Endpoints("team-a", "web"); len(eps) != 0 {
-		t.Fatalf("the refused monitor reached the index (%d endpoints)", len(eps))
+	for _, m := range index.All() {
+		if m.Namespace == "team-a" {
+			t.Fatalf("the refused monitor reached the index (%d endpoints)", len(m.Endpoints))
+		}
 	}
 }
 

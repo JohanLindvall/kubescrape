@@ -173,7 +173,7 @@ func run() error {
 	// nothing may log, so they are counted instead.
 	obs.RegisterStoreAnomalies(st.NameReuses, svcIndex.NameReuses, st.ContestedPodIPs)
 	obs.RegisterInformerFreshness(freshness.snapshot)
-	synced, err := registerCoreInformers(factory, st, svcIndex)
+	synced, podsSynced, err := registerCoreInformers(factory, st, svcIndex)
 	if err != nil {
 		return err
 	}
@@ -241,7 +241,7 @@ func run() error {
 			// lookup always misses. The pod gate alone, because a monitor informer
 			// stuck on RBAC must not hold the attributes back.
 			selfPod := selfmeta.StartPodAfter(ctx, selfResolver(st, resolver), selfmeta.DefaultRefresh,
-				gatesSynced(ctx, synced, podGate), log)
+				podsSynced, log)
 			obs.RegisterSelfMetadata(func() bool { return selfPod() != nil })
 			selfOut = selfmeta.Wrap(selfOut, selfPod, selfBuild)
 		}

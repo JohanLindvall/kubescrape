@@ -142,7 +142,7 @@ func TestPushedLineSelectsLikeATailedOneAfterALiftedRename(t *testing.T) {
 	}
 
 	// The producers' own chain over the same body is the oracle.
-	chain := logchain.NewChain[string](logchain.Config{LogAttrs: renameExtractor(t), Rules: rules}, false)
+	chain := logchain.NewChain[string](logchain.Config{LogAttrs: renameExtractor(t), Rules: rules})
 	body, lifted := chain.Line(renamedLine, false)
 	dest := plog.NewLogs().ResourceLogs().AppendEmpty().ScopeLogs().AppendEmpty()
 	kept := chain.Emit(&testProducer{dest: dest.LogRecords(), body: body},
@@ -323,7 +323,7 @@ func TestLiftsSelectLikeAProducersExceptForIdentity(t *testing.T) {
 			if tc.unresolved {
 				fill = nil
 			}
-			chain := logchain.NewChain[string](logchain.Config{LogAttrs: ext, Rules: rules, Enrich: true}, false)
+			chain := logchain.NewChain[string](logchain.Config{LogAttrs: ext, Rules: rules, Enrich: true})
 			line, lifted := chain.Line(body, false)
 			groups := logchain.NewGroups(plog.NewLogs(), "test", 1)
 			g := groups.Get("k", lifted, fill)

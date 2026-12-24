@@ -88,7 +88,7 @@ func TestStuckEntryForgottenOnPermanentRejection(t *testing.T) {
 	testsupport.WaitFor(t, "batch permanently rejected and dropped", func() bool {
 		return obs.BufferDroppedBatches.WithLabelValues("metrics").Value()-before == 1
 	})
-	testsupport.WaitFor(t, "spool drained", func() bool { return ms.Bytes() == 0 })
+	testsupport.WaitFor(t, "spool drained", func() bool { return ms.stats().BacklogBytes == 0 })
 
 	// Stop the drain goroutine before inspecting the sink's unsynchronized map.
 	cancel()

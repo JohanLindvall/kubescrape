@@ -282,7 +282,7 @@ func (t *Tailer) ensureOpen(f *file) error {
 	f.idleClosed = false
 	hop := false
 	switch {
-	case inPlace && !f.compressed:
+	case inPlace:
 		// A rotation without a segment, as handleRotation's copytruncate.
 		obs.LogRotations.Inc()
 		t.log.Debug("log file rotated", "path", f.path, "reason", "copytruncate",
@@ -295,10 +295,9 @@ func (t *Tailer) ensureOpen(f *file) error {
 				"whatever it held past the committed offset is lost",
 				"path", f.path, "inode", inode, "committed", oldCommitted)
 		}
-	case replaced && !f.compressed:
+	case replaced:
 		// Rotated away while no fd was held, and [committed, EOF) was never read:
 		// record an open-ended segment, which feedSegments recovers or counts lost.
-		// Not for archives, which openArchive handles.
 		//
 		// The rotation is counted here because reopen, which clears f.inode, has not
 		// run.

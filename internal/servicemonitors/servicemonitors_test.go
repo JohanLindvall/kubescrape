@@ -178,7 +178,7 @@ func TestIndexUnparseableUpdateRemoves(t *testing.T) {
 		t.Fatalf("stale monitor still served after unparseable update: %d", len(got))
 	}
 	// The refused spec must not keep a Secret reachable through /v1/scrape-auth.
-	if n := ix.AuthSecretRefs().Len(); n != 0 {
+	if n := len(ix.AuthSecretRefs().refs); n != 0 {
 		t.Errorf("the removed monitor's secret refs are still allowlisted: %d", n)
 	}
 }

@@ -16,9 +16,6 @@ func (a AuthRefs) Has(ref string) bool {
 	return ok
 }
 
-// Len is the number of allowlisted references.
-func (a AuthRefs) Len() int { return len(a.refs) }
-
 // AuthSecretRefs returns every secret reference (Endpoint.secretRefs) named by
 // an indexed ServiceMonitor or PodMonitor endpoint. The scrape-auth route
 // serves ONLY these, so a caller cannot use it to read arbitrary cluster

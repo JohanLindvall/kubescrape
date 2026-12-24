@@ -53,7 +53,6 @@ func (s *Scraper) scrapeSummary(ctx context.Context) (int, error) {
 	url := s.kubeletURLs.summary
 	resp, err := s.kubeletGet(ctx, url, acceptJSON)
 	if err != nil {
-		s.reportKubeletRefusal(pipelineSummary, url, err)
 		return 0, err
 	}
 	defer drainClose(resp.Body)

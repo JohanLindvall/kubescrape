@@ -224,3 +224,28 @@ func BenchmarkOwner(b *testing.B) {
 		i++
 	}
 }
+
+// Ownership reports the exact fraction of the key space each shard owns, summing
+// to 1.
+func (r *Ring) Ownership() map[string]float64 {
+	out := make(map[string]float64, len(r.shards))
+	for _, s := range r.shards {
+		out[s] = 0
+	}
+	n := len(r.tokens)
+	if n == 0 {
+		return out
+	}
+	const space = float64(1 << 32)
+	if n == 1 {
+		out[r.shards[r.owner[0]]] = 1
+		return out
+	}
+	for i := range n {
+		prev := r.tokens[(i-1+n)%n]
+		// Token i owns (tokens[i-1], tokens[i]]; the subtraction wraps for i=0.
+		arc := uint64(r.tokens[i] - prev)
+		out[r.shards[r.owner[i]]] += float64(arc) / space
+	}
+	return out
+}

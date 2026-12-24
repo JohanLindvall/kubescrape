@@ -85,7 +85,7 @@ func TestOwnedTracesAreSpooled(t *testing.T) {
 	if got := send.got(); len(got) != 0 {
 		t.Fatalf("the payload reached the collector while it was down: %v", got)
 	}
-	if tb.Bytes() == 0 {
+	if tb.stats().BacklogBytes == 0 {
 		t.Fatal("nothing was written to the traces spool")
 	}
 
@@ -108,7 +108,7 @@ func TestForwardedTracesArePassedThrough(t *testing.T) {
 	if err := b.ExportTraces(context.Background(), tracesWith("checkout")); err == nil {
 		t.Fatal("an unmarked traces payload must fail the push when the collector is down, not be spooled")
 	}
-	if tb.Bytes() != 0 {
+	if tb.stats().BacklogBytes != 0 {
 		t.Fatal("an unmarked traces payload was written to the spool; the sender is acked for data that has not shipped")
 	}
 

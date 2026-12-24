@@ -95,7 +95,7 @@ func (r *Reader) convertLogs(recs []record) plog.Logs {
 	groups := logchain.NewGroups(ld, ScopeName, 8)
 	observed := pcommon.NewTimestampFromTime(time.Now())
 	sink := &recordSink{r: r, observed: observed}
-	chain := logchain.NewChain[string](r.cfg.Chain, false)
+	chain := logchain.NewChain[string](r.cfg.Chain)
 	var keys resKeyMemo
 
 	for i := range recs {

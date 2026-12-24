@@ -65,7 +65,7 @@ func TestEverySecretRefIsNamespacedAndAllowlisted(t *testing.T) {
 			kind:   "ServiceMonitor",
 			upsert: (*Index).Upsert,
 			cr:     serviceMonitorCR("monitoring", "sm"),
-			eps:    func(ix *Index) []Endpoint { return ix.Endpoints("monitoring", "sm") },
+			eps:    func(ix *Index) []Endpoint { return ix.All()[0].Endpoints },
 		},
 		{
 			kind:   "PodMonitor",
@@ -134,8 +134,8 @@ func TestAuthSecretRefsReadsTheStoredEndpoints(t *testing.T) {
 			t.Errorf("%q missing from the allowlist", want)
 		}
 	}
-	if refs.Len() != 7 {
-		t.Errorf("allowlist has %d entries, want 7 (%v)", refs.Len(), refs.refs)
+	if len(refs.refs) != 7 {
+		t.Errorf("allowlist has %d entries, want 7 (%v)", len(refs.refs), refs.refs)
 	}
 }
 

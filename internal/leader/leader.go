@@ -21,8 +21,6 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
-
-	"github.com/JohanLindvall/kubescrape/internal/selfmeta"
 )
 
 // Default timings. leaderelection requires
@@ -65,10 +63,6 @@ func DefaultIdentity() string {
 	}
 	return fmt.Sprintf("unknown-%d", os.Getpid())
 }
-
-// Namespace resolves the pod's own namespace. Callers must treat empty as a
-// configuration error: a Lease in the wrong namespace elects a second leader.
-func Namespace() string { return selfmeta.Namespace() }
 
 func (c *Config) defaults() error {
 	if c.Client == nil {

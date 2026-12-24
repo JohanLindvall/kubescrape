@@ -43,7 +43,7 @@ func (r *Reader) convert() plog.Logs {
 	sink := &recordSink{r: r, observed: pcommon.NewTimestampFromTime(time.Now())}
 	cc := r.cfg.Chain
 	cc.Scrub = nil // scrubbed where the batch entry was built (stream)
-	chain := logchain.NewChain[string](cc, false)
+	chain := logchain.NewChain[string](cc)
 	for _, e := range r.batch {
 		// false: journald retries a failed batch in place, so no record reaches the chain
 		// twice.

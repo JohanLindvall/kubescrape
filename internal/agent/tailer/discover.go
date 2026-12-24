@@ -349,7 +349,6 @@ func (t *Tailer) noteUnopenedRotation(f *file, st os.FileInfo) {
 	if !recorded {
 		f.newIncarnation()
 	}
-	f.beginIncarnation()
 	f.inode, f.fp = inode, fingerprint{}
 	if recorded {
 		t.noteHop(f)

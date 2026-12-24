@@ -190,7 +190,6 @@ func (t *Tailer) restartRewritten(ctx context.Context, f *file) {
 	t.stopPipeline(ctx, f)
 	t.rebuildPipeline(f)
 	f.newIncarnation()
-	f.beginIncarnation()
 	f.fp = fingerprint{}
 	t.extendFingerprint(f)
 }
@@ -352,7 +351,6 @@ func (t *Tailer) ensureOpen(f *file) error {
 		if !hop {
 			f.newIncarnation()
 		}
-		f.beginIncarnation()
 		t.newPipeline(f) // fresh stages; its rewind re-arms the segment replay
 	case !resumeDiscard:
 		f.restart()

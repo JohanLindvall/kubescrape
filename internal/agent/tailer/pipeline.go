@@ -48,7 +48,7 @@ func (t *Tailer) newPipeline(f *file) {
 func (t *Tailer) rebuildPipeline(f *file) {
 	if f.tail == 0 {
 		// initFile issues a higher tail for a file restored with segments.
-		f.newIncarnation()
+		f.ledger.newIncarnation()
 	}
 	f.resetStreams()
 	f.keyStdout = f.containerID + "/stdout"

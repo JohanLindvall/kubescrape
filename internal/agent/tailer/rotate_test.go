@@ -1420,7 +1420,7 @@ func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 				id: f.tail, inode: 7, committed: 10, to: 100,
 				fedTo: 40, skipTo: 60, discarding: true, fed: wasFed,
 			}
-			f.newIncarnation()
+			f.ledger.newIncarnation()
 			f.segments = []*segment{older}
 			f.segmentsFed = wasFed
 			// A complete line at the tail: owed bytes for the segment, nothing buffered,

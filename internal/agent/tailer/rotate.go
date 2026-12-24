@@ -120,7 +120,6 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 		t.stopPipeline(ctx, f)
 		t.rebuildPipeline(f)
 	}
-	f.beginIncarnation()
 	f.inode, f.fp = 0, fingerprint{}
 	// The old watch stays until ensureOpen has the new one, or a second rotation in
 	// between goes unseen.

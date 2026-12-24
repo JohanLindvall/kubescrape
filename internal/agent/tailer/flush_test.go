@@ -659,7 +659,7 @@ func TestWithheldCommitsAreRememberedPerSegment(t *testing.T) {
 	tl.newPipeline(f)
 	oldSeg := f.tail
 	f.segments = append(f.segments, &segment{id: oldSeg, committed: 10, to: 100, fed: true})
-	f.newIncarnation()
+	f.ledger.newIncarnation()
 	newSeg := f.tail
 
 	// Both segments have lines that are delivered while one before them is still buffered.

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -414,13 +415,13 @@ func TestNamePrefixDoesNotMaskEmptyName(t *testing.T) {
 // the re-offer. The retained point is the grace delete's final emit; the same label
 // set observed again is a fresh admit whose counts are its own.
 func TestRetainedHistogramGenerationImmutable(t *testing.T) {
-	t0 := int64(1_800_100_000)
-	setTimeForTest(time.Unix(t0, 0))
-	defer testEpoch.Store(0)
+	synctest.Test(t, testRetainedHistogramGenerationImmutable)
+}
 
-	set, err := newTestSet([]Dynamic{{
+func testRetainedHistogramGenerationImmutable(t *testing.T) {
+	set, err := NewDynamicMetricSet([]Dynamic{{
 		Name: "h_seconds", Type: HistogramType, Value: "v", Buckets: []float64{1, 10}, MaxAge: "10s",
-	}})
+	}}, withClock(func() int64 { return time.Now().Unix() }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,11 +430,12 @@ func TestRetainedHistogramGenerationImmutable(t *testing.T) {
 	}
 
 	add("0.5") // cumulative counts [1, 1], total 1
-	setTimeForTest(time.Unix(t0+600, 0))
+	time.Sleep(10 * time.Minute)
 	if err := set.Export(context.Background(), &failingExporter{}, 0); err == nil {
 		t.Fatal("want failure") // the grace delete emitted it, final: retained
 	}
 	add("5") // a fresh sample of the same label set: cumulative [0, 1], total 1
+	time.Sleep(10 * time.Second)
 	exp := &capExporter{}
 	if err := set.Export(context.Background(), exp, 0); err != nil {
 		t.Fatal(err)
@@ -463,7 +465,7 @@ func TestRetainedHistogramGenerationImmutable(t *testing.T) {
 	if got := fresh.BucketCounts().AsRaw(); got[0] != 0 || got[1] != 1 || got[2] != 0 {
 		t.Fatalf("fresh buckets = %v, want [0 1 0]", got)
 	}
-	if old.StartTimestamp() >= fresh.StartTimestamp() {
+	if old.StartTimestamp() == 0 || old.StartTimestamp() >= fresh.StartTimestamp() {
 		t.Fatalf("retained start %d is not before the re-admitted stream's %d", old.StartTimestamp(), fresh.StartTimestamp())
 	}
 }

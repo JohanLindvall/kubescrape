@@ -207,6 +207,13 @@ func BenchmarkIngestFlushFiles(b *testing.B) {
 			tl.flush(ctx)
 		}
 	}
+	// As in BenchmarkIngestFlush: charge the last batch's flush.
+	b.StartTimer()
+	tl.flush(ctx)
+	b.StopTimer()
+	if n := len(tl.batch); n != 0 {
+		b.Fatalf("batch not flushed: %d", n)
+	}
 }
 
 // benchFiles returns first and n-1 more files like it.

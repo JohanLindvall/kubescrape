@@ -13,8 +13,8 @@ package otlpingest
 // field parser shares consumeVarint with nestingOver, and an unrecognised field is
 // skipped, never a reason to stop.
 //
-// It is allocation-free and O(len(body)), and recurses only through AnyValue, whose
-// depth the nesting guard has already bounded.
+// It is allocation-free and O(len(body)). Only AnyValue nests without a limit
+// of its own, and the nesting guard has already bounded its depth.
 
 import (
 	"reflect"
@@ -32,7 +32,8 @@ import (
 const (
 	decodedResourceBytes = 512
 	decodedScopeBytes    = 256
-	// A log record, a metric shell, a data point or a span.
+	// A log record, a metric shell, a data point or a span. The shell is charged like
+	// an item because point-less metrics are pruned only after they are resident.
 	decodedItemBytes = 256
 	// A KeyValue (40 B) in a []KeyValue: 41 B measured in a long list, ~70 B just
 	// past a doubling. 64 is deliberately between the two, so that an honest 16 MiB
@@ -164,410 +165,222 @@ func (w *wireFields) next() (wireField, bool) {
 	return f, true
 }
 
-// is reports whether f is field num carried length-delimited, the only encoding
-// pdata accepts for the message fields walked here.
-func (f wireField) is(num int32) bool { return f.num == num && f.typ == wireLen }
+// wireMsg is an OTLP message type. Gauge and Sum share one: the walk reads the same
+// field of both.
+type wireMsg uint8
+
+const (
+	msgNone   wireMsg = iota // nothing to descend into
+	msgCounts                // varint bucket counts, packed or not: the edge's typ is ignored
+	msgLogsRequest
+	msgMetricsRequest
+	msgTracesRequest
+	msgResourceLogs
+	msgResourceMetrics
+	msgResourceSpans
+	msgScopeLogs
+	msgScopeMetrics
+	msgScopeSpans
+	msgLogRecord
+	msgMetric
+	msgNumberData // Gauge, Sum
+	msgHistogramData
+	msgExpHistogramData
+	msgSummaryData
+	msgNumberPoint
+	msgHistogramPoint
+	msgExpHistogramPoint
+	msgSummaryPoint
+	msgBuckets
+	msgExemplar
+	msgSpan
+	msgSpanEvent
+	msgSpanLink
+	msgResource
+	msgEntityRef
+	msgScope
+	msgKeyValue
+	msgAnyValue
+	msgArrayValue
+	msgKeyValueList
+	msgTypes
+)
+
+// wireEdge is one field of a message: the bytes charged for each occurrence, the only
+// wire type charged (ignored for msgCounts, which pdata accepts in two), and the
+// message it holds.
+type wireEdge struct {
+	cost uint16
+	typ  uint8
+	msg  wireMsg
+}
+
+// Field numbers index the table directly, except 1000: the deprecated spelling of
+// scope_logs, scope_metrics and scope_spans, which pdata still decodes.
+const (
+	fieldDeprecated = 1000
+	slotDeprecated  = 14 // past the highest charged field number (TestDeprecatedSlotIsReserved)
+	wireSlots       = slotDeprecated + 1
+)
+
+// wireSchema holds the charged fields of each message. A field left out costs nothing.
+//
+// One walk over this table is slower on metrics, and most of all on traces, than a
+// function per message type. That is accepted: a field missed here is decoded uncharged
+// on an unauthenticated listener, so the layouts must be easy to check against the
+// protos.
+var wireSchema = [msgTypes][wireSlots]wireEdge{
+	msgLogsRequest:    {1: {decodedResourceBytes, wireLen, msgResourceLogs}},
+	msgMetricsRequest: {1: {decodedResourceBytes, wireLen, msgResourceMetrics}},
+	msgTracesRequest:  {1: {decodedResourceBytes, wireLen, msgResourceSpans}},
+	msgResourceLogs: {
+		1:              {0, wireLen, msgResource},
+		2:              {decodedScopeBytes, wireLen, msgScopeLogs},
+		slotDeprecated: {decodedScopeBytes, wireLen, msgScopeLogs},
+	},
+	msgResourceMetrics: {
+		1:              {0, wireLen, msgResource},
+		2:              {decodedScopeBytes, wireLen, msgScopeMetrics},
+		slotDeprecated: {decodedScopeBytes, wireLen, msgScopeMetrics},
+	},
+	msgResourceSpans: {
+		1:              {0, wireLen, msgResource},
+		2:              {decodedScopeBytes, wireLen, msgScopeSpans},
+		slotDeprecated: {decodedScopeBytes, wireLen, msgScopeSpans},
+	},
+	msgScopeLogs: {
+		1: {0, wireLen, msgScope},
+		2: {decodedItemBytes, wireLen, msgLogRecord},
+	},
+	msgScopeMetrics: {
+		1: {0, wireLen, msgScope},
+		2: {decodedItemBytes, wireLen, msgMetric},
+	},
+	msgScopeSpans: {
+		1: {0, wireLen, msgScope},
+		2: {decodedItemBytes, wireLen, msgSpan},
+	},
+	msgLogRecord: {
+		5: {0, wireLen, msgAnyValue}, // body
+		6: {decodedAttrBytes, wireLen, msgKeyValue},
+	},
+	msgMetric: {
+		5:  {decodedNodeBytes, wireLen, msgNumberData}, // gauge
+		7:  {decodedNodeBytes, wireLen, msgNumberData}, // sum
+		9:  {decodedNodeBytes, wireLen, msgHistogramData},
+		10: {decodedNodeBytes, wireLen, msgExpHistogramData},
+		11: {decodedNodeBytes, wireLen, msgSummaryData},
+		12: {decodedAttrBytes, wireLen, msgKeyValue}, // metadata
+	},
+	msgNumberData:       {1: {decodedItemBytes, wireLen, msgNumberPoint}},
+	msgHistogramData:    {1: {decodedItemBytes, wireLen, msgHistogramPoint}},
+	msgExpHistogramData: {1: {decodedItemBytes, wireLen, msgExpHistogramPoint}},
+	msgSummaryData:      {1: {decodedItemBytes, wireLen, msgSummaryPoint}},
+	msgNumberPoint: {
+		5: {decodedExemplarBytes, wireLen, msgExemplar},
+		7: {decodedAttrBytes, wireLen, msgKeyValue},
+	},
+	msgHistogramPoint: {
+		8: {decodedExemplarBytes, wireLen, msgExemplar},
+		9: {decodedAttrBytes, wireLen, msgKeyValue},
+	},
+	msgExpHistogramPoint: {
+		1:  {decodedAttrBytes, wireLen, msgKeyValue},
+		8:  {0, wireLen, msgBuckets}, // positive
+		9:  {0, wireLen, msgBuckets}, // negative
+		11: {decodedExemplarBytes, wireLen, msgExemplar},
+	},
+	msgSummaryPoint: {
+		6: {decodedQuantileBytes, wireLen, msgNone}, // quantile_values
+		7: {decodedAttrBytes, wireLen, msgKeyValue},
+	},
+	msgBuckets:  {2: {decodedBucketBytes, wireVarint, msgCounts}},
+	msgExemplar: {7: {decodedAttrBytes, wireLen, msgKeyValue}}, // filtered_attributes
+	msgSpan: {
+		9:  {decodedAttrBytes, wireLen, msgKeyValue},
+		11: {decodedEventBytes, wireLen, msgSpanEvent},
+		13: {decodedLinkBytes, wireLen, msgSpanLink},
+	},
+	msgSpanEvent: {3: {decodedAttrBytes, wireLen, msgKeyValue}},
+	msgSpanLink:  {4: {decodedAttrBytes, wireLen, msgKeyValue}},
+	msgResource: {
+		1: {decodedAttrBytes, wireLen, msgKeyValue},
+		3: {decodedEntityBytes, wireLen, msgEntityRef},
+	},
+	msgEntityRef: {
+		3: {decodedKeyStrBytes, wireLen, msgNone}, // id_keys
+		4: {decodedKeyStrBytes, wireLen, msgNone}, // description_keys
+	},
+	msgScope:    {3: {decodedAttrBytes, wireLen, msgKeyValue}},
+	msgKeyValue: {2: {0, wireLen, msgAnyValue}},
+	msgAnyValue: {
+		1: {decodedValueBytes, wireLen, msgNone},        // string
+		2: {decodedValueBytes, wireVarint, msgNone},     // bool
+		3: {decodedValueBytes, wireVarint, msgNone},     // int
+		4: {decodedValueBytes, wireI64, msgNone},        // double
+		5: {decodedNodeBytes, wireLen, msgArrayValue},   // array
+		6: {decodedNodeBytes, wireLen, msgKeyValueList}, // kvlist
+		7: {decodedValueBytes, wireLen, msgNone},        // bytes
+		8: {decodedValueBytes, wireVarint, msgNone},     // string-table index
+	},
+	msgArrayValue:   {1: {decodedElemBytes, wireLen, msgAnyValue}},
+	msgKeyValueList: {1: {decodedAttrBytes, wireLen, msgKeyValue}},
+}
 
 // decodedLogsSize estimates the structural heap an ExportLogsServiceRequest body
 // decodes into.
-func decodedLogsSize(b []byte) int64 {
+func decodedLogsSize(b []byte) int64 { return wireSize(b, msgLogsRequest, 0) }
+
+func decodedMetricsSize(b []byte) int64 { return wireSize(b, msgMetricsRequest, 0) }
+
+func decodedTracesSize(b []byte) int64 { return wireSize(b, msgTracesRequest, 0) }
+
+// wireSize estimates b, the payload of a msg at wire depth `depth`, without the charge
+// for the msg itself. A repeated oneof arm replaces the first, so counting each only
+// over-counts.
+func wireSize(b []byte, msg wireMsg, depth int) int64 {
+	// Every chain past the bound passes through one of these two.
+	if depth > maxNestingDepth && (msg == msgKeyValue || msg == msgAnyValue) {
+		return decodedSizeSaturated
+	}
 	var n int64
+	edges := &wireSchema[msg]
 	it := wireFields{b}
 	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(1) {
-			n += resourceLogsSize(f.data)
+		slot := uint32(f.num)
+		if slot >= slotDeprecated {
+			if slot != fieldDeprecated {
+				continue
+			}
+			slot = slotDeprecated
 		}
-	}
-	return n
-}
-
-func resourceLogsSize(b []byte) int64 {
-	n := int64(decodedResourceBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += resourceSize(f.data, 2)
-		case f.is(2), f.is(1000): // scope_logs, and the deprecated spelling pdata still decodes
-			n += scopeLogsSize(f.data)
-		}
-	}
-	return n
-}
-
-func scopeLogsSize(b []byte) int64 {
-	n := int64(decodedScopeBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += scopeSize(f.data, 3)
-		case f.is(2):
-			n += logRecordSize(f.data)
-		}
-	}
-	return n
-}
-
-// logRecordSize is one record at wire depth 3 (request -> resource_logs ->
-// scope_logs -> log_records): its body and attributes sit at depth 4.
-func logRecordSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(5):
-			n += anyValueSize(f.data, 4)
-		case f.is(6):
-			n += keyValueSize(f.data, 4)
-		}
-	}
-	return n
-}
-
-func decodedMetricsSize(b []byte) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(1) {
-			n += resourceMetricsSize(f.data)
-		}
-	}
-	return n
-}
-
-func resourceMetricsSize(b []byte) int64 {
-	n := int64(decodedResourceBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += resourceSize(f.data, 2)
-		case f.is(2), f.is(1000):
-			n += scopeMetricsSize(f.data)
-		}
-	}
-	return n
-}
-
-func scopeMetricsSize(b []byte) int64 {
-	n := int64(decodedScopeBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += scopeSize(f.data, 3)
-		case f.is(2):
-			n += metricSize(f.data)
-		}
-	}
-	return n
-}
-
-// metricSize is one metric at wire depth 3. The shell is charged like an item,
-// because point-less metrics are pruned only after they are resident.
-func metricSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(5), f.is(7): // gauge, sum
-			n += decodedNodeBytes + dataPointsSize(f.data, numberDataPointSize)
-		case f.is(9):
-			n += decodedNodeBytes + dataPointsSize(f.data, histogramDataPointSize)
-		case f.is(10):
-			n += decodedNodeBytes + dataPointsSize(f.data, expHistogramDataPointSize)
-		case f.is(11):
-			n += decodedNodeBytes + dataPointsSize(f.data, summaryDataPointSize)
-		case f.is(12): // metadata
-			n += keyValueSize(f.data, 4)
-		}
-	}
-	return n
-}
-
-// dataPointsSize walks a metric's data oneof, whose field 1 is its data points (at
-// wire depth 5). point must be a top-level function, so passing it allocates
-// nothing.
-func dataPointsSize(b []byte, point func([]byte) int64) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(1) {
-			n += point(f.data)
-		}
-	}
-	return n
-}
-
-func numberDataPointSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(7):
-			n += keyValueSize(f.data, 6)
-		case f.is(5):
-			n += exemplarSize(f.data)
-		}
-	}
-	return n
-}
-
-func histogramDataPointSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(9):
-			n += keyValueSize(f.data, 6)
-		case f.is(8):
-			n += exemplarSize(f.data)
-		}
-	}
-	return n
-}
-
-func expHistogramDataPointSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += keyValueSize(f.data, 6)
-		case f.is(11):
-			n += exemplarSize(f.data)
-		case f.is(8), f.is(9): // positive, negative
-			n += bucketsSize(f.data)
-		}
-	}
-	return n
-}
-
-// bucketsSize charges an exponential histogram's bucket counts. A varint ends at
-// the first byte below 0x80, so counting those bytes counts at least as many values
-// as the decode appends.
-func bucketsSize(b []byte) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.num != 2 {
+		e := edges[slot]
+		if e.msg == msgCounts {
+			n += int64(e.cost) * bucketCounts(f)
 			continue
 		}
-		switch f.typ {
-		case wireLen: // packed
-			for _, c := range f.data {
-				if c < 0x80 {
-					n += decodedBucketBytes
-				}
-			}
-		case wireVarint: // one value, unpacked
-			n += decodedBucketBytes
+		if f.typ != uint32(e.typ) {
+			continue
+		}
+		n += int64(e.cost)
+		if e.msg != msgNone {
+			n += wireSize(f.data, e.msg, depth+1)
 		}
 	}
 	return n
 }
 
-func summaryDataPointSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(7):
-			n += keyValueSize(f.data, 6)
-		case f.is(6):
-			n += decodedQuantileBytes
-		}
-	}
-	return n
-}
-
-// exemplarSize is one exemplar at wire depth 6; its filtered attributes sit at 7.
-func exemplarSize(b []byte) int64 {
-	n := int64(decodedExemplarBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(7) {
-			n += keyValueSize(f.data, 7)
-		}
-	}
-	return n
-}
-
-func decodedTracesSize(b []byte) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(1) {
-			n += resourceSpansSize(f.data)
-		}
-	}
-	return n
-}
-
-func resourceSpansSize(b []byte) int64 {
-	n := int64(decodedResourceBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += resourceSize(f.data, 2)
-		case f.is(2), f.is(1000):
-			n += scopeSpansSize(f.data)
-		}
-	}
-	return n
-}
-
-func scopeSpansSize(b []byte) int64 {
-	n := int64(decodedScopeBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += scopeSize(f.data, 3)
-		case f.is(2):
-			n += spanSize(f.data)
-		}
-	}
-	return n
-}
-
-// spanSize is one span at wire depth 3.
-func spanSize(b []byte) int64 {
-	n := int64(decodedItemBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(9):
-			n += keyValueSize(f.data, 4)
-		case f.is(11):
-			n += eventOrLinkSize(f.data, decodedEventBytes, 3)
-		case f.is(13):
-			n += eventOrLinkSize(f.data, decodedLinkBytes, 4)
-		}
-	}
-	return n
-}
-
-// eventOrLinkSize is a span event (attributes are field 3) or a span link
-// (field 4), at wire depth 4.
-func eventOrLinkSize(b []byte, base int64, attrs int32) int64 {
-	n := base
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(attrs) {
-			n += keyValueSize(f.data, 5)
-		}
-	}
-	return n
-}
-
-// resourceSize is a Resource at wire depth `depth`.
-func resourceSize(b []byte, depth int) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch {
-		case f.is(1):
-			n += keyValueSize(f.data, depth+1)
-		case f.is(3):
-			n += entityRefSize(f.data)
-		}
-	}
-	return n
-}
-
-func entityRefSize(b []byte) int64 {
-	n := int64(decodedEntityBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(3) || f.is(4) { // id_keys, description_keys
-			n += decodedKeyStrBytes
-		}
-	}
-	return n
-}
-
-// scopeSize is an InstrumentationScope at wire depth `depth`.
-func scopeSize(b []byte, depth int) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(3) {
-			n += keyValueSize(f.data, depth+1)
-		}
-	}
-	return n
-}
-
-// keyValueSize is one KeyValue whose payload sits at wire depth `depth`.
-func keyValueSize(b []byte, depth int) int64 {
-	if depth > maxNestingDepth {
-		return decodedSizeSaturated
-	}
-	n := int64(decodedAttrBytes)
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(2) {
-			n += anyValueSize(f.data, depth+1)
-		}
-	}
-	return n
-}
-
-// anyValueSize is one AnyValue at wire depth `depth`. A repeated oneof arm replaces
-// the first, so counting each only over-counts.
-func anyValueSize(b []byte, depth int) int64 {
-	if depth > maxNestingDepth {
-		return decodedSizeSaturated
+// bucketCounts is how many exponential-histogram bucket counts f carries. A varint
+// ends at the first byte below 0x80, so counting those bytes counts at least as many
+// values as the decode appends.
+func bucketCounts(f wireField) int64 {
+	if f.typ == wireVarint { // one value, unpacked
+		return 1
 	}
 	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		switch f.num {
-		case 1, 7: // string, bytes
-			if f.typ == wireLen {
-				n += decodedValueBytes
-			}
-		case 2, 3, 8: // bool, int, string-table index
-			if f.typ == wireVarint {
-				n += decodedValueBytes
-			}
-		case 4: // double
-			if f.typ == wireI64 {
-				n += decodedValueBytes
-			}
-		case 5: // array
-			if f.typ == wireLen {
-				n += decodedNodeBytes + arrayValueSize(f.data, depth+1)
-			}
-		case 6: // kvlist
-			if f.typ == wireLen {
-				n += decodedNodeBytes + keyValueListSize(f.data, depth+1)
-			}
-		}
-	}
-	return n
-}
-
-func arrayValueSize(b []byte, depth int) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(1) {
-			n += decodedElemBytes + anyValueSize(f.data, depth+1)
-		}
-	}
-	return n
-}
-
-func keyValueListSize(b []byte, depth int) int64 {
-	var n int64
-	it := wireFields{b}
-	for f, ok := it.next(); ok; f, ok = it.next() {
-		if f.is(1) {
-			n += keyValueSize(f.data, depth+1)
+	for _, c := range f.data { // packed; empty for every other wire type
+		if c < 0x80 {
+			n++
 		}
 	}
 	return n

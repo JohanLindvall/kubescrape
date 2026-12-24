@@ -321,6 +321,7 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 		{name: "scope", path: []int{1, 2, 1}, empty: 768, fields: costs{3: 80}},
 
 		{name: "log record", signals: "logs", path: []int{1, 2, 2}, empty: 1024, fields: costs{5: 16, 6: 80}},
+		{name: "deprecated log record", signals: "logs", path: []int{1, 1000, 2}, empty: 1024, fields: costs{5: 16, 6: 80}},
 		{name: "key value", signals: "logs", path: []int{1, 2, 2, 6}, empty: 1088, fields: costs{2: 16}},
 		{name: "any value", signals: "logs", path: []int{1, 2, 2, 5}, empty: 1024,
 			fields:  costs{1: 16, 5: 80, 6: 112, 7: 16},
@@ -329,6 +330,8 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 		{name: "kvlist value", signals: "logs", path: []int{1, 2, 2, 5, 6}, empty: 1072, fields: costs{1: 80}},
 
 		{name: "metric", signals: "metrics", path: []int{1, 2, 2}, empty: 1024,
+			fields: costs{5: 304, 7: 304, 9: 304, 10: 304, 11: 304, 12: 80}},
+		{name: "deprecated metric", signals: "metrics", path: []int{1, 1000, 2}, empty: 1024,
 			fields: costs{5: 304, 7: 304, 9: 304, 10: 304, 11: 304, 12: 80}},
 		{name: "gauge", signals: "metrics", path: []int{1, 2, 2, 5}, empty: 1072, fields: costs{1: 256}},
 		{name: "sum", signals: "metrics", path: []int{1, 2, 2, 7}, empty: 1072, fields: costs{1: 256}},
@@ -350,6 +353,7 @@ func TestEstimateChargesEachFieldExactly(t *testing.T) {
 			fields: costs{2: 176}, scalars: map[tag]int64{{2, wireVarint}: 16}},
 
 		{name: "span", signals: "traces", path: []int{1, 2, 2}, empty: 1024, fields: costs{9: 80, 11: 160, 13: 176}},
+		{name: "deprecated span", signals: "traces", path: []int{1, 1000, 2}, empty: 1024, fields: costs{9: 80, 11: 160, 13: 176}},
 		{name: "span event", signals: "traces", path: []int{1, 2, 2, 11}, empty: 1120, fields: costs{3: 80}},
 		{name: "span link", signals: "traces", path: []int{1, 2, 2, 13}, empty: 1136, fields: costs{4: 80}},
 	} {
@@ -446,6 +450,20 @@ func TestEstimateSaturatesPastTheNestingBound(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+// A charged field 14 would compile into the slot field 1000 uses, and never be charged.
+func TestDeprecatedSlotIsReserved(t *testing.T) {
+	for msg, edges := range wireSchema {
+		var want wireEdge
+		switch wireMsg(msg) {
+		case msgResourceLogs, msgResourceMetrics, msgResourceSpans:
+			want = edges[2]
+		}
+		if got := edges[slotDeprecated]; got != want {
+			t.Errorf("message type %d: slot %d holds %+v, want %+v; raise slotDeprecated to charge a field %[2]d", msg, slotDeprecated, got, want)
 		}
 	}
 }

@@ -17,7 +17,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -687,26 +686,6 @@ func (r *fileRun) delete(in *incarnation) {
 // agentHolds reports whether the agent has a descriptor on the incarnation.
 func (r *fileRun) agentHolds(in *incarnation) bool {
 	return slices.Contains(openInodesIn(r.t, r.dir), in.inode)
-}
-
-func openInodesIn(t *testing.T, dir string) (inodes []uint64) {
-	t.Helper()
-	const fds = "/proc/self/fd"
-	entries, err := os.ReadDir(fds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		fd := filepath.Join(fds, e.Name())
-		if target, err := os.Readlink(fd); err != nil || !strings.HasPrefix(target, dir+"/") {
-			continue
-		}
-		var st syscall.Stat_t
-		if err := syscall.Stat(fd, &st); err == nil {
-			inodes = append(inodes, st.Ino)
-		}
-	}
-	return inodes
 }
 
 // hideRotated makes looking for the rotated files fail without proving them gone:

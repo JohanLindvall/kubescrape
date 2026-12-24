@@ -635,24 +635,7 @@ func (r *archiveRun) checkReleased(contents []archiveContent, fail ruleFailure) 
 	if len(r.tl.files) != tracked {
 		fail("no files-map entry is left behind", "%d entries, want %d", len(r.tl.files), tracked)
 	}
-	if open := openFilesIn(r.t, r.dir); open > mayHold {
+	if open := len(openInodesIn(r.t, r.dir)); open > mayHold {
 		fail("no descriptor is left behind", "%d open, at most %d expected", open, mayHold)
 	}
-}
-
-func openFilesIn(t *testing.T, dir string) int {
-	t.Helper()
-	const fds = "/proc/self/fd"
-	entries, err := os.ReadDir(fds)
-	if err != nil {
-		t.Fatal(err)
-	}
-	open := 0
-	for _, e := range entries {
-		// The listing's own descriptor is closed by now.
-		if target, err := os.Readlink(filepath.Join(fds, e.Name())); err == nil && strings.HasPrefix(target, dir+"/") {
-			open++
-		}
-	}
-	return open
 }

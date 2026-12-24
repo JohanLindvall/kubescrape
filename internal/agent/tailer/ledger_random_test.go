@@ -3,6 +3,7 @@
 package tailer
 
 import (
+	"flag"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -10,22 +11,38 @@ import (
 	"testing"
 
 	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
+	"github.com/JohanLindvall/kubescrape/internal/testrace"
 )
+
+var ledgerSeeds = flag.String("ledger-seeds", defaultLedgerSeeds(),
+	"seeds TestRandomLedgerEvents runs: one (17) or an inclusive range (0-99999)")
+
+// defaultLedgerSeeds takes less than a second, with and without the race detector.
+func defaultLedgerSeeds() string {
+	if testrace.Enabled {
+		return "0-1999"
+	}
+	return "0-19999"
+}
 
 // TestRandomLedgerEvents drives a ledger with random reads, exports, rewinds, rotations
 // and restarts over files that are lists of lines. No commit may pass a line that was
 // not delivered, no line may be read twice without a rewind or restart, and everything
 // must be committed in the end. A seed always replays the same events.
 func TestRandomLedgerEvents(t *testing.T) {
-	for seed := range uint64(20000) {
-		s := &ledgerSim{rnd: newRand(seed), live: &simFile{}, buffered: map[string][]*simLine{}}
+	first, last, err := parseSeeds(*ledgerSeeds)
+	if err != nil {
+		t.Fatalf("-ledger-seeds=%s: %v", *ledgerSeeds, err)
+	}
+	for seed := first; seed <= last; seed++ {
+		s := &ledgerSim{rnd: newRand(uint64(seed)), live: &simFile{}, buffered: map[string][]*simLine{}}
 		s.l.newIncarnation()
 		for range 10 + s.rnd.IntN(40) {
 			s.step()
 		}
 		s.settle()
 		if s.broken != "" {
-			t.Fatalf("seed %d: %s\n  %s", seed, s.broken, strings.Join(s.log, "\n  "))
+			t.Fatalf("rerun with -run %s -ledger-seeds=%d: %s\n  %s", t.Name(), seed, s.broken, strings.Join(s.log, "\n  "))
 		}
 	}
 }

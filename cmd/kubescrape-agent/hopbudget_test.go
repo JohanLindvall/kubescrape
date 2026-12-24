@@ -38,12 +38,22 @@ func TestFullHopBudgetReachesTheApplicationAsRetryable(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		stopped := make(chan error, 1)
 		go func() { stopped <- run(ctx) }()
-		<-ready
 		t.Cleanup(func() {
 			cancel()
-			if err := <-stopped; err != nil {
+			if err := testsupport.Receive(t, "a receiver to stop", stopped); err != nil {
 				t.Error(err)
 			}
+		})
+		testsupport.WaitFor(t, "a receiver to be ready", func() bool {
+			select {
+			case <-ready:
+				return true
+			case err := <-stopped:
+				stopped <- err
+				t.Fatalf("a receiver stopped before it was ready: %v", err)
+			default:
+			}
+			return false
 		})
 	}
 
@@ -57,8 +67,12 @@ func TestFullHopBudgetReachesTheApplicationAsRetryable(t *testing.T) {
 				Consume: func(ctx context.Context, td ptrace.Traces) error {
 					if td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).Events().Len() == fillerEvents {
 						close(filling)
-						<-release
-						return nil
+						select {
+						case <-release:
+							return nil
+						case <-ctx.Done():
+							return ctx.Err()
+						}
 					}
 					return ownerReceive(delivered)(ctx, td)
 				},
@@ -125,7 +139,7 @@ func TestFullHopBudgetReachesTheApplicationAsRetryable(t *testing.T) {
 				t.Errorf("before the retry: delivered %d, kept %d, want 0 and 1", delivered.spans(), local.spans())
 			}
 			close(release)
-			if err := <-filled; err != nil {
+			if err := testsupport.Receive(t, "the filler's answer", filled); err != nil {
 				t.Fatalf("filler: %v", err)
 			}
 			if ok, _ := push(ownedBy("owner")); !ok || delivered.spans() != 1 {

@@ -101,13 +101,18 @@ func IsManifest(name string) bool {
 // because helm renders templates in them too. Every guard over the manifests must
 // use it: one that reads fewer files passes for a file it never opened.
 func ManifestFiles(dirs ...string) ([]string, error) {
+	return filesUnder(dirs, IsManifest)
+}
+
+// filesUnder returns every file under dirs whose base name match accepts, sorted.
+func filesUnder(dirs []string, match func(name string) bool) ([]string, error) {
 	var out []string
 	for _, dir := range dirs {
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
-			if !d.IsDir() && IsManifest(d.Name()) {
+			if !d.IsDir() && match(d.Name()) {
 				out = append(out, path)
 			}
 			return nil

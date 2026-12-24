@@ -281,7 +281,9 @@ only when a dependency hangs. The steps run in this order:
 
 The first six steps share 45 seconds, so a step gets less than its limit when the
 ones before it used up theirs. A step that fails or runs out of time is logged and
-the next one still runs. `shutdown complete` at the end reports `elapsed` and
+the next one still runs. If the disk buffer could not be emptied, the line for that step
+says how many batches and bytes of each signal wait for the next start on this node.
+`shutdown complete` at the end reports `elapsed` and
 `deadlineExceeded`.
 
 A start that fails takes the same way out, because its receivers may already have

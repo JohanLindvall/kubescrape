@@ -107,6 +107,9 @@ func (c *stubCollector) lastValues() map[string]float64 {
 	return out
 }
 
+// spoolLeft is in the warning about a disk buffer that a shutdown could not empty.
+const spoolLeft = "left in the disk buffer"
+
 func TestShutdownDeliversWhatWasAcceptedBeforeIt(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -126,6 +129,9 @@ func TestShutdownDeliversWhatWasAcceptedBeforeIt(t *testing.T) {
 				t.Fatalf("the agent did not exit cleanly: %v", err)
 			}
 			collector.expectPushed(t)
+			if strings.Contains(agent.log.String(), spoolLeft) {
+				t.Error("the shutdown reports a backlog in an empty spool")
+			}
 		})
 	}
 }
@@ -143,6 +149,9 @@ func TestShutdownWithAnUnreachableCollectorKeepsTheSpool(t *testing.T) {
 	}
 	if !strings.Contains(agent.log.String(), "shutdown complete") {
 		t.Error("the shutdown did not run to its end")
+	}
+	if !strings.Contains(agent.log.String(), spoolLeft) {
+		t.Error("the shutdown does not report what it left in the spool")
 	}
 
 	collector := newStubCollector(t)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -215,20 +216,18 @@ func (b *Buffered) Stats() map[string]obs.BufferStat {
 	return out
 }
 
-// FinalDrain empties every open spool, returning when they run dry or ctx expires. Run
-// stops the instant its context is cancelled, so what the producers export after
-// SIGTERM would otherwise wait for the next start of this pod ON THIS NODE, and be lost
-// if it never comes. Call it with a bounded fresh context once the producers have
-// stopped, before closing the exporter and spools.
+// FinalDrain empties every open spool, returning when they run dry or ctx expires, and
+// reports what is then left. Run stops taking batches when its context is cancelled, so
+// what is exported during the shutdown would otherwise wait for the next start of this pod
+// ON THIS NODE, and be lost if it never comes. Call it with a bounded fresh context after
+// the last export, before closing the exporter and spools.
 //
 // A producer that outlives the shutdown budget can still enqueue afterwards; that stays
 // spooled. If a running drain does not release the token within ctx, this drains
 // nothing rather than race it.
-func (b *Buffered) FinalDrain(ctx context.Context) {
+func (b *Buffered) FinalDrain(ctx context.Context) error {
 	if !b.acquireDrain(ctx) {
-		b.log.Warn("skipping the final disk-buffer drain: the background drain did not stop within the shutdown budget; " +
-			"the spool is durable and redelivers on the next start")
-		return
+		return b.left("the background drain did not stop in time")
 	}
 	defer b.releaseDrain()
 	var wg sync.WaitGroup
@@ -236,4 +235,26 @@ func (b *Buffered) FinalDrain(ctx context.Context) {
 		wg.Go(func() { run(ctx) })
 	}
 	wg.Wait()
+	return b.left("it could not be delivered in time")
+}
+
+// left returns an error that says how much every spool still holds, nil for nothing.
+func (b *Buffered) left(why string) error {
+	var held []string
+	for _, s := range []struct {
+		kind string
+		buf  *Buffer
+	}{{"logs", b.logs.bufOf()}, {"metrics", b.metrics.bufOf()}, {"traces", b.traces.bufOf()}} {
+		if s.buf == nil {
+			continue
+		}
+		if st := s.buf.stats(); st.Backlog > 0 {
+			held = append(held, fmt.Sprintf("%s: %d batches, %d bytes", s.kind, st.Backlog, st.BacklogBytes))
+		}
+	}
+	if len(held) == 0 {
+		return nil
+	}
+	return fmt.Errorf("telemetry left in the disk buffer, which delivers it on the next start on this node (%s): %s",
+		strings.Join(held, "; "), why)
 }

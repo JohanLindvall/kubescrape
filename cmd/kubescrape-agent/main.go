@@ -296,12 +296,9 @@ func start(ctx context.Context, lc *lifecycle.Lifecycle, fileCfg agentConfig, cc
 		}
 		buffered := otlpexport.NewBuffered(exporter, logBuf, metricBuf, traceBuf, *otlpBackoff, log)
 		lc.Add(lifecycle.Spool, lifecycle.Part{
-			Name: "disk buffer",
-			Run:  buffered.Run,
-			Final: func(ctx context.Context) error {
-				buffered.FinalDrain(ctx)
-				return nil
-			},
+			Name:  "disk buffer",
+			Run:   buffered.Run,
+			Final: buffered.FinalDrain,
 		})
 		out = buffered
 		// Shows a filling buffer before it starts refusing writes.

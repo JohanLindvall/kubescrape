@@ -44,8 +44,7 @@ func fakeMountinfo(t *testing.T, lines string) {
 	}
 }
 
-// The last entry at a mount point is the visible one, and the kernel octal-escapes
-// paths.
+// The last entry at a mount point is the visible one.
 func TestCgroupMountShadowedReadsTheVisibleMount(t *testing.T) {
 	fakeCgroup(t, "0::/\n", map[string]string{})
 	for _, tc := range []struct {
@@ -68,8 +67,9 @@ func TestCgroupMountShadowedReadsTheVisibleMount(t *testing.T) {
 			}
 		})
 	}
-	if got := unescapeMountinfo(`/a\040b\134c`); got != `/a b\c` {
-		t.Errorf("unescapeMountinfo = %q", got)
+	fakeMountinfo(t, `30 25 0:26 /../a\040b %s rw - cgroup2 cgroup2 rw`+"\n")
+	if root, shadowed := cgroupMountShadowed(); !shadowed || root != `/../a\040b` {
+		t.Errorf("root = %q, shadowed = %v; want the root as the kernel writes it", root, shadowed)
 	}
 }
 

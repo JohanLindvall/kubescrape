@@ -181,27 +181,30 @@ traces: |
 	}
 }
 
-// An unfinished or clock-skewed span has duration 0, the rule
+// An unfinished, unstarted or clock-skewed span has duration 0, the rule
 // cumagg.SpanSeconds and tailsample's latency policy apply, in both the traces
 // batch and the sample hook. end-start would feed large negatives into
 // histograms and make decide() disagree with the latency policy.
 func TestUnfinishedAndSkewedSpansReadAsZeroDuration(t *testing.T) {
 	start := time.Unix(1_700_000_000, 0)
+	started := pcommon.NewTimestampFromTime(start)
 	for _, tc := range []struct {
-		name string
-		end  pcommon.Timestamp
-		want float64
+		name  string
+		start pcommon.Timestamp
+		end   pcommon.Timestamp
+		want  float64
 	}{
-		{"unfinished", 0, 0},
-		{"clock-skewed", pcommon.NewTimestampFromTime(start.Add(-time.Second)), 0},
-		{"instantaneous", pcommon.NewTimestampFromTime(start), 0},
-		{"ordinary", pcommon.NewTimestampFromTime(start.Add(1500 * time.Microsecond)), 1.5},
+		{"no start", 0, started, 0},
+		{"unfinished", started, 0, 0},
+		{"clock-skewed", started, pcommon.NewTimestampFromTime(start.Add(-time.Second)), 0},
+		{"instantaneous", started, started, 0},
+		{"ordinary", started, pcommon.NewTimestampFromTime(start.Add(1500 * time.Microsecond)), 1.5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			td := ptrace.NewTraces()
 			rs := td.ResourceSpans().AppendEmpty()
 			sp := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
-			sp.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
+			sp.SetStartTimestamp(tc.start)
 			sp.SetEndTimestamp(tc.end)
 
 			// The traces batch.

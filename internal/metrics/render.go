@@ -85,19 +85,15 @@ func renderSeries(scope pmetric.ScopeMetrics, s *series, samples []sample, ts ti
 	}
 }
 
-// startOf renders sample.start as an OTLP timestamp, clamped to the point's own. An
-// export reads its clock before the first snapshot, so a sample admitted in between
-// starts after ts, which OTLP forbids. (cumagg.ClampStart is the same rule; importing it
-// would be a cycle.) sample.start is untouched, so the next export renders the true start.
+// startOf renders sample.start as an OTLP timestamp, or 0, which omits it, unless it is
+// before the point's own time: an export reads its clock before the first snapshot, so a
+// sample admitted in between starts after ts. (cumagg.StartBefore is the same rule;
+// importing it would be a cycle.) sample.start is untouched, so a later export renders it.
 func startOf(s sample, ts time.Time) pcommon.Timestamp {
-	now := pcommon.Timestamp(ts.UnixNano())
-	if s.start <= 0 {
-		return now
+	if s.start <= 0 || !time.Unix(s.start, 0).Before(ts) {
+		return 0
 	}
-	if start := pcommon.Timestamp(time.Unix(s.start, 0).UnixNano()); start < now {
-		return start
-	}
-	return now
+	return pcommon.Timestamp(time.Unix(s.start, 0).UnixNano())
 }
 
 // baselineBack is how far before the export the older of a counter's two synthetic
@@ -114,7 +110,8 @@ func renderNumber(dps pmetric.NumberDataPointSlice, samples []sample, ts time.Ti
 	now := pcommon.Timestamp(ts.UnixNano())
 	for _, s := range samples {
 		start := startOf(s, ts)
-		if counter && s.initial {
+		// With no start there is nothing to keep the zeros after.
+		if counter && s.initial && start != 0 {
 			baselineZeros(dps, s.labels, start, ts)
 		}
 		dp := dps.AppendEmpty()

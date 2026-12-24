@@ -674,6 +674,7 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 
 	r.Record(edge("frontend", "checkout"))
 	r.Record(edge("frontend", "checkout"))
+	now = now.Add(time.Second) // a start equal to the export's time is omitted
 	exp := &capExporter{}
 	export(t, r, exp)
 	first := exp.last(t)["traces_service_graph_request_total"].Sum().DataPoints().At(0)
@@ -689,7 +690,9 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 	}
 
 	now = now.Add(time.Minute)
+	recreated := now
 	r.Record(edge("frontend", "checkout"))
+	now = now.Add(time.Second)
 	export(t, r, exp)
 	again := exp.last(t)["traces_service_graph_request_total"].Sum().DataPoints().At(0)
 	if again.IntValue() != 1 {
@@ -699,15 +702,15 @@ func TestReCreatedSeriesGetsFreshStartTimestamp(t *testing.T) {
 		t.Errorf("start timestamp %v did not advance past %v; a restarted counter under the old start reads as a decrease",
 			again.StartTimestamp(), firstStart)
 	}
-	if want := pcommon.NewTimestampFromTime(now); again.StartTimestamp() != want {
+	if want := pcommon.NewTimestampFromTime(recreated); again.StartTimestamp() != want {
 		t.Errorf("start timestamp = %v, want the re-creation time %v", again.StartTimestamp(), want)
 	}
 }
 
 // A series admitted between Export's clock read and the snapshot has a start later
-// than the payload's timestamp. Its first export must clamp the start, or the
+// than the payload's timestamp. Its first export must omit the start, or the
 // cumulative interval is inverted; later exports render the true start.
-func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
+func TestStartOmittedWhenSeriesAdmittedDuringExport(t *testing.T) {
 	r := NewRegistry(Config{}, nil)
 	admitted := t0.Add(time.Second) // the receive goroutine's later clock read
 	fixedClock(r, &admitted)
@@ -715,7 +718,7 @@ func TestStartClampedWhenSeriesAdmittedDuringExport(t *testing.T) {
 
 	// Render with the export's earlier clock read.
 	exportTS := pcommon.NewTimestampFromTime(t0)
-	assertPointStamps(t, r.store.Render(pcommon.NewResource(), t0), exportTS, exportTS)
+	assertPointStamps(t, r.store.Render(pcommon.NewResource(), t0), 0, exportTS)
 
 	next := t0.Add(2 * time.Second)
 	assertPointStamps(t, r.store.Render(pcommon.NewResource(), next),

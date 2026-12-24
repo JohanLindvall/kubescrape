@@ -103,6 +103,19 @@ func consumerSpan(dur float64, attrs map[string]string) sgSpan {
 		traceID: traceID(1), spanID: spanID(2), parentID: spanID(1), attrs: attrs}
 }
 
+// Without the guard the epoch offset would be the duration, and would stay in the sum.
+func TestSpanWithoutAStartHasZeroDuration(t *testing.T) {
+	p, sink, _ := newTestProcessor(t, Config{})
+	for service, sp := range map[string]sgSpan{"frontend": clientSpan(0.2, nil), "checkout": serverSpan(0.1, nil)} {
+		td := sgTraces(service, sp)
+		td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SetStartTimestamp(0)
+		p.Consume(td)
+	}
+	if e := sink.only(t); e.ClientSeconds != 0 || e.ServerSeconds != 0 {
+		t.Fatalf("client, server seconds = %v, %v, want 0, 0", e.ClientSeconds, e.ServerSeconds)
+	}
+}
+
 func TestConsumePairsAcrossBatches(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

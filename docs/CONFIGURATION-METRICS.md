@@ -27,6 +27,8 @@ Series filters and target splitters live in the `metrics` section of `-config`
 Histograms and summaries are converted to proper OTLP Histogram/Summary
 points (de-cumulated buckets, explicit bounds, quantiles); counters become
 cumulative monotonic sums.
+Their start time is the agent's own start. A sample whose
+exposition timestamp is not later than that is exported without a start time.
 
 Per-target outcomes — pipeline, URL, source, monitor, up, error, duration,
 samples, scrape time — are served on `GET /debug/targets` (failures first,

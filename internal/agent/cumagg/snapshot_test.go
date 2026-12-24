@@ -99,7 +99,7 @@ func (h *snapHarness) render(sm pmetric.ScopeMetrics, now time.Time) {
 	ts := pcommon.NewTimestampFromTime(now)
 	dps := HistMetric(sm, "latency", "")
 	for i := range snap {
-		PutHistPoint(dps.AppendEmpty(), &snap[i].lat, h.bounds, ClampStart(pcommon.NewTimestampFromTime(snap[i].start), ts), ts)
+		PutHistPoint(dps.AppendEmpty(), &snap[i].lat, h.bounds, StartBefore(pcommon.NewTimestampFromTime(snap[i].start), ts), ts)
 	}
 }
 

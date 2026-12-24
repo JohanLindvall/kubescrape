@@ -2,9 +2,9 @@
 
 package metrics
 
-// A cumulative point's StartTimeUnixNano must never be AFTER its TimeUnixNano. An
+// A point's StartTimeUnixNano must be before its TimeUnixNano, or be omitted. An
 // export reads its clock once, before the first snapshot, so a sample admitted after
-// that carries a LATER start (see startOf, and cumagg's ClampStart).
+// that carries a LATER start (see startOf, and cumagg's StartBefore).
 //
 // Every kind is pinned: a counter's start is backdated three minutes
 // (counterBaselineSeconds), which hides the inversion. The window is reproduced by
@@ -57,9 +57,9 @@ func forEachPointStart(exp *capExporter, fn func(name string, start, ts pcommon.
 	}
 }
 
-// OTLP requires a cumulative point's start at or before its time; a consumer may
-// reject the payload or read the inversion as a reset.
-func TestStartNeverExceedsThePointTimestamp(t *testing.T) {
+// A consumer may reject a start after the point's time, and reads one equal to it as a
+// reset. While the clock is stepped back, that would be a reset on every export.
+func TestStartIsBeforeThePointTimestampOrOmitted(t *testing.T) {
 	// The series clock runs an hour ahead of the wall clock Export reads.
 	setTimeForTest(time.Now().Add(time.Hour))
 	defer testEpoch.Store(0)
@@ -83,19 +83,18 @@ func TestStartNeverExceedsThePointTimestamp(t *testing.T) {
 	points := 0
 	forEachPointStart(exp, func(name string, start, ts pcommon.Timestamp) {
 		points++
-		if start > ts {
-			t.Errorf("%s: start %d is AFTER the point timestamp %d — an inverted cumulative point, "+
-				"which OTLP forbids and a consumer may reject or read as a reset", name, start, ts)
+		if start >= ts {
+			t.Errorf("%s: start %d is not before the point timestamp %d", name, start, ts)
 		}
 	})
-	if points == 0 {
-		t.Fatal("no data points exported")
+	if points != 4 {
+		t.Fatalf("points = %d, want one per metric: a baseline zero could precede the stream", points)
 	}
 }
 
 // The self-metrics Registry renders through the same startOf and reads its clock in
 // the same place.
-func TestRegistryStartNeverExceedsThePointTimestamp(t *testing.T) {
+func TestRegistryStartIsBeforeThePointTimestampOrOmitted(t *testing.T) {
 	setTimeForTest(time.Now().Add(time.Hour))
 	defer testEpoch.Store(0)
 
@@ -125,8 +124,8 @@ func TestRegistryStartNeverExceedsThePointTimestamp(t *testing.T) {
 	points := 0
 	forEachPointStart(exp, func(name string, start, ts pcommon.Timestamp) {
 		points++
-		if start > ts {
-			t.Errorf("%s: self-metric start %d is AFTER the point timestamp %d", name, start, ts)
+		if start >= ts {
+			t.Errorf("%s: self-metric start %d is not before the point timestamp %d", name, start, ts)
 		}
 	})
 	if points == 0 {

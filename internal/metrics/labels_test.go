@@ -4,6 +4,7 @@ package metrics
 
 import (
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/JohanLindvall/haste/xxh3"
@@ -191,5 +192,37 @@ func TestXor128IsItsOwnInverse(t *testing.T) {
 				t.Errorf("xor128(xor128(%v, %v), %v) = %v, want %v", a, b, b, got, a)
 			}
 		}
+	}
+}
+
+// Where a long value is cut is part of a series' identity.
+func TestLongLabelValuesAreCutAtTheSameByte(t *testing.T) {
+	for _, tt := range []struct {
+		name, value string
+		want        int
+	}{
+		{"at the bound", strings.Repeat("a", 256), 256},
+		{"ASCII", strings.Repeat("a", 257), 256},
+		{"rune ends at the bound", strings.Repeat("a", 253) + "€€", 256},
+		{"rune straddles the bound", strings.Repeat("a", 255) + "€", 255},
+		{"four-byte rune straddles the bound", strings.Repeat("a", 253) + "😀", 253},
+		{"no rune boundary", strings.Repeat("\x80", 300), 256},
+		{"lead byte, then no boundary", "\xe2" + strings.Repeat("\x80", 300), 256},
+		{"boundary far below the bound", "ab" + strings.Repeat("\x80", 300), 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			want := tt.value[:tt.want]
+			if got, _ := (labels{}).set("k", tt.value).get("k"); got != want {
+				t.Errorf("a label is cut to %d bytes, want %d", len(got), tt.want)
+			}
+			res := pcommon.NewMap()
+			res.PutStr("k", tt.value)
+			if got, _ := resourceIdentity(res, nil).get("k"); got != want {
+				t.Errorf("a resource value is cut to %d bytes, want %d", len(got), tt.want)
+			}
+			if resourceAccum(res) != (labels{{"k", want}}).resAccum() {
+				t.Error("a resource is not hashed as the value it renders")
+			}
+		})
 	}
 }

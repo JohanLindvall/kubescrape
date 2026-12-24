@@ -4,7 +4,10 @@ package cumagg
 
 import (
 	"strconv"
+	"strings"
 	"testing"
+
+	"go.opentelemetry.io/collector/pdata/pcommon"
 )
 
 // The series key is rebuilt for every span and completed edge, so its encoding is
@@ -32,6 +35,39 @@ func BenchmarkAppendKeyPart(b *testing.B) {
 					key = AppendKeyPart(key, p)
 				}
 				sink = len(key)
+			}
+		})
+	}
+}
+
+// The bound applied to a value on its way into a key and into a kept label.
+var cutCases = []struct{ name, value string }{
+	{"short", "GET /api/v2/orders/{orderId}/shipments"},
+	{"at-bound", strings.Repeat("a", MaxLabelBytes)},
+	{"over-ascii", strings.Repeat("a", 4*MaxLabelBytes)},
+	{"over-mid-rune", strings.Repeat("a", MaxLabelBytes-1) + strings.Repeat("€", MaxLabelBytes)},
+	{"over-invalid", strings.Repeat("\x80", 4*MaxLabelBytes)},
+}
+
+func BenchmarkAppendValueKeyPart(b *testing.B) {
+	for _, tc := range cutCases {
+		b.Run(tc.name, func(b *testing.B) {
+			v := pcommon.NewValueStr(tc.value)
+			var scratch [512]byte
+			b.ReportAllocs()
+			for b.Loop() {
+				sink = len(AppendValueKeyPart(scratch[:0], v))
+			}
+		})
+	}
+}
+
+func BenchmarkRetain(b *testing.B) {
+	for _, tc := range cutCases {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				sinkStr = Retain(tc.value)
 			}
 		})
 	}

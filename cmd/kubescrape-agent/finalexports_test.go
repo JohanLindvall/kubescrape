@@ -26,6 +26,7 @@ import (
 // included, so the log-metrics export must come after those. The self-metrics come after
 // it in turn, since they carry its counters.
 func TestFinalLogMetricsExportCarriesWhatScriptsEmitOnTheFinalExports(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	config := writeFile(t, dir, "config.yaml", `
 logMetrics:
@@ -156,7 +157,7 @@ func pushClientServerCall(t *testing.T, addr string) {
 		rs := td.ResourceSpans().AppendEmpty()
 		rs.Resource().Attributes().PutStr("service.name", service)
 		s := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
-		s.SetName("call")
+		s.SetName(service + " call")
 		s.SetKind(kind)
 		s.SetTraceID(pcommon.TraceID{1})
 		s.SetSpanID(pcommon.SpanID{id})
@@ -168,16 +169,24 @@ func pushClientServerCall(t *testing.T, addr string) {
 	span("client", 1, 0, ptrace.SpanKindClient)
 	span("server", 2, 1, ptrace.SpanKindServer)
 
-	body, err := ptraceotlp.NewExportRequestFromTraces(td).MarshalProto()
+	pushOTLP(t, addr, "/v1/traces", ptraceotlp.NewExportRequestFromTraces(td))
+}
+
+// pushOTLP pushes req over OTLP/HTTP and expects it to be accepted. It waits for the
+// listener, which binds in the background.
+func pushOTLP(t *testing.T, addr, path string, req interface{ MarshalProto() ([]byte, error) }) {
+	t.Helper()
+	body, err := req.MarshalProto()
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp, err := http.Post("http://"+addr+"/v1/traces", "application/x-protobuf", bytes.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
+	var resp *http.Response
+	testsupport.WaitFor(t, "the listener on "+addr, func() bool {
+		resp, err = http.Post("http://"+addr+path, "application/x-protobuf", bytes.NewReader(body))
+		return err == nil
+	})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("pushing traces: %s", resp.Status)
+		t.Fatalf("pushing to %s: %s", path, resp.Status)
 	}
 }

@@ -18,6 +18,7 @@ import (
 
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/pmetric/pmetricotlp"
+	"go.opentelemetry.io/collector/pdata/ptrace/ptraceotlp"
 
 	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 )
@@ -64,18 +65,7 @@ type agentProcess struct {
 func startAgent(t *testing.T, args ...string) *agentProcess {
 	t.Helper()
 	listen := testsupport.FreeAddr(t)
-	a := &agentProcess{cmd: agentCommand(slices.Concat(idleAgentArgs, args, []string{"-listen=" + listen})...)}
-	a.cmd.Stdout, a.cmd.Stderr = &a.log, &a.log
-	if err := a.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = a.cmd.Process.Kill()
-		_ = a.cmd.Wait()
-		if t.Failed() {
-			t.Logf("agent log:\n%s", a.log.String())
-		}
-	})
+	a := launchAgent(t, append(args, "-listen="+listen)...)
 	testsupport.WaitFor(t, "the agent to be ready", func() bool {
 		resp, err := http.Get("http://" + listen + "/readyz")
 		if err != nil {
@@ -87,24 +77,49 @@ func startAgent(t *testing.T, args ...string) *agentProcess {
 	return a
 }
 
-// terminate sends SIGTERM and returns how the process exited. It kills an agent that
-// outlives the termination grace period of the manifests.
+// launchAgent is startAgent without the wait.
+func launchAgent(t *testing.T, args ...string) *agentProcess {
+	t.Helper()
+	a := &agentProcess{cmd: agentCommand(slices.Concat(idleAgentArgs, args)...)}
+	a.cmd.Stdout, a.cmd.Stderr = &a.log, &a.log
+	if err := a.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = a.cmd.Process.Kill()
+		_ = a.cmd.Wait()
+		if t.Failed() {
+			t.Logf("agent log:\n%s", a.log.String())
+		}
+	})
+	return a
+}
+
+// terminate sends SIGTERM and returns how the process exited.
 func (a *agentProcess) terminate(t *testing.T) error {
 	t.Helper()
 	if err := a.cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
+	return a.wait()
+}
+
+// wait returns how the process exited. It kills an agent that outlives the termination
+// grace period of the manifests.
+func (a *agentProcess) wait() error {
 	kill := time.AfterFunc(60*time.Second, func() { _ = a.cmd.Process.Kill() })
 	defer kill.Stop()
 	return a.cmd.Wait()
 }
 
-// stubCollector accepts every OTLP/HTTP push and keeps the metrics payloads.
+// stubCollector accepts every OTLP/HTTP push and keeps the metrics payloads and the
+// names of the spans.
 type stubCollector struct {
 	*httptest.Server
 
 	mu       sync.Mutex
 	payloads []pmetric.Metrics
+	spans    []string
 }
 
 func newStubCollector(t *testing.T) *stubCollector {
@@ -114,24 +129,54 @@ func newStubCollector(t *testing.T) *stubCollector {
 		w.Header().Set("Content-Type", "application/x-protobuf") // an empty body is an empty response message
 	})
 	mux.HandleFunc("POST /v1/metrics", func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(r.Body)
 		req := pmetricotlp.NewExportRequest()
-		if err == nil {
-			err = req.UnmarshalProto(body)
-		}
-		if err != nil {
-			t.Errorf("metrics push: %v", err)
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		if !readPush(t, w, r, &req) {
 			return
 		}
 		c.mu.Lock()
+		defer c.mu.Unlock()
 		c.payloads = append(c.payloads, req.Metrics())
-		c.mu.Unlock()
-		w.Header().Set("Content-Type", "application/x-protobuf")
+	})
+	mux.HandleFunc("POST /v1/traces", func(w http.ResponseWriter, r *http.Request) {
+		req := ptraceotlp.NewExportRequest()
+		if !readPush(t, w, r, &req) {
+			return
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		for _, rs := range req.Traces().ResourceSpans().All() {
+			for _, ss := range rs.ScopeSpans().All() {
+				for _, span := range ss.Spans().All() {
+					c.spans = append(c.spans, span.Name())
+				}
+			}
+		}
 	})
 	c.Server = httptest.NewServer(mux)
 	t.Cleanup(c.Close)
 	return c
+}
+
+// readPush decodes a push into req and starts its response.
+func readPush(t *testing.T, w http.ResponseWriter, r *http.Request, req interface{ UnmarshalProto([]byte) error }) bool {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return false // the agent aborted the push, and sends it again
+	}
+	if err := req.UnmarshalProto(body); err != nil {
+		t.Errorf("%s push: %v", r.URL.Path, err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	w.Header().Set("Content-Type", "application/x-protobuf")
+	return true
+}
+
+// spanNames returns the name of every span received so far, sorted.
+func (c *stubCollector) spanNames() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Sorted(slices.Values(c.spans))
 }
 
 // agentArgs point an agent at the collector.

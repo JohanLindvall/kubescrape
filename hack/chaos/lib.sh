@@ -4,14 +4,15 @@
 # Shared helpers for the chaos scenarios in this directory.
 #
 # Every scenario runs against the SHIPPED deployment that hack/e2e.sh creates
-# (deploy/kubernetes.yaml + deploy/agent.yaml + hack/otel-collector.yaml; the
-# events singleton and the trace tier are not deployed) — no bespoke overlay —
-# so what they prove is what an operator actually gets.
+# (deploy/kubernetes.yaml + deploy/agent.yaml + hack/otel-collector.yaml;
+# events-restart.sh adds deploy/events.yaml, and the trace tier is not
+# deployed) — no bespoke overlay — so what they prove is what an operator
+# actually gets.
 #
-# The three DATA-PATH scenarios (collector-outage, agent-kill, log-rotation)
-# all check the same invariant, and it is the universal one: NO GAP. A writer
-# emits densely numbered lines; at-least-once delivery means duplicates are
-# ALLOWED and expected, but a sequence number the writer produced and no pass
+# The DATA-PATH scenarios (collector-outage, agent-kill, log-rotation,
+# events-restart) all check the same invariant, and it is the universal one:
+# NO GAP. A writer emits densely numbered lines or events; at-least-once
+# delivery means duplicates are ALLOWED and expected, but a sequence number the writer produced and no pass
 # ever delivered is data loss. Counting deliveries cannot show that; only the
 # numbering can. apiserver-blackhole.sh moves no data, so it runs no writer and
 # asserts something else: that /readyz LATCHES at 200 through the outage, that
@@ -263,6 +264,79 @@ assert_no_restarts() {
     diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | grep '^[<>]' | sed 's/^/    /'
     fail "the pods matching '$sel' changed during the run (a restart, or a pod replaced) — the invariant under test was not exercised by one continuously running process"
   fi
+}
+
+# crash_container <pod> <container> — SIGKILL the container's process inside its
+# node, and wait until the kubelet has restarted it in place. Sets
+# RESTARTS_BEFORE and RESTARTS_AFTER.
+#
+# A kill inside the node beats deleting the pod: it is a genuine crash, with no
+# graceful shutdown and so no final flush — which is the case the checkpoint
+# exists for, and the kubelet restarts the container IN PLACE (same pod, same
+# sandbox, restartCount+1) rather than scheduling a replacement.
+#
+# The PID is resolved through the node's CRI, from THIS pod's container,
+# and killed by number. The two name-based spellings are both wrong, in opposite
+# directions:
+#
+#   - `sh -c "pkill -9 -f kubescrape-agent"`: kind's node image is Debian-based,
+#     so /bin/sh is dash, and dash does NOT exec-optimize `sh -c` — the forked
+#     shell's own command line matches `-f`, so pkill (which exempts only ITSELF)
+#     kills the agent and then its own parent, and `$CRI exec` returns 137 for a
+#     kill that worked.
+#   - `pkill -9 -x kubescrape-agent`: `-x` matches the kernel's `comm`, which is
+#     cut to 15 bytes (TASK_COMM_LEN) — the agent's reads `kubescrape-agen` —
+#     so a 16-byte name can never match (procps-ng says so and exits 1), and
+#     nothing is killed.
+#
+# A name cannot say WHICH agent either: an events singleton or a trace-tier
+# shard scheduled on this node runs the same binary, and a kill that also took
+# one of those would crash a pod this scenario never looks at. The container
+# PID names exactly one process, and `$CRI exec` runs `kill` directly, with no
+# wrapper shell to match or to die.
+crash_container() {
+  local pod="$1" ctr="$2" node pod_id ctr_id pid cmd
+  node=$("${KCTL[@]}" -n "$NS" get pod "$pod" -o jsonpath='{.spec.nodeName}')
+  RESTARTS_BEFORE=$("${KCTL[@]}" -n "$NS" get pod "$pod" \
+    -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null)
+  info "SIGKILLing $pod on $node (restartCount=$RESTARTS_BEFORE)"
+  pod_id=$("$CRI" exec "$node" crictl pods -q --name "^${pod}\$" --namespace "^${NS}\$" --state ready 2>/dev/null)
+  [ "$(printf '%s' "$pod_id" | grep -c .)" = 1 ] || \
+    fail "crictl on $node found $(printf '%s' "$pod_id" | grep -c .) ready sandboxes for $NS/$pod (want exactly 1) — cannot resolve the process to kill"
+  ctr_id=$("$CRI" exec "$node" crictl ps -q --pod "$pod_id" --name "^${ctr}\$" --state running 2>/dev/null)
+  [ "$(printf '%s' "$ctr_id" | grep -c .)" = 1 ] || \
+    fail "crictl on $node found no single running '$ctr' container in $pod's sandbox — cannot resolve the process to kill"
+  pid=$("$CRI" exec "$node" crictl inspect --output go-template --template '{{.info.pid}}' "$ctr_id" 2>/dev/null)
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || \
+    fail "crictl inspect on $node returned no PID for $pod's $ctr container (got '$pid')"
+  # Belt and braces: the PID must BE the agent binary, not a wrapper or a shim.
+  cmd=$("$CRI" exec "$node" cat "/proc/$pid/cmdline" 2>/dev/null | tr '\0' ' ')
+  case "$cmd" in
+    /kubescrape-agent\ *) ;;
+    *) fail "PID $pid on $node is not the agent (cmdline '${cmd:0:80}') — refusing to kill it" ;;
+  esac
+  "$CRI" exec "$node" kill -9 "$pid" || \
+    fail "kill -9 $pid ($pod's $ctr container) on $node failed — nothing was killed, so this run would prove nothing"
+  info "killed at $(date -Iseconds)"
+
+  say "waiting for the kubelet to restart the container in place"
+  # WHICH recovery path ran is part of the claim, not a detail: a force-deleted
+  # pod comes back on a fresh sandbox, which exercises startup-from-checkpoint but
+  # not the kubelet's in-place container restart. Poll for the restartCount rather
+  # than asserting once after `rollout status`: the readiness probe has its own
+  # period, so the DaemonSet can still report available for a second or two after
+  # the process is already gone.
+  RESTARTS_AFTER="${RESTARTS_BEFORE:-0}"
+  for _ in $(seq 1 60); do
+    RESTARTS_AFTER=$("${KCTL[@]}" -n "$NS" get pod "$pod" \
+      -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null)
+    [ "${RESTARTS_AFTER:-0}" -gt "${RESTARTS_BEFORE:-0}" ] && break
+    sleep 2
+  done
+  "${KCTL[@]}" -n "$NS" get pod "$pod" >/dev/null 2>&1 || \
+    fail "$pod is gone — the kill took the pod with it instead of the container, so the in-place crash-restart path was not exercised"
+  [ "${RESTARTS_AFTER:-0}" -gt "${RESTARTS_BEFORE:-0}" ] || \
+    fail "$pod's restartCount did not move (${RESTARTS_BEFORE:-0} -> ${RESTARTS_AFTER:-0}) within 120s — the agent was never killed, so a no-gap verdict would be vacuous"
 }
 
 cleanup_writers() {

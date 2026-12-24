@@ -231,16 +231,9 @@ func (p *Processor) reportUnnamed(attrs pcommon.Map, spans int) {
 //
 // It must retire everything due, not one pass's worth: the cadence promises
 // promotion within 1.5x Wait, which a bounded pass breaks once more than
-// expirePerHold are due. The mutex is released between passes.
-func (p *Processor) Sweep() { p.sweepDue(p.now()) }
-
-// SweepAll is Sweep for the shutdown path, its last chance to promote half-edges
-// whose wait has elapsed.
-func (p *Processor) SweepAll() { p.sweepDue(p.now()) }
-
-// sweepDue retires everything due at now. It terminates because wait is always
-// positive, so nothing inserted meanwhile becomes due at the same now.
-func (p *Processor) sweepDue(now time.Time) { p.store.expireInPasses(now, math.MaxInt) }
+// expirePerHold are due. The mutex is released between passes. It terminates because
+// wait is always positive, so nothing inserted meanwhile becomes due at the same now.
+func (p *Processor) Sweep() { p.store.expireInPasses(p.now(), math.MaxInt) }
 
 // spanSide classifies a span kind into the half of an edge it can be, and the
 // connection type the kind alone settles. ok is false for kinds that are not a call

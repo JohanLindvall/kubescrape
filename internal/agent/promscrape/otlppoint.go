@@ -190,15 +190,20 @@ func writeNumber(m pmetric.Metric, startTS, scrapeTS pcommon.Timestamp, s Sample
 	return dp.Attributes(), numberBytes(s), true
 }
 
-func histogramDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.HistogramDataPoint, bool) {
+func writeHistogram(m pmetric.Metric, startTS, scrapeTS pcommon.Timestamp, acc *histAcc) (attrs pcommon.Map, bytes int, ok bool) {
 	if m.Type() != pmetric.MetricTypeHistogram {
 		obs.ScrapeCollisions.Inc()
-		return pmetric.HistogramDataPoint{}, false
+		return pcommon.Map{}, 0, false
 	}
+	ts := pointTS(acc.ts, scrapeTS)
 	dp := m.Histogram().DataPoints().AppendEmpty()
 	dp.SetStartTimestamp(metrics.StartBefore(startTS, ts))
 	dp.SetTimestamp(ts)
-	return dp, true
+	fillHistogramPoint(dp, acc)
+	for _, e := range acc.exemplars {
+		setExemplar(dp.Exemplars().AppendEmpty(), e, scrapeTS)
+	}
+	return dp.Attributes(), histBytes(acc), true
 }
 
 func exponentialDataPoint(m pmetric.Metric, startTS, ts pcommon.Timestamp) (pmetric.ExponentialHistogramDataPoint, bool) {

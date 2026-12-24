@@ -143,17 +143,13 @@ func (b *batcher) addHistogram(family string, acc *histAcc) {
 	if !ok {
 		m = b.createMetric(family, acc.meta, shapeHistogram)
 	}
-	dp, ok := histogramDataPoint(m, b.startTS, pointTS(acc.ts, b.scrapeTS))
+	attrs, bytes, ok := writeHistogram(m, b.startTS, b.scrapeTS, acc)
 	if !ok {
 		return
 	}
-	fillHistogramPoint(dp, acc)
-	putLabels(dp.Attributes(), acc.labels)
-	for _, e := range acc.exemplars {
-		setExemplar(dp.Exemplars().AppendEmpty(), e, b.scrapeTS)
-	}
+	putLabels(attrs, acc.labels)
 	b.points++
-	b.bytes += histBytes(acc)
+	b.bytes += bytes
 }
 
 func (b *batcher) addExponential(family string, p expPoint) {

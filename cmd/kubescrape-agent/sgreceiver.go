@@ -45,8 +45,7 @@ const sgEnrichHeadroom = 1 << 20
 //     what the application ports admit, plus enrichment;
 //   - with a negative flag, whole payloads, so there is no cap.
 //
-// The memory is bounded elsewhere: the port is authenticated, and siblings forward
-// only what their own listeners admitted.
+// It does not bound the memory; the receiver's own budget does (hopadmit.go).
 func sgMaxRecvBytes() int {
 	ring := otlpingest.MaxPushBytes(*ingestGRPCMaxRecv) + sgEnrichHeadroom
 	n := *otlpMaxSendBytes

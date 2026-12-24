@@ -61,12 +61,12 @@ type InternalConfig struct {
 // this path never enriches, strips or re-shards. That is also why it must
 // authenticate: a forged payload would be exported as is.
 //
-// It has none of Server's admission budgets: the senders are known, and
-// MaxRecvBytes bounds each request.
+// Its admission bounds are its own, not Server's (hopadmit.go).
 type InternalReceiver struct {
 	cfg      InternalConfig
 	log      *slog.Logger
 	body     *bodyReader
+	hop      *hopAdmission
 	warnGate logdedupe.Throttle
 }
 
@@ -75,7 +75,11 @@ func NewInternalReceiver(cfg InternalConfig) *InternalReceiver {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &InternalReceiver{cfg: cfg, log: log, body: newBodyReader(int64(cfg.MaxRecvBytes))}
+	return &InternalReceiver{
+		cfg: cfg, log: log,
+		body: newBodyReader(int64(cfg.MaxRecvBytes)),
+		hop:  newHopAdmission(cfg.MaxRecvBytes, log),
+	}
 }
 
 // Run serves until ctx is cancelled and then returns nil. A listener failure is
@@ -96,18 +100,19 @@ func (r *InternalReceiver) Run(ctx context.Context) error {
 	return l.Run(ctx)
 }
 
-// internalMaxStreams bounds concurrent RPCs per connection, and so the in-flight
-// decodes of up to MaxRecvBytes each: there is no in-flight shed here.
+// internalMaxStreams bounds concurrent RPCs per connection, and so what a connection
+// can upload without a receive slot (internalStreamWindow each).
 const internalMaxStreams = 64
 
 func (r *InternalReceiver) grpcServer() *grpc.Server {
 	// No refusal hook, for the reason newBodyReader gives.
-	srv := newPushGRPCServer(r.cfg.MaxRecvBytes, internalMaxStreams, newDepthGuardCodec(nil, nil),
-		// Authenticate before grpc-go reads the message: an interceptor runs only
-		// after it is in memory.
-		grpc.InTapHandle(r.authTap),
-		grpc.UnaryInterceptor(r.authUnary),
-	)
+	srv := newPushGRPCServer(r.cfg.MaxRecvBytes, internalMaxStreams, newDepthGuardCodec(nil, r.hop),
+		append(r.hop.grpcOptions(),
+			// Authenticate before grpc-go reads the message: an interceptor runs only
+			// after it is in memory.
+			grpc.InTapHandle(r.authTap),
+			grpc.ChainUnaryInterceptor(r.authUnary, r.hop.settle),
+		)...)
 	ptraceotlp.RegisterGRPCServer(srv, &internalTracesGRPC{r: r})
 	return srv
 }
@@ -195,17 +200,12 @@ func (r *InternalReceiver) handleHTTPTraces(w http.ResponseWriter, req *http.Req
 		http.Error(w, r.unauthorizedText(), http.StatusUnauthorized)
 		return
 	}
-	body, charged, err := r.body.Read(req)
-	if err != nil {
-		writeBodyError(w, err)
-		return
-	}
-	defer r.body.Release(charged)
 	er := ptraceotlp.NewExportRequest()
-	if err := er.UnmarshalProto(body); err != nil {
-		http.Error(w, "malformed OTLP traces payload", http.StatusBadRequest)
+	charged, ok := r.hop.receiveHTTP(w, req, r.body, er.UnmarshalProto)
+	if !ok {
 		return
 	}
+	defer r.hop.budget.release(charged)
 	if err := r.cfg.Consume(req.Context(), er.Traces()); err != nil {
 		http.Error(w, err.Error(), httpForwardStatus(err))
 		return

@@ -187,6 +187,28 @@ and move in step with the senders' own error rate; the split itself is visible i
 `kubescrape_service_graph_spans_forwarded_total` (handed to another shard) and
 `..._spans_local_total` (already ours — roughly 1/N on an N-shard tier).
 
+Cannot shed does not mean cannot refuse. A shard holds each forwarded push until the
+collector has answered, so a slow collector, or most traces hashing to one shard,
+would otherwise let siblings fill its memory. The internal receiver therefore holds
+at most **96 MiB** of decoded pushes, a fixed amount that is separate from the
+application ports' budgets. A push over it is refused before it is decoded, with gRPC
+`ResourceExhausted` or HTTP 429, and the application is told to retry: nothing is
+lost, and the retry is an ordinary partial fan-out as above. Refusals count into
+`kubescrape_service_graph_over_budget_total` on the refusing shard, which also warns
+at most once a minute. A steady rate calls for a faster collector or more shards, not
+for a flag.
+
+* A typical push takes about 3.4 times its wire size of that budget. One that is
+  larger than all of it is admitted only while the shard holds no other forwarded
+  push, so raising `-ingest-grpc-max-recv-bytes` past about 26 MiB can leave the
+  largest pushes waiting for a quiet moment.
+* Uploads in progress are bounded separately: at the default cap, three are read at a
+  time and the others wait, without being refused.
+* With `tailSampling` the push is answered as soon as its spans are buffered, so
+  buffered spans are bounded by `maxSpans` and not by this budget.
+* The budgets do not add up to a guarantee. See
+  [accepted security residual 9](CONFIGURATION.md#accepted-security-residuals).
+
 The hop's receive cap is derived, not configured: the larger of
 `-otlp-max-send-bytes` and the largest push the application ports admit (the
 16 MiB OTLP/HTTP body, or `-ingest-grpc-max-recv-bytes` when raised past it),

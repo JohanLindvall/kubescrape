@@ -995,6 +995,7 @@ func startNodeInfo(ctx context.Context, meta *metaclient.Client, nodeName string
 	}
 	return selfmeta.Poll(ctx, resolve, selfmeta.PollConfig[attrs.NodeInfo]{
 		Refresh: refresh,
+		What:    "this node's metadata",
 		Initial: &attrs.NodeInfo{Name: nodeName},
 		// Clears the metadata-service readiness gate; nil when there is none.
 		OnFirst: func(*attrs.NodeInfo) {

@@ -265,6 +265,21 @@ func TestServiceGraphForwardingIsReportedOnlyOnTheTier(t *testing.T) {
 	}
 }
 
+// Explicit endpoints are the ring; a shard count left in the flags is not.
+func TestServiceGraphForwardingCountsExplicitEndpoints(t *testing.T) {
+	restoreSummaryFlags(t)
+	defer restoreServiceGraphFlags(t)()
+	*serviceGraphOn = true
+	cfg := agentConfig{ServiceGraphShards: &servicegraph.ReshardConfig{Endpoints: []string{"sg-a:4319", "sg-b:4319"}}}
+
+	for _, flag := range []int{0, 5} {
+		*serviceGraphShards = flag
+		if got := summaryLines(t, cfg)["service-graph forwarding"]["shards"]; got != "2" {
+			t.Errorf("-service-graph-shards=%d beside two explicit endpoints: shards=%q, want 2", flag, got)
+		}
+	}
+}
+
 // A gate that never clears stops the rollout silently, so the watchdog must name
 // it.
 func TestReadinessWatchWarnsAboutAGateThatWillNotClear(t *testing.T) {

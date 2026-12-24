@@ -95,9 +95,10 @@ var secretKVRegexp = regexp.MustCompile(`((?:^|[^0-9A-Za-z_.-])[0-9A-Za-z_.-]*?(
 	// neighbouring key.
 	`\[(?:[\w\s,.+-]|\\[fnrt])*\]|` +
 	// Escaped quotes (a payload stringified into a message field), plain quotes, then
-	// unquoted. Only the same kind of quote may end a quoted value: stopping at `\"`, the
+	// unquoted. An escaped quote is ended by `\"`; a `\` before anything else is content.
+	// A plain one is ended only by a bare quote of its own kind: stopping at `\"`, the
 	// other quote or a delimiter would ship the tail in clear on a line that reads as
-	// redacted. An escape is `\\[\s\S]`, not `\\.`, so that a newline does not stop it
+	// redacted. Its escape is `\\[\s\S]`, not `\\.`, so that a newline does not stop it
 	// either. A lone backslash before the closing quote over-redacts, which is accepted.
 	//
 	// Unquoted stops at closing brackets too, so that JSON stays well formed, and at a `\`

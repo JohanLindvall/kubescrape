@@ -18,9 +18,9 @@ import (
 // an agent can stamp its own pod's attributes on the telemetry about itself.
 //
 // The address comes from the connection and never from a header, which the
-// caller controls. The pod-IP index holds live pods only, so a caller on
-// hostNetwork, behind SNAT or outside the cluster gets a 404 rather than someone
-// else's identity.
+// caller controls. The pod-IP index holds live pods with an address of their
+// own, so a caller on hostNetwork, behind SNAT or outside the cluster gets a 404
+// rather than someone else's identity.
 //
 // Accepted residual: a hop that adds no forwarding header cannot be told from the
 // caller and is answered with the hop's own identity.

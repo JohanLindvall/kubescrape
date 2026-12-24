@@ -84,8 +84,9 @@ type MergeReport struct {
 // if the target has none.
 //
 // The caller must offer each endpoint to a URL at most once (internal/server's
-// monitorOffers): a second offer appends the chain again, and the target does not
-// record which endpoints were folded in, so it cannot be detected here.
+// monitorOffers): a second offer appends the chain and reports an auth conflict
+// again, and the target does not record which endpoints were folded in, so it
+// cannot be detected here.
 //
 // heldCost is the summed cost of the chain t already carries; the caller keeps it
 // because the target, being the wire type, cannot.

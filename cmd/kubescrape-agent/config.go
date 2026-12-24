@@ -175,7 +175,8 @@ func checkFlagValues() error {
 		{"logs-rate-burst", *logsRateBurst, *logsRateBurst != 0 && *logsRateBurst < 1,
 			"is a bucket that can never admit a line: a line spends one WHOLE token and the bucket never holds more than the burst, so pause mode stops reading every log file on this node forever (with -logs-rate-drop, every line is discarded instead). " +
 				"Pass a burst of 1 or more, or -logs-rate-burst=0 to derive it as 2x -logs-rate-limit"},
-		// time.NewTicker panics on a non-positive period, when the pipeline starts.
+		// time.NewTicker panics on a non-positive period, when the pipeline starts. The
+		// discover interval below is the same.
 		{"cgroup-stats-interval", *cgroupStatsIv, *cgroupStatsIv <= 0,
 			fmt.Sprintf("is not a sampling period: this flag has no spelling for 'as fast as possible' or for 'off' (-cgroup-stats=false is off). "+
 				"Pass a positive duration well below -scrape-interval, which is the window the distribution describes (the default is %s)", cgroupstats.DefaultInterval)},

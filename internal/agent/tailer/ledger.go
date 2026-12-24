@@ -32,7 +32,9 @@ type logItem struct {
 }
 
 // ledger is one file's offset accounting across its two pipeline stages; it is
-// embedded in file.
+// embedded in file. It owns the commit frontiers of the live file and of the segments:
+// lines are fed or skipped, claim and settle commit an export, and newIncarnation,
+// rotate and rewind say what happened to the rest. It does no I/O.
 //
 // The checkpoint must never advance past watermark(), the lowest position still
 // buffered, or a crash skips un-exported lines. The multiline package hands the
@@ -107,8 +109,8 @@ func (l *ledger) rereadTail() int64 {
 // oversized line, or a restart could resume mid-line.
 func (l *ledger) skip(end int64) { l.skipEnd = end }
 
-// absorbSkipped advances committed across skipped lines, which no entry can commit. fedEnd() == committed proves that no
-// tail line is still buffered or unflushed.
+// absorbSkipped advances committed across skipped lines, which no entry can commit.
+// fedEnd() == committed proves that no tail line is still buffered or unflushed.
 func (l *ledger) absorbSkipped() {
 	if l.skipEnd > l.committed && l.fedEnd() == l.committed {
 		l.committed = l.skipEnd
@@ -174,7 +176,7 @@ func (l *ledger) rewind() {
 	// The re-read claims these again. The tail id stays the same, so if the content
 	// were replaced in place now, a stale high would commit unexported bytes.
 	l.exportedHighs = nil
-	l.rereadTail()
+	l.skipEnd = 0
 	l.segmentsFed = false
 	// skipTo/discarding must reset with fedTo: resuming at skipTo would
 	// lose the purged lines below it.

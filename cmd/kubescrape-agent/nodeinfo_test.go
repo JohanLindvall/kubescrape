@@ -11,10 +11,13 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/JohanLindvall/kubescrape/internal/cli"
+	"github.com/JohanLindvall/kubescrape/internal/testsupport"
 	"github.com/JohanLindvall/kubescrape/pkg/kubemeta"
 	"github.com/JohanLindvall/kubescrape/pkg/metaclient"
 )
@@ -82,6 +85,22 @@ func TestStartNodeInfoZeroRefreshMakesNoRequest(t *testing.T) {
 		}
 		if n := transport.n.Load(); n != 0 {
 			t.Fatalf("%d requests with the lookup disabled", n)
+		}
+	})
+}
+
+// The agent also polls its own pod's metadata, so the warning must say which
+// lookup failed.
+func TestStartNodeInfoWarningNamesTheNodeMetadata(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Serves no node, so every lookup is a 404.
+		meta := metaclient.New(metaclient.Config{Base: "http://metadata", Timeout: 5 * time.Second,
+			Transport: http.NewFileTransport(http.Dir(t.TempDir()))})
+		var buf testsupport.LogBuffer
+		startNodeInfo(t.Context(), meta, "node1", time.Minute, slog.New(cli.NewLogfmtHandler(&buf, slog.LevelInfo)), nil)
+		synctest.Wait()
+		if got := buf.String(); !strings.Contains(got, "resolving this node's metadata failed") {
+			t.Errorf("the warning does not name the node metadata:\n%s", got)
 		}
 	})
 }

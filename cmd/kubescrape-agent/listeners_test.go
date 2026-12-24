@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -117,6 +118,30 @@ func TestValidateConfigRefusesAnyTwoListenersOnOneAddress(t *testing.T) {
 	*listen, *metricsListen, *pprofListen = "", "", ""
 	if err := validateConfig(agentConfig{}, ""); err != nil {
 		t.Fatalf("three disabled listeners were read as a collision: %v", err)
+	}
+}
+
+// An address that parses as host:port can still fail at bind, whose error does not
+// name the flag.
+func TestValidateConfigRefusesAddressesThatCannotBeBound(t *testing.T) {
+	defer restoreServiceGraphFlags(t)()
+	on := *ingestOn
+	defer func() { *ingestOn = on }()
+	*ingestOn, *serviceGraphOn = true, false
+
+	for name, addr := range map[string]*string{
+		"-listen": listen, "-metrics-listen": metricsListen, "-pprof-listen": pprofListen,
+		"-ingest-grpc-endpoint": ingestGRPC, "-ingest-http-endpoint": ingestHTTP,
+	} {
+		old := *addr
+		for _, bad := range []string{" :9099", ":9099 ", " ", ":99999", ":-1", ":abc"} {
+			*addr = bad
+			err := validateConfig(agentConfig{}, "")
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%s %q", name, bad)) {
+				t.Errorf("%s=%q: err = %v, want a refusal naming the flag and its value", name, bad, err)
+			}
+		}
+		*addr = old
 	}
 }
 

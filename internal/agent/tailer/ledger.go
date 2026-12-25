@@ -9,6 +9,8 @@ import (
 	"os"
 	"slices"
 	"time"
+
+	"github.com/JohanLindvall/kubescrape/internal/agent/positions"
 )
 
 // pos is a byte position qualified by the segment (file incarnation) it lives
@@ -30,7 +32,16 @@ type logItem struct {
 }
 
 // ledger is one file's offset accounting across its two pipeline stages; it is
-// embedded in file.
+// embedded in file. It owns the commit frontiers of the live file and of the segments:
+//
+//   - restore resumes at a stored position;
+//   - lines are fed (streamState) or skipped, and absorbSkipped passes the frontier over
+//     the skipped ones;
+//   - claim and settle commit an export;
+//   - newIncarnation, rotate and rotateUnread say that the path has other content;
+//   - discardLive and rewindTail say that what is not committed is read again.
+//
+// It does no I/O.
 //
 // The checkpoint must never advance past watermark(), the lowest position still
 // buffered, or a crash skips un-exported lines. The multiline package hands the
@@ -40,9 +51,20 @@ type logItem struct {
 // A group straddling a rename rotation is carried into the new inode; its old
 // lines commit to their own segment, never to the new tail. segments (oldest
 // first, checkpointed) are the rotated-away incarnations still owed. While
-// segmentsFed is false their ranges are re-read before the new inode.
+// segmentsFed is false, the ranges of those not fed are re-read before the new inode.
 type ledger struct {
 	streams []*streamState
+
+	// committed is the tail's commit frontier.
+	committed int64
+	// skipEnd is the end of the newest skipped line. absorbSkipped moves committed
+	// past a trailing run of them; otherwise a restart would re-deliver dropped lines.
+	skipEnd int64
+	// exportedHighs are the ends of exported entries whose commit was withheld by
+	// a group still buffered on another stream; the next settle offers them again.
+	// Keyed by segment id: a single maximum would lose an older segment's high,
+	// and that segment could then never retire.
+	exportedHighs map[int]int64
 
 	// segSeq issues segment ids; tail is the live file's. A truncation starts a
 	// new tail without recording the old segment, and batch entries naming the
@@ -64,26 +86,41 @@ func (l *ledger) curSeg() int {
 	return l.tail
 }
 
+// frontier returns the tail's commit frontier.
+func (l *ledger) frontier() int64 { return l.committed }
+
 // fedEnd returns the last fed line boundary of the tail, floored at committed.
 // Skipped bytes past it (a torn fragment, blank, rate-dropped or oversized
 // lines) never commit through an entry, so completion conditions (segment `to`,
 // goneEnd) must compare against this, never readPos.
-func (f *file) fedEnd() int64 {
-	end := f.committed
-	for _, st := range f.streams {
-		if st.lastEnd.seg == f.tail && st.lastEnd.off > end {
+func (l *ledger) fedEnd() int64 {
+	end := l.committed
+	for _, st := range l.streams {
+		if st.lastEnd.seg == l.tail && st.lastEnd.off > end {
 			end = st.lastEnd.off
 		}
 	}
 	return end
 }
 
-// absorbSkipped advances committed across bytes that were read but never fed
-// (file.skipEnd), which no entry can commit. fedEnd() == committed proves that no
-// tail line is still buffered or unflushed.
-func (f *file) absorbSkipped() {
-	if f.skipEnd > f.committed && f.fedEnd() == f.committed {
-		f.committed = f.skipEnd
+// rewindTail forgets the lines skipped past the tail's frontier and returns the frontier,
+// from where the tail is to be read again. A stale skipEnd would let absorbSkipped move
+// committed over lines that are about to be fed.
+func (l *ledger) rewindTail() int64 {
+	l.skipEnd = 0
+	return l.committed
+}
+
+// skip records the end of a line that was read but is not fed: rate-dropped, blank or
+// oversized. end must be a line boundary, never a position inside an unfinished
+// oversized line, or a restart could resume mid-line.
+func (l *ledger) skip(end int64) { l.skipEnd = end }
+
+// absorbSkipped advances committed across skipped lines, which no entry can commit.
+// fedEnd() == committed proves that no tail line is still buffered or unflushed.
+func (l *ledger) absorbSkipped() {
+	if l.skipEnd > l.committed && l.fedEnd() == l.committed {
+		l.committed = l.skipEnd
 	}
 }
 
@@ -138,10 +175,15 @@ func (l *ledger) state(key string) *streamState {
 // pointers.
 func (l *ledger) resetStreams() { l.streams = nil }
 
-// purgeSegmentFeeds records that the pipeline's lines were discarded unemitted,
-// so incomplete segments are re-read from committed before the new inode. Not
-// for a drained pipeline, whose lines are still live.
-func (l *ledger) purgeSegmentFeeds() {
+// discardLive records that the pipeline's lines were discarded unemitted, so that
+// everything past the frontiers is read again, the segments before the tail. Not for
+// a drained pipeline, whose lines are still live.
+func (l *ledger) discardLive() {
+	l.resetStreams()
+	// The re-read claims these again. The tail id stays the same, so if the content
+	// were replaced in place now, a stale high would commit unexported bytes.
+	l.exportedHighs = nil
+	l.skipEnd = 0
 	l.segmentsFed = false
 	// skipTo/discarding must reset with fedTo: resuming at skipTo would
 	// lose the purged lines below it.
@@ -152,9 +194,71 @@ func (l *ledger) purgeSegmentFeeds() {
 	}
 }
 
-func (l *ledger) newTail() {
+// replayDone reports whether no segment is left to replay, so that the tail may be fed.
+func (l *ledger) replayDone() bool { return len(l.segments) == 0 || l.segmentsFed }
+
+// restore resumes at a stored position: the offset in the live file, and the ranges
+// still owed of rotated-away ones, oldest first.
+func (l *ledger) restore(off int64, pending []positions.Prefix) {
+	for _, p := range pending {
+		l.segSeq++
+		l.segments = append(l.segments, &segment{
+			id:        l.segSeq,
+			inode:     p.Inode,
+			fp:        fingerprint{Len: p.FingerprintLen, Hash: p.FingerprintHash},
+			committed: p.From,
+			to:        p.To,
+		})
+	}
+	l.newIncarnation()
+	l.committed = off
+}
+
+// newIncarnation starts a new tail at offset 0, for a path whose content was replaced.
+// The old tail is gone with its content, so entries naming it commit nothing. The
+// pipeline's lines stay live.
+func (l *ledger) newIncarnation() {
 	l.segSeq++
 	l.tail = l.segSeq
+	l.committed = 0
+	l.skipEnd = 0
+}
+
+// rotate is newIncarnation for a file that was renamed away. If the old tail still owes
+// lines, it is recorded as a segment and returned, for the caller to attach the file.
+// drained reports whether the file was read to its end.
+//
+// Withheld commits are kept, because the old tail's belong to that segment.
+func (l *ledger) rotate(inode uint64, fp fingerprint, drained bool) *segment {
+	// Not the read position: bytes never fed never commit, and the segment could then
+	// never retire.
+	end := l.fedEnd()
+	var sg *segment
+	if !drained {
+		// The replay pins the end at EOF. fedTo keeps it from delivering twice what
+		// was fed. After a flush failure fedEnd is back at committed.
+		sg = l.record(&segment{inode: inode, fp: fp, fedTo: end, to: -1})
+	} else if end > l.committed {
+		// The rotated file is the only copy of [committed, end) if the export fails.
+		sg = l.record(&segment{inode: inode, fp: fp, to: end, fed: true})
+	}
+	l.newIncarnation()
+	return sg
+}
+
+// rotateUnread is rotate for a file of which nothing past the frontier was read.
+func (l *ledger) rotateUnread(inode uint64, fp fingerprint) {
+	l.record(&segment{inode: inode, fp: fp, to: -1})
+	l.newIncarnation()
+}
+
+// record makes sg the tail's segment. Older segments keep their feed state: what was
+// live still is, and after a failed export their lines are not.
+func (l *ledger) record(sg *segment) *segment {
+	l.segmentsFed = l.replayDone() && sg.fed
+	sg.id, sg.committed = l.tail, l.committed
+	l.segments = append(l.segments, sg)
+	return sg
 }
 
 // segmentByID resolves a recorded segment; nil for the tail and for dead ids
@@ -170,14 +274,93 @@ func (l *ledger) segmentByID(id int) *segment {
 
 // committedIn resolves the commit frontier of segment id seg; ok=false for a dead
 // id.
-func (f *file) committedIn(seg int) (int64, bool) {
-	if seg == f.tail {
-		return f.committed, true
+func (l *ledger) committedIn(seg int) (int64, bool) {
+	if seg == l.tail {
+		return l.committed, true
 	}
-	if s := f.segmentByID(seg); s != nil {
+	if s := l.segmentByID(seg); s != nil {
 		return s.committed, true
 	}
 	return 0, false
+}
+
+// claims are the positions one export covers in one file, by segment id. A position in
+// a dead segment commits nothing.
+type claims map[int]int64
+
+// claim adds one entry to c. Segments the entry traversed are claimed through their
+// recorded end, but only when fed: a budget-cut replay leaves part of one unread, and
+// committing it would lose those lines. Test segment.fed, not segmentsFed, which is
+// false during every mid-replay flush: the claim is never offered again, so the segment
+// could not retire.
+func (l *ledger) claim(c claims, start, end pos) {
+	if end.off > c[end.seg] {
+		c[end.seg] = end.off
+	}
+	if start.seg != end.seg {
+		for _, sg := range l.segments {
+			if sg.id >= start.seg && sg.id < end.seg && sg.fed && sg.to > c[sg.id] {
+				c[sg.id] = sg.to
+			}
+		}
+	}
+}
+
+// settle commits what a delivered or permanently rejected export claimed, as far as
+// nothing before it is still buffered. It returns the segments this completes, whose
+// files the caller must close. It adds the withheld positions of earlier exports to c.
+func (l *ledger) settle(c claims) (retired []*segment) {
+	for seg, off := range l.exportedHighs {
+		if off > c[seg] {
+			c[seg] = off
+		}
+	}
+	l.exportedHighs = nil
+	wm, buffered := l.watermark()
+	for seg, off := range c {
+		// Older segments than the watermark's are unconstrained.
+		to := off
+		if buffered && wm.seg < seg {
+			to = 0
+		} else if buffered && wm.seg == seg {
+			to = min(off, wm.off)
+		}
+		if sg := l.commit(seg, to); sg != nil {
+			retired = append(retired, sg)
+		}
+		// Not for a dead id, which would be offered again forever.
+		if committed, ok := l.committedIn(seg); ok && off > committed {
+			if l.exportedHighs == nil {
+				l.exportedHighs = make(map[int]int64, 1)
+			}
+			l.exportedHighs[seg] = off
+		}
+	}
+	// This may have covered the last fed line ahead of skipped bytes. On a quiet file
+	// nothing else would move committed past them.
+	l.absorbSkipped()
+	return retired
+}
+
+// commit moves a segment's frontier up to off. It drops and returns a segment whose whole
+// range is then committed.
+func (l *ledger) commit(seg int, off int64) *segment {
+	if seg == l.tail {
+		l.committed = max(l.committed, off)
+		return nil
+	}
+	s := l.segmentByID(seg)
+	if s == nil || off <= s.committed {
+		return nil
+	}
+	s.committed = off
+	// to < 0 is open-ended. Without this check the first commit would retire the
+	// segment and lose the rest of its range.
+	if s.to < 0 || s.committed < s.to {
+		return nil
+	}
+	l.drop(s)
+	return s
 }
 
 // segment is a rotated-away file incarnation whose byte range is not yet fully
@@ -189,7 +372,7 @@ type segment struct {
 	// fed reports whether the owed range is live (in the pipeline or the unflushed
 	// batch), so an entry traversing the segment covers it through to. Per
 	// segment, because segmentsFed stays false until the whole replay pass
-	// finishes (see proposeCandidates).
+	// finishes (see claim).
 	fed bool
 	// [committed, to) is the range still owed; the segment retires once
 	// committed reaches to. A negative to is open-ended: the end was never
@@ -230,29 +413,34 @@ func (f *file) retainedFds() int {
 	return n
 }
 
-// retire closes a segment's fd and drops it from the list. Only for a segment
-// that is fully committed or given up on: the fd may be the last handle to an
-// unlinked inode.
-func (f *file) retire(s *segment) {
+func (l *ledger) drop(s *segment) {
+	l.segments = slices.DeleteFunc(l.segments, func(x *segment) bool { return x == s })
+}
+
+// closeFd is only for a segment that is fully committed or given up on: the fd may
+// be the last handle to an unlinked inode.
+func (s *segment) closeFd() {
 	if s.fd != nil {
 		_ = s.fd.Close()
 		s.fd = nil
 	}
-	f.segments = slices.DeleteFunc(f.segments, func(x *segment) bool { return x == s })
+}
+
+// retire gives up on a segment.
+func (f *file) retire(s *segment) {
+	f.drop(s)
+	s.closeFd()
 }
 
 func (f *file) closeSegments() {
 	for _, s := range f.segments {
-		if s.fd != nil {
-			_ = s.fd.Close()
-			s.fd = nil
-		}
+		s.closeFd()
 	}
 	f.segments = nil
 }
 
 // watermark returns the lowest position still buffered in the pipeline;
-// committed offsets must not advance past it.
+// commit frontiers must not advance past it.
 func (l *ledger) watermark() (pos, bool) {
 	var wm pos
 	found := false

@@ -172,6 +172,8 @@ func (r *FailureReporter) noteRejected(signal string, err error) {
 // note404 is the hint for a 404 on either protocol (see grpcHTTP404).
 const note404 = "the endpoint answered 404 (no such path); check the endpoint's base URL, and over gRPC whether an ingress or proxy in front of the collector lacks a route for it (retried, in case a rollout is reprogramming its routes)"
 
+const noteBackPressure = "the collector is back-pressuring or unavailable; the payload is retried"
+
 // Diagnose names the likeliest cause of an export failure, for the `note` key. An
 // unrecognised error gets no note: a wrong hint costs more than a missing one.
 func Diagnose(err error) string {
@@ -189,7 +191,7 @@ func Diagnose(err error) string {
 		case he.Code == 415:
 			return "the collector refused the media type; this client sends application/x-protobuf, so the endpoint is probably not an OTLP/HTTP receiver"
 		case he.Code == 429 || he.Code == 503:
-			return "the collector is back-pressuring or unavailable; the payload is retried"
+			return noteBackPressure
 		case he.Code == 400:
 			return "the collector rejected the payload as malformed; it will not be retried"
 		case he.Code >= 300 && he.Code < 400:
@@ -208,6 +210,9 @@ func Diagnose(err error) string {
 		case codes.Unauthenticated, codes.PermissionDenied:
 			return "the receiver rejected the credentials; check the bearer token file this destination presents (-otlp-bearer-token-file on the default chain; a route, a per-signal export override and the trace tier's shard hop each name their own) and any static headers"
 		case codes.ResourceExhausted:
+			if RetryableStatus(st) {
+				return noteBackPressure
+			}
 			return "the collector refused the payload for its size or its own back-pressure; lower the agent's -otlp-max-send-bytes if this persists"
 		case codes.DeadlineExceeded:
 			return "the export did not finish inside -otlp-timeout; the collector is slow, unreachable, or the payload is too large for the link"

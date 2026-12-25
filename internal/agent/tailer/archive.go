@@ -74,15 +74,14 @@ func (t *Tailer) restartArchive(ctx context.Context, f *file, how string) {
 	} else {
 		obs.LogPrefixLost.Inc()
 		t.log.Warn("archive "+how+" with its content not fully shipped; the old stream's remainder is lost",
-			"path", f.path, "committed", f.committed, "read", f.readPos)
+			"path", f.path, "committed", f.frontier(), "read", f.readPos)
 	}
 	if len(f.pending) > 0 {
 		t.consume(ctx, f, true)
 	}
 	t.stopPipeline(ctx, f)
 	t.closeArchive(f)
-	f.exportedHighs = nil
-	f.beginIncarnation(0)
+	f.newIncarnation()
 	// openArchive returns before adopting an identity for a non-gzip replacement,
 	// and the next one must not count again.
 	f.inode, f.fp = 0, fingerprint{}
@@ -148,7 +147,7 @@ func (t *Tailer) settleArchive(ctx context.Context, f *file) {
 //   - an incomplete archive may still grow, until its loss is counted. Inside an
 //     oversized line that wait goes on, or its end would be read as a line.
 func (f *file) needsArchive() bool {
-	return f.committed < f.fedEnd() || len(f.pending) > 0 ||
+	return f.frontier() < f.fedEnd() || len(f.pending) > 0 ||
 		f.incomplete.active && (!f.incomplete.counted || f.discarding)
 }
 
@@ -253,7 +252,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 		}
 		f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 		f.archiveEOF = false
-		// readPos is the committed offset after a rewind, and the early end of an
+		// readPos is the commit frontier after a rewind, and the early end of an
 		// archive that has grown since.
 		gz, err := gzipAt(f.f, f.path, f.readPos)
 		if err != nil {
@@ -274,7 +273,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	if f.identityChanged(inode, fh) {
 		t.restartArchive(ctx, f, "replaced")
 	}
-	gz, err := gzipAt(fh, f.path, f.committed)
+	gz, err := gzipAt(fh, f.path, f.frontier())
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		_ = fh.Close()
 		if isGzipHeaderErr(err) {
@@ -289,7 +288,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 	f.gz = gz
 	f.opened = true
 	f.inode = inode
-	f.restartAt(f.committed)
+	f.restart()
 	f.archiveEOF = false // a retained EOF mark must not outlive a fresh open
 	f.archiveSize, f.archiveMod = st.Size(), st.ModTime()
 	t.watchTarget(f)
@@ -301,7 +300,7 @@ func (t *Tailer) openArchive(ctx context.Context, f *file) error {
 func (t *Tailer) quarantineArchive(f *file, st os.FileInfo) {
 	t.closeArchive(f)
 	f.incomplete = incompleteArchive{}
-	if f.committed == 0 {
+	if f.frontier() == 0 {
 		// Nothing was read, so a replacement loses nothing.
 		f.inode, f.fp = 0, fingerprint{}
 	}
@@ -332,18 +331,18 @@ func (t *Tailer) drainArchive(ctx context.Context, f *file) bool {
 	if f.f == nil {
 		// Nothing can be re-read, and an owed range would pin the entry forever:
 		// count it and settle.
-		if f.goneEnd > f.committed {
+		if f.goneEnd > f.frontier() {
 			obs.LogArchiveErrors.Inc()
 			t.log.Warn("archive gone with uncommitted data and no retained fd; remainder lost",
-				"path", f.path, "committed", f.committed, "owedTo", f.goneEnd)
-			f.goneEnd = f.committed
+				"path", f.path, "committed", f.frontier(), "owedTo", f.goneEnd)
+			f.goneEnd = f.frontier()
 		}
 		return true
 	}
 	if f.gz == nil && (!f.archiveEOF || t.archiveChanged(f)) {
 		if err := t.openArchive(ctx, f); errors.Is(err, io.ErrUnexpectedEOF) {
 			t.endArchive(ctx, f, err)
-			f.goneEnd = f.committed // nothing past it can be read again
+			f.goneEnd = f.frontier() // nothing past it can be read again
 		} else if err != nil {
 			// A corrupt prefix fails every sweep; chargeGoneStall bounds it.
 			f.drainErred = true

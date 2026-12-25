@@ -223,27 +223,31 @@ func (c *decodedClaims) take(v any) int64 {
 	return n
 }
 
+// file records what the codec's charge of n for v came to and reports whether v may be
+// decoded.
+func (c *decodedClaims) file(v any, n int64, charged bool) bool {
+	if !charged {
+		c.put(v, claimRefused)
+	} else if n > 0 {
+		c.put(v, n)
+	}
+	return charged
+}
+
+// abandon returns to b a claim the interceptor will never collect. It is a no-op for
+// one already taken.
+func (c *decodedClaims) abandon(v any, b *byteBudget) {
+	b.release(c.take(v))
+}
+
 // claimDecode charges what b decodes into and files the result for the interceptor.
 // It reports whether the message may be decoded at all.
 func (s *Server) claimDecode(v any, b []byte) bool {
 	n := decodedSizeOf(v, b)
-	if !s.chargeDecoded(n) {
-		s.claims.put(v, claimRefused)
-		return false
-	}
-	if n > 0 {
-		s.claims.put(v, n)
-	}
-	return true
+	return s.claims.file(v, n, s.chargeDecoded(n))
 }
 
-// abandonDecode returns a claim the interceptor will never collect. It is a no-op
-// for one already taken.
-func (s *Server) abandonDecode(v any) {
-	if n := s.claims.take(v); n > 0 {
-		s.decoded.release(n)
-	}
-}
+func (s *Server) abandonDecode(v any) { s.claims.abandon(v, s.decoded) }
 
 // claimReaper returns the decoded claim of an RPC that ends before the interceptor
 // collects it. A stats.Handler is the only hook that can: grpc-go runs no stream
@@ -271,16 +275,5 @@ func (h claimReaper) HandleRPC(ctx context.Context, rs stats.RPCStats) {
 			h.s.abandonDecode(r.decodedKey)
 			r.decodedKey = nil
 		}
-	}
-}
-
-// admissionOptions wires the tap, the interceptor, the codec and the claim reaper
-// as one unit. They share per-RPC state, so wiring a subset leaks charges.
-func (s *Server) admissionOptions() []grpc.ServerOption {
-	return []grpc.ServerOption{
-		grpc.InTapHandle(s.tapAdmit),
-		grpc.UnaryInterceptor(s.limitUnary),
-		s.codecOption(),
-		grpc.StatsHandler(claimReaper{s: s}),
 	}
 }

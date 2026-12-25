@@ -137,7 +137,7 @@ func TestGzipBodyReadUsesThePooledDecompressor(t *testing.T) {
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	br := NewBodyReader(maxIngestBody)
+	br := newBodyReader(maxIngestBody)
 	read := func(body []byte, encoding string) {
 		r := httptest.NewRequest(http.MethodPost, "/v1/logs", bytes.NewReader(body))
 		r.Header.Set("Content-Type", "application/x-protobuf")

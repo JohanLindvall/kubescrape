@@ -56,7 +56,8 @@ var (
 			"opened (counted even if it was empty, which nothing can tell any more), a compressed archive rewritten or replaced — before its first open, "+
 			"in-process or across a restart — before its old stream fully shipped, or a log file found rewritten in place (same "+
 			"inode, different head) when it was reopened after a restart, before its checkpointed remainder "+
-			"was read. One count per given-up segment/file/archive, whatever its size; these lines are lost.")
+			"was read, or a log file whose path was gone at a restart while the positions file still showed lines owed "+
+			"(a file deleted while the agent was down is not counted when its unread end cannot be known). One count per given-up segment/file/archive, whatever its size; these lines are lost.")
 	LogEnriched = Registry.CounterVec("kubescrape_log_enriched_total",
 		"Log records by the enrichment strategy that matched (json, logfmt, pattern, none).", "format")
 	LogEnrichTimeRejected = Registry.Counter("kubescrape_log_enrich_time_rejected_total",

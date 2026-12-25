@@ -81,18 +81,9 @@ type file struct {
 	lastFed      time.Time
 
 	f         *os.File
-	readPos   int64 // fd position
-	lineStart int64 // offset of the first byte not yet consumed as a line
-	committed int64 // offset covered by successful exports / checkpoint
-	// skipEnd is the end of the newest line consumed without being fed:
-	// rate-dropped, blank or oversized. No entry ever commits such a line, so
-	// absorbSkipped uses this to move committed past a trailing run of them;
-	// otherwise a restart would re-deliver dropped lines.
-	//
-	// Always a line boundary, never a position inside an unfinished oversized
-	// line, or a restart could resume mid-line.
-	skipEnd int64
-	pending []byte // incomplete physical line carried between sweeps
+	readPos   int64  // fd position
+	lineStart int64  // offset of the first byte not yet consumed as a line
+	pending   []byte // incomplete physical line carried between sweeps
 	// pendingBase is the backing array of pending. consume re-slices pending
 	// forward, and appendPending moves the remainder back to the front, so that
 	// reads do not allocate.
@@ -155,11 +146,6 @@ type file struct {
 	// rewindGen counts rewinds. A loop that flushes mid-pass must stop when it
 	// moved: what it had fed was purged unemitted.
 	rewindGen int
-	// exportedHighs are the ends of exported entries whose commit was withheld by
-	// a group still buffered on another stream; the next flush offers them again.
-	// Keyed by segment id: a single maximum would lose an older segment's high,
-	// and that segment could then never retire.
-	exportedHighs map[int]int64
 	// observed identifies entries already through the per-record chain that a
 	// rewind may re-read (logchain.Input.Observed).
 	//
@@ -169,6 +155,9 @@ type file struct {
 	observed map[obsKey]struct{}
 	// hopUnsaved: a recorded segment is not persisted yet (see noteHop).
 	hopUnsaved bool
+	// identityUnsaved: a rotated-in file's identity is not persisted yet (see
+	// noteIdentity).
+	identityUnsaved bool
 	// discarding: the prefix of an oversized line was dropped, and the bytes up
 	// to its newline belong to it.
 	discarding bool
@@ -223,32 +212,46 @@ type entry struct {
 	end   pos
 }
 
-// restartAt resets the byte-consumption state to off, with everything whose
-// lifetime is bound to pending. Every restart and rewind path must use it.
-func (f *file) restartAt(off int64) {
+// restart returns the byte-consumption state to the commit frontier, with everything
+// whose lifetime is bound to pending. Every restart and rewind path must use it.
+func (f *file) restart() {
+	off := f.rewindTail()
 	f.readPos = off
 	f.lineStart = off
 	// From pendingBase, not pending, which may have been re-sliced forward.
 	f.pending = f.pendingBase[:0]
 	f.limited = false
 	f.discarding = false
-	// A stale skipEnd would let absorbSkipped move committed over lines the
-	// re-read is about to feed.
-	f.skipEnd = 0
 }
 
-// beginIncarnation starts a new incarnation of the path at offset off. Every path
-// that finds different content must go through it.
+// The three ways to start reading other content at the path, from offset 0. Each is the
+// ledger's operation of the same name plus beginIncarnation; calling the ledger's alone
+// would leave the old read position in place.
 //
-// Left to the caller: exportedHighs, because reopen's belong to the segment it
-// just recorded; and the pipeline and identity, which reopen may carry and
-// ensureOpen adopts.
-func (f *file) beginIncarnation(off int64) {
-	f.newTail()
-	f.committed = off
+// Left to the caller: the pipeline and identity, which reopen may carry and ensureOpen
+// adopts.
+
+func (f *file) newIncarnation() {
+	f.ledger.newIncarnation()
+	f.beginIncarnation()
+}
+
+func (f *file) rotate(inode uint64, fp fingerprint, drained bool) *segment {
+	sg := f.ledger.rotate(inode, fp, drained)
+	f.beginIncarnation()
+	return sg
+}
+
+func (f *file) rotateUnread(inode uint64, fp fingerprint) {
+	f.ledger.rotateUnread(inode, fp)
+	f.beginIncarnation()
+}
+
+// beginIncarnation resets what the ledger does not own.
+func (f *file) beginIncarnation() {
 	f.goneEnd, f.goneDrained = 0, false
 	f.goneSince = time.Time{}
-	f.restartAt(off)
+	f.restart()
 }
 
 func inodeOf(st os.FileInfo) uint64 {

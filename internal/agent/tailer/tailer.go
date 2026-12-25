@@ -8,7 +8,7 @@
 // feeds the github.com/JohanLindvall/multiline pipeline (CRI fragment
 // rejoining, then multi-line joining) and exports inline. Offsets commit only
 // after a successful export, never past lines still buffered in the pipeline;
-// a failed export rewinds the files to the committed offsets. That gives
+// a failed export rewinds the files to the commit frontiers. That gives
 // at-least-once delivery with no unbounded in-memory queue.
 //
 // A file's identity is its inode plus a fingerprint of its head, so a
@@ -70,7 +70,7 @@ type Config struct {
 	Dir string
 	// Sources selects which files to tail and how.
 	Sources []Source
-	// Positions persists committed offsets; nil disables persistence.
+	// Positions persists commit frontiers; nil disables persistence.
 	Positions *positions.Store
 	// Watch triggers reads and discovery from fsnotify events; polling remains
 	// as a fallback for missed events.
@@ -206,6 +206,9 @@ type Tailer struct {
 	// hopsUnsaved: a rotation hop is not persisted yet; the sweep saves once at
 	// its end (see noteHop).
 	hopsUnsaved bool
+	// identitiesUnsaved is the same for the identity of a rotated-in file (see
+	// noteIdentity).
+	identitiesUnsaved bool
 
 	// goneDrains lists the vanished files drained this sweep, settled together
 	// after ONE flush.
@@ -482,7 +485,7 @@ func (t *Tailer) closeIdleFiles() {
 		}
 		// fedEnd, not readPos: bytes that were never fed never commit, and would
 		// keep the file open forever.
-		if len(f.pending) > 0 || f.fedEnd() > f.committed || len(f.segments) > 0 {
+		if len(f.pending) > 0 || f.fedEnd() > f.frontier() || len(f.segments) > 0 {
 			continue
 		}
 		if _, buffered := f.watermark(); buffered {
@@ -526,7 +529,7 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 				// The remaining bytes live only behind our fd, so keep it until the
 				// offsets commit (settleGone).
 				t.goneDrains = append(t.goneDrains, goneDrain{
-					path: path, f: f, gen: f.rewindGen, committedBefore: f.committed,
+					path: path, f: f, gen: f.rewindGen, committedBefore: f.frontier(),
 				})
 				t.drainGone(ctx, f)
 				continue
@@ -604,7 +607,7 @@ func (t *Tailer) sweep(ctx context.Context, all bool) {
 				"files", budgetSkipped, "budget", t.resolveBudget, "wait", t.cfg.MetadataWait)
 		}
 	}
-	if t.hopsUnsaved {
+	if t.hopsUnsaved || t.identitySaveDue() {
 		t.saveCheckpoints()
 	}
 }

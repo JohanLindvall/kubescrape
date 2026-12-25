@@ -172,7 +172,8 @@ spec:
       automountServiceAccountToken: false
       # A shard restart drops whatever half-edges it was holding, so the
       # shutdown budget matters here for the same reason it does elsewhere:
-      # the final service-graph and self-metrics exports run before exit.
+      # acknowledged spans in the tail buffer, the service-graph, span, log and
+      # self metrics, and the disk buffer are all exported before exit.
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- with $sg.priorityClassName }}
       priorityClassName: {{ . }}

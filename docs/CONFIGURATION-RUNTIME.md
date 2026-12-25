@@ -5,6 +5,7 @@
 - [Toolchain and build floor](#toolchain-and-build-floor)
 - [Build variants (optional pipelines)](#build-variants-optional-pipelines)
 - [Runtime memory and CPU (GOMEMLIMIT, GOMAXPROCS)](#runtime-memory-and-cpu-gomemlimit-gomaxprocs)
+- [Agent shutdown and the termination grace period](#agent-shutdown-and-the-termination-grace-period)
 - [Logging](#logging)
 
 ## Toolchain and build floor
@@ -255,6 +256,40 @@ a shadowing cgroup mount (above) is a Warn. An uncapped
 workload logs nothing at Info — it is a Debug line, because an uncapped
 workload is a legitimate documented shape here and a fleet-wide warning about a
 deliberate choice is noise on every start.
+
+## Agent shutdown and the termination grace period
+
+**Give every `kubescrape-agent` pod at least 60 seconds**
+(`terminationGracePeriodSeconds`, which is 60 in the chart and in
+[deploy/](../deploy)). The shutdown takes at most 55 seconds. When the grace period
+ends earlier, the kubelet kills the process and whatever had not been exported is
+lost, or stays in the disk buffer if there is one.
+
+A shutdown takes well under a second when the collector answers. It uses the budget
+only when a dependency hangs. The steps run in this order:
+
+| Step | Limit |
+|---|---|
+| Stop the producers (log readers, receivers, scrapers, the `-listen` server) and wait for them | 15 s |
+| Decide the traces still in the tail-sampling buffer and export the keeps | 10 s |
+| Export the cgroup, span and service-graph metrics, in parallel | 10 s |
+| Export the log metrics | 10 s |
+| Export the agent's own `kubescrape_*` metrics | 10 s |
+| Drain the disk buffer (`-buffer-dir`) | 10 s |
+| Close the exporters and the disk buffers | 5 s |
+| Stop the `-metrics-listen` and `-pprof-listen` servers | 5 s |
+
+The first six steps share 45 seconds, so a step gets less than its limit when the
+ones before it used up theirs. A step that fails or runs out of time is logged and
+the next one still runs. If the disk buffer could not be emptied, the line for that step
+says how many batches and bytes of each signal wait for the next start on this node.
+`shutdown complete` at the end reports `elapsed` and
+`deadlineExceeded`.
+
+A start that fails takes the same way out, because its receivers may already have
+accepted data. With a collector that does not answer, such a start can therefore take
+up to 55 seconds to exit. The line `the start failed; shutting down` reports the
+error at once.
 
 ## Logging
 

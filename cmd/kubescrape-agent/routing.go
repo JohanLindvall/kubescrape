@@ -11,7 +11,7 @@ import (
 )
 
 // validateRoutes checks the routing section and derives every route's export
-// config, in route order. compileConfig calls it once, and run() dials the configs
+// config, in route order. compileConfig calls it once, and start() dials the configs
 // it returned, so the dry run and the start cannot disagree.
 //
 // A repeated name is refused: route("name") resolves to the first one, and every

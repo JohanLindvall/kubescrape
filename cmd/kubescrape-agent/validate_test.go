@@ -4,8 +4,6 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -411,10 +409,8 @@ func TestValidateConfigAcceptsTheIngestBoundDefaults(t *testing.T) {
 	}
 }
 
-const checkConfigArgsEnv = "KUBESCRAPE_TEST_CHECK_CONFIG_ARGS"
-
-// CI and pre-rollout checks read the exit status. It needs a child process, which
-// is also the only place flag.Parse sees a real command line.
+// CI and pre-rollout checks read the exit status. The child process is also the only
+// place flag.Parse sees a real command line.
 func TestCheckConfigExitStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -431,9 +427,7 @@ func TestCheckConfigExitStatus(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			argv := append([]string{"-check-config", "-node-name=test-node"}, tc.args...)
-			cmd := exec.Command(os.Args[0], "-test.run=TestCheckConfigChild")
-			cmd.Env = append(os.Environ(), checkConfigArgsEnv+"="+strings.Join(argv, " "))
-			out, err := cmd.CombinedOutput()
+			out, err := agentCommand(argv...).CombinedOutput()
 			if tc.wantErr && err == nil {
 				t.Fatalf("-check-config exited 0 on %v:\n%s", tc.args, out)
 			}
@@ -445,21 +439,6 @@ func TestCheckConfigExitStatus(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestCheckConfigChild is the child half of TestCheckConfigExitStatus. It runs
-// the real run().
-func TestCheckConfigChild(t *testing.T) {
-	argv := os.Getenv(checkConfigArgsEnv)
-	if argv == "" {
-		t.Skip("child half of TestCheckConfigExitStatus")
-	}
-	os.Args = append([]string{"kubescrape-agent"}, strings.Fields(argv)...)
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	os.Exit(0)
 }
 
 // The dry run must compile with the start's options, name prefix included. A

@@ -4,6 +4,7 @@ package otlpexport
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,5 +53,22 @@ func TestGRPCThrottlingIsNotPoisonEvidence(t *testing.T) {
 	}
 	if !respondedError(status.Error(codes.ResourceExhausted, "grpc: received message larger than max")) {
 		t.Error("a bare ResourceExhausted (the over-limit refusal of THIS payload) must still count as poison evidence")
+	}
+}
+
+// A receiver over its own budget says when to come back. A smaller payload would not help
+// it, so the note must not send the operator to the size flag.
+func TestResourceExhaustedIsDiagnosedBySizeOnlyWithoutRetryInfo(t *testing.T) {
+	const sizeFlag = "-otlp-max-send-bytes"
+	tooLarge := status.New(codes.ResourceExhausted, "message too large")
+	overBudget, err := tooLarge.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if note := Diagnose(tooLarge.Err()); !strings.Contains(note, sizeFlag) {
+		t.Errorf("without RetryInfo the note is %q, want it to name %s", note, sizeFlag)
+	}
+	if note := Diagnose(overBudget.Err()); note == "" || strings.Contains(note, sizeFlag) {
+		t.Errorf("with RetryInfo the note is %q, want one that does not name %s", note, sizeFlag)
 	}
 }

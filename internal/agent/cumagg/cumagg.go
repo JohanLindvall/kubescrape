@@ -12,8 +12,7 @@
 //   - a re-created series gets a fresh start timestamp, or the restarted counter
 //     reads as jumping backwards;
 //   - exemplars are cleared on delivery, so a failed send keeps them;
-//   - an idle cycle sends no payload;
-//   - the loop makes one final export on a detached context.
+//   - an idle cycle sends no payload.
 package cumagg
 
 import (
@@ -30,11 +29,6 @@ import (
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
-
-// finalExportTimeout bounds the detached export Run makes after its context is
-// cancelled: long enough for one round trip to a collector that is up, short
-// enough that a shutting-down process is not held by one that is not.
-const finalExportTimeout = 10 * time.Second
 
 // Counter is one obs counter. Each aggregator passes its own, so an operator can
 // tell which cap bound.
@@ -126,7 +120,8 @@ type Store[S Series] struct {
 	// exportGate holds one token, taken for a whole Export. The delivery mark
 	// cannot tell whose render marked a series, so of two overlapping exports one's
 	// success would certify values only the other's FAILED payload carried, and
-	// eviction could destroy them unseen. A shutdown export can overlap Run's.
+	// eviction could destroy them unseen. A shutdown export can overlap a Run that
+	// did not stop in time.
 	//
 	// A channel because the acquire must be cancellable: final exports run on a
 	// shutdown budget, which a wedged send would otherwise consume.
@@ -321,9 +316,10 @@ func (st *Store[S]) resetRendered() {
 	st.mu.Unlock()
 }
 
-// Run exports every interval until ctx is done, then once more. A non-positive
-// interval, on which NewTicker would panic, falls back to one minute with a
-// warning.
+// Run exports every interval until ctx is done. The caller must Export once more
+// after everything that observes has stopped, or the last window is lost. A
+// non-positive interval, on which NewTicker would panic, falls back to one minute
+// with a warning.
 func (st *Store[S]) Run(ctx context.Context, exp Exporter, interval time.Duration, res pcommon.Resource, log *slog.Logger) {
 	if log == nil {
 		log = slog.Default()
@@ -339,21 +335,13 @@ func (st *Store[S]) Run(ctx context.Context, exp Exporter, interval time.Duratio
 	for {
 		select {
 		case <-ctx.Done():
-			// Detached, because ctx is already done. WithoutCancel, not Background: the
-			// otlpexport ownership marker travels as a ctx value.
-			fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalExportTimeout)
-			if err := st.Export(fctx, exp, res); err != nil {
-				log.Warn("the final cumulative-metrics export failed, so this process' last aggregation window is lost",
-					"error", err, "aggregate", st.opt.Name)
-			}
-			cancel()
 			return
 		case <-ticker.C:
 			err := st.Export(ctx, exp, res)
 			now := time.Now()
 			switch {
 			case err != nil && ctx.Err() != nil:
-				// Shutdown interrupted it; the final export carries its series.
+				// Shutdown interrupted it; the caller's final export carries its series.
 			case err != nil:
 				if _, loud := outage.Fail(now, exportWarnEvery); loud {
 					log.Warn("exporting cumulative metrics failed; the series are cumulative, so the next export carries them",

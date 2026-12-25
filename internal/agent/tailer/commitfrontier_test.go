@@ -43,23 +43,23 @@ func TestRateDroppedTailAdvancesTheCommitFrontier(t *testing.T) {
 	if !emitted(tl, "kept") {
 		t.Fatalf("precondition: the granted line was not fed: %v", bodies(tl))
 	}
-	if f.committed != 0 {
+	if f.frontier() != 0 {
 		t.Fatalf("committed = %d before the export, want 0: the skipped tail jumped "+
-			"the frontier over a record that has not shipped", f.committed)
+			"the frontier over a record that has not shipped", f.frontier())
 	}
 
 	tl.flush(ctx)
-	if f.committed != f.readPos {
+	if f.frontier() != f.readPos {
 		t.Fatalf("committed = %d, want readPos %d: the trailing rate-dropped lines "+
-			"are uncommittable, so the checkpoint froze below them", f.committed, f.readPos)
+			"are uncommittable, so the checkpoint froze below them", f.frontier(), f.readPos)
 	}
 
 	// The bucket is empty, so the whole chunk is dropped and no export will run: only
 	// consume can move the frontier.
 	tl.ingestChunk(ctx, f, []byte(ts+" stdout F dropped-3\n"+ts+" stdout F dropped-4\n"), false)
-	if f.committed != f.readPos {
+	if f.frontier() != f.readPos {
 		t.Fatalf("committed = %d, want readPos %d: an all-dropped read left the "+
-			"frontier behind with no export coming to move it", f.committed, f.readPos)
+			"frontier behind with no export coming to move it", f.frontier(), f.readPos)
 	}
 }
 
@@ -79,16 +79,16 @@ func TestSkippedTailNeverCommitsOverABufferedGroup(t *testing.T) {
 	if _, buffered := f.watermark(); !buffered {
 		t.Fatal("precondition: nothing is buffered, so this proves nothing")
 	}
-	if f.committed != 0 {
+	if f.frontier() != 0 {
 		t.Fatalf("committed = %d, want 0: the frontier crossed a buffered group's "+
-			"bytes, so a crash here would skip lines that were never exported", f.committed)
+			"bytes, so a crash here would skip lines that were never exported", f.frontier())
 	}
 
 	// Only once the group is exported may the frontier reach the end.
 	tl.stopPipeline(ctx, f)
 	tl.flush(ctx)
-	if f.committed != f.readPos {
-		t.Fatalf("committed = %d, want readPos %d", f.committed, f.readPos)
+	if f.frontier() != f.readPos {
+		t.Fatalf("committed = %d, want readPos %d", f.frontier(), f.readPos)
 	}
 }
 
@@ -99,9 +99,9 @@ func TestBlankTrailingLineAdvancesTheCommitFrontier(t *testing.T) {
 
 	tl.ingestChunk(ctx, f, []byte(timeNowCRI()+" stdout F one\n\n"), false)
 	tl.flush(ctx)
-	if f.committed != f.readPos {
+	if f.frontier() != f.readPos {
 		t.Fatalf("committed = %d, want readPos %d: a trailing blank line froze the frontier",
-			f.committed, f.readPos)
+			f.frontier(), f.readPos)
 	}
 }
 
@@ -116,18 +116,18 @@ func TestDiscardedOversizedTailAdvancesTheCommitFrontier(t *testing.T) {
 	if !f.discarding {
 		t.Fatal("precondition: the oversized prefix was not discarded")
 	}
-	if f.committed != 0 {
+	if f.frontier() != 0 {
 		t.Fatalf("committed = %d while the discard window is open, want 0: that offset "+
-			"is mid-LINE and a restart resuming there exports the line's remainder", f.committed)
+			"is mid-LINE and a restart resuming there exports the line's remainder", f.frontier())
 	}
 
 	tl.ingestChunk(ctx, f, []byte("tail-of-the-oversized-line\n"), false)
 	if f.discarding {
 		t.Fatal("precondition: the terminator did not close the discard window")
 	}
-	if f.committed != f.readPos {
+	if f.frontier() != f.readPos {
 		t.Fatalf("committed = %d, want readPos %d: a discarded oversized tail froze the frontier",
-			f.committed, f.readPos)
+			f.frontier(), f.readPos)
 	}
 }
 
@@ -160,7 +160,7 @@ func TestRateDroppedTailIsNotReDeliveredAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := tl.files[path].committed; got != st.Size() {
+	if got := tl.files[path].frontier(); got != st.Size() {
 		t.Fatalf("committed = %d, want the file size %d", got, st.Size())
 	}
 
@@ -239,9 +239,9 @@ func TestFailedMidReadFlushStopsThePass(t *testing.T) {
 			"the read loop kept going over the rewound fd", exp.attempts)
 	}
 	f := tl.files[filepath.Join(dir, logName)]
-	if f.readPos != f.committed {
+	if f.readPos != f.frontier() {
 		t.Fatalf("readPos = %d, committed = %d: the pass did not stop at the rewind",
-			f.readPos, f.committed)
+			f.readPos, f.frontier())
 	}
 
 	// The re-read delivers every line exactly once.

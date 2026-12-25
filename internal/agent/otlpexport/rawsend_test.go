@@ -224,7 +224,9 @@ func TestBufferedDrainDeliversRawOverGRPC(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	b.FinalDrain(ctx)
+	if err := b.FinalDrain(ctx); err != nil {
+		t.Error(err)
+	}
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -276,7 +278,9 @@ func TestBufferedDrainDeliversRawOverHTTP(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	b.FinalDrain(ctx)
+	if err := b.FinalDrain(ctx); err != nil {
+		t.Error(err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()

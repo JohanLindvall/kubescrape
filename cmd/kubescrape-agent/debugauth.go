@@ -68,7 +68,8 @@ func newDebugGuard(ctx context.Context, path string, log *slog.Logger) (*debugGu
 		return nil, err
 	}
 	// Tokens() re-reads only when called, so without Run a rotation goes unnoticed
-	// on a quiet listener and the revoked token stays accepted.
+	// on a quiet listener and the revoked token stays accepted. Outside the lifecycle,
+	// like the service graph's (startServiceGraph).
 	go tok.Run(ctx)
 	g.tokens = tok.Tokens
 	return g, nil

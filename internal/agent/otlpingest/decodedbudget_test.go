@@ -186,8 +186,7 @@ func TestDecodedChargeIsHeldAcrossTheForward(t *testing.T) {
 	}
 }
 
-// grpcBudgetServer wires admission through admissionOptions, as Run does, onto
-// a real listener. Calling limitUnary directly proves nothing about the
+// grpcBudgetServer puts the gRPC server Run builds onto a real listener. Calling limitUnary directly proves nothing about the
 // budget: grpc-go passes an interceptor pdata's unexported request type, which
 // a test cannot construct.
 func grpcBudgetServer(t *testing.T, exp Exporter, traces TracesExporter) (*Server, *grpc.ClientConn) {
@@ -201,10 +200,7 @@ func grpcBudgetServer(t *testing.T, exp Exporter, traces TracesExporter) (*Serve
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(s.admissionOptions()...)
-	plogotlp.RegisterGRPCServer(srv, &logsGRPC{s: s})
-	pmetricotlp.RegisterGRPCServer(srv, &metricsGRPC{s: s})
-	ptraceotlp.RegisterGRPCServer(srv, &tracesGRPC{s: s})
+	srv := s.grpcServer()
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 

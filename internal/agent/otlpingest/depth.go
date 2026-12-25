@@ -15,13 +15,12 @@ package otlpingest
 // nested message from a string that parses as one, which only makes it stricter.
 // Its worst case is 23-31 ms for 15 MiB (BenchmarkNestingWalkFlatBody). It cannot
 // move behind the in-flight semaphore: grpc-go decodes before the interceptor runs,
-// and BodyReader reads before taking a slot. The raw budget bounds it instead.
+// and bodyReader reads before taking a slot. The raw budget bounds it instead.
 
 import (
 	"errors"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/mem"
 
@@ -173,14 +172,13 @@ var codecBufferPool = mem.NewTieredBufferPool(
 	16<<20,  // this receiver's raised cap
 )
 
-// depthGuardCodec is the registered proto codec plus the wire-shape check and, on
-// the application-facing receiver, the decoded-structure charge.
+// depthGuardCodec is the registered proto codec plus the wire-shape check and the
+// decoded charge.
 type depthGuardCodec struct {
 	delegate encoding.CodecV2
 	// tooDeep reports a refusal; nil reports nothing.
 	tooDeep func()
 	// admit charges the decoded budget before the decode (see decodedClaims).
-	// nil on a receiver without one, the trace tier's internal hop.
 	admit decodeAdmission
 }
 
@@ -193,16 +191,10 @@ type decodeAdmission interface {
 }
 
 // newDepthGuardCodec wraps the codec registered for "proto": pdata's, whose init
-// registers over grpc-go's default.
+// registers over grpc-go's default. tooDeep may be nil, for a receiver without the
+// refusal metric.
 func newDepthGuardCodec(tooDeep func(), admit decodeAdmission) *depthGuardCodec {
 	return &depthGuardCodec{delegate: encoding.GetCodecV2("proto"), tooDeep: tooDeep, admit: admit}
-}
-
-// NestingGuardOption puts the shape check on a gRPC receiver this package does not
-// build itself; every OTLP listener needs it. onRefused may be nil, which an
-// authenticated internal hop wants for the reason NewBodyReader gives.
-func NestingGuardOption(onRefused func()) grpc.ServerOption {
-	return grpc.ForceServerCodecV2(newDepthGuardCodec(onRefused, nil))
 }
 
 func (c *depthGuardCodec) Name() string { return "proto" }
@@ -223,28 +215,22 @@ func (c *depthGuardCodec) Unmarshal(data mem.BufferSlice, v any) error {
 		}
 		return err
 	}
-	if c.admit != nil && !c.admit.claimDecode(v, b) {
+	if !c.admit.claimDecode(v, b) {
 		// Not an error: grpc-go would answer it as codes.Internal, which is
 		// permanent. The interceptor answers the retryable refusal.
 		return nil
 	}
 	if err := m.UnmarshalProto(b); err != nil {
-		if c.admit != nil {
-			c.admit.abandonDecode(v)
-		}
+		c.admit.abandonDecode(v)
 		return err
 	}
 	return nil
 }
 
-func (s *Server) codecOption() grpc.ServerOption {
-	return grpc.ForceServerCodecV2(newDepthGuardCodec(s.noteTooDeep, s))
-}
-
 const tooDeepWarnEvery = time.Minute
 
 // noteTooDeep reports a payload refused for its nesting on the gRPC arm;
-// BodyReader.noteRejected does it for HTTP.
+// bodyReader.noteRejected does it for HTTP.
 func (s *Server) noteTooDeep() {
 	obs.IngestBodyRejected.WithLabelValues(reasonTooDeep).Inc()
 	if s.tooDeepWarns.Allow(tooDeepWarnEvery) {

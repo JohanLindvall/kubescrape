@@ -7,6 +7,9 @@ package tailer
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/JohanLindvall/kubescrape/internal/obs"
@@ -51,7 +54,42 @@ func (t *Tailer) countNeverOpened(f *file) {
 	}
 	obs.LogPrefixLost.Inc()
 	t.log.Warn("log file deleted before it was opened; its content is lost",
-		"path", f.path, "inode", f.inode, "committed", f.committed)
+		"path", f.path, "inode", f.inode, "committed", f.frontier())
+}
+
+// countDropped counts what a stored entry still owes when it is dropped because its path
+// is gone: nothing reads it afterwards.
+//
+// The entry does not say how long the live file was. It owed lines if it is found renamed
+// and longer than its offset, or if its fingerprint already covers more. Accepted: anything
+// else is not counted, or every pod deleted while the agent is down would look like a loss.
+func (t *Tailer) countDropped(path string, cp checkpoint) {
+	if _, err := os.Lstat(path); err == nil {
+		return // no source selects it any more, which is not a loss
+	}
+	if slices.ContainsFunc(t.sources, func(s *compiledSource) bool { return s.isArchive(path) && s.matches(path) }) {
+		return // its offset counts decompressed bytes, so it compares with nothing here
+	}
+	f := &file{path: path, targetDir: filepath.Dir(path)}
+	f.restore(cp.Offset, cp.Pending)
+	rotated := len(f.segments)
+	f.rotateUnread(cp.Inode, fingerprint{Len: cp.FingerprintLen, Hash: cp.FingerprintHash})
+	for i, sg := range f.segments {
+		owed := sg.to > sg.committed
+		if fh, err := t.findRotated(f, sg); err == nil {
+			if st, err := fh.Stat(); err == nil && sg.to < 0 {
+				owed = st.Size() > sg.committed
+			}
+			_ = fh.Close()
+		} else if sg.to < 0 {
+			owed = i < rotated || sg.fp.Len > sg.committed
+		}
+		if owed {
+			obs.LogPrefixLost.Inc()
+			t.log.Warn("log file is gone since the last run; the lines it still owed are lost",
+				"path", path, "inode", sg.inode, "committed", sg.committed, "to", sg.to)
+		}
+	}
 }
 
 // drainGone reads what the vanished file still holds into the batch. The fd stays
@@ -91,7 +129,7 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 	}
 	// Segments are older than the inode's remainder, so they go first.
 	t.feedSegments(ctx, f)
-	if len(f.segments) > 0 && !f.segmentsFed {
+	if !f.replayDone() {
 		// Draining now would feed newer lines ahead of the segments' remainder.
 		return
 	}
@@ -99,6 +137,7 @@ func (t *Tailer) drainGone(ctx context.Context, f *file) {
 	if f.compressed {
 		drained = t.drainArchive(ctx, f)
 	} else {
+		t.restartRewritten(ctx, f)
 		drained = t.drainFile(ctx, f)
 	}
 	if !drained {
@@ -128,7 +167,7 @@ func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 	case f.discarding:
 		// The end of an oversized dropped line is not a record.
 		f.discarding = false
-		f.skipEnd = f.readPos
+		f.skip(f.readPos)
 	case len(f.pending) > 0:
 		t.feedLine(ctx, f, string(f.pending), f.lineStart, f.readPos, time.Now())
 	}
@@ -145,13 +184,13 @@ func (t *Tailer) feedRemaining(ctx context.Context, f *file) {
 // rewind resets the clock: there the export failed, not the drain.
 func (t *Tailer) chargeGoneStall(f *file, gen int, progressBefore int64) bool {
 	stalled, spent := t.stallSpent(&f.goneStalledSince,
-		f.rewindGen != gen || !f.drainErred || f.committed > progressBefore || (f.goneDrained && f.committed >= f.goneEnd))
+		f.rewindGen != gen || !f.drainErred || f.frontier() > progressBefore || (f.goneDrained && f.frontier() >= f.goneEnd))
 	if !spent {
 		return false
 	}
 	obs.LogPrefixLost.Inc()
 	t.log.Error("a vanished file's drain has been erring without progress for too long; giving up on its unread remainder",
-		"path", f.path, "committed", f.committed, "goneEnd", f.goneEnd, "stalled", stalled)
+		"path", f.path, "committed", f.frontier(), "goneEnd", f.goneEnd, "stalled", stalled)
 	return true
 }
 
@@ -169,7 +208,7 @@ func (t *Tailer) settledGone(f *file) bool {
 	if _, buffered := f.watermark(); buffered {
 		return false
 	}
-	return f.committed >= f.goneEnd && len(f.pending) == 0
+	return f.frontier() >= f.goneEnd && len(f.pending) == 0
 }
 
 // resurrect withdraws a gone verdict for a path that is alive again. Clear the gone

@@ -34,7 +34,7 @@ import (
 )
 
 // The refusal's error is logged and also echoed in the response body by
-// WriteBodyError, so it must carry the offending header clipped, never
+// writeBodyError, so it must carry the offending header clipped, never
 // verbatim.
 func TestDoorRefusalErrorsCarryOnlyAClippedHeaderValue(t *testing.T) {
 	huge := strings.Repeat("Z", 256*1024)

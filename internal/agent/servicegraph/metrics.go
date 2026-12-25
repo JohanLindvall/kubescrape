@@ -271,8 +271,8 @@ func edgeLabels(e Edge) []edgeLabel {
 	return out
 }
 
-// Run exports every interval until ctx is done, then once more on a detached
-// context (cumagg.Store.Run).
+// Run exports every interval until ctx is done. The caller makes the final Export
+// (cumagg.Store.Run).
 func (r *Registry) Run(ctx context.Context, exp Exporter, interval time.Duration, res pcommon.Resource, log *slog.Logger) {
 	r.store.Run(ctx, exp, interval, res, log)
 }

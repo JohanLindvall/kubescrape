@@ -727,7 +727,7 @@ func TestOverCapBodyIsNotGrownIntoBeforeItIsRefused(t *testing.T) {
 	// that trims the last step onto limit+1, an over-cap declaration (clamped
 	// to limit), and none.
 	for _, hint := range []int64{limit, limit * 8, 0} {
-		src := io.LimitReader(neverEnding{}, limit+1) // exactly what BodyReader.Read offers
+		src := io.LimitReader(neverEnding{}, limit+1) // exactly what bodyReader.Read offers
 		buf, err := readAllCapped(src, hint, limit)
 		if err != nil {
 			t.Fatalf("hint %d: %v", hint, err)

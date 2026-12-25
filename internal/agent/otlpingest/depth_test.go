@@ -165,7 +165,7 @@ func TestUnparseableBytesAreALeafNotARefusal(t *testing.T) {
 	}
 }
 
-// The refusal happens in BodyReader, which the trace tier's internal hop also
+// The refusal happens in bodyReader, which the trace tier's internal hop also
 // uses. The push is answered 400 and counted.
 func TestHTTPDeepPayloadIsRefusedAtTheDoorAndCounted(t *testing.T) {
 	exp := &captureExporter{}
@@ -240,11 +240,7 @@ func TestGRPCDeepPayloadIsRefusedInTheCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only the nesting half of what Run wires: codecOption adds the decoded
-	// charge, whose claims need an interceptor to collect them
-	// (decodedsize_test.go).
-	srv := grpc.NewServer(NestingGuardOption(s.noteTooDeep))
-	plogotlp.RegisterGRPCServer(srv, &logsGRPC{s: s})
+	srv := s.grpcServer()
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 

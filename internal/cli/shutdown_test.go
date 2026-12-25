@@ -75,6 +75,9 @@ func TestShutdownBudgetClampsToTheSharedDeadline(t *testing.T) {
 	if got := s.Budget(limit); got != limit {
 		t.Errorf("distant deadline: budget = %v, want the limit %v", got, limit)
 	}
+	if got := s.BudgetBefore(time.Hour, 20*time.Minute); got <= 39*time.Minute || got > 40*time.Minute {
+		t.Errorf("a step that must leave 20m of an hour got %v", got)
+	}
 	s.by = time.Now().Add(2 * time.Second)
 	if got := s.Budget(limit); got <= 0 || got > 2*time.Second {
 		t.Errorf("near deadline: budget = %v, want what is left of it (0, 2s]", got)
@@ -82,6 +85,11 @@ func TestShutdownBudgetClampsToTheSharedDeadline(t *testing.T) {
 	if strings.Contains(buf.String(), "deadline exceeded") {
 		t.Errorf("warned about a deadline that still had budget:\n%s", buf.String())
 	}
+	if got := s.BudgetBefore(limit, 3*time.Second); got != 0 {
+		t.Errorf("a step got %v of a reserve that is already being used", got)
+	}
+	s.blown = false
+	buf.Reset()
 	s.by = time.Now().Add(-time.Second)
 	for range 3 {
 		if got := s.Budget(limit); got != 0 {

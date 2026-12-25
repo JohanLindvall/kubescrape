@@ -108,6 +108,8 @@ The **internal** port is authenticated, because what arrives there is treated as
 final: already enriched, already routed to its owner. An unauthenticated one
 would let anything that can reach the pod put unattributed spans straight into
 the collector.
+A push refused for a missing or wrong token counts into
+`kubescrape_service_graph_unauthorized_total` on the refusing shard.
 
 Which port a payload arrived on is what decides its treatment — never anything
 the payload claims — so the two rules that keep the topology sound are
@@ -184,6 +186,33 @@ refusing owner per push)
 and move in step with the senders' own error rate; the split itself is visible in
 `kubescrape_service_graph_spans_forwarded_total` (handed to another shard) and
 `..._spans_local_total` (already ours — roughly 1/N on an N-shard tier).
+
+Cannot shed does not mean cannot refuse. A shard holds each forwarded push until the
+collector has answered, so a slow collector, or most traces hashing to one shard,
+would otherwise let siblings fill its memory. The internal receiver therefore holds
+at most **96 MiB** of decoded pushes, a fixed amount that is separate from the
+application ports' budgets. A push over it is refused before it is decoded, with gRPC
+`ResourceExhausted` or HTTP 429, and the application is told to retry: nothing is
+lost, and the retry is an ordinary partial fan-out as above. Refusals count into
+`kubescrape_service_graph_over_budget_total` on the refusing shard, which also warns
+at most once a minute. A steady rate calls for a faster collector or more shards, not
+for a flag.
+
+* A typical push takes about 3.4 times its wire size of that budget. One that is
+  larger than all of it is admitted only while the shard holds no other forwarded
+  push, so raising `-ingest-grpc-max-recv-bytes` past about 26 MiB can leave the
+  largest pushes waiting for a quiet moment.
+* Uploads in progress are bounded separately: at the default cap, three are read at a
+  time and the others wait. An upload must finish within 5 seconds, about 28 Mbit/s for
+  the largest push, and a push waits at most 10 seconds for its turn. After that the
+  push is refused, the application is told to retry, and
+  `kubescrape_service_graph_receive_expired_total{reason}` counts it as `upload` or
+  `wait` on the refusing shard, which also warns at most once a minute per reason. A cap
+  raised above 17 MiB gets proportionally longer uploads, up to 10 seconds.
+* With `tailSampling` the push is answered as soon as its spans are buffered, so
+  buffered spans are bounded by `maxSpans` and not by this budget.
+* The budgets do not add up to a guarantee. See
+  [accepted security residual 9](CONFIGURATION.md#accepted-security-residuals).
 
 The hop's receive cap is derived, not configured: the larger of
 `-otlp-max-send-bytes` and the largest push the application ports admit (the

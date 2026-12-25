@@ -355,10 +355,10 @@ func compileConfig(cfg agentConfig, transformsFile string, extra ...metrics.Opti
 	if *serviceGraphOn && strings.TrimSpace(*serviceGraphToken) == "" {
 		return nil, errors.New("-service-graph requires -service-graph-token-file: the shard's span receiver is reachable from every pod in the cluster and must not be unauthenticated")
 	}
-	// A shard with no listener receives nothing. sgReceiver.Run refuses it too, but
-	// only at the real start.
+	// A shard with no listener receives nothing. InternalReceiver.Run refuses it too,
+	// but only at the real start, and without naming the flags.
 	if *serviceGraphOn && *serviceGraphListen == "" && *serviceGraphHTTPListen == "" {
-		return nil, errors.New(msgShardNoListener)
+		return nil, errors.New("-service-graph is set but -service-graph-listen (and -service-graph-http-listen) are empty: the shard would receive nothing")
 	}
 	// Not only on the tier: -ingest and -service-graph-ingest share their default
 	// ports.

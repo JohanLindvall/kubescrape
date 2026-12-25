@@ -1324,9 +1324,9 @@ func TestGoneDrainAccountsUnterminatedLineAtRealEOF(t *testing.T) {
 	tl.sweep(ctx, true)    // drain, flush, settle
 
 	size := int64(len(content))
-	if f.readPos != size || f.committed != size || f.goneEnd != size {
+	if f.readPos != size || f.frontier() != size || f.goneEnd != size {
 		t.Fatalf("readPos=%d committed=%d goneEnd=%d, want all %d: a synthetic byte leaked into the offsets",
-			f.readPos, f.committed, f.goneEnd, size)
+			f.readPos, f.frontier(), f.goneEnd, size)
 	}
 	if got := exp.get(); !slices.Contains(got, "two") {
 		t.Fatalf("unterminated final line not delivered: %q", got)
@@ -1398,8 +1398,8 @@ func TestRotationKeepsAnUnflushedReplayFeedFrontier(t *testing.T) {
 }
 
 // A rotation that does not carry the pipeline leaves older segments' replay frontiers
-// (fedTo, skipTo, discarding) alone, and sets `fed` on every segment, the new one
-// included, to the incoming wasFed. proposeCandidates reads those flags.
+// (fedTo, skipTo, discarding) and `fed` alone: what was live still is. The new segment's
+// lines were just fed, so it is fed either way. claim reads those flags.
 func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 	for _, wasFed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("wasFed=%v", wasFed), func(t *testing.T) {
@@ -1420,7 +1420,7 @@ func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 				id: f.tail, inode: 7, committed: 10, to: 100,
 				fedTo: 40, skipTo: 60, discarding: true, fed: wasFed,
 			}
-			f.newTail()
+			f.ledger.newIncarnation()
 			f.segments = []*segment{older}
 			f.segmentsFed = wasFed
 			// A complete line at the tail: owed bytes for the segment, nothing buffered,
@@ -1439,10 +1439,11 @@ func TestNonCarryRotationSettlesSegmentFeedStateExactly(t *testing.T) {
 				t.Fatalf("older segment's frontiers = fedTo %d skipTo %d discarding %v, want 40/60/true: "+
 					"a drained rebuild must not purge them", older.fedTo, older.skipTo, older.discarding)
 			}
-			for i, sg := range f.segments {
-				if sg.fed != wasFed {
-					t.Fatalf("segment %d fed = %v, want %v (the incoming wasFed)", i, sg.fed, wasFed)
-				}
+			if older.fed != wasFed {
+				t.Fatalf("older segment fed = %v, want %v as before the rotation", older.fed, wasFed)
+			}
+			if !f.segments[1].fed {
+				t.Fatal("the new segment is not fed, though its lines are in the batch")
 			}
 			if f.segmentsFed != wasFed {
 				t.Fatalf("segmentsFed = %v, want %v", f.segmentsFed, wasFed)
@@ -1574,7 +1575,7 @@ func TestGoneDrainRegressingErrorBoundaryGivesUp(t *testing.T) {
 	tl.sweep(ctx, true)
 	tl.flush(ctx) // "one" is committed
 	f := tl.files[path]
-	if f == nil || f.committed == 0 {
+	if f == nil || f.frontier() == 0 {
 		t.Fatal("setup: first line not committed")
 	}
 
@@ -1586,8 +1587,8 @@ func TestGoneDrainRegressingErrorBoundaryGivesUp(t *testing.T) {
 	tl.sweep(ctx, true) // reads "two"; the stat after it marks the file gone
 	tl.flush(ctx)       // fails and rewinds
 	tl.sweep(ctx, true) // the gone drain re-reads "two" and pins goneEnd; its flush fails
-	if f.goneEnd <= f.committed {
-		t.Fatalf("setup: goneEnd=%d not pinned above committed=%d", f.goneEnd, f.committed)
+	if f.goneEnd <= f.frontier() {
+		t.Fatalf("setup: goneEnd=%d not pinned above committed=%d", f.goneEnd, f.frontier())
 	}
 
 	// Reads now fail for good, as on bad sectors, so the boundary is below goneEnd.
@@ -1725,5 +1726,161 @@ func TestGoneGraceIsSkippedByTheFinalSweep(t *testing.T) {
 	}
 	if got := exp.get(); !slices.Equal(got, []string{"last"}) {
 		t.Fatalf("exported %q, want [last]", got)
+	}
+}
+
+// rewriteInPlace is copytruncate. Every rewrite gets its own mtime, which the kernel's
+// clock does not promise.
+func rewriteInPlace(t *testing.T, dir string, lines ...string) {
+	t.Helper()
+	path := filepath.Join(dir, logName)
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	writeLog(t, dir, lines...)
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := st.ModTime().Add(time.Second)
+	if err := os.Chtimes(path, later, later); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A file rewound to its start is read from offset 0 again, where the bytes read cannot
+// show that it was truncated meanwhile. If its old identity is kept, the next sweep takes
+// the new content for a rewrite and drops what was appended to it.
+func TestTruncationBeforeTheFirstReadIsNoticed(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{fail: 3}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(nil, true)
+
+	writeLog(t, dir, timeNowCRI()+" stdout F old")
+	tl.scanDir(nil, false)
+	tl.sweep(ctx, true)
+	tl.flush(ctx) // fails, and rewinds to 0
+
+	rewriteInPlace(t, dir, timeNowCRI()+" stdout F new-one")
+	tl.sweep(ctx, true)
+	tl.flush(ctx)
+	writeLog(t, dir, timeNowCRI()+" stdout F new-two")
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F next")
+	pass(ctx, tl, 2)
+
+	if got, want := exp.get(), []string{"new-one", "new-two", "next"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+}
+
+// Between two sweeps the log is truncated, rewritten and then renamed away or replaced.
+// The descriptor is then the only way to the new content, which starts at offset 0.
+func TestTruncatedThenRenamedFileIsReadFromItsStart(t *testing.T) {
+	long := strings.Repeat("x", 200)
+	for name, tc := range map[string]struct {
+		rewritten     []string
+		replaced      bool
+		noticedByScan bool // that the path is gone
+	}{
+		"renamed, noticed by discovery":   {rewritten: []string{long + "-1", "2"}, noticedByScan: true},
+		"renamed, noticed by the read":    {rewritten: []string{long + "-1", "2"}},
+		"replaced":                        {rewritten: []string{long + "-1", "2"}, replaced: true},
+		"replaced, shorter than was read": {rewritten: []string{"1"}, replaced: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ctx := context.Background()
+			exp := &fakeExporter{}
+			tl := driveTailer(dir, exp)
+			tl.scanDir(nil, true)
+			writeLog(t, dir, timeNowCRI()+" stdout F old-one", timeNowCRI()+" stdout F old-two")
+			tl.scanDir(nil, false)
+			tl.sweep(ctx, true)
+			tl.flush(ctx)
+
+			var lines []string
+			for _, l := range tc.rewritten {
+				lines = append(lines, timeNowCRI()+" stdout F "+l)
+			}
+			rewriteInPlace(t, dir, lines...)
+			rotateAway(t, dir, 1)
+			want := slices.Concat([]string{"old-one", "old-two"}, tc.rewritten)
+			if tc.replaced {
+				writeLog(t, dir, timeNowCRI()+" stdout F next")
+				want = append(want, "next")
+			}
+			if tc.noticedByScan {
+				tl.scanDir(nil, false)
+			}
+			for range 3 {
+				tl.sweep(ctx, true)
+				tl.flush(ctx)
+			}
+			if got := exp.get(); !slices.Equal(got, want) {
+				t.Fatalf("exported %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A failed export while the log is read puts its owed segments back in line for replay.
+// If the log turns out to be renamed in the same pass, draining it would deliver its
+// lines ahead of theirs.
+func TestRotationDoesNotDrainAheadOfReArmedSegments(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.scanDir(nil, true)
+
+	writeLog(t, dir, timeNowCRI()+" stdout F a-1")
+	tl.scanDir(nil, false)
+	tl.sweep(ctx, true)
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F b-1")
+	tl.sweep(ctx, true) // a-1 is owed by a segment, not yet exported
+
+	tl.cfg.BatchSize = 3 // reached while reading b
+	exp.fail = 3
+	writeLog(t, dir, timeNowCRI()+" stdout F b-2", timeNowCRI()+" stdout F b-3")
+	rotateAway(t, dir, 2)
+	writeLog(t, dir, timeNowCRI()+" stdout F c-1")
+	pass(ctx, tl, 4)
+
+	if got, want := exp.get(), []string{"a-1", "b-1", "b-2", "b-3", "c-1"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
+	}
+}
+
+// A file paused by the rate limit flushes before it reads. If that export fails, the pass
+// must still notice that the log was renamed, or a second rename loses the file in between.
+func TestFailedExportOfAPausedFileDoesNotHideARotation(t *testing.T) {
+	dir := t.TempDir()
+	ctx := context.Background()
+	exp := &fakeExporter{}
+	tl := driveTailer(dir, exp)
+	tl.cfg.RateLimit, tl.cfg.RateBurst = 0.001, 1
+	tl.scanDir(nil, true)
+
+	writeLog(t, dir, timeNowCRI()+" stdout F a-1", timeNowCRI()+" stdout F a-2")
+	tl.scanDir(nil, false)
+	tl.sweep(ctx, true) // a-1 spends the only token, a-2 waits
+
+	rotateAway(t, dir, 1)
+	writeLog(t, dir, timeNowCRI()+" stdout F b-1")
+	tl.cfg.RateLimit = 0 // the pause ends
+	tl.cfg.BatchSize = 2
+	exp.fail = 3
+	tl.sweep(ctx, true) // a-2 completes the batch, whose export fails
+
+	rotateAway(t, dir, 2)
+	writeLog(t, dir, timeNowCRI()+" stdout F c-1")
+	pass(ctx, tl, 4)
+
+	if got, want := exp.get(), []string{"a-1", "a-2", "b-1", "c-1"}; !slices.Equal(got, want) {
+		t.Fatalf("exported %q, want %q", got, want)
 	}
 }

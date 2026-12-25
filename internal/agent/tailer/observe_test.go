@@ -166,8 +166,8 @@ func TestRateDroppedLineAdmittedLaterIsStillObserved(t *testing.T) {
 	exp.fail = 4 // exhaust exportWithRetry's budget: the file rewinds to 0
 	exp.mu.Unlock()
 	tl.flush(ctx)
-	if f.committed != 0 {
-		t.Fatalf("precondition: want a rewind to offset 0, committed = %d", f.committed)
+	if f.frontier() != 0 {
+		t.Fatalf("precondition: want a rewind to offset 0, committed = %d", f.frontier())
 	}
 
 	// The bucket is refilled, so the re-read admits the dropped line, at a position the
@@ -246,6 +246,7 @@ func TestTruncatedFileIsObservedAgainAtTheSameOffsets(t *testing.T) {
 	ctx := context.Background()
 	exp := &fakeExporter{fail: 4} // exhaust the retry budget: the file rewinds
 	tl, set := countingTailer(t, dir, exp)
+	tl.cfg.FingerprintBytes = 0 // or the truncation is noticed and starts a new segment
 
 	// Fixed width, unlike timeNowCRI, so the replacement lines land on exactly the same
 	// ranges.

@@ -205,9 +205,9 @@ type Sampler struct {
 	maxPending    int
 
 	// exportSem holds at most one token and serialises export(). FinalExport can
-	// overlap Run's export loop, because the agent's shutdown joins its producers
-	// under a bounded budget and proceeds when it expires; the two would race on
-	// snap and interleave window resets.
+	// overlap Run's export loop, because the agent's shutdown does not wait for Run
+	// without limit (lifecycle.Part.Final); the two would race on snap and
+	// interleave window resets.
 	//
 	// A channel because the wait must be bounded by the caller's context: the
 	// disk buffer's drain needs the rest of the shutdown budget.

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -103,13 +104,16 @@ func (p *pipelines) debugMux(guard *debugGuard, tl *tailer.Tailer, sc *promscrap
 	return mux
 }
 
+// debugShutdownGrace is how long the requests under way get when the agent stops.
+const debugShutdownGrace = 5 * time.Second
+
 // startDebugServer serves /healthz, /readyz and the /debug endpoints on
-// -listen, shutting down on ctx cancel.
+// -listen. It stops with the producers, so that a request under way is still answered
+// and /readyz refuses connections as soon as the agent is stopping.
 //
-// guard is nil exactly when -listen is empty. run() must build it before any
-// pipeline starts: its token read is fatal, and failing once the receivers are
-// acking loses data.
-func (p *pipelines) startDebugServer(ctx context.Context, guard *debugGuard, tl *tailer.Tailer, sc *promscrape.Scraper) {
+// guard is nil exactly when -listen is empty. start must build it before any
+// pipeline starts, because its token read is fatal.
+func (p *pipelines) startDebugServer(guard *debugGuard, tl *tailer.Tailer, sc *promscrape.Scraper) {
 	if *listen == "" {
 		return
 	}
@@ -123,23 +127,28 @@ func (p *pipelines) startDebugServer(ctx context.Context, guard *debugGuard, tl 
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			// Fatal: without this port /readyz never passes, and exiting shows the
-			// bind error instead of a probe timeout.
-			p.fatal("health/debug server", err)
-		}
-	}()
-	go func() {
+	p.spawn("health/debug server", func(ctx context.Context) {
+		// Ends the debug streams, which Shutdown would wait for.
+		srv.BaseContext = func(net.Listener) context.Context { return ctx }
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				// Fatal: without this port /readyz never passes, and exiting shows the
+				// bind error instead of a probe timeout.
+				p.lc.Fail("health/debug server", err)
+			}
+		}()
 		<-ctx.Done()
 		// WithoutCancel, not Background: the context's values must survive.
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), debugShutdownGrace)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			// A handler still running here is cut without a response at exit.
 			p.log.Warn("health/debug server did not shut down cleanly", "error", err, "addr", *listen)
 		}
-	}()
+		<-served
+	})
 	access := "local-only"
 	if guard.authenticated() {
 		access = "token"

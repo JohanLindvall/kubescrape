@@ -147,7 +147,7 @@ func TestNonPositiveRunIntervalFallbackIsWarned(t *testing.T) {
 		log, dump := capturedLog()
 		h := newHarness(10, 0)
 		ctx, cancel := context.WithCancel(context.Background())
-		cancel() // Run's final export, then return
+		cancel() // Run returns at once
 		h.store.Run(ctx, h, iv, pcommon.NewResource(), log)
 		out := dump()
 		if !strings.Contains(out, "exporting every minute instead") || !strings.Contains(out, `aggregate="test metrics"`) {
@@ -260,8 +260,8 @@ func (u *untilCanceled) ExportMetrics(ctx context.Context, _ pmetric.Metrics) er
 	return ctx.Err()
 }
 
-// The final export carries what a shutdown interrupted, so the interruption is
-// not an outage.
+// The caller's final export carries what a shutdown interrupted, so the interruption
+// is not an outage.
 func TestShutdownDuringAnExportIsNotAnOutage(t *testing.T) {
 	log, dump := capturedLog()
 	h := newHarness(10, 0)
@@ -280,7 +280,8 @@ func TestShutdownDuringAnExportIsNotAnOutage(t *testing.T) {
 	if out := dump(); out != "" {
 		t.Errorf("a clean shutdown logged:\n%s", out)
 	}
-	if n := exp.attempts.Load(); n < 2 {
-		t.Errorf("%d exports, want one after the interrupted one", n)
+	n := exp.attempts.Load()
+	if err := h.store.Export(t.Context(), exp, pcommon.NewResource()); err != nil || exp.attempts.Load() != n+1 {
+		t.Errorf("the final export did not send what the shutdown interrupted: %v", err)
 	}
 }

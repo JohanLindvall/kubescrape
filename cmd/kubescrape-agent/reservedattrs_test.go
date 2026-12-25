@@ -99,11 +99,11 @@ func TestStartIngestStripsReservedPlumbingKeys(t *testing.T) {
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
 	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", testsupport.FreeAddr(t)
 
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	out := &capIngestOut{}
 	p.out = out
 	p.attrBuilders = &attrs.Builders{}
-	if err := p.startIngest(ctx); err != nil {
+	if err := p.startIngest(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -172,11 +172,11 @@ func TestStartIngestStripsAForgedNamespaceClaim(t *testing.T) {
 	defer func() { *ingestOn, *ingestGRPC, *ingestHTTP = on, grpcAddr, httpAddr }()
 	*ingestOn, *ingestGRPC, *ingestHTTP = true, "", testsupport.FreeAddr(t)
 
-	ctx, p := testPipelines(t)
+	p := testPipelines(t)
 	out := &capIngestOut{}
 	p.out = out
 	p.attrBuilders = &attrs.Builders{}
-	if err := p.startIngest(ctx); err != nil {
+	if err := p.startIngest(); err != nil {
 		t.Fatal(err)
 	}
 

@@ -3,7 +3,7 @@
 package tailer
 
 // Rotation and rewind: draining a rotated-away inode, closing the tail into a
-// segment, saving the hop, and rewinding to the committed offset after a failed
+// segment, saving the hop, and rewinding to the commit frontier after a failed
 // export.
 
 import (
@@ -98,84 +98,41 @@ func (t *Tailer) reopen(ctx context.Context, f *file, renamed, drained bool) {
 			_ = old.Close()
 		}
 	}()
+	var recorded *segment
+	if renamed {
+		recorded = f.rotate(f.inode, f.fp, drained)
+	} else {
+		f.newIncarnation()
+	}
 	// Capped, or an outage spanning many rotations would exhaust the fds and pin
 	// disk space. The oldest segments keep theirs, because the runtime deletes the
 	// oldest files first.
-	keep := func(sg *segment) *segment {
-		if f.retainedFds() >= maxCarriedFds {
-			return sg // over budget: leave old to the deferred Close
-		}
-		sg.fd, old = old, nil
-		return sg
-	}
-	// Not readPos: bytes never fed never commit, and the segment could then never
-	// retire.
-	fedEnd := f.fedEnd()
-	// An unfinished drain leaves the old inode's remainder unfed, so the replay must
-	// run.
-	aborted := renamed && !drained
-	// prevFed is the state before this rotation, for the first nPrev segments.
-	prevFed, nPrev := f.segmentsFed || len(f.segments) == 0, len(f.segments)
-	wasFed := prevFed && !aborted
-	hopAdded := false
-	if aborted {
-		// The end is unknown; the replay pins it at EOF. fedTo keeps the replay from
-		// delivering twice what a drain stopped by the cap has fed. After a flush
-		// failure fedEnd is back at committed.
-		f.segments = append(f.segments, keep(&segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed,
-			fedTo: fedEnd, to: -1, fed: false,
-		}))
-		hopAdded = true
-	} else if renamed && fedEnd > f.committed {
-		// The rotated file is the only copy of [committed, fedEnd) if the export fails.
-		f.segments = append(f.segments, keep(&segment{
-			id: f.tail, inode: f.inode, fp: f.fp, committed: f.committed, to: fedEnd, fed: true,
-		}))
-		hopAdded = true
+	if recorded != nil && f.retainedFds() < maxCarriedFds {
+		recorded.fd, old = old, nil
 	}
 	// Only when all older segments are fed: otherwise the buffered fragments would
 	// precede older lines still to be replayed.
 	_, buffered := f.watermark()
-	carry := renamed && buffered && wasFed
+	carry := renamed && buffered && f.replayDone()
 	if !carry {
 		// stopPipeline emits the buffered lines, so they stay live. newPipeline's
-		// purge would make the replay deliver them twice.
+		// rewind would make the replay deliver them twice.
 		t.stopPipeline(ctx, f)
 		t.rebuildPipeline(f)
 	}
-	// Not simply true: after a failed export the older segments' lines are no longer
-	// live, and claiming otherwise would strand them.
-	f.segmentsFed = wasFed
-	for _, sg := range f.segments {
-		sg.fed = wasFed
-	}
-	if prevFed && aborted {
-		// After a drain stopped by the cap, the older segments' lines are still live.
-		// segmentsFed is false, so they are visited again; fedTo = to makes that a
-		// no-op instead of a second delivery.
-		for _, sg := range f.segments[:nPrev] {
-			sg.fed = true
-			if sg.to >= 0 {
-				sg.fedTo = max(sg.fedTo, sg.to)
-			}
-		}
-	}
-	// exportedHighs is kept: it belongs to the segment recorded above.
-	f.beginIncarnation(0)
 	f.inode, f.fp = 0, fingerprint{}
 	// The old watch stays until ensureOpen has the new one, or a second rotation in
 	// between goes unseen.
 	f.dirty = true
-	if hopAdded {
+	if recorded != nil {
 		t.noteHop(f)
 	}
 }
 
 // noteHop records that f gained a segment that is not yet persisted, and saves first
-// if it already had one: after a crash initFile can reconstruct one missing hop, but
-// nothing on disk names the inode between two. The sweep's closing save covers the
-// first, because each save fsyncs the whole positions file.
+// if f's previous change of file is not either: after a crash initFile can reconstruct
+// one missing hop, but nothing on disk names the inode between two. The sweep's closing
+// save covers the first, because each save fsyncs the whole positions file.
 //
 // Call it only when f is consistent (new identity, committed reset, segment
 // appended), because the save writes what it sees.
@@ -183,36 +140,48 @@ func (t *Tailer) noteHop(f *file) {
 	if !t.checkpointing() {
 		return
 	}
-	if f.hopUnsaved {
+	if f.hopUnsaved || f.identityUnsaved && t.identitySaveDue() {
 		t.saveCheckpoints()
 	}
 	f.hopUnsaved, t.hopsUnsaved = true, true
 }
 
-// rewind returns a file to its committed offset, discarding the pipeline: its lines
+// noteIdentity has the sweep's closing save persist the identity of a file rotated in
+// after one that owed nothing.
+func (t *Tailer) noteIdentity(f *file) {
+	if t.checkpointing() {
+		f.identityUnsaved, t.identitiesUnsaved = true, true
+	}
+}
+
+// identitySaveDue reports whether an identity is to be saved now. While the store is
+// failing it waits for the periodic save, as a discovery does (discoverySaveDue): clean
+// rotations are frequent, and each would cost every sweep a failing save.
+func (t *Tailer) identitySaveDue() bool {
+	return t.identitiesUnsaved && !t.positionsOutage.Failing()
+}
+
+// rewind returns a file to its commit frontier, discarding the pipeline: its lines
 // will be re-fed.
 func (t *Tailer) rewind(f *file) {
 	f.rewindGen++
-	// The re-read proposes these again. The tail id stays the same, so if the content
-	// were replaced in place now, a stale high would commit unexported bytes.
-	f.exportedHighs = nil
 	if f.compressed {
 		// gzip cannot seek back, so openArchive decompresses again. Keep the fd: the
 		// archive may be unlinked.
 		f.gz = nil
 		f.archiveEOF = false
-		f.restartAt(f.committed)
+		f.restart()
 		t.newPipeline(f)
 		return
 	}
 	// Even without an fd the pipeline must be reset: that re-arms the replay of
 	// segments whose lines were just discarded.
 	if f.f != nil {
-		if _, err := f.f.Seek(f.committed, 0); err != nil {
+		if _, err := f.f.Seek(f.frontier(), 0); err != nil {
 			_ = f.f.Close()
 			f.f = nil // the next ensureOpen reopens and re-verifies identity
 		}
 	}
-	f.restartAt(f.committed)
+	f.restart()
 	t.newPipeline(f)
 }

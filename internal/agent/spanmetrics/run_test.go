@@ -5,40 +5,11 @@ package spanmetrics
 import (
 	"context"
 	"testing"
-	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/pmetric"
 	"go.opentelemetry.io/collector/pdata/ptrace"
 )
-
-// Run must flush once more on shutdown, with a fresh context, or spans consumed
-// after the last tick are lost.
-func TestRunFinalFlushOnShutdown(t *testing.T) {
-	g := New(Config{})
-	g.Consume(traces("svc", spanSpec{name: "op", kind: ptrace.SpanKindServer, status: ptrace.StatusCodeOk, dur: 0.01}))
-
-	exp := &capExporter{}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	// The ticker never fires, so only the shutdown flush can export.
-	go func() {
-		defer close(done)
-		g.Run(ctx, exp, time.Hour, pcommon.NewResource(), nil)
-	}()
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after cancel")
-	}
-	if got := exp.exports(); got != 1 {
-		t.Fatalf("exports after shutdown = %d, want 1 (the final flush)", got)
-	}
-	if _, ok := findIn(exp.md[0], "traces.span.metrics.calls"); !ok {
-		t.Fatal("final flush did not carry the consumed span's metrics")
-	}
-}
 
 func TestExportIdleSendsNothing(t *testing.T) {
 	g := New(Config{})

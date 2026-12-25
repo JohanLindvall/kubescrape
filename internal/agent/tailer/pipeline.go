@@ -36,19 +36,19 @@ func (t *Tailer) boundGroup(ctx context.Context, f *file, st *streamState, key s
 }
 
 // newPipeline (re)creates the file's aggregation stages, discarding what the old
-// ones buffered; the purge makes feedSegments re-read incomplete segments.
+// ones buffered, to be read again.
 func (t *Tailer) newPipeline(f *file) {
-	f.purgeSegmentFeeds()
+	f.discardLive()
 	t.rebuildPipeline(f)
 }
 
-// rebuildPipeline is newPipeline without the segment purge. Only after the old
+// rebuildPipeline is newPipeline without the rewind. Only after the old
 // stages were drained into the batch (stopPipeline): otherwise the segments would
 // claim lines nothing re-feeds.
 func (t *Tailer) rebuildPipeline(f *file) {
 	if f.tail == 0 {
 		// initFile issues a higher tail for a file restored with segments.
-		f.newTail()
+		f.ledger.newIncarnation()
 	}
 	f.resetStreams()
 	f.keyStdout = f.containerID + "/stdout"
@@ -349,7 +349,7 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			f.lineStart += int64(i + 1)
 			f.discarding = false
 			// A checkpoint may name this offset, never a mid-line one.
-			f.skipEnd = f.lineStart
+			f.skip(f.lineStart)
 			continue
 		}
 		if i == 0 {
@@ -359,7 +359,7 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			f.limited = false
 			f.pending = f.pending[1:]
 			f.lineStart++
-			f.skipEnd = f.lineStart
+			f.skip(f.lineStart)
 			continue
 		}
 		if !draining && !t.allowLine(f, fedAt) {
@@ -372,7 +372,7 @@ func (t *Tailer) consume(ctx context.Context, f *file, draining bool) bool {
 			}
 			f.pending = f.pending[i+1:]
 			f.lineStart += int64(i + 1)
-			f.skipEnd = f.lineStart
+			f.skip(f.lineStart)
 			t.rateLimitedCounter().Inc()
 			continue
 		}

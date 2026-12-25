@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -75,14 +76,52 @@ const httpShutdownGrace = 5 * time.Second
 // connection count is uncapped (docs/CONFIGURATION.md, Accepted security
 // residuals).
 func newPushHTTPServer(addr string, h http.Handler) *http.Server {
-	return &http.Server{
+	fresh := &freshConns{conns: make(map[net.Conn]struct{})}
+	srv := &http.Server{
 		Addr:              addr,
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    maxHeaderListBytes,
+		ConnState:         fresh.state,
 	}
+	srv.RegisterOnShutdown(fresh.close)
+	return srv
+}
+
+// freshConns tracks connections in StateNew, which http.Server.Shutdown treats as
+// busy until they are over 5 seconds old. RegisterOnShutdown closes them when
+// shutdown begins, so an unused connection cannot use up the grace. Connections
+// that reach StateActive leave the set and still get the grace.
+type freshConns struct {
+	mu      sync.Mutex
+	closing bool
+	conns   map[net.Conn]struct{}
+}
+
+func (f *freshConns) state(c net.Conn, state http.ConnState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if state != http.StateNew {
+		delete(f.conns, c)
+		return
+	}
+	if f.closing {
+		_ = c.Close()
+		return
+	}
+	f.conns[c] = struct{}{}
+}
+
+func (f *freshConns) close() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closing = true
+	for c := range f.conns {
+		_ = c.Close()
+	}
+	clear(f.conns)
 }
 
 // listeners runs an optional gRPC server and an optional HTTP server as one unit:
@@ -193,9 +232,14 @@ func (l listeners) shutdown(log *slog.Logger) {
 		if err := l.HTTP.Shutdown(sctx); err != nil {
 			// Shutdown never interrupts an active handler, so close its connection.
 			// Warned about because the sender sees an unexplained transport failure.
-			log.Warn(l.Name+": the HTTP listener still had pushes in flight when the shutdown grace expired; "+
-				"their connections are closed and the senders will retry against the replacement pod",
-				"addr", l.HTTP.Addr, "grace", grace, "error", err)
+			if errors.Is(err, context.DeadlineExceeded) {
+				log.Warn(l.Name+": the HTTP listener still had pushes in flight when the shutdown grace expired; "+
+					"their connections are closed and the senders will retry against the replacement pod",
+					"addr", l.HTTP.Addr, "grace", grace, "error", err)
+			} else {
+				log.Warn(l.Name+": the HTTP listener failed to close cleanly during shutdown",
+					"addr", l.HTTP.Addr, "error", err)
+			}
 			_ = l.HTTP.Close()
 		}
 	}

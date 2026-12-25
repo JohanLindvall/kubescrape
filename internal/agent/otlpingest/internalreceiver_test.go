@@ -78,9 +78,6 @@ func runUntilCleanup(t *testing.T, run func(context.Context) error, ready <-chan
 		t.Fatal("the receiver never became ready")
 	}
 	t.Cleanup(func() {
-		// The client can hold a connection it dialed and never used, which
-		// http.Server.Shutdown treats as busy until it is over 5 seconds old.
-		http.DefaultClient.CloseIdleConnections()
 		cancel()
 		select {
 		case err := <-errc:

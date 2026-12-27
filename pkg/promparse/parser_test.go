@@ -503,15 +503,15 @@ func TestParserSequentialReuse(t *testing.T) {
 	}
 }
 
-// Prometheus 3 quoted UTF-8 names: the metric name as the first brace entry, quoted
+// Prometheus 3 quoted UTF-8 names: the metric name among labels, quoted
 // label names, and quoted families in TYPE/HELP/UNIT all resolve to the same
 // unescaped strings.
 func TestQuotedUTF8Names(t *testing.T) {
 	body := `# TYPE "my.requests" counter
 # HELP "my.requests" Dotted requests.
-{"my.requests",code="200","status class"="2xx"} 5
+{code="200","my.requests","status class"="2xx"} 5
 # TYPE "lat.seconds" histogram
-{"lat.seconds_bucket",le="1"} 3
+{"le"="1","lat.seconds_bucket"} 3
 {"lat.seconds_bucket",le="+Inf"} 4
 {"lat.seconds_sum"} 2.5
 {"lat.seconds_count"} 4

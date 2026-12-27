@@ -1068,8 +1068,10 @@ cannot parse; the agent drops that line, counts it in
 `kubescrape_scrape_malformed_total` and keeps the rest. The grammar is
 Prometheus': an unquoted metric name is `[a-zA-Z_:][a-zA-Z0-9_:]*`, an unquoted
 label name the same without the colon, and any other name must use the quoted
-form (`{"my.metric","my.label"="v"} 1`). So an HTML error page served with status
-200 yields no metrics. Names and label values that are not valid UTF-8 are dropped
+form (`{"my.metric","my.label"="v"} 1`). A quoted metric name can appear
+anywhere among the labels, as in `{code="200","my.metric"} 1`. A second metric
+name makes the line malformed. An HTML error page served with status 200
+yields no metrics. Names and label values that are not valid UTF-8 are dropped
 too, in the protobuf exposition as well; invalid bytes in HELP or UNIT text are
 replaced by U+FFFD.
 

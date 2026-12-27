@@ -292,6 +292,9 @@ func TestAudit_MalformedInputs(t *testing.T) {
 		{"metric name as label name", `a:b{a:b="1"} 3` + "\ngood 2\n", false, 1, 1},
 		{"label name starts with a digit", `m{1a="1"} 3` + "\ngood 2\n", false, 1, 1},
 		{"quoted utf8 names", `{"métrique.a","é.b"="ö"} 1` + "\ngood 2\n", false, 2, 0},
+		{"quoted metric after label", `{a="b","m"} 1` + "\ngood 2\n", false, 2, 0},
+		{"two quoted metric names", `{"m",a="b","n"} 1` + "\ngood 2\n", false, 1, 1},
+		{"quoted metric after plain name", `m{a="b","n"} 1` + "\ngood 2\n", false, 1, 1},
 		{"no comma after a quoted name", `{"m" a="1"} 3` + "\ngood 2\n", false, 1, 1},
 	}
 	for _, tc := range cases {

@@ -909,11 +909,10 @@ func (p *Parser) parseSample(line []byte) (Sample, bool) {
 			s.Name = p.lastMetric
 		}
 	}
-	if s.Name == "" {
+	if s.Name == "" && line[0] != '{' {
 		i = nameLen(line, metricNameByte)
 		if i == 0 {
-			// The Prometheus 3 quoted form: {"my.metric",label="v"} 1
-			return p.parseQuotedNameSample(line)
+			return s, false
 		}
 		if i < len(line) && line[i] != '{' && line[i] != ' ' && line[i] != '\t' {
 			return s, false
@@ -936,8 +935,8 @@ func (p *Parser) parseSample(line []byte) (Sample, bool) {
 	p.labels = p.labels[:0]
 	if len(rest) > 0 && rest[0] == '{' {
 		var ok bool
-		rest, ok = p.parseLabels(rest[1:], &p.labels, &p.lastKV, &p.detail, true)
-		if !ok {
+		rest, ok = p.parseLabels(rest[1:], &p.labels, &p.lastKV, &p.detail, &s.Name)
+		if !ok || s.Name == "" {
 			return s, false
 		}
 	}
@@ -945,46 +944,6 @@ func (p *Parser) parseSample(line []byte) (Sample, bool) {
 	// Not `return s, p.finishSample(&s, rest)`: the call mutates s, and Go does not
 	// specify whether the returned copy is taken before or after it.
 	ok := p.finishSample(&s, rest)
-	return s, ok
-}
-
-// parseQuotedNameSample parses the Prometheus 3 quoted-name form, where the metric name is
-// the first (bare, quoted) entry of the brace block:
-//
-//	{"my.metric",code="200","my.label"="v"} 1 [ts]
-//
-// A quoted first entry followed by '=' is a label, and a block without a name entry is
-// malformed. This is a cold path, so the name skips the last-seen cache.
-func (p *Parser) parseQuotedNameSample(line []byte) (Sample, bool) {
-	var s Sample
-	if len(line) < 2 || line[0] != '{' {
-		return s, false
-	}
-	rest := skipSpaceTab(line[1:])
-	if len(rest) == 0 || rest[0] != '"' {
-		return s, false
-	}
-	name, rem, ok := p.parseQuoted(rest[1:], nil, true)
-	if !ok || name == "" {
-		return s, false
-	}
-	rem = skipSpaceTab(rem)
-	if len(rem) == 0 || (rem[0] != ',' && rem[0] != '}') {
-		return s, false // before a '=' it is a label, and the block has no name
-	}
-	s.Name = name
-	if rem[0] == ',' {
-		rem = rem[1:]
-	}
-	clear(p.labels)
-	p.labels = p.labels[:0]
-	rem, ok = p.parseLabels(rem, &p.labels, &p.lastKV, &p.detail, true)
-	if !ok {
-		return s, false
-	}
-	s.Labels = p.labels
-	// Sequenced as in parseSample.
-	ok = p.finishSample(&s, rem)
 	return s, ok
 }
 
@@ -1034,7 +993,7 @@ func (p *Parser) parseExemplar(rest []byte) (*Exemplar, bool) {
 	}
 	clear(p.exLabels)
 	p.exLabels = p.exLabels[:0]
-	rest, ok := p.parseLabels(rest[1:], &p.exLabels, &p.exLastKV, nil, false)
+	rest, ok := p.parseLabels(rest[1:], &p.exLabels, &p.exLastKV, nil, nil)
 	if !ok {
 		return nil, false
 	}
@@ -1119,10 +1078,11 @@ func (p *Parser) parseTimestampToken(rest []byte) (int64, []byte, bool) {
 // parseLabels parses the label pairs after '{' into dst and returns the remainder after the
 // closing '}'. cache is the positional last-seen table for this kind of label block.
 //
-// For an EXEMPLAR block, detail is nil and internValues false. A broken exemplar drops no
+// A bare quoted entry anywhere in the block can supply a missing metric name.
+// For an exemplar, detail and metricName are nil. A broken exemplar drops no
 // sample line, so it must not count in MalformedDetail, and its values (trace and span IDs)
 // never repeat, so interning them would crowd the sample values out of the shared table.
-func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail *MalformedDetail, internValues bool) ([]byte, bool) {
+func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail *MalformedDetail, metricName *string) ([]byte, bool) {
 	for {
 		rest = skipSpaceTab(rest)
 		if len(rest) == 0 {
@@ -1144,8 +1104,19 @@ func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail 
 			if !qok || v == "" {
 				return nil, false
 			}
-			name = v
 			rest = skipSpaceTab(rem)
+			if len(rest) > 0 && (rest[0] == ',' || rest[0] == '}') {
+				if metricName == nil || *metricName != "" {
+					return nil, false
+				}
+				*metricName = v
+				if rest[0] == '}' {
+					return rest[1:], true
+				}
+				rest = rest[1:]
+				continue
+			}
+			name = v
 		} else {
 			var i int
 			if n := len(last.name); n > 0 && n < len(rest) && rest[n] == '=' && string(rest[:n]) == last.name {
@@ -1173,7 +1144,7 @@ func (p *Parser) parseLabels(rest []byte, dst *[]Label, cache *[]lastKV, detail 
 		if len(rest) == 0 || rest[0] != '"' {
 			return nil, false
 		}
-		value, rem, ok := p.parseQuoted(rest[1:], last, internValues)
+		value, rem, ok := p.parseQuoted(rest[1:], last, metricName != nil)
 		if !ok {
 			return nil, false
 		}

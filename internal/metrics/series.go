@@ -34,8 +34,7 @@ func (d *drops) NaN() uint64 { return d.nan.Load() }
 // series.refuseNegative.
 func (d *drops) Negative() uint64 { return d.negative.Load() }
 
-// Retained counts undelivered samples that were lost: evicted from the full
-// re-offer buffer, or in a chunk the collector rejected permanently.
+// Retained backs DynamicMetricSet.DroppedUndelivered.
 func (d *drops) Retained() uint64 { return d.retained.Load() }
 
 func (d *drops) addRetained(n uint64) { d.retained.Add(n) }

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -58,7 +59,7 @@ func (d *tenant) ExportMetrics(_ context.Context, md pmetric.Metrics) error {
 
 // counters is a set with one counter per name, created an hour ago so that both
 // baseline zeros are due. A line counts in the counter its namespace names.
-func counters(t *testing.T, names ...string) (set *metrics.DynamicMetricSet, observe func(name string)) {
+func counters(t *testing.T, log *slog.Logger, names ...string) (set *metrics.DynamicMetricSet, observe func(name string)) {
 	t.Helper()
 	now := time.Now().Unix() - 3600
 	var rules []metrics.Dynamic
@@ -66,7 +67,7 @@ func counters(t *testing.T, names ...string) (set *metrics.DynamicMetricSet, obs
 		rules = append(rules, metrics.Dynamic{Name: name, Type: metrics.CounterType, Value: "1", Match: []string{"m=" + name}})
 	}
 	set, err := metrics.NewDynamicMetricSet(rules, metrics.WithClock(func() int64 { return now }),
-		metrics.WithPermanentClassifier(otlpexport.IsPermanent))
+		metrics.WithLogger(log), metrics.WithPermanentClassifier(otlpexport.IsPermanent))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,13 +90,18 @@ func TestBaselineIsNotResentToADestinationThatAcceptedIt(t *testing.T) {
 				{Name: "a", Namespaces: []string{"a"}, Exporter: a},
 				{Name: "b", Namespaces: []string{"b"}, Exporter: b},
 			})
-			set, observe := counters(t, "a", "b")
+			var out strings.Builder
+			log := slog.New(slog.NewTextHandler(&out, nil))
+			set, observe := counters(t, log, "a", "b")
 			for range 3 {
 				observe("a")
 				observe("b")
 				if err := set.Export(context.Background(), router, 0); err == nil {
 					t.Fatal("the refusal must be reported")
 				}
+			}
+			if got, want := strings.Contains(out.String(), "upper bound"), otlpexport.IsPermanent(refusal); got != want {
+				t.Errorf("partial rejection should describe the loss bound only for a permanent failure:\n%s", out.String())
 			}
 			if got, want := a.got["a"], []float64{0, 0, 1, 2, 3}; !slices.Equal(got, want) {
 				t.Errorf("the accepting destination got %v, want %v", got, want)
@@ -112,7 +118,7 @@ func TestBaselineIsResentWhenEveryDestinationRefused(t *testing.T) {
 		{Name: "a", Namespaces: []string{"a"}, Exporter: a},
 		{Name: "b", Namespaces: []string{"b"}, Exporter: b},
 	})
-	set, observe := counters(t, "a", "b")
+	set, observe := counters(t, nil, "a", "b")
 	observe("a")
 	observe("b")
 	if err := set.Export(context.Background(), router, 0); err == nil {

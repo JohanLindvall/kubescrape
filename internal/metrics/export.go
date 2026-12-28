@@ -44,7 +44,7 @@ func (s *DynamicMetricSet) Run(ctx context.Context, exp Exporter, interval time.
 // noteExport reports export cycles as TRANSITIONS: the first failure warns, repeats
 // are restated every reWarnInterval, and recovery is one Info.
 //
-// dropped is how many resources this cycle lost to PERMANENT rejections. The wording
+// dropped counts resources in permanently rejected chunks. The wording
 // branches on it, because the claim that samples are retained is then false.
 func (s *DynamicMetricSet) noteExport(dropped int, err error) {
 	s.exportMu.Lock()
@@ -101,8 +101,8 @@ func (s *DynamicMetricSet) Export(ctx context.Context, exp Exporter, maxBytes in
 	return err
 }
 
-// export is Export, also reporting how many resources were dropped because the
-// collector rejected their chunk PERMANENTLY. It is a return value, not a field,
+// export also counts resources in chunks with a permanent rejection, including
+// any delivered part. It returns this count instead of storing it in a field
 // because the shutdown flush can overlap Run's cycle.
 func (s *DynamicMetricSet) export(ctx context.Context, exp Exporter, maxBytes int) (int, error) {
 	if s == nil {
@@ -135,7 +135,8 @@ func (s *DynamicMetricSet) export(ctx context.Context, exp Exporter, maxBytes in
 			if firstErr == nil {
 				firstErr = err
 			}
-			rearmChunk(byResource, chunk, !partlyDelivered(err))
+			partial := partlyDelivered(err)
+			rearmChunk(byResource, chunk, !partial)
 			if s.permanent != nil && s.permanent(err) {
 				// It cannot become deliverable, so retaining it would re-send it
 				// forever.
@@ -145,13 +146,17 @@ func (s *DynamicMetricSet) export(ctx context.Context, exp Exporter, maxBytes in
 				n := chunkSamples(byResource, chunk)
 				s.drops.addRetained(uint64(n))
 				droppedPermanently += len(chunk)
+				msg := "dropping a permanently rejected log-metrics chunk"
+				if partial {
+					msg = "permanent rejection after partial delivery of a log-metrics chunk (loss counts are upper bounds)"
+				}
 				// Throttled: the store re-renders the same live series into the
 				// same refused chunk at every interval.
 				if s.permanentWarn.Allow(reWarnInterval) {
-					s.logger().Error("dropping a permanently rejected log-metrics chunk",
+					s.logger().Error(msg,
 						"resources", len(chunk), "samples", n, "dropped", s.drops.Retained(), "error", err)
 				} else {
-					s.logger().Debug("dropping a permanently rejected log-metrics chunk",
+					s.logger().Debug(msg,
 						"resources", len(chunk), "samples", n, "error", err)
 				}
 			} else {

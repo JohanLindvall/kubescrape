@@ -201,12 +201,11 @@ func RegisterLogMetricsDrops(set *metrics.DynamicMetricSet) {
 			"quantity into the wrong metric type; the Warn it raises names the metric and says which of the two supplied the value.",
 		func() float64 { return float64(set.DroppedNegative()) })
 	Registry.CounterFunc("kubescrape_log_metrics_dropped_undelivered_total",
-		"Undelivered log-metric SAMPLES (data points) dropped because the re-offer buffer filled or the collector "+
-			"rejected their chunk PERMANENTLY. A live series needs no buffer: the store still holds it and the next "+
-			"export re-reads its running value. Taking a snapshot is DESTRUCTIVE for the rest (it seals aggregation "+
-			"windows, zeroes idled gauges and deletes expired series), so a transiently failed export retains THOSE "+
-			"for the next one, dropping the oldest first past the bound; this counts what a collector outage longer "+
-			"than that buffer could hold, plus every sample of a definitively rejected chunk, which retrying could "+
-			"never deliver. The rejected points are lost, but a live series' running value is sent again by the next export.",
+		"Upper bound on log-metric samples lost to re-offer buffer evictions and permanent rejections. "+
+			"A permanent rejection counts the whole chunk, including samples another route or an earlier part "+
+			"of a split export already delivered. The exporter cannot identify which samples arrived. "+
+			"A live series sends its running value again on the next export. After a transient failure the "+
+			"re-offer buffer keeps samples the store no longer holds (sealed windows, idled gauges and expired "+
+			"series), dropping the oldest first when full.",
 		func() float64 { return float64(set.DroppedUndelivered()) })
 }

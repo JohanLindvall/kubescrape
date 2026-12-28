@@ -287,8 +287,8 @@ type DynamicMetricSet struct {
 	permanentWarn logdedupe.Throttle
 }
 
-// DroppedUndelivered counts samples lost because the re-offer buffer was full or the
-// collector rejected their chunk permanently.
+// DroppedUndelivered is an upper bound on lost samples. It counts re-offer buffer
+// evictions and every sample in a permanently rejected chunk, even after partial delivery.
 func (s *DynamicMetricSet) DroppedUndelivered() uint64 { return s.drops.Retained() }
 
 // DroppedCappedByMetric reports this set's cap-refused observations per metric name.

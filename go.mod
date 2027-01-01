@@ -10,7 +10,7 @@ require (
 	github.com/JohanLindvall/lightning v0.0.109
 	github.com/JohanLindvall/logfmt v0.0.26
 	github.com/JohanLindvall/multiline v0.0.17
-	github.com/bmatcuk/doublestar/v4 v4.10.7
+	github.com/bmatcuk/doublestar/v4 v4.10.9
 	github.com/coreos/go-systemd/v22 v22.8.0
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/klauspost/compress v1.21.0
